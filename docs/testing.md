@@ -6,6 +6,7 @@
 links and strict ELF/SELF boundaries, including inventory-only unsupported flags
 and variable imports. `cmake --build build --parallel 3` and
 `ctest --test-dir build --output-on-failure` exercise CPU flags, memory protection,
+software GXM mapping/fill/copy/CDRAM/fence contracts,
 VFP rounding/conversion contracts and a native AOT ARM/Thumb/NEON fixture, including
 Thumb TEQ, an unprepared-PC stop and WFI rejection instead of a silent NOP. CI builds
 these real C++20 targets on Windows x64. Fixtures
@@ -50,7 +51,7 @@ python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_probe.self
 python scripts/psvn.py run .local/homebrew-build/gxm/gxm_probe.self --seconds 3
 ```
 
-The final command is currently an expected explicit failure at GXM initialization.
+The final command exercises GXM initialization/termination and direct-HLE process exit.
 Replay files contain `0 0` then `1500 0x20` for Right, or `0 0`, `1500 0x8000`,
 `1800 0` for Square. These are controller events, not title-specific runtime code.
 Native execution contains compiled guest operations, not runtime opcode decoding.
@@ -108,7 +109,8 @@ python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_probe.self --module
 python scripts/psvn.py run .local/homebrew-build/gxm/gxm_probe.self --module $libkernel --seconds 8
 ```
 
-The GXM command is expected to fail explicitly at sceGxmInitialize. The other
+The GXM probe with original LibKernel currently stops during process exit at
+sceKernelGetModuleList, after GXM initialization/termination. The other
 sessions record module hashes, initialization, instruction counts, pixels, PCM
 and replay input under `.local/prepared/<application-sha256>/<dependency-key>/`.
 See [observed results](compatibility.md#original-library-execution).
@@ -132,6 +134,41 @@ uses the host steady clock, not a hardware timing claim. Exclusive accesses mode
 aligned matching sizes/addresses with a 32-byte Cortex-A9 monitor granule and
 cross-thread write invalidation; mismatched accesses stop. There is no complete
 multicore, cache, DMA or preemptive scheduler certification.
+
+## GXM transfer execution
+
+The same optional guest build also produces `gxm_transfer.self` from the own
+`tests/guest/gxm_transfer.c`. It uses actual GXM fill/copy calls to draw into a
+mapped CDRAM display buffer, with no CPU drawing fallback or stock shader.
+Prepare and run it using the same original LibKernel path above:
+
+```powershell
+python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_transfer.self --module $libkernel
+python scripts/psvn.py run .local/homebrew-build/gxm/gxm_transfer.self --module $libkernel --seconds 4 --input-replay .local/right.input
+```
+
+Use a replay containing only `0 0` for the neutral control. Check the entire local
+960×544 PPM: a 64-pixel dark border, red/green interior for neutral or blue/yellow
+after Right, and a light stripe at x=464..495, y=192..351. The copied interior
+covers x=64..895 and y=64..479, split at x=480. Exact colors, input identity,
+counters and output hashes are in [compatibility](compatibility.md#software-gxm-transfers).
+
+The original 3.74 SceGxm ELF SHA-256
+`026d4ad893949de1136ca99e4a2864e3f5062c7cbc683581e5ca6accba36fcc9`
+was inspected offline to corroborate initialization flags, callback data budget,
+transfer size/coordinate/stride limits, pixel alignment and RAW32 fill rejection.
+It was neither patched nor integrated. ABI/NID data uses the existing pinned MIT
+vita-headers reference. Own C++ regressions check strided rectangles, offsets,
+signed pitch, padding, read/write permissions, full preflight before pixel writes,
+unmap/free lifetimes, shared CDRAM reuse, unsupported formats/sync and overlap stops.
+
+Supported transfers complete synchronously in this initial software reference;
+TransferFinish fences completed memory writes. GPU synchronization objects/flags,
+notifications, display queue callbacks, conversion, tiled/swizzled layouts,
+overlapping copies, contexts/scenes and shader APIs stop explicitly. This is not
+a shader-rendering pass and does not close the first milestone or certify hardware
+timing. Original SceGxm preparation still rejects its unsupported ELF attributes
+and variable provider imports; those attributes are never stripped.
 
 ## Further fidelity checks
 

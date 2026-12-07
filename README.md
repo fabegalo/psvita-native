@@ -20,8 +20,9 @@ Original project code and documentation use [BSD-3-Clause](LICENSE).
 homebrews execute original ARM/Thumb code in one shared runtime: framebuffer video,
 virtual controller input and raw PCM playback work on the observed paths. The
 maintainer confirmed hearing the audio sample's tone. The original 3.74 SceLibKernel
-also initializes and serves both homebrews through prepared native exports. GXM initialization stops
-explicitly; shaders, original LiveArea and commercial games do not run yet. No
+also initializes and serves both homebrews through prepared native exports.
+Software GXM fill/copy transfers produce checked pixels and respond to replay input;
+scenes/USSE shaders, original LiveArea and commercial games do not run yet. No
 model or firmware is certified. [D1–D6 are approved](docs/architecture.md#approved-decisions).
 
 ## Required experience

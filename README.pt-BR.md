@@ -21,8 +21,9 @@ VitaSDK sem alterações executam código ARM/Thumb original no mesmo runtime, c
 vídeo por framebuffer, entrada virtual e reprodução de PCM. O mantenedor confirmou
 ouvir o tom do exemplo de áudio. A SceLibKernel original do firmware 3.74 também
 inicializa e atende os dois homebrews por exports preparados em AOT.
-GXM para explicitamente na inicialização;
-shaders, LiveArea e jogos comerciais ainda não executam. Nenhum modelo ou firmware
+Transferências GXM de fill/cópia em software produzem pixels verificados e respondem
+à entrada reproduzida. Cenas/shaders USSE, LiveArea e jogos comerciais ainda não
+executam. Nenhum modelo ou firmware
 está certificado. [D1–D6 estão aprovadas](docs/architecture.md#approved-decisions).
 
 ## Experiência obrigatória

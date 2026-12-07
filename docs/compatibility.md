@@ -8,7 +8,8 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | --- | --- | --- | --- |
 | Unchanged VitaSDK ctrl | SELF parsed, original entry prepared and executed | 960×544 original debug-screen pixels; replayed Right displayed as Buttons:00000020 and highlighted RIGHT | Physical controller validation and broader services |
 | Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
-| Project-owned GXM probe | Guest probe compiled, prepared and executed to import | Explicit stop at sceGxmInitialize, NID 0xb0f1e4ec, PC 0x81003380, after 316 guest instructions | Actual GXM queues/context/device/shaders; no draw or shader pass claimed |
+| Project-owned GXM initialization probe | Original guest probe prepared and executed | Direct-HLE initialization/termination succeeds; with original LibKernel, exit reaches unimplemented sceKernelGetModuleList | Original module shutdown enumeration; no scene or shader pass |
+| Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
 | Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No SceShell execution or UI | Variable/provider binding, remaining relocation forms and required HLE/kernel/GXM services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
@@ -29,6 +30,7 @@ licenses are distinguished in [notices](../THIRD_PARTY_NOTICES.md).
 | ctrl_sample.self | 0e2c4f7554c8b4d7d8fcc91e5dfd7f8ca715ec1d7782ee19eb7eb267e4250872 |
 | audio_sample.self | 7c9628a06a713e757697e3de62f861164af82ddddd6a59dba81ef0603925b0e1 |
 | gxm_probe.self | f3dd7f25a93cab286ed60348acecbd751ef6a4a1e1fdb41c31be1421022d5761 |
+| gxm_transfer.self | a5344bd26369d754ea314b344d6b02f96745155cecf3a6d4555e3c3c35c68cd0 |
 | User's PSVUPDAT.PUP, 133,834,240 bytes | 6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf |
 | Original vs0/vsh/shell/shell.self | b5fd5a6715779260e513106446b9d3dd744fd1d1418b2fed8fd6aedab166640e |
 | Converted original SceShell ELF | 04902ccb5eac43b512f3996b4537e8c797bf8724b90fe9da5e64df3d12f329bd |
@@ -80,11 +82,37 @@ including 214,378 in SceLibKernel; 354 presentations, 91,136 PCM frames and
 the earlier human audible confirmation remains a separate observation.
 Each session records one successful exclusive store and one barrier.
 
-The separate GXM probe also initializes this library, executing 53,668 of its
-instructions, then stops at the same unimplemented sceGxmInitialize import.
+Before software transfers were implemented, the separate GXM probe also initialized
+this library, executing 53,668 of its instructions, then stopped at sceGxmInitialize.
 There is no GXM shader/rendering pass or original shell claim. These sessions
 do not establish physical input, preemptive scheduling or hardware timing fidelity.
 See [commands and limits](testing.md#original-library-execution).
+
+## Software GXM transfers
+
+The project-owned transfer homebrew executes its original guest instructions
+alongside original SceLibKernel. It asks GXM to fill two colored regions in a
+scratch buffer, copy a rectangle to the display buffer and fill a central stripe.
+Replay Right changes the requested colors. The runtime implements these actual
+operations over mapped shared memory; it contains no test-pattern or title logic.
+
+In the four-second Right session, 6,160,024 guest instructions produced 158
+presentations and 148,922 input reads (96,582 nonzero). SceLibKernel executed
+2,734,277 instructions. GXM recorded eight fills, two copies and two finishes,
+covering 3,313,664 pixel writes. A neutral three-second control recorded four
+fills, one copy and one finish, covering 1,656,832 pixel writes. Every one of the
+522,240 final pixels matched the expected guest-requested colors in each session,
+including the border and copied rectangle. These are device transfers, not USSE
+shader execution or timing fidelity. Final PPM SHA-256 values:
+
+- Right: `6518784a4f04c47bd54df32c1ef110348485aa0ff77318f3c683bd63f99c63bb`.
+- Neutral: `46225c3a5f910709f7d2908f10afc84135cf6da7c753f5e948eaf1ae1f1d16ef`.
+
+The unchanged initialization probe now passes initialization/termination through
+direct HLE. With original SceLibKernel, process exit advances to module shutdown
+and stops at sceKernelGetModuleList, NID 0x2ef2581f, PC 0x8200675c; an empty module
+list is not fabricated. Software contexts/scenes and offline USSE preparation are
+still missing. Unsupported GXM calls retain explicit stops with module/GPU evidence.
 
 ## Original firmware progress
 

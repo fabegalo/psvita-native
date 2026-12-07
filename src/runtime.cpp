@@ -93,9 +93,18 @@ uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint6
 void Machine::memory_barrier(){std::atomic_thread_fence(std::memory_order_seq_cst);barriers++;}
 std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i++){auto c=read(a+i,1);if(!c)return s;s+=char(c);}throw Fault("guest string exceeds bound");}
 uint32_t Machine::allocate(uint32_t size,uint32_t flags){if(!size||size>128*1024*1024||uint64_t(next_memory)+size>0xa0000000ull)throw Fault("allocation exceeds PCH-1000 main memory budget");auto a=next_memory;next_memory=(a+size+4095)&~4095u;map(a,size,flags);return a;}
+uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
+    if(!size||size%0x40000||size>128*1024*1024)throw Fault("invalid CDRAM allocation size/alignment");
+    uint64_t candidate=0xa0000000;
+    while(candidate+size<=0xa8000000ull){auto overlap=std::find_if(memory.begin(),memory.end(),[&](auto& r){return candidate<uint64_t(r.base)+r.size&&uint64_t(r.base)<candidate+size;});
+        if(overlap==memory.end()){map(uint32_t(candidate),size,flags);return uint32_t(candidate);}
+        candidate=(uint64_t(overlap->base)+overlap->size+0x3ffff)&~uint64_t(0x3ffff);
+    }throw Fault("CDRAM allocation budget exhausted");
+}
 [[noreturn]]void Machine::fault(uint32_t pc,uint32_t raw,const char* why){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
     for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
+    evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -122,7 +131,8 @@ void Machine::present(){if(!framebuffer)return;auto h=static_cast<Host*>(host);
 bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
-    if(n=="_sceKernelRegisterLibkernelAddresses"){
+    if(n.starts_with("sceGxm"))result=gxm.service(*this,c,im);
+    else if(n=="_sceKernelRegisterLibkernelAddresses"){
         if(read(r[0],4)!=28)fault(r[15],im.nid,"unsupported LibKernel registration size");
         for(unsigned j=0;j<6;j++)if(!libkernel_addresses[j]){
             auto address=read(r[0]+4+j*4,4);
@@ -143,12 +153,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         bool cdram=r[1]==0x09408060u;
         if((!cdram&&r[1]!=0x0c20d060u)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
         uint32_t a;
-        if(cdram){if(uint64_t(next_cdram)+r[2]>0xa8000000ull)fault(r[15],im.nid,"CDRAM allocation budget exhausted");a=next_cdram;map(a,r[2],6);next_cdram+=r[2];}
+        if(cdram)a=allocate_cdram(r[2]);
         else a=allocate(r[2]);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
     }
     else if(n=="sceKernelGetMemBlockBase"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");write(r[1],b->second.first,4);}
-    else if(n=="sceKernelFreeMemBlock"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);}
+    else if(n=="sceKernelFreeMemBlock"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;
+        for(auto&[base,mapping]:gxm.mappings)if(uint64_t(a)<uint64_t(base)+mapping.size&&uint64_t(base)<uint64_t(a)+b->second.second)fault(r[15],im.nid,"memory block is still mapped by GXM");
+        memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);}
     else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
     else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
     else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
@@ -272,6 +284,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
+    receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
     if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }

@@ -116,7 +116,8 @@ an authentic return to LiveArea. Host process organization must not change these
 
 ## Approved decisions
 
-Current implementation for every row: none. These choices refine the already
+These rows record the approved choices; current implementation is described below.
+These choices refine the already
 approved seven boundaries; they do not change the goal or authorize silent fallbacks.
 
 | ID | Recommended proposal | Alternatives and tradeoffs | Shared architecture impact |
@@ -207,5 +208,13 @@ originals and derivatives remain ignored. This preparation tool does not partici
 in guest execution. The original SceShell inventory exposes function and variable
 providers; variable binding, remaining relocation coverage and required services
 are execution blockers. SceLibKernel execution does not establish SceShell startup.
-GXM currently stops at initialization. Full software GXM/USSE and original
-LiveArea remain mandatory; the first milestone is still open until GXM passes.
+The shared Machine now owns software GXM initialization, parameter-buffer
+reservation in the same CDRAM allocator as kernel allocations, GPU mapping
+permissions and linear ABGR8888 fills/copies (plus identical-format RAW32 copies).
+Transfers affect the same guest memory used by the display; there are no replacement
+shaders or separate GPU memory copies. Termination releases GPU mappings/reservation;
+kernel free refuses still-mapped buffers. The observed transfer path completes
+synchronously, and TransferFinish fences completed work. Asynchronous synchronization,
+notifications, display queue execution, scenes and USSE remain explicit blockers.
+This timing is not hardware conformance. Full software GXM/USSE and original
+LiveArea remain mandatory; the first milestone stays open until scene/shader validation.

@@ -34,7 +34,7 @@ int main(){
     try{m.map(0x1008,8,6);throw std::runtime_error("overlap accepted");}catch(const Fault&){}
     m.map(0x2000,16,5);blocked=false;
     try{m.write(0x2000,1,4);}catch(const Fault&){blocked=true;}check(blocked,"executable write must stop");
-    m.imports.emplace(0x3000,Import{0x3000,1,2,"sceGxmInitialize"});c.r[15]=0x3001;blocked=false;
+    m.imports.emplace(0x3000,Import{0x3000,1,2,"sceGxmCreateContext"});c.r[15]=0x3001;blocked=false;
     try{m.service(c);}catch(const Fault&){blocked=true;}check(blocked,"missing device import must stop");
     m.imports.emplace(0x3010,Import{0x3010,1,3,"sceKernelAllocMemBlock"});
     c.r[15]=0x3011;c.r[14]=0x4001;c.r[1]=0x09408060;c.r[2]=262144;c.r[3]=0;m.service(c);

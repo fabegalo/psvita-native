@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <psvn/gxm.hpp>
 
 namespace psvn {
 struct Fault : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -42,6 +43,7 @@ struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
     bool dependency=false,initialized=false;uint64_t instructions=0;};
 struct Machine {
+    Gxm gxm;
     std::vector<Region> memory;
     std::map<int,Thread> threads;
     std::vector<Module> modules;
@@ -56,7 +58,6 @@ struct Machine {
     std::map<uint32_t,int> lwmutexes;
     int current=1,next_id=2;
     uint32_t next_memory=0x90000000;
-    uint32_t next_cdram=0xa0000000;
     uint64_t microseconds=0,frames=0,pcm_frames=0,input_reads=0,nonzero_pcm=0;
     uint64_t input_nonzero_reads=0;
     uint32_t seen_buttons=0;
@@ -78,6 +79,7 @@ struct Machine {
     void memory_barrier();
     std::string string(uint32_t address);
     uint32_t allocate(uint32_t size,uint32_t flags=6);
+    uint32_t allocate_cdram(uint32_t size,uint32_t flags=6);
     [[noreturn]] void fault(uint32_t pc,uint32_t raw,const char* reason);
     bool service(Cpu& c);
     void dispatch(Cpu& c,unsigned budget);

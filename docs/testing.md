@@ -109,8 +109,8 @@ python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_probe.self --module
 python scripts/psvn.py run .local/homebrew-build/gxm/gxm_probe.self --module $libkernel --seconds 8
 ```
 
-The GXM probe with original LibKernel currently stops during process exit at
-sceKernelGetModuleList, after GXM initialization/termination. The other
+The GXM probe with original LibKernel now completes initialization/termination
+and original process exit with status zero. The other
 sessions record module hashes, initialization, instruction counts, pixels, PCM
 and replay input under `.local/prepared/<application-sha256>/<dependency-key>/`.
 See [observed results](compatibility.md#original-library-execution).
@@ -169,6 +169,44 @@ overlapping copies, contexts/scenes and shader APIs stop explicitly. This is not
 a shader-rendering pass and does not close the first milestone or certify hardware
 timing. Original SceGxm preparation still rejects its unsupported ELF attributes
 and variable provider imports; those attributes are never stripped.
+
+## Original shutdown and enumeration
+
+The same guest CMake build produces the own `module_probe.self`. Prepare and run
+it with `--module $libkernel` exactly as the GXM probe. It must observe a nonempty
+ordinary module list, valid unique UIDs, stable order and one-entry truncation,
+then complete original LibKernel process exit with status zero. Preparation
+registers each module in the shared UID namespace before guest execution.
+
+To reproduce full unchanged-sample shutdown, add these events to the existing
+replays, run with a six-second limit and require `guest_process_exit status=0`:
+
+- Control: Right at 1500 ms, neutral at 2500 ms, 0x309 at 3000 ms.
+- Audio: Square at 1500 ms, neutral at 1800 ms, 0x8 at 3000 ms.
+- GXM transfer: Right at 1500 ms, 0x8 at 3000 ms.
+
+Successful audio shutdown includes original sceAudioOutReleasePort and debug-screen
+cleanup. A null framebuffer disables scanout before original code frees its buffer;
+deferred null disable remains unsupported. Lwmutex deletion removes the actual
+registered object, and repeated/unknown deletion or waiter wakeup paths stop.
+The host result preserves the guest process's exit status; a unit regression
+checks nonzero propagation as well as termination of the process's other threads.
+
+Module-list behavior was corroborated against the local original 3.74 Modulemgr
+ELF SHA-256 `4b9c70fe70a410d93cd7820c7707e46d2644d5761b95528ac657732061278b19`.
+Filter zero normalizes to one; bits 0 and 7 select the ordinary and 0x8000 loader
+classes. With a null UID output, the return value is the matching count. With an
+output buffer, success returns zero and updates the count to entries actually
+copied, including truncation. Direct preparation has default load flags zero;
+the 0x80 shutdown query is therefore empty for this corpus, while normal queries
+return both actual modules. Unknown filter/load flag combinations and unsupported
+copy capacities stop. This is not an ELF-attribute classification.
+
+Original Threadmgr's lwmutex delete path was also inspected locally; converted
+ELF SHA-256 `a4b4f0017f6678b2916b86b45b553cf8770eb5aaa8391e068021d883b9769fb6`.
+No original code or diagnostic disassembly is distributed. This verifies observed
+single-process direct-entry shutdown, not dynamic unload callbacks, preemptive
+waiter behavior, original shell return, suspend/resume or hardware conformance.
 
 ## Further fidelity checks
 

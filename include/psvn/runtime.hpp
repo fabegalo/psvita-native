@@ -41,7 +41,8 @@ struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
-    bool dependency=false,initialized=false;uint64_t instructions=0;};
+    bool dependency=false,initialized=false;uint64_t instructions=0;
+    int uid=0;uint32_t load_flags=0;};
 struct Machine {
     Gxm gxm;
     std::vector<Region> memory;
@@ -65,6 +66,8 @@ struct Machine {
     uint32_t framebuffer=0,pitch=0,width=0,height=0,buttons=0;
     int sampling_mode=0;
     bool running=true;
+    bool process_exited=false;int process_exit_status=0;
+    uint64_t module_list_queries=0;uint32_t module_list_type=0,module_list_matches=0,module_list_returned=0;
     std::vector<std::pair<uint64_t,uint32_t>> input_replay;
     void* host=nullptr;
     std::function<void(Machine&,Cpu&,unsigned)> native;

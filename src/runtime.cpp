@@ -117,7 +117,13 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
 #endif
     if(!input_replay.empty()){buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
 }
-void Machine::present(){if(!framebuffer)return;auto h=static_cast<Host*>(host);
+void Machine::present(){auto h=static_cast<Host*>(host);
+    if(!framebuffer){
+#ifdef _WIN32
+        if(h->window){RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));ReleaseDC(h->window,dc);}
+#endif
+        return;
+    }
 #ifdef _WIN32
     if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
         h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original homebrew | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
@@ -149,6 +155,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else fault(r[15],im.nid,"development-mode backtrace unwinding is not prepared");
     }
     else if(n=="sceKernelGetProcessParam")result=process_param;
+    else if(n=="sceKernelGetModuleList"){
+        if(r[0]&~0x81u)fault(r[15],im.nid,"module list filter outside supported user load classes");
+        uint32_t type=r[0]?r[0]:1;
+        std::vector<uint32_t> ids;
+        // Modulemgr 3.74 selects the loader's 0x8000 class with filter bit 7, independently of ELF attributes.
+        for(auto module=modules.rbegin();module!=modules.rend();++module){
+            if(module->load_flags&~0x8000u)fault(r[15],im.nid,"module list has unimplemented load flag classification");
+            if(!((module->load_flags&0x8000)?(type&0x80):(type&1)))continue;
+            if(module->uid<=0)fault(r[15],im.nid,"loaded module has no registered UID");
+            ids.push_back(uint32_t(module->uid));
+        }
+        uint32_t count=uint32_t(ids.size());
+        if(!r[1])result=count;
+        else{
+            uint32_t capacity=read(r[2],4);
+            if(!capacity||capacity>16384)fault(r[15],im.nid,"module list capacity outside supported copy budget");
+            count=std::min(count,capacity);ptr(r[2],4,true);if(count)ptr(r[1],count*4,true);
+            for(uint32_t i=0;i<count;i++)write(r[1]+i*4,ids[i],4);
+            write(r[2],count,4);
+        }
+        module_list_queries++;module_list_type=type;module_list_matches=uint32_t(ids.size());module_list_returned=count;
+    }
     else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
         if((!cdram&&r[1]!=0x0c20d060u)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
@@ -176,6 +204,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         auto owner=read(a,4),count=read(a+8,4),attributes=read(a+12,4);
         if(n=="sceKernelLockLwMutex"){if((owner&&(owner!=uint32_t(current)||!(attributes&2)))||(!(attributes&2)&&r[1]!=1)||uint64_t(count)+r[1]>0x7fffffff)fault(r[15],im.nid,"lwmutex contention/recursive count unsupported");write(a,uint32_t(current),4);write(a+8,count+r[1],4);}
         else{if(owner!=uint32_t(current)||r[1]>count)fault(r[15],im.nid,"lwmutex ownership/count mismatch");count-=r[1];write(a+8,count,4);if(!count)write(a,0,4);}
+    }
+    else if(n=="sceKernelDeleteLwMutex"||n=="_sceKernelDeleteLwMutex"){
+        auto found=lwmutexes.find(r[0]);
+        if(found==lwmutexes.end()||read(r[0]+16,4)!=uint32_t(found->second))fault(r[15],im.nid,"unknown lwmutex deletion");
+        if(read(r[0]+4,4))fault(r[15],im.nid,"lwmutex deletion needs unimplemented waiter wakeup");
+        lwmutexes.erase(found);
     }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=1;
@@ -207,9 +241,11 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
 #endif
     }
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
-    else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);running=false;result=r[0];}
+    else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){for(auto&[id,t]:threads)t.state=Thread::exited;threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];}
     else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];}
-    else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}
+    else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
+        if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
+        else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}}
     else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
     else if(n=="sceCtrlPeekBufferPositive"){poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
@@ -280,15 +316,18 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     auto& cpu=threads.at(1).cpu;
     cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
     while(running&&std::chrono::steady_clock::now()<until){poll();native(*this,threads.at(current).cpu,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
-    auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;out<<"bounded_session_end instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
+    auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;
+        if(process_exited)out<<"guest_process_exit status="<<process_exit_status;else out<<"bounded_session_end";
+        out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
-    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<"\n";
+    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
+    receipt<<"module_list_queries="<<module_list_queries<<" module_list_type="<<module_list_type<<" module_list_matches="<<module_list_matches<<" module_list_returned="<<module_list_returned<<"\n";
     if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");stages<<"runtime created\n"<<std::flush;Machine m;load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
     if(argc>2){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}
-    stages<<"run entered: "<<seconds<<" seconds\n"<<std::flush;m.run(entry,seconds);stages<<"run returned\n"<<std::flush;return 0;}catch(const std::exception&e){std::cerr<<"PSVN_BLOCKED: "<<e.what()<<"\n";return 3;}}
+    stages<<"run entered: "<<seconds<<" seconds\n"<<std::flush;m.run(entry,seconds);stages<<"run returned\n"<<std::flush;return m.process_exited?m.process_exit_status:0;}catch(const std::exception&e){std::cerr<<"PSVN_BLOCKED: "<<e.what()<<"\n";return 3;}}
 }

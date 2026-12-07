@@ -388,6 +388,7 @@ def prepare(args,elf,info):
         subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),f'native_{index}'],check=True)
         if native.read_bytes()==before:os.utime(native,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
+        lines.append('m.modules.back().uid=m.next_id++;')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute=native_{index};m.modules.back().dependency={str(index!=0).lower()};')
         for i,s in enumerate(metadata['segments']):
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'

@@ -8,7 +8,8 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | --- | --- | --- | --- |
 | Unchanged VitaSDK ctrl | SELF parsed, original entry prepared and executed | 960×544 original debug-screen pixels; replayed Right displayed as Buttons:00000020 and highlighted RIGHT | Physical controller validation and broader services |
 | Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
-| Project-owned GXM initialization probe | Original guest probe prepared and executed | Direct-HLE initialization/termination succeeds; with original LibKernel, exit reaches unimplemented sceKernelGetModuleList | Original module shutdown enumeration; no scene or shader pass |
+| Project-owned GXM initialization probe | Original guest probe prepared and executed | Initialization/termination and original LibKernel process exit complete with status zero | No scene or shader pass |
+| Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
 | Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No SceShell execution or UI | Variable/provider binding, remaining relocation forms and required HLE/kernel/GXM services |
@@ -31,6 +32,7 @@ licenses are distinguished in [notices](../THIRD_PARTY_NOTICES.md).
 | audio_sample.self | 7c9628a06a713e757697e3de62f861164af82ddddd6a59dba81ef0603925b0e1 |
 | gxm_probe.self | f3dd7f25a93cab286ed60348acecbd751ef6a4a1e1fdb41c31be1421022d5761 |
 | gxm_transfer.self | a5344bd26369d754ea314b344d6b02f96745155cecf3a6d4555e3c3c35c68cd0 |
+| module_probe.self | aafa5225dcb9e90076c65768d86ad81d15f71117355e060757310cd8845021e7 |
 | User's PSVUPDAT.PUP, 133,834,240 bytes | 6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf |
 | Original vs0/vsh/shell/shell.self | b5fd5a6715779260e513106446b9d3dd744fd1d1418b2fed8fd6aedab166640e |
 | Converted original SceShell ELF | 04902ccb5eac43b512f3996b4537e8c797bf8724b90fe9da5e64df3d12f329bd |
@@ -108,11 +110,36 @@ shader execution or timing fidelity. Final PPM SHA-256 values:
 - Right: `6518784a4f04c47bd54df32c1ef110348485aa0ff77318f3c683bd63f99c63bb`.
 - Neutral: `46225c3a5f910709f7d2908f10afc84135cf6da7c753f5e948eaf1ae1f1d16ef`.
 
-The unchanged initialization probe now passes initialization/termination through
-direct HLE. With original SceLibKernel, process exit advances to module shutdown
-and stops at sceKernelGetModuleList, NID 0x2ef2581f, PC 0x8200675c; an empty module
-list is not fabricated. Software contexts/scenes and offline USSE preparation are
-still missing. Unsupported GXM calls retain explicit stops with module/GPU evidence.
+The unchanged initialization probe now passes initialization/termination and
+process exit through original SceLibKernel: 54,037 instructions, including 53,714
+in the original library, with guest exit status zero. Software contexts/scenes
+and offline USSE preparation are still missing. Unsupported GXM calls retain
+explicit stops with module/GPU evidence.
+
+## Original shutdown execution
+
+After the original module-list blocker was fixed, both unchanged VitaSDK samples
+completed their own cleanup and exited with status zero, before the six-second
+session limit. Control replay used Right at 1500 ms, neutral at 2500 ms and
+Select+Start+L+R (0x309) at 3000 ms. Audio replay used Square at 1500 ms, release
+at 1800 ms and Start (0x8) at 3000 ms. The control run recorded 45,837,293
+instructions and 172 presentations; the audio run recorded 12,049,871 instructions,
+139 presentations, 36,096 PCM frames and 37,888 nonzero channel samples.
+Original SceLibKernel executed 706,880 and 134,080 instructions respectively.
+The original debug-screen finalizer disables scanout with a null framebuffer,
+then frees the buffer; original library code also deletes actual lwmutex objects.
+These runs end with `guest_process_exit status=0`, not `bounded_session_end`.
+
+The separate module probe executed 54,100 instructions and exited zero after
+requiring a nonempty ordinary list, unique positive UIDs and correct one-entry
+truncation. Root and original LibKernel held UIDs 2 and 3 in these sessions.
+The loader uses default load flags zero, so the original exit code's 0x80 filter
+correctly finds no members of that load class; ordinary enumeration still returns
+the two registered modules. Unit regressions also exercise a member of the
+0x8000 loader class. List results come from registered modules and their load flags;
+the original shutdown code executes. The transfer homebrew also exited zero after replayed
+Start, retaining its real GXM work. Dynamic module lifecycle, module-info queries,
+multiple guest processes and return to original LiveArea remain unimplemented.
 
 ## Original firmware progress
 

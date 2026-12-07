@@ -195,6 +195,17 @@ NIDs bind imports to prepared original exports. No firmware code is replaced at
 specific addresses. TPIDRURO, the observed TLS layout, exclusive accesses and
 barriers now have shared implementations and focused regressions.
 
+Prepared modules receive UIDs from the shared kernel handle namespace.
+sceKernelGetModuleList enumerates those registrations with the observed 3.74
+load-class filters, count-query behavior and capacity truncation; ELF attributes
+are not substituted for loader flags. Direct preparation currently loads modules
+with flags zero. The original SceLibKernel process-exit path therefore observes
+an empty 0x80 class, while ordinary enumeration returns actual module UIDs.
+Guest exit is recorded separately from bounded-session termination, and its status
+propagates to the host process result. Immediate null-framebuffer disable and
+uncontended lwmutex deletion now allow both unchanged samples to finish cleanup.
+This does not implement dynamic load/unload, module-info queries or shell return.
+
 This is not a complete Vita kernel: process isolation, preemptive scheduling/multicore,
 interrupts, complete exclusive-monitor/coherence behavior, module generations,
 remaining relocation forms, static TLS/variable provider binding

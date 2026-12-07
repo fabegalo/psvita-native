@@ -87,5 +87,33 @@ int main(){
     check(kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&kernel.read(0x128c,4)==2&&kernel.read(0x1290,4)>0,"raw lwmutex creation initializes original guest work layout");
     kernel.write(0x1288,1,4);kernel.imports.emplace(0x3050,Import{0x3050,1,6,"sceKernelUnlockLwMutex"});call.r[15]=0x3050;call.r[0]=0x1280;call.r[1]=1;kernel.service(call);
     check(kernel.read(0x1280,4)==0&&kernel.read(0x1288,4)==0,"lwmutex HLE uses guest-updated work area as canonical state");
+    kernel.imports.emplace(0x3060,Import{0x3060,1,7,"_sceKernelDeleteLwMutex"});call.r[15]=0x3060;call.r[0]=0x1280;kernel.service(call);
+    check(!kernel.lwmutexes.contains(0x1280),"lwmutex deletion removes the actual shared kernel object");
+    call.r[15]=0x3060;call.r[0]=0x1280;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"repeated lwmutex deletion cannot fabricate success");
+    Machine listing;listing.map(0x1000,4096,6);listing.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelGetModuleList"});
+    listing.modules.push_back(Module{"first",0,{}});listing.modules.back().uid=7;
+    listing.modules.push_back(Module{"second",0,{}});listing.modules.back().uid=8;
+    Cpu query;
+    auto list=[&](uint32_t type,uint32_t buffer,uint32_t count){query.r[15]=0x3000;query.r[0]=type;query.r[1]=buffer;query.r[2]=count;listing.service(query);return query.r[0];};
+    check(list(0,0,0)==2,"null list returns actual count without requiring a count pointer");
+    listing.write(0x1000,4,4);listing.write(0x1028,0xabcdef01,4);
+    check(list(1,0x1020,0x1000)==0&&listing.read(0x1000,4)==2&&listing.read(0x1020,4)==8&&listing.read(0x1024,4)==7&&listing.read(0x1028,4)==0xabcdef01,"actual UID list in loader insertion order preserves unused capacity");
+    listing.write(0x1000,4,4);check(list(0x80,0x1020,0x1000)==0&&listing.read(0x1000,4)==0,"default load flags do not fabricate modules in special load class");
+    listing.modules[0].load_flags=0x8000;
+    check(list(0,0,0)==1&&list(0x80,0,0)==1&&list(0x81,0,0)==2,"loader flag selects actual class independently of module identity");
+    listing.write(0x1000,1,4);check(list(0x81,0x1020,0x1000)==0&&listing.read(0x1000,4)==1&&listing.read(0x1020,4)==8,"list count is copied count on truncation");
+    blocked=false;try{list(2,0,0);}catch(const Fault&){blocked=true;}check(blocked,"unknown module filter stops");
+    listing.modules[0].load_flags=4;blocked=false;try{list(0x81,0,0);}catch(const Fault&){blocked=true;}check(blocked,"unknown load flag classification stops");listing.modules[0].load_flags=0x8000;
+    listing.write(0x1000,0,4);blocked=false;try{list(1,0x1020,0x1000);}catch(const Fault&){blocked=true;}check(blocked,"unsupported zero-capacity non-null list stops");
+    listing.write(0x1000,4,4);blocked=false;try{list(0x81,0xdead0000,0x1000);}catch(const Fault&){blocked=true;}check(blocked&&listing.read(0x1000,4)==4,"invalid output leaves count unchanged");
+    listing.threads.emplace(1,Thread{});listing.threads.emplace(2,Thread{});listing.imports.emplace(0x3010,Import{0x3010,1,1,"_sceKernelExitProcessForUser"});query.r[15]=0x3010;query.r[0]=7;listing.service(query);
+    check(listing.process_exited&&listing.process_exit_status==7&&!listing.running&&listing.threads.at(2).state==Thread::exited,"process exit preserves status and terminates all its threads");
+    char arg0[]="contract",arg1[]="1";char* argv[]={arg0,arg1};
+    check(run_app(2,argv,[](Machine& machine){machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
+        [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=7;machine.service(cpu);},0x9990)==7,"guest process failure reaches native process result");
+    Machine blank;blank.framebuffer=0x5000;blank.pitch=1024;blank.width=960;blank.height=544;blank.imports.emplace(0x8000,Import{0x8000,1,1,"sceDisplaySetFrameBuf"});
+    Cpu disable;disable.r[15]=0x8000;blank.service(disable);
+    check(!blank.framebuffer&&!blank.pitch&&!blank.width&&!blank.height&&disable.r[0]==0,"null framebuffer disables scanout without reading null guest memory");
+    disable.r[15]=0x8000;disable.r[0]=0;disable.r[1]=1;blocked=false;try{blank.service(disable);}catch(const Fault&){blocked=true;}check(blocked,"deferred disable requires actual event scheduling");
     std::cout<<"CPU flags, bank aliases and memory contracts passed\n";
 }

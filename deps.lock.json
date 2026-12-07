@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "audited_on": "2026-12-07",
+  "dependencies": [],
+  "tooling": [
+    {
+      "repository": "actions/checkout",
+      "revision": "11d5960a326750d5838078e36cf38b85af677262",
+      "license": "MIT",
+      "license_path": "LICENSE",
+      "purpose": "CI source checkout only; not linked or distributed",
+      "workflow": ".github/workflows/checks.yml"
+    }
+  ],
+  "references": [
+    {
+      "repository": "Vita3K/Vita3K",
+      "revision": "825a2ff275e968c81906624f8ab559b622dfafcd",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "GPL-2.0; selected headers GPL-2.0-or-later",
+        "path": "COPYING.txt",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "COPYING.txt",
+        "vita3k/cpu/src/dynarmic_cpu.cpp",
+        "vita3k/kernel/src/load_self.cpp",
+        "vita3k/shader/src/spirv_recompiler.cpp"
+      ]
+    },
+    {
+      "repository": "sp00nznet/vitarecomp",
+      "revision": "6ed4a5c59045706292c8ec03dfe5207ecc4033a4",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "MIT",
+        "path": "LICENSE",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "LICENSE",
+        "CMakeLists.txt",
+        "docs/ARCHITECTURE.md",
+        "docs/HLE.md",
+        "docs/TRANSLATION.md",
+        "src/loader.c",
+        "src/trap.c",
+        "src/hle_libc.c",
+        "tools/armrecomp/emit.c"
+      ]
+    },
+    {
+      "repository": "TheLostPantheon/nativ",
+      "revision": "1707e5053045694b11986464cfa5819efdcf0e70",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "GPL-2.0",
+        "path": "LICENSE",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "LICENSE",
+        "docs/architecture.md",
+        "docs/runtime.md",
+        "docs/shader-compiler.md"
+      ]
+    },
+    {
+      "repository": "luisxl15/GOD-OF-WAR-HD-COLLECTION",
+      "revision": "75e7d945a67f9793b3dd259a96f7965fa13fffaa",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "UNCONFIRMED",
+        "path": null,
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "docs/BUILD.md"
+      ]
+    },
+    {
+      "repository": "vitasdk/vita-headers",
+      "revision": "c00157c2abd6dfa05c126e7f2f4efb29e8431ba6",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "MIT",
+        "path": "LICENSE.md",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "LICENSE.md"
+      ]
+    },
+    {
+      "repository": "vitasdk/vita-toolchain",
+      "revision": "c7abb4af721aab3b2115361537d4bb425860ce54",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "MIT",
+        "path": "COPYING",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "COPYING"
+      ]
+    },
+    {
+      "repository": "vitasdk/samples",
+      "revision": "fe8fbef570f3280586c0c20157146e3faefb2181",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "CC0-1.0 (code and build scripts per README)",
+        "path": "README.md",
+        "scope": "Root evidence and selected source only; transitive and per-file integration audit pending."
+      },
+      "inspected_files": [
+        "README.md",
+        "audio/src/main.c",
+        "ctrl/src/main.c"
+      ]
+    },
+    {
+      "repository": "fabegalo/x360-native",
+      "revision": "05256ee660b7debaf2105f8a9d7b0dcca3752dcc",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/ps2-native",
+      "revision": "0ece34022f1d2801e7de1c3d34be8febbe0e5d6f",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/ps3-native",
+      "revision": "68180b8d02c154cb3cc1c904435de3a4b4340a21",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/xone-native",
+      "revision": "baf589b2b5a6bb1c9477f537d568f6343ca5884e",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/megadrive-native",
+      "revision": "959ddef5734aa4fccc1212bf521372d6a7749840",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/snes-native",
+      "revision": "2470252f4df64e00a287ca4dfd17388afffb1a31",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    },
+    {
+      "repository": "fabegalo/psp-native",
+      "revision": "6c82dc016e0cedd156e200af8178a8403de55b01",
+      "purpose": "architecture-reference",
+      "license_evidence": {
+        "declared": "No code adopted",
+        "path": "README.md",
+        "scope": "Documentation and maintainer policy comparison only."
+      },
+      "inspected_files": [
+        "README.md",
+        "AGENTS.md"
+      ]
+    }
+  ],
+  "unavailable_references": [
+    {
+      "repository": "luisxl15/vitaRT",
+      "checked_on": "2026-12-07",
+      "result": "Public repository lookup returned HTTP 404; availability and license unconfirmed."
+    }
+  ]
+}

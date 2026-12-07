@@ -1,0 +1,85 @@
+"""Repository integrity only; these checks do not establish Vita compatibility."""
+
+import json
+from pathlib import Path
+import re
+import unittest
+from urllib.parse import unquote
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMIT = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def validate_lock(lock):
+    if lock.get("schema_version") != 1:
+        raise ValueError("Unsupported lock schema")
+    seen = set()
+    for section in ("references", "tooling", "dependencies"):
+        entries = lock[section]
+        if not isinstance(entries, list):
+            raise ValueError(f"{section} must be a list")
+        for entry in entries:
+            identity = (section, entry["repository"])
+            if identity in seen:
+                raise ValueError("Duplicate repository in lock section")
+            seen.add(identity)
+            if not COMMIT.fullmatch(entry["revision"]):
+                raise ValueError("References and dependencies require full commit pins")
+            if section == "references":
+                if not entry.get("inspected_files") or not entry.get("license_evidence"):
+                    raise ValueError("Audit reference must disclose scope and license evidence")
+            else:
+                if not entry.get("license") or not entry.get("license_path"):
+                    raise ValueError("Integrated dependency/tooling needs license provenance")
+            if section == "dependencies":
+                if not entry.get("approval") or not entry.get("selected_files"):
+                    raise ValueError("Execution integration needs approval and selected files")
+                if not SHA256.fullmatch(entry.get("license_sha256", "")):
+                    raise ValueError("Integrated license must have a SHA-256")
+
+
+class RepositoryChecks(unittest.TestCase):
+    def test_lock(self):
+        lock = json.loads((ROOT / "deps.lock.json").read_text(encoding="utf-8"))
+        validate_lock(lock)
+        workflow = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
+        for tool in lock["tooling"]:
+            self.assertIn(f'{tool["repository"]}@{tool["revision"]}', workflow)
+
+    def test_mutable_pin_rejected(self):
+        lock = {"schema_version": 1, "references": [], "dependencies": [],
+                "tooling": [{"repository": "example/tool", "revision": "main"}]}
+        with self.assertRaisesRegex(ValueError, "full commit pins"):
+            validate_lock(lock)
+
+    def test_incomplete_dependency_rejected(self):
+        lock = {"schema_version": 1, "references": [], "tooling": [],
+                "dependencies": [{"repository": "example/runtime", "revision": "a" * 40}]}
+        with self.assertRaisesRegex(ValueError, "license provenance"):
+            validate_lock(lock)
+
+    def test_unapproved_integration_rejected(self):
+        lock = {"schema_version": 1, "references": [], "tooling": [],
+                "dependencies": [{"repository": "example/runtime", "revision": "a" * 40,
+                                  "license": "MIT", "license_path": "LICENSE"}]}
+        with self.assertRaisesRegex(ValueError, "approval and selected files"):
+            validate_lock(lock)
+
+    def test_local_document_links(self):
+        documents = list(ROOT.glob("*.md")) + list((ROOT / "docs").glob("*.md"))
+        for document in documents:
+            text = document.read_text(encoding="utf-8")
+            for target in re.findall(r"\]\(([^)]+)\)", text):
+                if target.startswith(("https://", "http://", "#")):
+                    continue
+                target = unquote(target.split("#", 1)[0])
+                with self.subTest(document=document.name, target=target):
+                    path = (document.parent / target).resolve()
+                    self.assertTrue(path.is_relative_to(ROOT), "Link escapes repository")
+                    self.assertTrue(path.is_file(), "Local link target does not exist")
+
+
+if __name__ == "__main__":
+    unittest.main()

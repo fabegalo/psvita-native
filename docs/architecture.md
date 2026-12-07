@@ -1,0 +1,163 @@
+# Architecture and decisions
+
+Status: proposed internal implementation, 2026-12-07. The seven boundaries and
+requirements below come from the maintainer's initial request. No execution
+implementation exists. **D1–D6 are recommendations awaiting approval.**
+
+## Shared architecture
+
+| Boundary | Responsibility and contract |
+| --- | --- |
+| 1. Launcher/import/preparation | Manage authorized local content and launch requests; never draw a substitute LiveArea |
+| 2. Catalog/verification | Read-only source references, SHA-256, model/firmware/revision, modules and dependency graph; distinguish identified from verified and runnable |
+| 3. Offline AOT/native execution | Validate SELF/ELF/PRX/SUPRX, discover ARM/Thumb code, relocate, bind imports, generate and compile native modules before execution; explicit misses |
+| 4. Compatibility runtime/kernel/HLE | Sole owner of CPU state, guest address spaces, permissions, MMU/cache semantics, threads/processes, clocks, interrupts, services, audio, input and storage |
+| 5. Original/Native GPU | Shared GXM/USSE, surfaces, textures, synchronization and memory visibility; backend selection never creates a second guest GPU state |
+| 6. Original system/games | Execute original firmware modules, SceShell/LiveArea and app code/resources supplied by the user; keep original exports distinct from HLE implementations |
+| 7. Supervisor/platform adapters | Power, shell/app transitions, PS, suspend/resume/close, crash recovery and Windows/Linux/macOS I/O adapters over the same console state |
+
+These are ownership boundaries; directory and executable counts are not architectural
+requirements. No component owns a competing scheduler, GPU, save store or virtual console.
+
+```mermaid
+flowchart LR
+    L[Management launcher] --> C[Catalog and verification]
+    C --> A[Offline module and shader AOT]
+    A --> P[Verified native artifacts]
+    P --> S[Session supervisor]
+    S --> O[Original shell and apps]
+    O --> R[One runtime: CPU, kernel, memory, clocks, devices]
+    R --> G[Shared guest GPU state]
+    G --> F[Original fidelity backend]
+    G --> E[Native / Enhanced backend]
+    R --> H[Host audio, input and storage adapters]
+```
+
+The diagram is the intended architecture, not evidence of implemented components.
+
+## Hardware profiles
+
+One implementation accepts model/revision profiles, not title hacks. The handheld
+families use Cortex-A9 (four physical cores), SGX543MP4+, 512 MB main memory and
+128 MB VRAM. Physical core count is not a promise that every core is available to
+an application. Guest-visible allocations, reservations, clocks, MMU layout and
+firmware restrictions need matching executable/behavioral evidence.
+
+| Family | Real differences that the profile must preserve | Evidence status here |
+| --- | --- | --- |
+| PCH-1000 OLED | 5-inch OLED 960×544; front/rear touch, sticks/buttons, cameras/motion; removable Vita memory card; do not expose Slim's internal user memory card | Not implemented; PCH-1100 cellular variants need distinct capability records |
+| PCH-2000 Slim | 5-inch LCD 960×544; front/rear touch, cameras/motion; nominal 1 GB internal memory card plus removable storage; micro USB | Not implemented |
+| VTE / PlayStation TV | HDMI 480p/720p/1080i output, external DualShock 3/4, USB/LAN, nominal 1 GB internal memory card and removable storage; no built-in handheld touch panels/display/cameras | Not implemented; controller touch substitutions must follow matching firmware behavior |
+
+Sources: [Sony handheld specification, 2011](https://www.sony.com/ja/SonyInfo/IR/news/110914_01.pdf),
+[Sony PCH-2000 specification](https://sonyinteractive.com/en/press-releases/sony-computer-entertainment-to-introduce--new-slimmer-and-lighter-playstationvita-wi-fi-model--with-internal-memory-card/),
+[Sony PS TV safety guide, specifications p. 10](https://www.playstation.com/content/dam/global_pdc/en-gb/corporate/support/manuals/pstv-docs/VTE-1016_PS%20TV_SG%24en-gb.pdf).
+Nominal storage is not formatted usable capacity. Do not infer partition maps,
+firmware support, title whitelists or device error codes from marketing specifications.
+PS TV output resolution is separate from the game's render target size.
+
+## Execution, modules and cache
+
+Preparation must establish content identity before trusting module metadata.
+Check file and memory ranges with overflow-safe arithmetic, ELF class/endianness/
+machine/type, segment sizes/permissions/overlap, SELF compression/encryption and
+all import/export/relocation tables. Encrypted or unsupported inputs stop; a header
+inspection is not decryption, authentication or an executable certification.
+Never treat an SCE module's ELF entry field as a generic PC entry point without
+resolving its module metadata and actual start export.
+
+Track ARM/Thumb mode at each entry/transfer, IT state, condition flags, architectural
+PC values, VFP/NEON registers/FPSCR, alignment/faults, atomics and memory barriers.
+Unsupported instructions are errors. Host C/C++ shifts, aliasing, overflow and FP
+defaults cannot silently substitute for guest semantics. No global fast-math.
+
+Resolve functions, variables and TLS by library/module identity, NID, firmware
+revision and provider provenance, with explicit HLE/original bindings. Preserve
+load bases, relocations, module start/stop ordering, refcounts and unload generations.
+Register native entries by module identity + generation + guest address + ISA mode
++ executable-byte identity. Guest pointers stay guest pointers, not unchecked host pointers.
+
+The planned cache is SHA-256 over a canonical versioned manifest containing:
+
+- Original module/container and relevant dependency hashes, firmware/model profile.
+- Module identity, load/relocation policy, executable variants and native entry map.
+- Recompiler revision, runtime revision/ABI, ordered patch hashes and codegen settings.
+- Compiler executable identity/version, target OS/architecture/ABI and effective flags.
+- For GPU artifacts, GXP/USSE bytes, translation revision, specialization state and backend ABI.
+
+Hash actual inputs, not filenames or a title ID. Verify output hashes at use;
+reject stale/mismatched artifacts, including same bytes at incompatible load addresses.
+Publish cache entries transactionally without changing originals or valid generations.
+No runtime guest CPU decoding, JIT, compiler invocation or automatic continuation
+after an AOT miss. Shader strategy is covered by D3.
+
+## Original system and lifecycle
+
+The target sequence is power-on, initialization, original firmware, original
+SceShell/LiveArea, app selection, native app, PS, original LiveArea, resume/close.
+Direct app entry is an optional subset, using identical kernel/device/session contracts.
+Do not mark skipped boot stages as demonstrated.
+
+| Evidence level | Required observation |
+| --- | --- |
+| Direct application entry | Original app module starts on approved runtime services; no shell/reset implication |
+| Original shell over HLE | Original shell code/resources render and navigate over a documented service boundary; no physical reset implication |
+| Shell/app lifecycle | Original shell starts app, receives PS transition, resumes same app state or closes it correctly |
+| Physical reset boot | Demonstrated reset/boot-chain/privileged firmware execution and device initialization from that boundary |
+
+PS notification, focus change, application suspension, system suspend and process
+termination are distinct events. Suspend only at validated quiescent boundaries;
+preserve guest address spaces, threads/TLS, handles, callbacks, GPU queues/fences,
+audio position, mounted storage and pending writes. Resume must continue original
+code with coherent memory and clocks. Restarting a game is not resume. Exact
+event order, which services continue, and timing follow observed firmware contracts.
+Crashes report a real failure and preserve persistent data; they do not certify
+an authentic return to LiveArea. Host process organization must not change these rules.
+
+## Decisions awaiting approval
+
+Current implementation for every row: none. These choices refine the already
+approved seven boundaries; they do not change the goal or authorize silent fallbacks.
+
+| ID | Recommended proposal | Alternatives and tradeoffs | Shared architecture impact |
+| --- | --- | --- | --- |
+| D1 | Reuse selected pinned MIT vitarecomp offline parser/decoder/emitter components after selected-file review and required hardening; C++20/CMake host owns one runtime | Entirely own ARM lifter costs more; Vita3K/Nativ integration needs a separate license decision and conflicts with the present execution policy; no complete publicly confirmed VitaRT base | No upstream runtime is installed beside a second local runtime; any reused state helpers must be adapted into the sole owner |
+| D2 | Homebrew direct entry first, then recompiled original user-mode firmware and shell over measured kernel/device HLE; track physical reset boot separately | Full firmware/privileged reset first is substantially larger; all-HLE can broaden service replacement and still cannot replace LiveArea | Original modules and HLE have explicit provider ownership in the same module graph; implementing one service does not approve all-HLE |
+| D3 | Own Original software graphics with real GXM/USSE semantics, preparing supported USSE shaders offline into compiled native operations; later Vulkan/D3D12 backends reuse that state | Host GPU first may accelerate progress but raises synchronization/precision validation cost; a software USSE interpreter is another explicit choice, not approved by the CPU no-fallback rule | Start with a fidelity baseline; unsupported effects/shaders stop. Native/Enhanced never owns separate guest resources or uses stock replacement shaders |
+| D4 | One host console process with separate guest processes/address spaces and an explicit guest scheduler/event clock; Windows adapters first | Host-thread-per-guest-thread simplifies blocking but does not reproduce Vita priorities/atomics by itself; multiple host processes need explicit shared state/IPC | One logical scheduler/kernel/device owner; multicore and synchronization remain real implementation work, not an assumed host-thread mapping |
+| D5 | Unknown dynamic code stops before execution; optionally save a bounded local variant description, prepare it offline, then start a verified session again | Exhaustive static discovery cannot guarantee arbitrary generated code; runtime compilation/interpreting would change the requested policy and is not proposed | Module relocation, executable writes/cache maintenance and generation invalidation are mandatory. A restart after preparation is not transparent resume |
+| D6 | First corpus: locally built CC0 VitaSDK audio/control homebrews, plus a reviewed GXM/shader homebrew; begin with PCH-1000 Wi-Fi semantics and one authorized firmware revision selected from available local input | PCH-2000 or PS TV first changes devices/storage/firmware baseline; a commercial title first makes provenance and diagnosis harder | All three models remain in scope; initial corpus does not certify other models or narrow the generic runtime |
+
+D1 is conditional adoption, not a finding that upstream is production-ready. The
+[audit](reference-audit.md) identifies concrete loader, trace and lifecycle issues.
+D3's full SGX/GXM/USSE fidelity is a substantial compiler/device project; software
+rendering alone does not guarantee hardware accuracy. D5 means strict offline AOT
+cannot promise uninterrupted execution of every possible generated-code workload.
+An unknown variant is a compatibility blocker, not success or a hidden fallback.
+
+### Approval record
+
+2026-12-07: initial requirements accepted as given; D1–D6 proposed, **no maintainer
+approval recorded**. Repository/documentation publication does not approve them.
+Record accepted IDs, any amendment and the maintainer's decision date here.
+
+## Implementation sequence after approval
+
+1. Import a reviewed authorized homebrew read-only, identify every executable,
+   dependency and license, and preserve exact input hashes. Harden the selected
+   loader path before allowing untrusted files into it.
+2. Prepare ARM/Thumb and required VFP/NEON, relocations, imports and native entry
+   maps offline; compile with the established host toolchain; verify cache identity.
+3. Start the sole runtime; implement actual thread/memory/display/audio/input
+   contracts demanded by the corpus. Stop at the first unimplemented requirement.
+4. Demonstrate the original homebrew drawing, producing audible audio and reacting
+   to input; test negative cases and cold/warm preparation. Add a second independent
+   homebrew to check generality. A display-framebuffer sample alone does not validate GXM.
+5. Inventory original shell/firmware modules with the same loader and record imports,
+   unresolved providers and real service requirements. Grow coverage through shared fixes.
+6. Demonstrate original LiveArea → prepared app → PS → LiveArea → resume/close,
+   save/reload and state preservation; then advance across unrelated games/models.
+
+No original software or firmware was supplied in this empty workspace. There is
+no approved execution integration or configured C++ toolchain on PATH. These are
+current blockers; none is a reason to fabricate a functional milestone.

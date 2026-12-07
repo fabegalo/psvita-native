@@ -180,15 +180,23 @@ renewed approval; new architectural changes still follow AGENTS.md.
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline
 native C++ generated from their original ARM/Thumb instructions. It owns one
-initial thread, memory regions, module identities/imports, TLS slots, uncontended
+application thread and separate dependency-initialization threads, memory regions,
+module identities/imports/native export bindings, per-thread TLS, uncontended
 mutex state, display, raw audio and controls. Generated execution dispatches by
 prepared PC/mode to static native statements. The runtime contains no decoder,
 compiler or interpreter/JIT fallback. Unknown instructions, imports, addresses
 and protected executable writes stop with local evidence. The emitter is own code;
 only the pinned MIT decoder is adopted from vitarecomp.
 
-This is not a complete Vita kernel: process isolation, guest scheduling/multicore,
-interrupts, exclusive monitors/coherence, full module generations/relocation/TLS
+Original 3.74 SceLibKernel initializes and executes in that same runtime with
+both homebrews. Its SCE relocations are applied offline, then exact library/symbol
+NIDs bind imports to prepared original exports. No firmware code is replaced at
+specific addresses. TPIDRURO, the observed TLS layout, exclusive accesses and
+barriers now have shared implementations and focused regressions.
+
+This is not a complete Vita kernel: process isolation, preemptive scheduling/multicore,
+interrupts, complete exclusive-monitor/coherence behavior, module generations,
+remaining relocation forms, static TLS/variable provider binding
 and lifecycle remain required. Host time and bounded initial memory pools are
 implementation limits, not hardware conformance evidence. Unsupported memory
 types/options, contended synchronization and unimplemented FP paths stop.
@@ -197,6 +205,7 @@ The user's 3.74 PUP was extracted locally with a pinned external Vita3K CLI, the
 original SELF modules were converted offline with pinned MIT sceutils. Extracted
 originals and derivatives remain ignored. This preparation tool does not participate
 in guest execution. The original SceShell inventory exposes function and variable
-providers; binding/relocation and required services are execution blockers.
+providers; variable binding, remaining relocation coverage and required services
+are execution blockers. SceLibKernel execution does not establish SceShell startup.
 GXM currently stops at initialization. Full software GXM/USSE and original
 LiveArea remain mandatory; the first milestone is still open until GXM passes.

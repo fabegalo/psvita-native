@@ -9,7 +9,8 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Unchanged VitaSDK ctrl | SELF parsed, original entry prepared and executed | 960×544 original debug-screen pixels; replayed Right displayed as Buttons:00000020 and highlighted RIGHT | Physical controller validation and broader services |
 | Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
 | Project-owned GXM probe | Guest probe compiled, prepared and executed to import | Explicit stop at sceGxmInitialize, NID 0xb0f1e4ec, PC 0x81003380, after 316 guest instructions | Actual GXM queues/context/device/shaders; no draw or shader pass claimed |
-| Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No firmware execution or UI | Variable/provider binding, relocation, dependency initialization and required HLE/kernel/GXM services |
+| Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
+| Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No SceShell execution or UI | Variable/provider binding, remaining relocation forms and required HLE/kernel/GXM services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -56,6 +57,34 @@ No host tone generator replaces the original guest waveform code. Framebuffer
 bytes, counters and fault evidence stay local in .local/prepared/<input-sha256>/.
 Input evidence is virtual replay; reliable physical keyboard/controller acceptance
 has not been established. A bounded session ending is not guest completion.
+
+## Original library execution
+
+Both unchanged samples were also prepared with the original 3.74
+`os0/us/libkernel.suprx`, rebased offline from 0x81000000 to 0x82000000 with
+1,084 validated relocations. Its initializer executes on a separate guest thread
+and exits that thread successfully before application entry. Exact NID bindings
+route calls to original native-prepared exports in the same console state.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Original libkernel.suprx | 6a444f3a00b8bc93c1b1ef2a0b3db55c1a9814d16e960487d1c81e5bac1127b8 |
+| Converted input ELF | 1485976785b053490b14b71ac518d538af6920c18905331e6b712b2bb6c5652a |
+| Relocated ELF at 0x82000000 | e0ef9b923f65f808b5492efaa4dd4d2895dda4c98877435ce166f18bfe5bca73 |
+
+Recorded eight-second control session: 117,980,077 total instructions, including
+1,736,131 in original SceLibKernel; 459 presentations and 677 nonzero input reads,
+with Right displayed. Recorded audio session: 30,260,083 total instructions,
+including 214,378 in SceLibKernel; 354 presentations, 91,136 PCM frames and
+150,016 nonzero channel samples after replayed Square. WinMM playback succeeded;
+the earlier human audible confirmation remains a separate observation.
+Each session records one successful exclusive store and one barrier.
+
+The separate GXM probe also initializes this library, executing 53,668 of its
+instructions, then stops at the same unimplemented sceGxmInitialize import.
+There is no GXM shader/rendering pass or original shell claim. These sessions
+do not establish physical input, preemptive scheduling or hardware timing fidelity.
+See [commands and limits](testing.md#original-library-execution).
 
 ## Original firmware progress
 

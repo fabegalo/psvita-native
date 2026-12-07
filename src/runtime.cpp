@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <iostream>
 #include <thread>
+#include <random>
+#include <atomic>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -67,17 +69,33 @@ void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data
     Region r{base,size,flags,std::vector<uint8_t>(size)};if(count)std::memcpy(r.data.data(),data,count);memory.push_back(std::move(r));
 }
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){auto thread=threads.find(current);uint32_t pc=thread==threads.end()?0:thread->second.cpu.r[15];for(auto& r:memory)if(a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size){
+    if(!write&&timer_base&&r.base==timer_base){auto h=static_cast<Host*>(host);auto ticks=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count());std::memcpy(r.data.data(),&ticks,8);}
     if(write&&!(r.flags&2))fault(pc,a,"write to protected memory; executable changes require offline AOT invalidation");
+    if(write&&n)for(auto&[id,t]:threads)if(id!=current&&t.cpu.exclusive&&uint64_t(a)<uint64_t(t.cpu.exclusive_address&~31u)+32&&uint64_t(t.cpu.exclusive_address&~31u)<uint64_t(a)+n)t.cpu.exclusive=false;
     if(!write&&!(r.flags&4))throw Fault("memory is not readable");return r.data.data()+a-r.base;}
     fault(pc,a,"unmapped guest memory");
 }
 uint32_t Machine::read(uint32_t a,unsigned n){auto p=ptr(a,n);uint32_t v=0;for(unsigned j=0;j<n;j++)v|=uint32_t(p[j])<<(j*8);return v;}
 void Machine::write(uint32_t a,uint32_t v,unsigned n){auto p=ptr(a,n,true);for(unsigned j=0;j<n;j++)p[j]=uint8_t(v>>(j*8));}
+uint64_t Machine::load_exclusive(Cpu& cpu,uint32_t address,unsigned bytes){
+    if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes||(timer_base&&address>=timer_base&&address<timer_base+4096))fault(cpu.r[15],address,"unsupported exclusive load size/alignment/device");
+    uint64_t value=read(address,bytes==8?4:bytes);if(bytes==8)value|=uint64_t(read(address+4,4))<<32;
+    cpu.exclusive=true;cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
+}
+uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint64_t value){
+    if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes)fault(cpu.r[15],address,"unsupported exclusive store size/alignment");
+    if(!std::any_of(memory.begin(),memory.end(),[&](auto&r){return r.flags&2&&address>=r.base&&uint64_t(address)+bytes<=uint64_t(r.base)+r.size;}))fault(cpu.r[15],address,"exclusive store to protected or unmapped memory");
+    bool valid=cpu.exclusive;cpu.exclusive=false;
+    if(valid&&(cpu.exclusive_address!=address||cpu.exclusive_size!=bytes))fault(cpu.r[15],address,"mismatched exclusive access address/size is not modeled");
+    if(!valid){exclusive_failures++;return 1;}
+    write(address,uint32_t(value),bytes==8?4:bytes);if(bytes==8)write(address+4,uint32_t(value>>32),4);exclusive_successes++;return 0;
+}
+void Machine::memory_barrier(){std::atomic_thread_fence(std::memory_order_seq_cst);barriers++;}
 std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i++){auto c=read(a+i,1);if(!c)return s;s+=char(c);}throw Fault("guest string exceeds bound");}
 uint32_t Machine::allocate(uint32_t size,uint32_t flags){if(!size||size>128*1024*1024||uint64_t(next_memory)+size>0xa0000000ull)throw Fault("allocation exceeds PCH-1000 main memory budget");auto a=next_memory;next_memory=(a+size+4095)&~4095u;map(a,size,flags);return a;}
 [[noreturn]]void Machine::fault(uint32_t pc,uint32_t raw,const char* why){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
-    for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<"\n";
+    for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -101,9 +119,27 @@ void Machine::present(){if(!framebuffer)return;auto h=static_cast<Host*>(host);
 #endif
     frames++;
 }
-bool Machine::service(Cpu& c){auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
+bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
+    auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
-    if(n=="sceKernelAllocMemBlock"){
+    if(n=="_sceKernelRegisterLibkernelAddresses"){
+        if(read(r[0],4)!=28)fault(r[15],im.nid,"unsupported LibKernel registration size");
+        for(unsigned j=0;j<6;j++)if(!libkernel_addresses[j]){
+            auto address=read(r[0]+4+j*4,4);
+            if(address){if(j<4){if(!std::any_of(modules.begin(),modules.end(),[&](auto&m){return m.execute&&(address&~1u)>=m.code_base&&uint64_t(address&~1u)<uint64_t(m.code_base)+m.code_size;}))fault(r[15],im.nid,"LibKernel trampoline outside prepared code");}
+                else{ptr(address,j==4?8:4,true);if(j==4){write(address,0,4);write(address+4,0,4);}}}
+            libkernel_addresses[j]=address;
+        }
+    }
+    else if(n=="_sceKernelGetTimer5Reg"){if(!timer_base){timer_base=0xb0000000;map(timer_base,4096,4);}write(r[0],timer_base,4);}
+    else if(n=="_sceKernelBacktrace"){
+        ptr(r[3],16);
+        // Original 3.74 Modulemgr denies this service on retail hardware before unwinding.
+        if(!development_mode)result=0x80020008u;
+        else fault(r[15],im.nid,"development-mode backtrace unwinding is not prepared");
+    }
+    else if(n=="sceKernelGetProcessParam")result=process_param;
+    else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
         if((!cdram&&r[1]!=0x0c20d060u)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
         uint32_t a;
@@ -113,18 +149,31 @@ bool Machine::service(Cpu& c){auto found=imports.find(c.r[15]&~1u);if(found==imp
     }
     else if(n=="sceKernelGetMemBlockBase"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");write(r[1],b->second.first,4);}
     else if(n=="sceKernelFreeMemBlock"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);}
-    else if(n=="sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
-    else if(n=="sceKernelLockMutex"||n=="sceKernelLockLwMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
-    else if(n=="sceKernelUnlockMutex"||n=="sceKernelUnlockLwMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
-    else if(n=="sceKernelCreateLwMutex"){if((r[2]&~0x2002u)||r[3]>0x7fffffffu||(!(r[2]&2)&&r[3]>1)||read(r[13],4))fault(r[15],im.nid,"lwmutex attributes/count unsupported");auto a=r[0];mutexes[int(a)]={r[3]?current:0,int(r[3]),bool(r[2]&2)};std::memset(ptr(a,32,true),0,32);}
+    else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
+    else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
+    else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
+    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");mutexes.erase(found);}
+    else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
+        uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
+        if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||option||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count/options unsupported");
+        auto name=string(r[1]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid lwmutex name");
+        int uid=next_id++;std::memset(ptr(r[0],32,true),0,32);write(r[0],count?uint32_t(current):0,4);write(r[0]+8,count,4);write(r[0]+12,r[2],4);write(r[0]+16,uint32_t(uid),4);lwmutexes[r[0]]=uid;
+    }
+    else if(n=="sceKernelLockLwMutex"||n=="sceKernelUnlockLwMutex"){
+        auto a=r[0];auto found=lwmutexes.find(a);if(found==lwmutexes.end()||read(a+16,4)!=uint32_t(found->second)||!r[1]||r[1]>0x7fffffffu||read(a+4,4))fault(r[15],im.nid,"invalid or contended lwmutex work area");
+        auto owner=read(a,4),count=read(a+8,4),attributes=read(a+12,4);
+        if(n=="sceKernelLockLwMutex"){if((owner&&(owner!=uint32_t(current)||!(attributes&2)))||(!(attributes&2)&&r[1]!=1)||uint64_t(count)+r[1]>0x7fffffff)fault(r[15],im.nid,"lwmutex contention/recursive count unsupported");write(a,uint32_t(current),4);write(a+8,count+r[1],4);}
+        else{if(owner!=uint32_t(current)||r[1]>count)fault(r[15],im.nid,"lwmutex ownership/count mismatch");count-=r[1];write(a+8,count,4);if(!count)write(a,0,4);}
+    }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=1;
     else if(n=="sceKernelGetTLSAddr"){if(r[0]>=256)fault(r[15],im.nid,"TLS slot out of range");result=c.tls+r[0]*4;}
     else if(n=="sceKernelGetThreadTLSAddr"){auto t=threads.find(r[0]?int(r[0]):current);if(t==threads.end()||r[1]>=256)fault(r[15],im.nid,"TLS thread/key unsupported");result=t->second.cpu.tls+r[1]*4;}
     else if(n=="sceClibMemset"){std::memset(ptr(r[0],r[2],true),r[1]&255,r[2]);result=r[0];}
     else if(n=="sceClibMemcpy"||n=="sceClibMemmove"){auto to=ptr(r[0],r[2],true),from=ptr(r[1],r[2]);std::memmove(to,from,r[2]);result=r[0];}
-    else if(n=="sceIoOpen"){
+    else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32
+        if(n=="_sceIoOpen")ptr(r[3],8);
         auto path=string(r[0]);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,"filesystem device/mount unsupported");
         auto h=static_cast<Host*>(host);result=next_id++;h->files[int(result)]=(r[1]&3)==1?stdin:stdout;
 #else
@@ -146,7 +195,8 @@ bool Machine::service(Cpu& c){auto found=imports.find(c.r[15]&~1u);if(found==imp
 #endif
     }
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
-    else if(n=="sceKernelExitProcess"||n=="sceKernelExitDeleteThread"){threads.at(current).state=Thread::exited;running=false;result=r[0];}
+    else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);running=false;result=r[0];}
+    else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];}
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}
     else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
     else if(n=="sceCtrlPeekBufferPositive"){poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
@@ -188,13 +238,40 @@ bool Machine::service(Cpu& c){auto found=imports.find(c.r[15]&~1u);if(found==imp
 #endif
     }
     else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
-    r[0]=result;r[15]=r[14];return true;
+    c.exclusive=false;r[0]=result;r[15]=r[14];return true;
 }
-void Machine::run(uint32_t entry,unsigned seconds){Thread t{};t.id=1;t.priority=0x10000100;t.cpu.r[13]=allocate(1024*1024)+1024*1024-16;t.cpu.r[14]=0xfffffffdu;t.cpu.r[15]=entry;t.cpu.tls=allocate(4096);threads.emplace(1,t);
+void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
+    if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
+    uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
+    if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
+    auto before=c.instructions;module->execute(*this,c,budget);auto used=c.instructions-before;module->instructions+=used;
+    if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
+}}
+int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int id){
+    if(!id)id=next_id++;if(threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
+    Thread t{};t.id=id;t.priority=priority;t.stack_base=allocate(stack_size);t.stack_size=stack_size;
+    t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=libkernel_addresses[0]?libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
+    t.cpu.tls=allocate(4096);t.cpu.tpidruro=t.cpu.tls+0x800;
+    write(t.cpu.tls+4,uint32_t(id),4);write(t.cpu.tls+8,t.stack_base,4);write(t.cpu.tls+12,stack_size,4);
+    write(t.cpu.tls+28,std::random_device{}(),4);threads.emplace(id,t);return id;
+}
+void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024,0x10000100,1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
-    while(running&&std::chrono::steady_clock::now()<until){poll();native(*this,threads.at(current).cpu,20000);if(microseconds-last>=16667){present();last=microseconds;}}
-    auto summary=[&](std::ostream& out){out<<"bounded_session_end instructions="<<threads.at(1).cpu.instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
+    for(auto& module:modules)if(module.dependency){
+        if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,0x10000100);auto& thread=threads.at(current);auto& cpu=thread.cpu;
+            while(running&&thread.state==Thread::ready&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");poll();native(*this,cpu,1);}
+            if(thread.state==Thread::ready){thread.state=Thread::exited;thread.exit_status=int(cpu.r[0]);}
+            if(!running||thread.exit_status)fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");
+            current=1;threads.at(1).state=Thread::ready;
+        }module.initialized=true;
+    }
+    auto& cpu=threads.at(1).cpu;
+    cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
+    while(running&&std::chrono::steady_clock::now()<until){poll();native(*this,threads.at(current).cpu,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
+    auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;out<<"bounded_session_end instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
+    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<"\n";
+    receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }

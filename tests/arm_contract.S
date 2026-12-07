@@ -35,7 +35,50 @@ contract:
     ite eq
     moveq r11, #11
     movne r11, #0
+    movs r0, #0xa5
+    vdup.8 q0, r0
+    vdup.16 q8, r4
+    vdup.32 d3, r5
+    vmov r0, r1, d3
+    vmov d31, r4, r5
+    vmov r12, r3, d31
+    mrc p15, 0, r12, c13, c0, 3
+    nop.w
+    push {r0-r3, lr}
+    mov r0, r7
+    ldrex r1, [r0]
+    adds r1, #1
+    strex r2, r1, [r0]
+    str r2, [r7, #8]
+    ldrexd r1, r2, [r0]
+    strexd r3, r1, r2, [r0]
+    str r3, [r7, #12]
+    add r0, r7, #24
+    ldrexb r1, [r0]
+    movs r1, #0xaa
+    strexb r2, r1, [r0]
+    str r2, [r7, #32]
+    ldrexh r1, [r0]
+    movw r1, #0x55aa
+    strexh r2, r1, [r0]
+    str r2, [r7, #36]
+    ldrex r1, [r0]
+    clrex
+    strex r2, r1, [r0]
+    str r2, [r7, #40]
+    dmb ish
+    dsb sy
+    isb sy
+    pop {r0-r3, lr}
 done:
     b done
 unsupported_wait:
     wfi
+.balign 4
+.arm
+arm_transfer:
+    mrc p15, 0, r12, c13, c0, 3
+    ldrex r0, [r7]
+    strex r1, r0, [r7]
+    clrex
+    dmb sy

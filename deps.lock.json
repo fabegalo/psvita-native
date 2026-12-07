@@ -245,6 +245,21 @@
         "README.md",
         "AGENTS.md"
       ]
+    },
+    {
+      "repository": "Princess-of-Sleeping/psp2rela",
+      "revision": "a60bd210c4df984d5e1d9be36af1d1de6f14476f",
+      "purpose": "SCE relocation format reference only; own checked offline reader/writer",
+      "license_evidence": {
+        "declared": "MIT",
+        "path": "LICENSE",
+        "scope": "Layout definitions and relocation state semantics consulted; no source copied or linked."
+      },
+      "inspected_files": [
+        "LICENSE",
+        "src/rela/module_relocation_types.h",
+        "src/module_relocation.c"
+      ]
     }
   ],
   "unavailable_references": [

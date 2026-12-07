@@ -1,5 +1,7 @@
 #include <psvn/runtime.hpp>
 #include <iostream>
+#include <chrono>
+#include <thread>
 using namespace psvn;
 static void check(bool value,const char* reason){if(!value)throw Fault(reason);}
 int main(){
@@ -39,5 +41,51 @@ int main(){
     check(m.blocks.at(int(c.r[0])).first==0xa0000000u,"separate CDRAM address range");
     c.r[15]=0x3011;c.r[1]=0xdeadbeef;blocked=false;
     try{m.service(c);}catch(const Fault&){blocked=true;}check(blocked,"unknown memory type must stop");
+    m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
+    check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
+    Machine linked;
+    linked.modules.push_back(Module{"first",0,{}});linked.modules.back().code_base=0x1000;linked.modules.back().code_size=4;
+    linked.modules.back().execute=[](Machine&,Cpu&cpu,unsigned){cpu.instructions++;cpu.r[15]=0x2001;};
+    linked.modules.push_back(Module{"second",0,{}});linked.modules.back().code_base=0x2000;linked.modules.back().code_size=4;
+    linked.modules.back().execute=[](Machine&,Cpu&cpu,unsigned){cpu.instructions++;cpu.r[15]=0x1001;};
+    c.r[15]=0x1001;linked.dispatch(c,3);
+    check(linked.modules[0].instructions==2&&linked.modules[1].instructions==1,"one dispatcher accounts cross-module execution");
+    c.r[15]=0x8001;blocked=false;try{linked.dispatch(c,1);}catch(const Fault&){blocked=true;}check(blocked,"unknown module target must stop");
+    Machine kernel;kernel.map(0x1000,4096,6);Cpu call;
+    kernel.write(0x1000,28,4);kernel.write(0x1014,0x1120,4);kernel.write(0x1018,0x1130,4);kernel.write(0x1130,0x1234,4);
+    kernel.imports.emplace(0x3000,Import{0x3000,1,1,"_sceKernelRegisterLibkernelAddresses"});
+    call.r[15]=0x3000;call.r[0]=0x1000;kernel.service(call);
+    check(kernel.libkernel_addresses[4]==0x1120&&kernel.read(0x1120,4)==0&&kernel.read(0x1130,4)==0x1234,"LibKernel registration owns process state and preserves PMU cache");
+    kernel.write(0x1014,0x1140,4);call.r[15]=0x3000;call.r[0]=0x1000;kernel.service(call);
+    check(kernel.libkernel_addresses[4]==0x1120,"registered non-null LibKernel addresses are not replaced");
+    kernel.imports.emplace(0x3010,Import{0x3010,1,2,"_sceKernelGetTimer5Reg"});call.r[15]=0x3010;call.r[0]=0x1140;kernel.service(call);
+    auto timer=kernel.read(0x1140,4),ticks=kernel.read(timer,4);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(kernel.read(timer,4)>ticks,"mapped process timer advances in microseconds");
+    kernel.imports.emplace(0x3020,Import{0x3020,1,3,"_sceKernelBacktrace"});kernel.write(0x1180,0xdeadbeef,4);
+    call.r[15]=0x3020;call.r[3]=0x1200;kernel.service(call);
+    check(call.r[0]==0x80020008&&kernel.read(0x1180,4)==0xdeadbeef,"retail backtrace permission denial does not invent frames");
+    kernel.development_mode=true;call.r[15]=0x3020;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"unimplemented development unwind must stop");
+    auto first=kernel.create_thread(0x2001,4096,0x10000100),second=kernel.create_thread(0x2001,4096,0x10000100);
+    auto& first_cpu=kernel.threads.at(first).cpu;auto& second_cpu=kernel.threads.at(second).cpu;
+    check(first_cpu.tpidruro==first_cpu.tls+0x800&&kernel.read(first_cpu.tls+4,4)==uint32_t(first),"thread TLS/TPIDRURO identity layout");
+    kernel.write(first_cpu.tls+64,123,4);check(kernel.read(second_cpu.tls+64,4)==0,"guest threads own separate TLS storage");
+    kernel.imports.emplace(0x3030,Import{0x3030,1,4,"sceKernelExitThread"});kernel.current=first;first_cpu.r[15]=0x3030;first_cpu.r[0]=7;kernel.service(first_cpu);
+    check(kernel.running&&kernel.threads.at(first).state==Thread::exited&&kernel.threads.at(first).exit_status==7&&kernel.threads.at(second).state==Thread::ready,"thread exit preserves other console threads");
+    Machine atomic;atomic.map(0x4000,64,6);atomic.threads.emplace(1,Thread{});atomic.threads.emplace(2,Thread{});
+    auto& a=atomic.threads.at(1).cpu;auto& b=atomic.threads.at(2).cpu;
+    atomic.load_exclusive(a,0x4000,4);atomic.current=2;atomic.write(0x401c,1,4);atomic.current=1;
+    check(atomic.store_exclusive(a,0x4000,4,7)==1&&atomic.read(0x4000,4)==0,"other writer invalidates Cortex-A9 32-byte reservation");
+    atomic.current=2;atomic.load_exclusive(b,0x4000,8);atomic.current=1;
+    check(atomic.store_exclusive(a,0x4000,4,7)==1&&b.exclusive,"failed store-exclusive does not invalidate another reservation");
+    atomic.current=2;check(atomic.store_exclusive(b,0x4000,8,0x89abcdef12345678ull)==0&&atomic.read(0x4004,4)==0x89abcdef,"doubleword store-exclusive commits actual data");
+    atomic.load_exclusive(b,0x4000,4);atomic.write(0x4018,2,4);atomic.memory_barrier();
+    check(b.exclusive&&atomic.store_exclusive(b,0x4000,4,3)==0,"same-core STR/barrier preserves local exclusive monitor");
+    blocked=false;try{atomic.store_exclusive(a,0x9000,4,1);}catch(const Fault&){blocked=true;}check(blocked,"failed reservation still checks store permissions");
+    kernel.current=second;kernel.imports.emplace(0x3040,Import{0x3040,1,5,"__sceKernelCreateLwMutex"});
+    for(unsigned j=0;j<5;j++)kernel.write(0x1260+j,"lock"[j],1);kernel.write(0x1300,2,4);
+    call.r[15]=0x3040;call.r[0]=0x1280;call.r[1]=0x1260;call.r[2]=2;call.r[3]=0x1300;kernel.service(call);
+    check(kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&kernel.read(0x128c,4)==2&&kernel.read(0x1290,4)>0,"raw lwmutex creation initializes original guest work layout");
+    kernel.write(0x1288,1,4);kernel.imports.emplace(0x3050,Import{0x3050,1,6,"sceKernelUnlockLwMutex"});call.r[15]=0x3050;call.r[0]=0x1280;call.r[1]=1;kernel.service(call);
+    check(kernel.read(0x1280,4)==0&&kernel.read(0x1288,4)==0,"lwmutex HLE uses guest-updated work area as canonical state");
     std::cout<<"CPU flags, bank aliases and memory contracts passed\n";
 }

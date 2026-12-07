@@ -1,0 +1,82 @@
+import hashlib
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import psvn
+
+
+def module(library=0,nid=1,imports=None):
+    data=bytearray(512);relocations=[]
+    data[36:42]=b'module'
+    struct.pack_into('<I',data,32+0x44,1)
+    if library:
+        struct.pack_into('<II',data,32+0x24,128,160)
+        data[128]=32;struct.pack_into('<H',data,134,1)
+        struct.pack_into('<4I',data,144,library,0,0x10b0,0x10b4)
+        struct.pack_into('<II',data,176,nid,0x1001)
+        relocations += [(152,176),(156,180),(180,1)]
+    if imports:
+        struct.pack_into('<II',data,32+0x2c,192,228)
+        struct.pack_into('<H',data,192,36);struct.pack_into('<H',data,198,1)
+        struct.pack_into('<I',data,204,imports[0])
+        struct.pack_into('<II',data,212,0x10f0,0x10f4)
+        struct.pack_into('<II',data,240,imports[1],0x1001)
+        relocations += [(212,240),(216,244),(244,1)]
+    header=bytearray(128);header[:7]=b'\x7fELF\x01\x01\x01'
+    struct.pack_into('<HHIIIIIHHHHHH',header,16,0xfe04,40,1,32,52,0,0,52,32,2,0,0,0)
+    struct.pack_into('<8I',header,52,1,128,0x1000,0,512,512,5,16)
+    table=b''.join(struct.pack('<3I',2<<8,addend,offset) for offset,addend in relocations)
+    struct.pack_into('<8I',header,84,0x60000000,640,0,0,len(table),0,0,4)
+    return bytes(header+data+table)
+
+
+class BundleChecks(unittest.TestCase):
+    def root(self,imports=None):
+        data=module(imports=imports);_,info=psvn.inspect(data)
+        info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')
+        return data,info
+
+    def test_relocated_original_provider_preserves_thumb_mode(self):
+        data,info=self.root(imports=(0x123,3));dependency=module(0x123,3)
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'provider.elf';path.write_bytes(dependency)
+            modules,bindings=psvn.bundle(data,info,[path])
+            self.assertEqual(bindings,{0x1000:0x82000001})
+            self.assertEqual(modules[1][1]['entry'],0x82000001)
+            self.assertEqual(modules[1][1]['relocation_count'],3)
+            self.assertEqual(path.read_bytes(),dependency)
+
+    def test_provider_initialization_order(self):
+        data,info=self.root(imports=(1,1))
+        with tempfile.TemporaryDirectory() as name:
+            first=Path(name)/'first.elf';second=Path(name)/'second.elf'
+            first.write_bytes(module(1,1,imports=(2,2)));second.write_bytes(module(2,2))
+            modules,_=psvn.bundle(data,info,[first,second])
+            self.assertEqual([Path(i['source']).name for _,i in modules[1:]],['second.elf','first.elf'])
+
+    def test_cycle_and_duplicate_provider_rejected(self):
+        data,info=self.root()
+        with tempfile.TemporaryDirectory() as name:
+            first=Path(name)/'first.elf';second=Path(name)/'second.elf'
+            first.write_bytes(module(1,1,imports=(2,2)));second.write_bytes(module(2,2,imports=(1,1)))
+            with self.assertRaisesRegex(psvn.ContentError,'cycle'):psvn.bundle(data,info,[first,second])
+            second.write_bytes(module(1,1))
+            with self.assertRaisesRegex(psvn.ContentError,'duplicate provider'):psvn.bundle(data,info,[first,second])
+            with self.assertRaisesRegex(psvn.ContentError,'duplicate dependency'):psvn.bundle(data,info,[first,first])
+
+    def test_unknown_root_relocation_rejected_before_execution(self):
+        data,info=self.root(imports=(1,1));data=bytearray(data)
+        struct.pack_into('<I',data,info['relocations'][0]['offset'],255<<8)
+        with self.assertRaisesRegex(psvn.ContentError,'relocation'):psvn.bundle(data,info,[])
+
+    def test_self_referential_provider_rejected(self):
+        data=module(1,1,imports=(1,1));_,info=psvn.inspect(data)
+        info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')
+        with self.assertRaisesRegex(psvn.ContentError,'self-referential'):psvn.bundle(data,info,[])
+
+
+if __name__=='__main__':unittest.main()

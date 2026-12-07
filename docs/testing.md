@@ -94,6 +94,45 @@ imports/exports and unmatched providers. It neither executes firmware nor claims
 complete binding. `inspect` may inventory unsupported attributes/variable imports;
 `prepare` rejects them. Unknown flags are never stripped to make execution pass.
 
+## Original library execution
+
+Use the same explicit dependency for offline preparation and execution:
+
+```powershell
+$libkernel = '.local/firmware/6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf/os0/us/libkernel.suprx.elf'
+python scripts/psvn.py prepare .local/homebrew-build/ctrl/ctrl_sample.self --module $libkernel
+python scripts/psvn.py run .local/homebrew-build/ctrl/ctrl_sample.self --module $libkernel --seconds 8 --input-replay .local/right.input
+python scripts/psvn.py prepare .local/homebrew-build/audio/audio_sample.self --module $libkernel
+python scripts/psvn.py run .local/homebrew-build/audio/audio_sample.self --module $libkernel --seconds 8 --input-replay .local/square.input
+python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_probe.self --module $libkernel
+python scripts/psvn.py run .local/homebrew-build/gxm/gxm_probe.self --module $libkernel --seconds 8
+```
+
+The GXM command is expected to fail explicitly at sceGxmInitialize. The other
+sessions record module hashes, initialization, instruction counts, pixels, PCM
+and replay input under `.local/prepared/<application-sha256>/<dependency-key>/`.
+See [observed results](compatibility.md#original-library-execution).
+Dependencies are identified by original and relocated-image hashes; the receipt
+also covers the relocation preparer. Runtime execution does not compile or decode
+guest instructions. Omitting `--module` selects the original direct-HLE path.
+
+Reapplying relocations at linked addresses produced byte-identical ELFs for
+SceLibKernel (1,084 entries), ctrl (1,673), audio (1,696) and the GXM probe (1,028).
+Rebased SceLibKernel then executed original initialization, TLS, clib and lock
+paths. Regressions exercise compact record forms, instruction patches, invalid
+tables, NID binding, initialization order/cycles, module dispatch, TPIDRURO,
+exclusive operations and barriers. This is partial relocation coverage:
+unknown codes, nonzero relocation-section flags, zero-fill targets, variable
+imports and static TLS templates still stop explicitly.
+
+The retail profile returns the actual illegal-permission error for backtrace;
+the original 3.74 Modulemgr development-mode gate was inspected to corroborate
+that contract. Development-mode unwinding remains unsupported. The timer mapping
+uses the host steady clock, not a hardware timing claim. Exclusive accesses model
+aligned matching sizes/addresses with a 32-byte Cortex-A9 monitor granule and
+cross-thread write invalidation; mismatched accesses stop. There is no complete
+multicore, cache, DMA or preemptive scheduler certification.
+
 ## Further fidelity checks
 
 Use C++20/CMake and CTest for affected runtime/loader/lifter tests after shared
@@ -142,7 +181,10 @@ Then progress through unrelated authorized games, fixing shared causes.
 The initial cold preparation and later object reuse were exercised locally.
 Receipt mismatches for the native artifact hash and runtime identity were rejected
 before launching guest code; valid warm execution left native executable/object
-timestamps unchanged. These checks do not certify the future multi-module cache.
+timestamps unchanged. The original-library path also rejected a tampered artifact
+hash, altered dependency receipt identity and a changed dependency without a
+matching prepared artifact before guest launch. Valid warm runs retained video,
+replay input and PCM. These checks do not certify future unload/generation caches.
 
 ## Original LiveArea integration
 

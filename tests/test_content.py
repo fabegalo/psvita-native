@@ -1,8 +1,10 @@
 import importlib.util
 from pathlib import Path
 import struct
+import sys
 import unittest
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 spec=importlib.util.spec_from_file_location('psvn',Path(__file__).resolve().parents[1]/'scripts/psvn.py')
 psvn=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(psvn)

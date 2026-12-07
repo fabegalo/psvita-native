@@ -19,7 +19,9 @@ Código e documentação próprios sob [BSD-3-Clause](LICENSE).
 **Estado atual: execução AOT offline inicial em Windows x64.** Dois homebrews
 VitaSDK sem alterações executam código ARM/Thumb original no mesmo runtime, com
 vídeo por framebuffer, entrada virtual e reprodução de PCM. O mantenedor confirmou
-ouvir o tom do exemplo de áudio. GXM para explicitamente na inicialização;
+ouvir o tom do exemplo de áudio. A SceLibKernel original do firmware 3.74 também
+inicializa e atende os dois homebrews por exports preparados em AOT.
+GXM para explicitamente na inicialização;
 shaders, LiveArea e jogos comerciais ainda não executam. Nenhum modelo ou firmware
 está certificado. [D1–D6 estão aprovadas](docs/architecture.md#approved-decisions).
 
@@ -44,8 +46,9 @@ Sete componentes compartilhados com a [família de projetos native](docs/referen
 6. Sistema original, firmware, LiveArea e jogos.
 7. Supervisor de sessões e adaptadores de plataforma.
 
-A cobertura ARM/Thumb e VFP/NEON é parcial. Há uma thread inicial, memória com
-limites e permissões, imports, slots TLS, mutexes sem contenção, framebuffer,
+A cobertura ARM/Thumb e VFP/NEON é parcial. Há uma thread da aplicação e threads
+separadas para inicialização das dependências, memória com limites e permissões,
+vínculos entre módulos nativos, TLS por thread, mutexes sem contenção, framebuffer,
 áudio PCM e controles. Escalonamento multicore, MMU/caches, interrupções,
 GXM/USSE, ciclo de módulos, NGS/codecs, armazenamento e ciclo da LiveArea
 continuam sendo trabalho necessário. Caminhos sem suporte param explicitamente.

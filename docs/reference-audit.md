@@ -150,7 +150,18 @@ Reviewed distinct repositories, not an assumed organization-wide license:
 - [samples / fe8fbef](https://github.com/vitasdk/samples/tree/fe8fbef570f3280586c0c20157146e3faefb2181):
   README declares code/build scripts CC0-1.0. Audio and controller source paths were
   inspected as first corpus candidates. Images, shader assets and linked libraries
-  need separate provenance review. Samples are not yet built or executed here.
+  need separate provenance review. This initial audit preceded the unchanged
+  audio/control executions now recorded in [compatibility](compatibility.md).
+
+## SCE relocation reference
+
+[psp2rela / a60bd210c4df984d5e1d9be36af1d1de6f14476f](https://github.com/Princess-of-Sleeping/psp2rela/tree/a60bd210c4df984d5e1d9be36af1d1de6f14476f):
+MIT LICENSE, `src/rela/module_relocation_types.h` and
+`src/module_relocation.c` were consulted for compact record layouts. No reference
+script was run and no implementation was copied or linked. The own offline
+reader validates ranges, record state, opcodes and supported relocation kinds;
+unknown forms stop. Current real-corpus relocation checks and original library
+execution are recorded in [testing](testing.md#original-library-execution).
 
 ## Result
 

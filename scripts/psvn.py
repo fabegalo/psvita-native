@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import zlib
+import relocation
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
@@ -210,6 +211,7 @@ def main():
     parser.add_argument('source',type=Path)
     parser.add_argument('--seconds',type=int,default=10)
     parser.add_argument('--input-replay',type=Path)
+    parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
     args=parser.parse_args()
     if not args.source.is_file():
         raise ContentError('input file missing')
@@ -268,7 +270,66 @@ def inspect_container(args):
     else:raise ContentError(f'{info["format"]} payload preparation is not implemented; no executable content claimed')
 
 
+def bundle(elf,info,paths):
+    try:
+        elf,count=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
+    except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
+    elf,checked=inspect(elf)
+    checked.update({k:info[k] for k in ('sha256','source','profile') if k in info})
+    checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at linked LOAD addresses')
+    info=checked
+    modules=[(elf,info)]
+    base=max(0x82000000,(max(s['address']+s['size'] for s in info['segments'])+65535)&~65535)
+    for path in paths:
+        if not path.is_file() or path.stat().st_size>256*1024*1024:raise ContentError('dependency missing or over module budget')
+        original=path.read_bytes();data,metadata=inspect(original,inventory=True)
+        bad=[b for b in metadata['execution_blockers'] if b!='module has no start entry; dependency loading required']
+        if bad:raise ContentError(f'{metadata["name"]}: '+', '.join(bad))
+        try:data,count=relocation.relocate(data,metadata,base)
+        except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
+        data,metadata=inspect(data,inventory=True)
+        metadata.update(sha256=hashlib.sha256(original).hexdigest(),source=str(path.resolve()),
+                        profile=info['profile'],relocated_sha256=hashlib.sha256(data).hexdigest(),relocation_count=count,
+                        relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
+        if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
+        modules.append((data,metadata))
+        base=(max(s['address']+s['size'] for s in metadata['segments'])+65535)&~65535
+        if base>0x90000000:raise ContentError('dependency mappings exceed initial module address budget')
+    providers={}
+    for index,(_,metadata) in enumerate(modules):
+        for library in metadata['exports']:
+            if not library['library']:continue
+            for symbol in library['symbols']:
+                if symbol['kind']!='function':continue
+                address=symbol['address']
+                if not any(s['flags']&1 and s['address']<=(address&~1)<s['address']+s['filesz'] for s in metadata['segments']):
+                    raise ContentError('function export outside executable mapping')
+                key=library['library'],symbol['nid']
+                if key in providers:raise ContentError(f'duplicate provider for {key}')
+                providers[key]=index,address
+    pending=set(range(1,len(modules)));ordered=[modules[0]]
+    while pending:
+        ready=[]
+        for index in sorted(pending):
+            dependencies={providers[i['library'],i['nid']][0] for i in modules[index][1]['imports'] if (i['library'],i['nid']) in providers}
+            if 0 in dependencies:raise ContentError('dependency initializer requires application export before application startup')
+            if not (dependencies-{index})&pending:ready.append(index)
+        if not ready:raise ContentError('module initialization cycle requires explicit lifecycle support')
+        for index in ready:ordered.append(modules[index]);pending.remove(index)
+    bindings={}
+    for _,metadata in modules:
+        for im in metadata['imports']:
+            key=im['library'],im['nid']
+            if key in providers:
+                target=providers[key][1]
+                if (im['address']&~1)==(target&~1):raise ContentError('self-referential original provider')
+                bindings[im['address']&~1]=target
+    return ordered,bindings
+
+
 def prepare(args,elf,info):
+    modules,bindings=bundle(elf,info,args.module)
+    elf,info=modules[0]
     db=LOCAL/'audit/vita-headers/db/360'
     if not db.is_dir():
         db=Path(os.environ.get('VITASDK',''))/'share/vita-headers/db/360'
@@ -280,10 +341,12 @@ def prepare(args,elf,info):
               'aot':hashlib.sha256((ROOT/'build/psvn-aot.exe').read_bytes()).hexdigest()}
     identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
-    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()).hexdigest()
+    identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
         p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
     folder=LOCAL/'prepared'/info['sha256']
+    if len(modules)>1:folder/=hashlib.sha256(json.dumps(identity['dependencies'],sort_keys=True).encode()).hexdigest()
     artifact=folder/'psvita-native.exe'
     receipt=folder/'receipt.json'
     if args.command=='run':
@@ -308,25 +371,32 @@ def prepare(args,elf,info):
                 if match: library=int(match[1],16)
                 match=re.fullmatch(r'          ([A-Za-z_][A-Za-z_0-9]*): (0x[0-9A-Fa-f]+)',line)
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
-    code=next(s for s in info['segments'] if s['flags']&1)
-    (folder/'code.bin').write_bytes(span(elf,code['offset'],code['filesz']))
-    native=folder/'native.cpp'
-    before=native.read_bytes() if native.is_file() else None
-    stamp=native.stat().st_mtime_ns if before is not None else None
-    subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(folder/'code.bin'),hex(code['address']),str(native)],check=True)
-    if native.read_bytes()==before:os.utime(native,ns=(stamp,stamp))
-    if info['tls']['size']:
-        raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
-    lines=['#include <psvn/runtime.hpp>','using namespace psvn;',
-           'void native_code(Machine&,Cpu&,unsigned);','static void load(Machine&m){']
-    lines.append(f'm.modules.push_back(Module{{"{info["sha256"]}",{info["entry"]}u,{{}}}});')
-    for i,s in enumerate(info['segments']):
-        data=span(elf,s['offset'],s['filesz'])
-        lines.append(f'static const uint8_t data{i}[]={{'+','.join(map(str,data))+'};')
-        lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]},data{i},{len(data)}u);')
-    for im in info['imports']:
-        name=names.get((im['library'],im['nid']),'unresolved')
-        lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
+    lines += [f'void native_{i}(Machine&,Cpu&,unsigned);' for i in range(len(modules))]
+    lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
+    parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
+    if len(parameters)>1:raise ContentError('duplicate application process parameters')
+    if parameters:lines.append(f'm.process_param={parameters[0]}u;')
+    sources=[]
+    for index,(image,metadata) in enumerate(modules):
+        if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
+        code=next(s for s in metadata['segments'] if s['flags']&1)
+        raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
+        native=folder/f'native_{index}.cpp';sources.append(f'native_{index}')
+        before=native.read_bytes() if native.is_file() else None
+        stamp=native.stat().st_mtime_ns if before is not None else None
+        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),f'native_{index}'],check=True)
+        if native.read_bytes()==before:os.utime(native,ns=(stamp,stamp))
+        lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
+        lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute=native_{index};m.modules.back().dependency={str(index!=0).lower()};')
+        for i,s in enumerate(metadata['segments']):
+            data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
+            lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
+            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]},{name},{len(data)}u);')
+        for im in metadata['imports']:
+            name=names.get((im['library'],im['nid']),'unresolved')
+            lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    for stub,target in sorted(bindings.items()):lines.append(f'm.bindings.emplace({stub}u,{target}u);')
     lines+=['}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
     load=folder/'load.cpp'
     text='\n'.join(lines)+'\n'
@@ -335,17 +405,19 @@ def prepare(args,elf,info):
     object_identity={k:identity[k] for k in ['compiler_sha256','headers_sha256','flags','target']}
     object_receipt=folder/'objects.json'
     same_tools=object_receipt.is_file() and json.loads(object_receipt.read_text())==object_identity
-    for source in ['native','load']:
+    sources.append('load')
+    for source in sources:
         src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
         if same_tools and obj.is_file() and obj.stat().st_mtime_ns>src.stat().st_mtime_ns:continue
         subprocess.run([compiler,'/nologo','/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict',
                         '/I'+str(ROOT/'include'),'/c',str(folder/(source+'.cpp')),
                         '/Fo'+str(folder/(source+'.obj'))],check=True)
     object_receipt.write_text(json.dumps(object_identity,sort_keys=True),encoding='utf-8')
-    subprocess.run([compiler,'/nologo',str(folder/'native.obj'),str(folder/'load.obj'),
+    subprocess.run([compiler,'/nologo',*[str(folder/(source+'.obj')) for source in sources],
                     str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
                     '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
-    recorded={'identity':identity,'content':info,'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
+              'bindings':bindings,'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
     receipt.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
     print(f'Prepared native artifact: {artifact}')
 

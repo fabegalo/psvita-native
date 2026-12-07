@@ -19,7 +19,8 @@ Original project code and documentation use [BSD-3-Clause](LICENSE).
 **Current status: early Windows x64 offline AOT execution.** Two unchanged VitaSDK
 homebrews execute original ARM/Thumb code in one shared runtime: framebuffer video,
 virtual controller input and raw PCM playback work on the observed paths. The
-maintainer confirmed hearing the audio sample's tone. GXM initialization stops
+maintainer confirmed hearing the audio sample's tone. The original 3.74 SceLibKernel
+also initializes and serves both homebrews through prepared native exports. GXM initialization stops
 explicitly; shaders, original LiveArea and commercial games do not run yet. No
 model or firmware is certified. [D1–D6 are approved](docs/architecture.md#approved-decisions).
 
@@ -45,7 +46,8 @@ Seven shared boundaries, following the [native project family](docs/reference-au
 7. Session supervisor and host platform adapters.
 
 ARM/Thumb and VFP/NEON coverage is partial. The runtime currently runs one initial
-guest thread, with bounded mappings, imports, TLS slots, uncontended mutexes,
+application thread and separate dependency-initialization threads, with bounded
+mappings, native module bindings, per-thread TLS, uncontended mutexes,
 framebuffer, raw audio-out and controls. Multicore scheduling, MMU/caches,
 interrupts, GXM/USSE, module lifecycle, NGS/codecs, storage and shell lifecycle
 remain substantial required work. Unsupported paths stop explicitly.

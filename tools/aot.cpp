@@ -7,6 +7,7 @@ extern "C" {
 #include <iomanip>
 #include <sstream>
 #include <iostream>
+#include <cctype>
 
 static std::string lit(uint32_t v) {return std::to_string(v)+"u";}
 static std::string reg(int n,const arm_insn& i) {
@@ -98,9 +99,61 @@ static std::string operand(const arm_insn& i) {
     return value;
 }
 static std::string emit(const arm_insn& i) {
-    if(i.mode==ARM_A32)return emit_arm(i);
     auto R=[&](int n){return reg(n,i);};
     auto D=[&](int n,const std::string& v){return dst(n,v);};
+    if(i.width==4){
+        auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        if((i.mode==ARM_T32&&w==0xf3bf8f2fu)||(i.mode==ARM_A32&&w==0xf57ff01fu))return "c.exclusive=false;";
+        bool barrier=(i.mode==ARM_T32&&(w&0xffffff00u)==0xf3bf8f00u)||(i.mode==ARM_A32&&(w&0xffffff00u)==0xf57ff000u);
+        unsigned type=(w>>4)&15,option=w&15;
+        if(barrier&&(type==4||type==5||type==6)){
+            if(type==6?option!=15:option!=15&&option!=14&&option!=11&&option!=10&&option!=7&&option!=6&&option!=3&&option!=2)throw std::runtime_error("unsupported barrier option");
+            return "m.memory_barrier();";
+        }
+        bool match=false,load=false;unsigned rn=0,rt=0,rt2=16,status=16,bytes=0,offset=0;
+        if(i.mode==ARM_A32&&(w>>28)!=15&&((w&0x0f900fffu)==0x01900f9fu||(w&0x0f900ff0u)==0x01800f90u)){
+            match=true;load=w&(1u<<20);rn=(w>>16)&15;bytes=std::array<unsigned,4>{4,8,1,2}[(w>>21)&3];
+            if(load)rt=(w>>12)&15;else{status=(w>>12)&15;rt=w&15;}
+            if(bytes==8){if(rt&1)throw std::runtime_error("invalid ARM exclusive double pair");rt2=rt+1;}
+        }
+        if(i.mode==ARM_T32){
+            rn=h&15;
+            if((h&0xfff0)==0xe850&&(tail&0xf00)==0xf00){match=load=true;bytes=4;rt=tail>>12;offset=(tail&255)*4;}
+            else if((h&0xfff0)==0xe840){match=true;bytes=4;rt=tail>>12;status=(tail>>8)&15;offset=(tail&255)*4;}
+            else if((h&0xfff0)==0xe8d0&&((tail&255)==0x7f||(tail&4095)==0xf4f||(tail&4095)==0xf5f)){
+                match=load=true;rt=tail>>12;bytes=(tail&255)==0x7f?8:(tail&0x10)?2:1;if(bytes==8)rt2=(tail>>8)&15;
+            }else if((h&0xfff0)==0xe8c0&&((tail&0xf0)==0x70||(tail&0xff0)==0xf40||(tail&0xff0)==0xf50)){
+                match=true;rt=tail>>12;status=tail&15;bytes=(tail&0xf0)==0x70?8:(tail&0x10)?2:1;if(bytes==8)rt2=(tail>>8)&15;
+            }
+        }
+        if(match){
+            if(rn==15||rt==15||(rt2!=16&&rt2==15)||(load&&rt==rt2)||(!load&&(status==15||status==rn||status==rt||status==rt2)))throw std::runtime_error("invalid exclusive register combination");
+            auto address="("+R(rn)+"+"+lit(offset)+")";
+            if(load){auto result="{uint64_t value=m.load_exclusive(c,"+address+","+lit(bytes)+");"+D(rt,"uint32_t(value)");if(bytes==8)result+=D(rt2,"uint32_t(value>>32)");return result+"}";}
+            auto value=bytes==8?"(uint64_t("+R(rt)+")|(uint64_t("+R(rt2)+")<<32))":R(rt);
+            return D(status,"m.store_exclusive(c,"+address+","+lit(bytes)+","+value+")");
+        }
+    }
+    if(i.width==4&&(i.mode==ARM_T32||(i.raw>>28)!=15)){
+        auto w=i.raw;
+        if((w&0xffff0fff)==0xee1d0f70&&((w>>12)&15)!=15)return D((w>>12)&15,"c.tpidruro");
+        if((w&0x0f900f5fu)==0x0e800b10u){
+            unsigned d=((w>>16)&15)|(((w>>7)&1)<<4),rt=(w>>12)&15;
+            bool byte=w&(1u<<22),half=w&32,quad=w&(1u<<21);
+            if(rt==15||(byte&&half)||(quad&&(d&1)))throw std::runtime_error("invalid NEON core duplicate");
+            auto value=byte?"(("+R(rt)+"&255u)*16843009u)":half?"(("+R(rt)+"&65535u)*65537u)":R(rt);
+            std::string s="{uint32_t scalar="+value+";";
+            for(unsigned j=0;j<(quad?4u:2u);j++)s+="c.v["+std::to_string(d*2+j)+"]=scalar;";
+            return s+"}";
+        }
+        if((w&0x0fe00fd0u)==0x0c400b10u){
+            unsigned d=((w&15)|(((w>>5)&1)<<4))*2,rt=(w>>12)&15,rt2=(w>>16)&15;bool to_core=w&(1u<<20);
+            if(rt==15||rt2==15||(to_core&&rt==rt2))throw std::runtime_error("invalid VFP double/core transfer");
+            if(to_core)return D(rt,"c.v["+std::to_string(d)+"]")+D(rt2,"c.v["+std::to_string(d+1)+"]");
+            return "c.v["+std::to_string(d)+"]="+R(rt)+";c.v["+std::to_string(d+1)+"]="+R(rt2)+";";
+        }
+    }
+    if(i.mode==ARM_A32)return emit_arm(i);
     auto flags=i.sets_flags?"flags":"false";
     if(i.width==2&&(i.raw&0xf000)==0xc000){
         unsigned base=(i.raw>>8)&7,list=i.raw&255,at=0;bool load=i.raw&0x800;
@@ -113,6 +166,7 @@ static std::string emit(const arm_insn& i) {
     if(i.width==4){
         unsigned h=i.raw>>16,form=h&0xffd0;
         unsigned tail=i.raw&65535;
+        if(i.raw==0xf3af8000u)return "";
         if((h&0xfff0)==0xe8d0&&(tail&0xffe0)==0xf000){
             unsigned bytes=(tail&16)?2:1;
             return D(15,lit(i.addr+4)+"+2*m.read("+R(h&15)+"+"+R(tail&15)+"*"+lit(bytes)+","+lit(bytes)+")+1u");
@@ -357,7 +411,9 @@ static std::string emit(const arm_insn& i) {
 
 int main(int argc,char** argv) {
     try {
-        if(argc!=4)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp");
+        if(argc!=4&&argc!=5)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp [symbol]");
+        std::string symbol=argc==5?argv[4]:"native_code";
+        if(symbol.empty()||symbol.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")!=std::string::npos||std::isdigit(static_cast<unsigned char>(symbol[0])))throw std::runtime_error("invalid native symbol");
         std::ifstream f(argv[1],std::ios::binary|std::ios::ate);
         if(!f||f.tellg()<0||f.tellg()>16*1024*1024)throw std::runtime_error("invalid code input/budget");
         std::vector<uint8_t> bytes(size_t(f.tellg()));f.seekg(0);f.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
@@ -383,8 +439,9 @@ int main(int argc,char** argv) {
             }
             out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}}\n";
         }
-        out<<"void native_code(Machine&m,Cpu&c,unsigned budget){for(unsigned n=0;n<budget&&m.running;n++){";
-        out<<"if(m.service(c))return;auto pc=c.r[15]&~1u;if(pc<"<<lit(base)<<"||pc>="<<lit(base+uint32_t(bytes.size()))<<")m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");";
+        out<<"void "<<symbol<<"(Machine&m,Cpu&c,unsigned budget){for(unsigned n=0;n<budget&&m.running;n++){";
+        out<<"if(m.service(c))return;auto pc=c.r[15]&~1u;if(pc<"<<lit(base)<<"||pc>="<<lit(base+uint32_t(bytes.size()))<<")";
+        out<<(argc==5?"return;":"m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");");
         out<<"switch((pc-"<<lit(base)<<")/1024u){";
         for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":part"<<k<<"(m,c);break;";
         out<<"}c.instructions++;}}\n";

@@ -1,3 +1,11 @@
+<div align="center">
+
+<img src="docs/assets/psvita-native-banner.webp" alt="psvita-native concept art: original 16-bit-style AOT pipeline, PS Vita and ARM processor" width="100%" />
+
+</div>
+
+<sub>Concept artwork, not a screenshot of a running PS Vita firmware, LiveArea or game.</sub>
+
 # psvita-native
 
 **Original PlayStation Vita software through generic offline native recompilation.**

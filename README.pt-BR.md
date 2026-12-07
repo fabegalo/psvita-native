@@ -1,3 +1,11 @@
+<div align="center">
+
+<img src="docs/assets/psvita-native-banner.webp" alt="Arte conceitual do psvita-native: PlayStation Vita, processador ARM e recompilação AOT" width="100%" />
+
+</div>
+
+<sub>Arte conceitual, não uma captura de firmware, LiveArea ou jogo do PS Vita em execução.</sub>
+
 # psvita-native
 
 **Software original do PlayStation Vita por recompilação nativa AOT genérica e offline.**

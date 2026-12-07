@@ -1,0 +1,45 @@
+"""Exercise offline cross-module discovery with project-owned ARM bytes."""
+from pathlib import Path
+import struct
+import sys
+import tempfile
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import psvn
+
+
+def image(base,entry,data,edges=(),exports=()):
+    return bytes(data),dict(name=f'fixture-{base:x}',entry=entry,
+        segments=[dict(address=base,offset=0,filesz=len(data),size=len(data),flags=5)],
+        relocation_entries=edges,exports=exports)
+
+
+root=bytearray(72);root[:8]=bytes.fromhex('01a0d0f800f000bf')
+struct.pack_into('<II',root,8,0x1011,0x3000);root[16:18]=bytes.fromhex('00be')
+root[48:52]=bytes.fromhex('00487047');struct.pack_into('<I',root,52,0x4010)
+struct.pack_into('<II',root,64,0x1011,0x4000)
+provider=bytearray(64);provider[:6]=bytes.fromhex('072070477047')
+provider[16:20]=bytes.fromhex('00207047');provider[32:34]=bytes.fromhex('7047')
+provider[8:16]=bytes.fromhex('1120704713207047');provider+=struct.pack('<6I',0,0,0,0x2009,2,0x200d)
+modules=[image(0x1000,0x1001,root,[(0x1008,0x1011,'data'),(0x100c,0x3000,'data'),(0x1034,0x4010,'data'),(0x3000,0x1011,'data'),(0x3004,0x4000,'data')]),
+         image(0x2000,0x2005,provider,[(0x400c,0x2009,'data'),(0x4014,0x200d,'data')],exports=[dict(library=1,symbols=[dict(kind='function',address=0x2011)])])]
+for i,address in enumerate((0x3000,0x4000)):
+    modules[i][1]['segments'][0].update(filesz=64,size=64)
+    modules[i][1]['segments'].append(dict(address=address,offset=64,filesz=len(modules[i][0])-64,size=len(modules[i][0])-64,flags=6))
+with tempfile.TemporaryDirectory() as directory:
+    folder=Path(directory)
+    psvn.discover_entries(modules,{0x1010:0x2001},[0x1031,0x2021],folder,Path(sys.argv[1]))
+    reached=[{int(line.split()[1]) for line in (folder/f'discovery_{i}.txt').read_text().splitlines() if line.startswith('code ')} for i in range(2)]
+    assert 0x1011 in reached[0] and 0x1010 not in reached[0]
+    assert 0x1008 not in reached[0] and 0x1009 not in reached[0]
+    assert {0x2001,0x2003,0x2005,0x200d,0x200f,0x2021}<=reached[1]
+    assert 0x2009 not in reached[1]
+    assert 0x2011 not in reached[1] and 0x2000 not in reached[1]
+    assert modules[0][0]==root and modules[1][0]==provider
+    psvn.discover_entries(modules,{0x1010:0x2001},[0x1031,0x2021,0x2009],folder,Path(sys.argv[1]))
+    added={int(line.split()[1]) for line in (folder/'discovery_1.txt').read_text().splitlines() if line.startswith('code ')}
+    assert {0x2009,0x200b}<=added and 0x2011 not in added
+    for invalid in (0x1002,0x9001,0x100001001):
+        try:psvn.discover_entries(modules,{},[invalid],folder,Path(sys.argv[1]))
+        except psvn.ContentError:pass
+        else:raise AssertionError('invalid explicit address/mode was accepted')

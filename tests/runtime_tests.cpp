@@ -111,9 +111,39 @@ int main(){
     char arg0[]="contract",arg1[]="1";char* argv[]={arg0,arg1};
     check(run_app(2,argv,[](Machine& machine){machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
         [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=7;machine.service(cpu);},0x9990)==7,"guest process failure reaches native process result");
+    char no_replay[]="",other_budget[]="other";char* configured[]={arg0,arg1,no_replay,other_budget};
+    check(run_app(4,configured,[](Machine& machine){check(machine.process_budget==ProcessBudget::other,"budget class is configured before module load");machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
+        [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=0;machine.service(cpu);},0x9990)==0,"explicit budget class supports a session without a replay file");
     Machine blank;blank.framebuffer=0x5000;blank.pitch=1024;blank.width=960;blank.height=544;blank.imports.emplace(0x8000,Import{0x8000,1,1,"sceDisplaySetFrameBuf"});
     Cpu disable;disable.r[15]=0x8000;blank.service(disable);
     check(!blank.framebuffer&&!blank.pitch&&!blank.width&&!blank.height&&disable.r[0]==0,"null framebuffer disables scanout without reading null guest memory");
     disable.r[15]=0x8000;disable.r[0]=0;disable.r[1]=1;blocked=false;try{blank.service(disable);}catch(const Fault&){blocked=true;}check(blocked,"deferred disable requires actual event scheduling");
+    Machine sema;sema.map(0x1000,4096,6);Cpu token;
+    sema.imports.emplace(0x3100,Import{0x3100,1,1,"sceKernelIsGameBudget"});token.r[15]=0x3100;
+    blocked=false;try{sema.service(token);}catch(const Fault&){blocked=true;}check(blocked,"unspecified process budget cannot fabricate a descriptor class");
+    sema.process_budget=ProcessBudget::full_game;token.r[15]=0x3100;sema.service(token);check(token.r[0]==1,"full-game descriptor comparison");
+    sema.process_budget=ProcessBudget::other;token.r[15]=0x3100;sema.service(token);check(token.r[0]==0,"other process budget remains distinct from full-game");
+    for(unsigned i=0;i<5;i++)sema.write(0x1000+i,"test"[i],1);
+    std::vector<std::string> calls={"sceKernelCreateSema","sceKernelOpenSema","sceKernelPollSema","sceKernelSignalSema","sceKernelWaitSema","sceKernelDeleteSema"};
+    for(unsigned i=0;i<calls.size();i++)sema.imports.emplace(0x3000+i*16,Import{0x3000+i*16,1,i,calls[i]});
+    auto invoke=[&](unsigned index,uint32_t id,uint32_t count=0,uint32_t timeout=0){token.r[15]=0x3000+index*16;token.r[0]=id;token.r[1]=count;token.r[2]=timeout;sema.service(token);return token.r[0];};
+    check(invoke(1,0x1000)==0x8002450a&&sema.semaphores.empty(),"missing named semaphore returns actual lookup failure without creating an object");
+    token.r[13]=0x1800;token.r[3]=2;auto uid=invoke(0,0x1000,0,1);
+    check(sema.semaphores.at(int(uid)).count==1&&invoke(1,0x1000)==0x8002450a,"private semaphore creation does not publish a named service");
+    check(invoke(2,uid,1)==0&&invoke(2,uid,1)==0x80028102,"poll consumes real semaphore tokens");
+    check(invoke(3,uid,2)==0&&invoke(3,uid,1)==0x80028103&&sema.semaphores.at(int(uid)).count==2,"signal overflow preserves token count");
+    check(invoke(4,uid,2)==0,"uncontended wait consumes requested tokens");
+    blocked=false;try{invoke(4,uid,1);}catch(const Fault&){blocked=true;}check(blocked,"blocking semaphore wait cannot fabricate acquisition");
+    check(invoke(5,uid)==0&&invoke(2,uid,1)==0x80028101,"deleted semaphore cannot be polled");
+#ifdef _WIN32
+    Machine stdio;stdio.map(0x1000,4096,6);Cpu stream;
+    stdio.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelGetStdout"});
+    stdio.imports.emplace(0x3010,Import{0x3010,1,2,"sceIoWrite"});
+    stream.r[15]=0x3000;stdio.service(stream);auto output=stream.r[0];auto next=stdio.next_id;
+    stream.r[15]=0x3000;stdio.service(stream);
+    check(stream.r[0]==output&&stdio.next_id==next,"process stdout has one stable registered handle");
+    stream.r[15]=0x3010;stream.r[0]=output;stream.r[1]=0x1000;stream.r[2]=0;stdio.service(stream);
+    check(stream.r[0]==0,"stdout handle resolves to the actual host stream for I/O");
+#endif
     std::cout<<"CPU flags, bank aliases and memory contracts passed\n";
 }

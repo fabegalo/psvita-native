@@ -1,5 +1,6 @@
 """Read-only Vita import and offline native preparation. No runtime compiler path."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -167,6 +168,12 @@ def inspect(data, inventory=False):
                      kind='function' if j<nf else 'variable' if j<nf+nv else 'tls')
                 for j in range(count)]))
             p+=32
+        starts=[symbol['address'] for library in exports if library['library']==0 for symbol in library['symbols']
+                if symbol['nid']==0x935cd196 and symbol['kind']=='function']
+        if len(starts)>1:raise ContentError('duplicate module-start export')
+        if starts:
+            if entry is None or (starts[0]&~1)!=(entry&~1):raise ContentError('module-start export disagrees with module-info offset')
+            entry=starts[0]
         p,end = u32(mi,0x2c),u32(mi,0x30)
         if p>end or end>s['filesz']:
             raise ContentError('inverted/out-of-range import table')
@@ -211,8 +218,11 @@ def main():
     parser.add_argument('source',type=Path)
     parser.add_argument('--seconds',type=int,default=10)
     parser.add_argument('--input-replay',type=Path)
+    parser.add_argument('--process-budget',choices=['unspecified','full-game','other'],default='unspecified',help='run context: current process budget descriptor class; memory reservations are not yet implemented')
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
+    parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     args=parser.parse_args()
+    if args.command!='run' and args.process_budget!='unspecified':raise ContentError('process budget class is a run context option')
     if not args.source.is_file():
         raise ContentError('input file missing')
     with args.source.open('rb') as f:
@@ -224,7 +234,7 @@ def main():
         raise ContentError('module missing or over import budget')
     original=args.source.read_bytes()
     digest=hashlib.sha256(original).hexdigest()
-    elf,info=inspect(original,inventory=args.command in ('inspect','import'))
+    elf,info=inspect(original,inventory=True)
     info.update(sha256=digest,source=str(args.source.resolve()),profile='PCH-1000')
     if args.command=='inspect':
         print(json.dumps(info,indent=2));return
@@ -271,26 +281,35 @@ def inspect_container(args):
 
 
 def bundle(elf,info,paths):
+    variable_blocker='variable/TLS imports require provider binding support'
+    bad=[b for b in info['execution_blockers'] if b!=variable_blocker]
+    if bad:raise ContentError(f'{info["name"]}: '+', '.join(bad))
     try:
+        entries=relocation.entry_candidates(elf,info)
         elf,count=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
-    elf,checked=inspect(elf)
+    elf,checked=inspect(elf,inventory=True)
     checked.update({k:info[k] for k in ('sha256','source','profile') if k in info})
     checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at linked LOAD addresses')
+    checked['relocation_entries']=entries
     info=checked
     modules=[(elf,info)]
     base=max(0x82000000,(max(s['address']+s['size'] for s in info['segments'])+65535)&~65535)
     for path in paths:
         if not path.is_file() or path.stat().st_size>256*1024*1024:raise ContentError('dependency missing or over module budget')
         original=path.read_bytes();data,metadata=inspect(original,inventory=True)
-        bad=[b for b in metadata['execution_blockers'] if b!='module has no start entry; dependency loading required']
+        bad=[b for b in metadata['execution_blockers'] if b not in ('module has no start entry; dependency loading required',variable_blocker)]
         if bad:raise ContentError(f'{metadata["name"]}: '+', '.join(bad))
-        try:data,count=relocation.relocate(data,metadata,base)
+        try:
+            entries=relocation.entry_candidates(data,metadata)
+            slide=base-min(s['address'] for s in metadata['segments'])
+            data,count=relocation.relocate(data,metadata,base)
         except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
         data,metadata=inspect(data,inventory=True)
         metadata.update(sha256=hashlib.sha256(original).hexdigest(),source=str(path.resolve()),
                         profile=info['profile'],relocated_sha256=hashlib.sha256(data).hexdigest(),relocation_count=count,
                         relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
+        metadata['relocation_entries']=[(source+slide,target+slide,kind) for source,target,kind in entries]
         if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
         modules.append((data,metadata))
         base=(max(s['address']+s['size'] for s in metadata['segments'])+65535)&~65535
@@ -300,36 +319,134 @@ def bundle(elf,info,paths):
         for library in metadata['exports']:
             if not library['library']:continue
             for symbol in library['symbols']:
-                if symbol['kind']!='function':continue
+                if symbol['kind'] not in ('function','variable'):continue
                 address=symbol['address']
-                if not any(s['flags']&1 and s['address']<=(address&~1)<s['address']+s['filesz'] for s in metadata['segments']):
+                if symbol['kind']=='function' and not any(s['flags']&1 and s['address']<=(address&~1)<s['address']+s['filesz'] for s in metadata['segments']):
                     raise ContentError('function export outside executable mapping')
-                key=library['library'],symbol['nid']
+                if symbol['kind']=='variable' and not any(s['flags']&4 and s['address']<=address<s['address']+s['size'] for s in metadata['segments']):
+                    raise ContentError('variable export outside readable module memory')
+                key=library['library'],symbol['nid'],symbol['kind']
                 if key in providers:raise ContentError(f'duplicate provider for {key}')
                 providers[key]=index,address
     pending=set(range(1,len(modules)));ordered=[modules[0]]
+    import_key=lambda i:(i['library'],i['nid'],i.get('kind','function'))
     while pending:
         ready=[]
         for index in sorted(pending):
-            dependencies={providers[i['library'],i['nid']][0] for i in modules[index][1]['imports'] if (i['library'],i['nid']) in providers}
+            imports=modules[index][1]['imports']+modules[index][1]['variable_imports']
+            dependencies={providers[import_key(i)][0] for i in imports if import_key(i) in providers}
             if 0 in dependencies:raise ContentError('dependency initializer requires application export before application startup')
             if not (dependencies-{index})&pending:ready.append(index)
         if not ready:raise ContentError('module initialization cycle requires explicit lifecycle support')
         for index in ready:ordered.append(modules[index]);pending.remove(index)
     bindings={}
-    for _,metadata in modules:
+    for image,metadata in modules:
         for im in metadata['imports']:
-            key=im['library'],im['nid']
+            key=import_key(im)
             if key in providers:
                 target=providers[key][1]
                 if (im['address']&~1)==(target&~1):raise ContentError('self-referential original provider')
                 bindings[im['address']&~1]=target
+    for index,(image,metadata) in enumerate(ordered):
+        resolved=[]
+        for im in metadata['variable_imports']:
+            if im['kind']=='tls':raise ContentError('TLS-variable imports require static TLS provider layout; not implemented')
+            key=import_key(im)
+            if key not in providers:raise ContentError(f'{metadata["name"]}: unresolved variable provider library={im["library"]:#x} nid={im["nid"]:#x}')
+            provider,target=providers[key]
+            try:
+                references=relocation.variable_records(image,metadata,im['entry'])
+                image,count=relocation.bind_variable(image,metadata,im['entry'],target)
+            except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
+            segments={s['program_header']:s for s in metadata['segments']}
+            for segment,offset,code,addend in references:
+                if code in (2,38,43,44,47,48):
+                    source=segments[segment]['address']+offset
+                    if code in (47,48):source|=1
+                    metadata['relocation_entries'].append((source,(target+addend)&0xffffffff,'data' if code in (2,38) else 'code'))
+            _,parsed=inspect(image,inventory=True)
+            if any(parsed[k]!=metadata[k] for k in ('name','entry','imports','exports','variable_imports','tls')):
+                raise ContentError('variable relocation changes loader metadata')
+            metadata['segments']=parsed['segments']
+            resolved.append(dict(library=im['library'],nid=im['nid'],target=target,relocations=count,provider=modules[provider][1]['sha256']))
+        metadata['variable_bindings']=resolved
+        metadata['execution_blockers']=[b for b in metadata['execution_blockers'] if b!=variable_blocker]
+        metadata['relocated_sha256']=hashlib.sha256(image).hexdigest()
+        ordered[index]=image,metadata
     return ordered,bindings
+
+
+def discover_entries(modules,bindings,extra,folder,aot):
+    codes=[next(s for s in m['segments'] if s['flags']&1) for _,m in modules]
+    def owner(pc):
+        return next((i for i,s in enumerate(codes) if s['address']<=(pc&~1)<s['address']+s['filesz'] and (pc&1 or not pc&3)),None)
+    entries=[set() for _ in modules]
+    for i,(image,metadata) in enumerate(modules):
+        code=codes[i]
+        (folder/f'code_{i}.bin').write_bytes(span(image,code['offset'],code['filesz']))
+        if metadata['entry'] is not None:entries[i].add(metadata['entry'])
+        entries[i].update(s['address'] for lib in metadata['exports'] if not lib['library'] for s in lib['symbols'] if s['kind']=='function')
+    for pc in extra:
+        index=owner(pc)
+        if not 0<=pc<=0xffffffff or index is None:raise ContentError('additional AOT entry has an invalid address/mode')
+        entries[index].add(pc)
+    scanned=[None]*len(modules);reports=[None]*len(modules)
+    data_references={}
+    for _,metadata in modules:
+        for source,target,kind in metadata['relocation_entries']:
+            if kind=='data':data_references.setdefault(source,set()).add(target)
+    expanded=set()
+    for iteration in range(128):
+        for i,(_,metadata) in enumerate(modules):
+            if scanned[i]==entries[i]:continue
+            entry_file=folder/f'entries_{i}.txt'
+            entry_file.write_text(''.join(f'{pc:#x}\n' for pc in sorted(entries[i])),encoding='utf-8')
+            report=folder/f'discovery_{i}.txt'
+            subprocess.run([str(aot),str(folder/f'code_{i}.bin'),hex(codes[i]['address']),
+                            '--scan',f'native_{i}',str(entry_file),str(report)],check=True,stdout=subprocess.PIPE,text=True)
+            reached={'code':set(),'data':set(),'edge':set()}
+            for line in report.read_text(encoding='utf-8').splitlines():
+                kind,value=line.split();reached[kind].add(int(value))
+            reports[i]=reached;scanned[i]=entries[i].copy()
+        for i,(_,metadata) in enumerate(modules):
+            reached=reports[i]
+            targets=set(reached['edge'])
+            targets.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
+            targets.update(target for source,target,kind in metadata['relocation_entries'] if source in reached[kind])
+            for pc in targets:
+                index=owner(pc)
+                if index is not None:entries[index].add(pc)
+            pending=list(targets|reached['data']);queued=set(pending)
+            while pending:
+                pc=pending.pop();queued.discard(pc)
+                if pc in expanded:continue
+                expanded.add(pc)
+                if len(expanded)>2000000:raise ContentError('offline relocation discovery exceeds address budget')
+                # Conservative pointer runs include initializer arrays and version-prefixed callback tables.
+                for start in (pc&~1,(pc&~1)+4):
+                    for offset in range(1024):
+                        pointers=data_references.get(start+offset*4)
+                        if not pointers:break
+                        for target in pointers:
+                            index=owner(target)
+                            if index is not None:entries[index].add(target)
+                            if target in expanded or target in queued:continue
+                            if len(pending)>=262144:raise ContentError('offline pointer discovery exceeds queue budget')
+                            queued.add(target);pending.append(target)
+        if all(scanned[i]==entries[i] for i in range(len(modules))):
+            for i,(_,metadata) in enumerate(modules):
+                metadata['aot_discovery']=dict(entries=sorted(entries[i]),sites=len(reports[i]['code']),passes=iteration+1)
+                print(f'Offline reachability {metadata["name"]}: {len(entries[i])} entries, {len(reports[i]["code"])} sites',flush=True)
+            return
+    raise ContentError('offline module reachability did not converge within 128 passes')
 
 
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,args.module)
     elf,info=modules[0]
+    extra=sorted(set(args.entry))
+    if any(not 0<=entry<=0xffffffff or (not entry&1 and entry&3) or not any(s['flags']&1 and s['address']<=(entry&~1)<s['address']+s['filesz'] for _,m in modules for s in m['segments']) for entry in extra):
+        raise ContentError('additional AOT entry is outside the prepared executable modules')
     db=LOCAL/'audit/vita-headers/db/360'
     if not db.is_dir():
         db=Path(os.environ.get('VITASDK',''))/'share/vita-headers/db/360'
@@ -343,10 +460,12 @@ def prepare(args,elf,info):
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
     identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()).hexdigest()
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
+    identity.update(discovery='offline-reachability-v1',extra_entries=extra)
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
         p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
     folder=LOCAL/'prepared'/info['sha256']
     if len(modules)>1:folder/=hashlib.sha256(json.dumps(identity['dependencies'],sort_keys=True).encode()).hexdigest()
+    if extra:folder/='entries-'+hashlib.sha256(json.dumps(extra).encode()).hexdigest()[:16]
     artifact=folder/'psvita-native.exe'
     receipt=folder/'receipt.json'
     if args.command=='run':
@@ -357,11 +476,11 @@ def prepare(args,elf,info):
             raise ContentError('artifact was prepared with different tools/runtime/settings')
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
-        command=[str(artifact),str(args.seconds)]
-        if args.input_replay:command.append(str(args.input_replay.resolve()))
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)
+    discover_entries(modules,bindings,extra,folder,ROOT/'build/psvn-aot.exe')
     names={}
     if db.is_dir():
         for path in db.glob('*.yml'):
@@ -383,10 +502,15 @@ def prepare(args,elf,info):
         code=next(s for s in metadata['segments'] if s['flags']&1)
         raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
         native=folder/f'native_{index}.cpp';sources.append(f'native_{index}')
-        before=native.read_bytes() if native.is_file() else None
-        stamp=native.stat().st_mtime_ns if before is not None else None
-        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),f'native_{index}'],check=True)
-        if native.read_bytes()==before:os.utime(native,ns=(stamp,stamp))
+        entry_file=folder/f'entries_{index}.txt'
+        generated=[native]
+        if code['filesz']>262144:
+            generated.extend(folder/f'native_{index}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
+            sources.extend(path.stem for path in generated[1:])
+        before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
+        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),f'native_{index}',str(entry_file)],check=True)
+        for path,(digest,stamp) in before.items():
+            if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
         lines.append('m.modules.back().uid=m.next_id++;')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute=native_{index};m.modules.back().dependency={str(index!=0).lower()};')
@@ -407,12 +531,14 @@ def prepare(args,elf,info):
     object_receipt=folder/'objects.json'
     same_tools=object_receipt.is_file() and json.loads(object_receipt.read_text())==object_identity
     sources.append('load')
-    for source in sources:
+    def compile_source(source):
         src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
-        if same_tools and obj.is_file() and obj.stat().st_mtime_ns>src.stat().st_mtime_ns:continue
+        if same_tools and obj.is_file() and obj.stat().st_mtime_ns>src.stat().st_mtime_ns:return
         subprocess.run([compiler,'/nologo','/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict',
                         '/I'+str(ROOT/'include'),'/c',str(folder/(source+'.cpp')),
                         '/Fo'+str(folder/(source+'.obj'))],check=True)
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        list(workers.map(compile_source,sources))
     object_receipt.write_text(json.dumps(object_identity,sort_keys=True),encoding='utf-8')
     subprocess.run([compiler,'/nologo',*[str(folder/(source+'.obj')) for source in sources],
                     str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),

@@ -12,6 +12,68 @@ def word(data, offset):
     return struct.unpack_from('<I', data, offset)[0]
 
 
+def backed_offset(segments, address, size):
+    for segment in segments.values():
+        if address>=segment['address'] and address+size<=segment['address']+segment['filesz']:
+            return segment['offset']+address-segment['address']
+    raise RelocationError(f'unbacked relocation table {address:#x}+{size:#x}')
+
+
+def variable_records(elf, info, entry):
+    """Checked variable-reference layouts from pinned MIT vita-toolchain, not code reuse."""
+    segments={s['program_header']:s for s in info['segments']}
+    header=word(elf,backed_offset(segments,entry,4));size=header>>4
+    if header&15 or size<4 or size>16*1024*1024 or size%4:
+        raise RelocationError('invalid variable relocation table size/flags')
+    start=backed_offset(segments,entry,size);cursor=start+4;end=start+size;rows=[]
+    while cursor<end:
+        head=word(elf,cursor);kind=head&15;target=(head>>4)&15;code=(head>>8)&255
+        length={1:8,2:12}.get(kind)
+        if length is None or cursor+length>end:raise RelocationError('invalid variable relocation record')
+        offset=word(elf,cursor+4)
+        if kind==1:
+            addend=head>>16
+            if addend&0x8000:addend-=0x10000
+        else:
+            if head>>16:raise RelocationError('unknown long variable relocation flags')
+            addend=word(elf,cursor+8)
+            if addend&0x80000000:addend-=0x100000000
+        if target not in segments or offset+4>segments[target]['size']:
+            raise RelocationError('variable relocation target outside LOAD memory')
+        rows.append((target,offset,code,addend));cursor+=length
+    return rows
+
+
+def materialize(elf, info, targets):
+    """Create file backing only where a real relocation needs zero-fill memory."""
+    out=bytearray(elf);segments={s['program_header']:dict(s) for s in info['segments']};phoff=word(elf,28)
+    if sum(s['size'] for s in segments.values())>512*1024*1024:
+        raise RelocationError('load image exceeds PCH-1000 memory budget')
+    for index in sorted(targets):
+        segment=segments[index]
+        if segment['filesz']==segment['size']:continue
+        header=phoff+index*32;align=max(4,word(elf,header+28))
+        offset=((len(out)+align-1)//align)*align+segment['address']%align
+        if offset+segment['size']>512*1024*1024:raise RelocationError('materialized ELF exceeds preparation budget')
+        data=bytes(elf[segment['offset']:segment['offset']+segment['filesz']])
+        out.extend(bytes(offset-len(out)));out.extend(data);out.extend(bytes(segment['size']-len(data)))
+        struct.pack_into('<I',out,header+4,offset);struct.pack_into('<I',out,header+16,segment['size'])
+        segment.update(offset=offset,filesz=segment['size'])
+    return out,segments
+
+
+def bind_variable(elf, info, entry, symbol):
+    rows=variable_records(elf,info,entry)
+    original={s['program_header']:s for s in info['segments']}
+    targets={target for target,offset,_,_ in rows if offset+4>original[target]['filesz']}
+    out,segments=materialize(elf,info,targets)
+    for target,offset,code,addend in rows:
+        segment=segments[target];at=segment['offset']+offset
+        patched=patch_instruction(word(out,at),code,symbol+addend,segment['address']+offset)
+        struct.pack_into('<I',out,at,patched)
+    return bytes(out),len(rows)
+
+
 def records(table, segments):
     """Return canonical (target segment, offset, ARM code, symbol, addend) rows.
 
@@ -27,7 +89,9 @@ def records(table, segments):
         rows.append((target,at,code,sym,value))
     def existing(at):
         if target not in segments:raise RelocationError('compressed relocation has no target segment')
-        value=word(segments[target]['data'],at)
+        segment=segments[target]
+        if at<0 or at+4>segment['size']:raise RelocationError('compressed pointer outside LOAD memory')
+        value=sum((segment['data'][at+i] if at+i<len(segment['data']) else 0)<<(8*i) for i in range(4))
         found=[(i,value-s['address']) for i,s in segments.items() if s['address']<=value<s['address']+s['size']]
         if len(found)!=1:raise RelocationError('compressed pointer has no unique original segment')
         return found[0]
@@ -74,6 +138,21 @@ def records(table, segments):
             pair=None;cursor+=4
         else:raise RelocationError(f'unknown SCE relocation format {kind}')
     return rows
+
+
+def entry_candidates(elf, info):
+    if sum(s['size'] for s in info['segments'])>512*1024*1024:raise RelocationError('module exceeds PCH-1000 memory budget')
+    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
+    entries=set()
+    for section in info['relocations']:
+        for target,offset,code,symbol,addend in records(elf[section['offset']:section['offset']+section['size']],segments):
+            if code not in (2,38,43,44,47,48):continue
+            value=(segments[symbol]['address']+addend)&0xffffffff
+            if any(s['address']<=(value&~1)<s['address']+s['size'] for s in info['segments']):
+                source=segments[target]['address']+offset
+                if code in (47,48):source|=1
+                entries.add((source,value,'data' if code in (2,38) else 'code'))
+    return sorted(entries)
 
 
 def patch_instruction(original, code, value, place):
@@ -124,18 +203,21 @@ def relocate(elf, info, new_base):
     if any((align:=word(elf,phoff+s['program_header']*32+28)) and delta%align for s in info['segments']):
         raise RelocationError('module slide violates LOAD alignment')
     if not 0<=new_base<=0xffffffff:raise RelocationError('module base outside address space')
-    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])+bytes(s['size']-s['filesz'])) for s in info['segments']}
+    if sum(s['size'] for s in info['segments'])>512*1024*1024:raise RelocationError('module exceeds PCH-1000 memory budget')
+    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
     if any(not 0<=s['address']+delta or s['address']+delta+s['size']>0x100000000 for s in segments.values()):
         raise RelocationError('relocated LOAD address overflow')
-    out=bytearray(elf);count=0
+    rows=[]
     for section in info['relocations']:
-        if section['flags']:raise RelocationError(f'unsupported relocation section flags {section["flags"]:#x}')
+        if section['flags'] not in (0,0x10000):raise RelocationError(f'unsupported relocation section flags {section["flags"]:#x}')
+        if section['flags']==0x10000 and 1 not in segments:raise RelocationError('data relocation table has no LOAD segment 1')
         table=bytes(elf[section['offset']:section['offset']+section['size']])
-        for target,offset,code,symbol,addend in records(table,segments):
-            s=segments[target]
-            if offset+4>s['filesz']:raise RelocationError('relocation to zero-fill data requires load-image support')
-            at=s['offset']+offset;value=segments[symbol]['address']+delta+addend
-            changed=patch_instruction(word(out,at),code,value,s['address']+delta+offset)
-            struct.pack_into('<I',out,at,changed);count+=1
+        rows.extend(records(table,segments))
+    needs={target for target,offset,_,_,_ in rows if offset+4>segments[target]['filesz']}
+    out,layout=materialize(elf,info,needs)
+    for target,offset,code,symbol,addend in rows:
+        segment=layout[target];at=segment['offset']+offset;value=segments[symbol]['address']+delta+addend
+        changed=patch_instruction(word(out,at),code,value,segment['address']+delta+offset)
+        struct.pack_into('<I',out,at,changed)
     for i,s in segments.items():struct.pack_into('<I',out,phoff+i*32+8,s['address']+delta)
-    return bytes(out),count
+    return bytes(out),len(rows)

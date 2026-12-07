@@ -8,11 +8,35 @@ and variable imports. `cmake --build build --parallel 3` and
 `ctest --test-dir build --output-on-failure` exercise CPU flags, memory protection,
 software GXM mapping/fill/copy/CDRAM/fence contracts,
 VFP rounding/conversion contracts and a native AOT ARM/Thumb/NEON fixture, including
-Thumb TEQ, an unprepared-PC stop and WFI rejection instead of a silent NOP. CI builds
+Thumb TEQ, ARM/Thumb UQSUB8 saturation with all status flags preserved,
+PC-relative table branches, an unprepared-PC stop and WFI rejection
+instead of a silent NOP. Offline module-discovery checks follow a reached literal
+callback through an exact original provider binding, preserve Thumb mode and leave
+an unreferenced public export unprepared. Cross-module pointer runs cover
+initializer arrays and a version-prefixed callback table in separate read/write
+segments. ADR-derived tables and literal references retain their targets without
+seeding the table bytes as code. A callback behind an unrecognized data header
+remains absent until an explicit offline entry is supplied. Negative T3 conditional branches retain both
+their target and fallthrough. Variable-import checks cover exact typed providers,
+signed short/long addends, malformed tables and zero-fill materialization;
+static data relocations preserve their 0x10000 section flags. CI builds
 these real C++20 targets on Windows x64. Fixtures
 do not establish complete instruction semantics or original-software compatibility.
 Actual homebrew, audio confirmation and firmware progress are in
 [compatibility](compatibility.md).
+
+Module-start regressions retain the ISA bit from the original LIB0 export and
+reject a conflicting module-info offset. Semaphore contracts exercise actual
+private object creation, count consumption, overflow preservation, deletion and
+named-lookup absence. Openable objects, shared handle lifetime and blocking waits
+remain explicit unsupported paths; no clipboard service object is precreated.
+Process stdout resolves to an actual registered host stream. Budget-class tests
+distinguish the full-game descriptor, other descriptors and unspecified context;
+the unspecified case stops instead of choosing a title-dependent answer.
+UQSUB8 follows [Arm's instruction reference](https://documentation-service.arm.com/static/5e7b6a6216d2907d594035c4#page=362):
+unsigned per-byte saturation preserves NZCV, Q and GE; SP/PC restrictions are
+checked separately for A32 and T32. The fixture bytes were checked against the
+separately supplied Vita assembler locally.
 
 ## Local corpus and preparation tools
 
@@ -55,7 +79,13 @@ The final command exercises GXM initialization/termination and direct-HLE proces
 Replay files contain `0 0` then `1500 0x20` for Right, or `0 0`, `1500 0x8000`,
 `1800 0` for Square. These are controller events, not title-specific runtime code.
 Native execution contains compiled guest operations, not runtime opcode decoding.
-Conservative emitted-site counts include data/overlapping modes, not code coverage.
+Reachability runs only during `prepare`, with module-entry/export, relocation and
+cross-module binding closure. Conservative emitted-site counts can include
+data/overlapping modes; they are not runtime code coverage. Large generated modules
+are split into bounded translation units and compiled with at most three workers.
+If an indirect entry is missed, `prepare --entry 0xADDRESS` creates a separate
+artifact variant; use the same option with `run`. `run` checks identities and
+hashes and never starts the guest CPU decoder or compiler.
 
 ## Original PUP preparation
 
@@ -236,8 +266,9 @@ Never vendor a proprietary trace, firmware shader corpus or generated guest code
 Record a legally usable homebrew source revision/license,
 Vita toolchain and linked-library identities, resulting SELF/ELF hashes, host
 compiler/flags, project revision and model/firmware profile. VitaSDK audio/control
-sources have been built unchanged and executed. The GXM device probe stops at
-initialization; it is a negative device test, not shader/rendering acceptance.
+sources have been built unchanged and executed. The GXM device probe now completes
+initialization/termination, and the transfer test exercises mapped software fills
+and copies. Neither is shader/scene acceptance.
 
 Run import → identify modules/dependencies → offline AOT → native compilation →
 runtime initialization → original module execution. Require the original code to

@@ -39,6 +39,7 @@ struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited} state=r
     uint32_t stack_base=0,stack_size=0;int exit_status=0;};
 struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
+enum class ProcessBudget {unspecified,full_game,other};
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
     bool dependency=false,initialized=false;uint64_t instructions=0;
@@ -53,9 +54,12 @@ struct Machine {
     std::array<uint32_t,6> libkernel_addresses{};
     uint32_t timer_base=0,process_param=0;
     bool development_mode=false;
+    ProcessBudget process_budget=ProcessBudget::unspecified;
     std::map<int,std::pair<uint32_t,uint32_t>> blocks;
     struct Mutex {int owner=0,count=0;bool recursive=false;};
     std::map<int,Mutex> mutexes;
+    struct Semaphore {std::string name;uint32_t attributes;int initial,count,maximum;};
+    std::map<int,Semaphore> semaphores;
     std::map<uint32_t,int> lwmutexes;
     int current=1,next_id=2;
     uint32_t next_memory=0x90000000;

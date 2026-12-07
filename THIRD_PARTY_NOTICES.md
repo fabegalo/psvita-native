@@ -25,7 +25,7 @@ files and transitive licenses in an upstream project.
 | GOD-OF-WAR-HD-COLLECTION | No root license found in the inspected tree | Documentation and integration comparison only; no reuse permission assumed |
 | luisxl15/vitaRT | Public lookup returned 404 | Availability/license unconfirmed; no dependency |
 | vitasdk/vita-headers | LICENSE.md: MIT | External local ABI/NID database for offline preparation, revision recorded in testing |
-| vitasdk/vita-toolchain | COPYING: MIT | Candidate host format tools/specification; full SDK has separately licensed components |
+| vitasdk/vita-toolchain | COPYING: MIT | Variable-import relocation layout reference and candidate host tools; own checked reader, no copied implementation; full SDK has separately licensed components |
 | Princess-of-Sleeping/psp2rela | LICENSE: MIT | SCE compact-relocation layout reference only; own checked offline reader/writer, no copied or linked implementation |
 | vitasdk/samples | README licenses code/build scripts CC0-1.0 | Unchanged audio/control corpus built and executed locally; no guest binary/source/assets redistributed |
 | fabegalo native project family | Architecture and README review only | Shared boundaries; no imported implementation |

@@ -116,7 +116,13 @@
       },
       "inspected_files": [
         "README.md",
-        "LICENSE.md"
+        "LICENSE.md",
+        "include/psp2/kernel/threadmgr/semaphore.h",
+        "include/psp2common/kernel/threadmgr.h",
+        "include/psp2/kernel/error.h",
+        "include/psp2/kernel/processmgr.h",
+        "db/360/SceKernelThreadMgr.yml",
+        "db/360/SceProcessmgr.yml"
       ]
     },
     {
@@ -130,7 +136,12 @@
       },
       "inspected_files": [
         "README.md",
-        "COPYING"
+        "COPYING",
+        "src/sce-elf-defs.h",
+        "src/vita-elf-create/sce-elf.h",
+        "src/vita-elf-create/sce-elf.c",
+        "src/vita-elf-create/vita-elf.c",
+        "src/vita-elf-create/vita-elf-create.c"
       ]
     },
     {
@@ -258,7 +269,9 @@
       "inspected_files": [
         "LICENSE",
         "src/rela/module_relocation_types.h",
-        "src/module_relocation.c"
+        "src/module_relocation.c",
+        "src/module_loader.c",
+        "src/main.c"
       ]
     }
   ],

@@ -146,6 +146,10 @@ Reviewed distinct repositories, not an assumed organization-wide license:
   import/provider inventories. Metadata does not implement services.
 - [vita-toolchain / c7abb4a](https://github.com/vitasdk/vita-toolchain/tree/c7abb4af721aab3b2115361537d4bb425860ce54):
   MIT COPYING; README distinguishes ELF, VELF, SELF/FSELF and module metadata.
+  `src/sce-elf-defs.h` and the selected `src/vita-elf-create` headers/writers
+  listed in deps.lock.json were consulted for ordinary variable-import relocation
+  records: byte-count header, short/long records, target segment and signed addends.
+  The checked local implementation is own code; no writer source was copied.
   These host tools are not the entire GCC/binutils/newlib SDK or its combined license.
 - [samples / fe8fbef](https://github.com/vitasdk/samples/tree/fe8fbef570f3280586c0c20157146e3faefb2181):
   README declares code/build scripts CC0-1.0. Audio and controller source paths were
@@ -157,7 +161,9 @@ Reviewed distinct repositories, not an assumed organization-wide license:
 
 [psp2rela / a60bd210c4df984d5e1d9be36af1d1de6f14476f](https://github.com/Princess-of-Sleeping/psp2rela/tree/a60bd210c4df984d5e1d9be36af1d1de6f14476f):
 MIT LICENSE, `src/rela/module_relocation_types.h` and
-`src/module_relocation.c` were consulted for compact record layouts. No reference
+`src/module_relocation.c` were consulted for compact record layouts. `src/main.c`
+and `src/module_loader.c` establish the two observed SCE relocation table classes,
+0 and 0x10000, using the same relocation semantics. No reference
 script was run and no implementation was copied or linked. The own offline
 reader validates ranges, record state, opcodes and supported relocation kinds;
 unknown forms stop. Current real-corpus relocation checks and original library

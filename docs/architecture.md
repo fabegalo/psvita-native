@@ -1,6 +1,6 @@
 # Architecture and decisions
 
-Status: D1–D6 approved by the maintainer on 2026-12-07 with the conditions in
+Status: D1–D7 approved by the maintainer on 2026-12-07 with the conditions in
 the approval record below. Partial native homebrew execution is implemented; evidence is
 tracked separately in compatibility.md.
 
@@ -128,6 +128,7 @@ approved seven boundaries; they do not change the goal or authorize silent fallb
 | D4 | One host console process with separate guest processes/address spaces and an explicit guest scheduler/event clock; Windows adapters first | Host-thread-per-guest-thread simplifies blocking but does not reproduce Vita priorities/atomics by itself; multiple host processes need explicit shared state/IPC | One logical scheduler/kernel/device owner; multicore and synchronization remain real implementation work, not an assumed host-thread mapping |
 | D5 | Unknown dynamic code stops before execution; optionally save a bounded local variant description, prepare it offline, then start a verified session again | Exhaustive static discovery cannot guarantee arbitrary generated code; runtime compilation/interpreting would change the requested policy and is not proposed | Module relocation, executable writes/cache maintenance and generation invalidation are mandatory. A restart after preparation is not transparent resume |
 | D6 | First corpus: locally built CC0 VitaSDK audio/control homebrews, plus a reviewed GXM/shader homebrew; begin with PCH-1000 Wi-Fi semantics and one authorized firmware revision selected from available local input | PCH-2000 or PS TV first changes devices/storage/firmware baseline; a commercial title first makes provenance and diagnosis harder | All three models remain in scope; initial corpus does not certify other models or narrow the generic runtime |
+| D7 | Offline reachability from real entries, reached exports/relocations and control flow; explicit offline entry additions after misses | Exhaustive translation increases compilation cost; reachability can require another preparation pass for indirect entries | Same shared runtime, explicit misses, no runtime decoder/compiler or interpreter/JIT |
 
 D1 is conditional adoption, not a finding that upstream is production-ready. The
 [audit](reference-audit.md) identifies concrete loader, trace and lifecycle issues.
@@ -179,6 +180,35 @@ renewed approval; new architectural changes still follow AGENTS.md.
 
 ## Current implementation boundary
 
+### D7 — offline reachability preparation
+
+2026-12-07: the maintainer approved replacing exhaustive ARM/Thumb translation
+with offline discovery from module entries, exports, relocation-derived entries
+and direct control flow. The previous exhaustive strategy produced about 37,000
+sites / 8.7 MB of native C++ for SceLibKernel alone; SceShell and ScePaf together
+have roughly 8.7 MB of executable segments and millions of possible ISA sites.
+The alternative was exhaustive translation split across more source files, with
+substantially greater preparation and compilation cost.
+
+Discovery runs only during offline preparation. An unprepared indirect entry or
+mode still stops explicitly with module identity/address for later preparation;
+there is no runtime decoder, compiler, interpreter/JIT fallback or automatic
+continuation. Repeatable `prepare --entry <PC>` adds an exact address/mode to a
+separate artifact variant. Discovery follows direct branches, supported PC-relative
+tables/literals, reached relocation references and exact original function bindings
+across modules until entry sets converge. Reached pointer runs prepare initializer
+arrays and version-prefixed callback tables, including pointers across modules;
+bounded conservative discovery can still require explicit entry additions.
+Unreferenced public exports are not
+unconditionally translated. Coverage can require further offline preparation. CPU, memory,
+kernel, GPU and synchronization remain in the same shared runtime. No per-title
+replacement logic or second runtime is authorized by this decision.
+
+Module startup uses the exact ISA-tagged LIB0 `module_start` export when present
+and checks it against the module-info offset. Own normalization of negative T3
+conditional-branch metadata corrects the pinned decoder's misclassification for
+offline control flow without modifying its source or introducing runtime decoding.
+
 The Windows runtime executes two unchanged VitaSDK homebrews through offline
 native C++ generated from their original ARM/Thumb instructions. It owns one
 application thread and separate dependency-initialization threads, memory regions,
@@ -206,9 +236,18 @@ propagates to the host process result. Immediate null-framebuffer disable and
 uncontended lwmutex deletion now allow both unchanged samples to finish cleanup.
 This does not implement dynamic load/unload, module-info queries or shell return.
 
+The process budget descriptor class is explicit run context (`--process-budget`
+`full-game`, `other` or the default `unspecified`). The observed Processmgr 3.74
+IsGameBudget contract compares the current descriptor to the built-in full-game
+descriptor; unknown context stops. The original shell uses `other`, without a
+title-name check or a second runtime. This classification does not establish the
+descriptor's memory reservations or other budget fields; those contracts remain
+unimplemented. The class is recorded in local stop/session evidence and is not
+an offline specialization assumption.
+
 This is not a complete Vita kernel: process isolation, preemptive scheduling/multicore,
 interrupts, complete exclusive-monitor/coherence behavior, module generations,
-remaining relocation forms, static TLS/variable provider binding
+remaining relocation forms, static TLS provider binding
 and lifecycle remain required. Host time and bounded initial memory pools are
 implementation limits, not hardware conformance evidence. Unsupported memory
 types/options, contended synchronization and unimplemented FP paths stop.
@@ -217,8 +256,11 @@ The user's 3.74 PUP was extracted locally with a pinned external Vita3K CLI, the
 original SELF modules were converted offline with pinned MIT sceutils. Extracted
 originals and derivatives remain ignored. This preparation tool does not participate
 in guest execution. The original SceShell inventory exposes function and variable
-providers; variable binding, remaining relocation coverage and required services
-are execution blockers. SceLibKernel execution does not establish SceShell startup.
+providers. Ordinary variable imports now bind offline to exact original library/NID
+exports, including checked signed addends and zero-fill targets; static TLS imports
+remain unsupported. Both observed SCE relocation section classes (0 and 0x10000)
+are validated without stripping flags. Required services and CPU/GPU coverage remain
+execution blockers. SceLibKernel execution does not establish SceShell startup.
 The shared Machine now owns software GXM initialization, parameter-buffer
 reservation in the same CDRAM allocator as kernel allocations, GPU mapping
 permissions and linear ABGR8888 fills/copies (plus identical-format RAW32 copies).

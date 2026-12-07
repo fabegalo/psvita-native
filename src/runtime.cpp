@@ -15,6 +15,7 @@
 #endif
 
 namespace psvn {
+static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
     switch(c&15){case 0:return z;case 1:return !z;case 2:return carry;case 3:return !carry;
@@ -40,6 +41,7 @@ struct Host {
     HWND window=nullptr;HWAVEOUT wave=nullptr;WAVEHDR header{};std::vector<int16_t> samples;
     unsigned rate=0,channels=0,frames=0;int volume[2]={32768,32768};
     std::map<int,FILE*> files;
+    std::array<int,3> standard_files{};
 #endif
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
 };
@@ -105,6 +107,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
     for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
+    evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -211,12 +214,55 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(read(r[0]+4,4))fault(r[15],im.nid,"lwmutex deletion needs unimplemented waiter wakeup");
         lwmutexes.erase(found);
     }
+    else if(n=="sceKernelCreateSema"){
+        auto name=string(r[0]);
+        if(name.empty()||name.size()>31||(r[1]&~0x2000u)||r[2]>r[3]||!r[3]||r[3]>0x7fffffffu||read(r[13],4))fault(r[15],im.nid,"semaphore name/attributes/count/options unsupported");
+        int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(r[3])});result=uint32_t(uid);
+    }
+    else if(n=="sceKernelOpenSema"){
+        auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"semaphore lookup name outside supported bounds");
+        auto object=std::find_if(semaphores.begin(),semaphores.end(),[&](auto& item){return item.second.name==name&&(item.second.attributes&0x80);});
+        // shortcut: only private creation is supported; shared publication needs audited UID open/close lifetime semantics.
+        if(object!=semaphores.end())fault(r[15],im.nid,"named semaphore handle lifetime is not implemented");
+        result=0x8002450au;
+    }
+    else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"||n=="sceKernelWaitSema"){
+        auto found=semaphores.find(int(r[0]));
+        if(found==semaphores.end())result=0x80028101u;
+        else if(n=="sceKernelDeleteSema")semaphores.erase(found);
+        else{
+            auto& object=found->second;
+            if(!r[1]||r[1]>0x7fffffffu)fault(r[15],im.nid,"semaphore token request outside supported range");
+            if(n=="sceKernelSignalSema"){
+                if(uint64_t(object.count)+r[1]>uint32_t(object.maximum))result=0x80028103u;
+                else object.count+=int(r[1]);
+            }else if(r[1]>uint32_t(object.count)){
+                if(n=="sceKernelPollSema")result=0x80028102u;
+                else fault(r[15],im.nid,"semaphore wait requires scheduler wakeup/timeout support");
+            }else{if(n=="sceKernelWaitSema"&&r[2])fault(r[15],im.nid,"semaphore timeout accounting is not implemented");object.count-=int(r[1]);}
+        }
+    }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=1;
+    else if(n=="sceKernelIsGameBudget"){
+        if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
+        // Processmgr 3.74 compares the calling process descriptor to its built-in full-game descriptor.
+        result=process_budget==ProcessBudget::full_game;
+    }
     else if(n=="sceKernelGetTLSAddr"){if(r[0]>=256)fault(r[15],im.nid,"TLS slot out of range");result=c.tls+r[0]*4;}
     else if(n=="sceKernelGetThreadTLSAddr"){auto t=threads.find(r[0]?int(r[0]):current);if(t==threads.end()||r[1]>=256)fault(r[15],im.nid,"TLS thread/key unsupported");result=t->second.cpu.tls+r[1]*4;}
     else if(n=="sceClibMemset"){std::memset(ptr(r[0],r[2],true),r[1]&255,r[2]);result=r[0];}
     else if(n=="sceClibMemcpy"||n=="sceClibMemmove"){auto to=ptr(r[0],r[2],true),from=ptr(r[1],r[2]);std::memmove(to,from,r[2]);result=r[0];}
+    else if(n=="sceKernelGetStdin"||n=="sceKernelGetStdout"||n=="sceKernelGetStderr"){
+#ifdef _WIN32
+        unsigned index=n=="sceKernelGetStdin"?0:n=="sceKernelGetStdout"?1:2;
+        auto h=static_cast<Host*>(host);auto& uid=h->standard_files[index];
+        if(!uid){uid=next_id++;h->files.emplace(uid,index==0?stdin:index==1?stdout:stderr);}
+        result=uint32_t(uid);
+#else
+        fault(r[15],im.nid,"host tty adapter unavailable");
+#endif
+    }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32
         if(n=="_sceIoOpen")ptr(r[3],8);
@@ -320,6 +366,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         if(process_exited)out<<"guest_process_exit status="<<process_exit_status;else out<<"bounded_session_end";
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
+    receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
@@ -327,7 +374,10 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
-int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");stages<<"runtime created\n"<<std::flush;Machine m;load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
-    if(argc>2){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}
+int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");stages<<"runtime created\n"<<std::flush;Machine m;
+    if(argc>4)throw Fault("unexpected runtime arguments");
+    if(argc>3){std::string budget=argv[3];if(budget=="full-game")m.process_budget=ProcessBudget::full_game;else if(budget=="other")m.process_budget=ProcessBudget::other;else if(budget!="unspecified")throw Fault("unknown process budget descriptor class");}
+    load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
+    if(argc>2&&argv[2][0]){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}
     stages<<"run entered: "<<seconds<<" seconds\n"<<std::flush;m.run(entry,seconds);stages<<"run returned\n"<<std::flush;return m.process_exited?m.process_exit_status:0;}catch(const std::exception&e){std::cerr<<"PSVN_BLOCKED: "<<e.what()<<"\n";return 3;}}
 }

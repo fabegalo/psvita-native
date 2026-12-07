@@ -16,8 +16,10 @@ The maintainer approved D1–D6 on 2026-12-07 with the conditions recorded in
 docs/architecture.md: audited MIT offline components, homebrew first and original
 LiveArea over faithful HLE, software GXM/USSE with offline shaders, one host console
 process and shared guest scheduler/state, explicit dynamic-code misses, PCH-1000
-first. Do not request those approvals again. Before implementing a new
-architectural choice, present current behavior, proposal, alternatives, tradeoffs
+first. D7 offline reachability preparation was also approved on 2026-12-07,
+with explicit offline entry additions and no runtime fallback. Do not request
+these approvals again. Before implementing another architectural choice,
+present current behavior, proposal, alternatives, tradeoffs
 and effect on shared state. Ask the maintainer to validate it and wait for that
 decision. Record approvals in docs/architecture.md; do not ask again for settled
 choices or routine fixes. Continue independent authorized work while waiting.

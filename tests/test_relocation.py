@@ -58,5 +58,52 @@ class RelocationChecks(unittest.TestCase):
         with self.assertRaises(rel.RelocationError):rel.patch_instruction(0,47,0,0)
         with self.assertRaises(rel.RelocationError):rel.patch_instruction(0,255,0,0)
 
+    def variable_image(self):
+        data=bytearray(256);struct.pack_into('<I',data,28,52)
+        struct.pack_into('<8I',data,52,1,128,0x1000,0,128,256,6,16)
+        info={'segments':[dict(address=0x1000,size=256,offset=128,filesz=128,flags=6,program_header=0)]}
+        return data,info
+
+    def test_variable_short_long_and_signed_addends(self):
+        data,info=self.variable_image()
+        data[128:152]=words(24<<4,1|(2<<8)|(0xfffc<<16),64,2|(3<<8),68,0xfffffff8)
+        changed,count=rel.bind_variable(data,info,0x1000,0x82000000)
+        self.assertEqual(count,2)
+        self.assertEqual(rel.word(changed,192),0x81fffffc)
+        self.assertEqual(rel.word(changed,196),(0x82000000-8-0x1044)&0xffffffff)
+        self.assertEqual(rel.word(data,192),0)
+
+    def test_variable_relocation_materializes_zero_fill(self):
+        data,info=self.variable_image();data[128:140]=words(12<<4,1|(2<<8),160)
+        changed,count=rel.bind_variable(data,info,0x1000,0x83000000)
+        offset=rel.word(changed,56)
+        self.assertEqual(count,1)
+        self.assertEqual(rel.word(changed,68),256)
+        self.assertEqual(rel.word(changed,offset+160),0x83000000)
+        self.assertEqual(changed[offset:offset+128],data[128:])
+        self.assertEqual(len(data),256)
+
+    def test_invalid_variable_boundaries_and_records(self):
+        for table in [words(4<<4|1),words(8<<4,1),words(12<<4,15,0),words(12<<4,1|(2<<8),256),words(16<<4,2|(2<<8)|(1<<16),64,0)]:
+            data,info=self.variable_image();data[128:128+len(table)]=table
+            with self.subTest(table=table),self.assertRaises(rel.RelocationError):rel.bind_variable(data,info,0x1000,0x82000000)
+
+    def test_static_data_relocation_preserves_flags_and_bss(self):
+        data=bytearray(288);struct.pack_into('<I',data,28,52)
+        struct.pack_into('<8I',data,52,1,128,0x1000,0,64,64,5,16)
+        struct.pack_into('<8I',data,84,1,192,0x2000,0,64,128,6,16)
+        struct.pack_into('<8I',data,116,0x60000000,256,0,0,12,0,0x10000,4)
+        data[256:268]=words((1<<16)|(2<<8),12,96)
+        info={'segments':[
+            dict(address=0x1000,size=64,offset=128,filesz=64,flags=5,program_header=0),
+            dict(address=0x2000,size=128,offset=192,filesz=64,flags=6,program_header=1)],
+            'relocations':[dict(offset=256,size=12,flags=0x10000)]}
+        changed,count=rel.relocate(data,info,0x3000)
+        self.assertEqual(count,1)
+        self.assertEqual(rel.word(changed,rel.word(changed,88)+96),0x300c)
+        self.assertEqual(rel.word(changed,140),0x10000)
+        self.assertEqual(rel.word(changed,100),128)
+        self.assertEqual(rel.word(data,100),64)
+
 
 if __name__=='__main__':unittest.main()

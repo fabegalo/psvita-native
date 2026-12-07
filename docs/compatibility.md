@@ -141,6 +141,15 @@ the original shutdown code executes. The transfer homebrew also exited zero afte
 Start, retaining its real GXM work. Dynamic module lifecycle, module-info queries,
 multiple guest processes and return to original LiveArea remain unimplemented.
 
+After D7 reachability preparation, both unchanged samples were rerun with original
+SceLibKernel and the same exit replays: control exited zero after 39,365,321
+instructions / 171 presentations, and audio exited zero after 11,539,348
+instructions / 135 presentations / 34,560 PCM frames / 34,304 nonzero channel
+samples. These are new native runs; the earlier human audible confirmation remains
+a separate observation. The transfer homebrew also exited zero after 4,915,963
+instructions. Its bounded Right/neutral controls again matched all 522,240 final
+pixels and retained the same hashes above. No USSE scene/shader pass is implied.
+
 ## Original firmware progress
 
 External portable Vita3K build 4541 (825a2ff275e968c81906624f8ab559b622dfafcd)
@@ -155,10 +164,28 @@ non-ARM modules. SceShell has 89 imported libraries, 2,541 function imports and
 49 variable imports, with two export libraries. Of its imported symbols, 357
 currently have no matching provider in this inventory; this does not prove the
 original firmware lacks them. Kernel/HLE providers and inventory coverage still
-need work. No TLS-variable imports were counted in this shell. Preparation stops
-at variable/provider binding instead of treating an inventory as runnable firmware.
+need work. No TLS-variable imports were counted in this shell. Ordinary variable
+providers now bind offline: the exact user-mode closure contains SceLibKernel,
+SceShellSvc, SceNpCommonPs4, ScePaf and SceCommonGuiDialog. SceShell's 49 variable
+imports require 54,101 checked relocation writes; original function bindings total
+1,497 across the six-module bundle. This is preparation evidence, not a shell pass.
 Unknown segment attributes in other modules are preserved by inventory and
 rejected for execution.
+
+D7 reachability preparation and native compilation completed for this bundle.
+The loader preserves the original LIB0 `module_start` ISA bit and checks the
+module-info offset. Original SceLibKernel initializes in 84 instructions. During
+SceShellSvc initialization, actual named-object absence triggers the firmware's
+clipboard-unavailable warning, emitted through original SceLibKernel formatting
+and callbacks to a registered stdout stream. No clipboard semaphore or successful
+IPC reply is invented. The explicit `other` process-budget context passes the
+observed current-descriptor comparison.
+
+Execution next stopped at an unprepared original SceLibKernel formatting callback,
+PC/mode `0x820089bd`, with the recorded module hash and register context. This
+requires an offline `--entry` preparation pass, using the same option at launch;
+the running session performs no decoding/compilation or automatic continuation.
+SceShell itself has not executed yet.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

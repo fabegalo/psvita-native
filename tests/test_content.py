@@ -66,5 +66,17 @@ class ContentChecks(unittest.TestCase):
         _,info=psvn.inspect(b,inventory=True)
         self.assertEqual(info['segments'][0]['flags'],0x8000005)
         with self.assertRaisesRegex(psvn.ContentError,'segment attributes'):psvn.inspect(b)
+    def test_module_start_export_preserves_isa_mode(self):
+        b=module_with_variables();mi=128
+        struct.pack_into('<II',b,mi+0x2c,0,0)
+        struct.pack_into('<I',b,mi+0x44,0)
+        struct.pack_into('<II',b,mi+0x24,128,160)
+        b[224:256]=bytes(32);b[224]=32;struct.pack_into('<H',b,230,1)
+        struct.pack_into('<II',b,248,0x10b0,0x10b4)
+        struct.pack_into('<II',b,272,0x935cd196,0x1001)
+        _,info=psvn.inspect(b)
+        self.assertEqual(info['entry'],0x1001)
+        struct.pack_into('<I',b,276,0x1005)
+        with self.assertRaisesRegex(psvn.ContentError,'module-start export disagrees'):psvn.inspect(b)
 
 if __name__=='__main__':unittest.main()

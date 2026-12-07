@@ -32,12 +32,19 @@ add_test(NAME runtime-contracts COMMAND runtime-tests)
 add_executable(gxm-tests tests/gxm_tests.cpp)
 target_link_libraries(gxm-tests PRIVATE psvn_runtime)
 add_test(NAME gxm-contracts COMMAND gxm-tests)
-add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/contract.cpp
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/contract.cpp ${CMAKE_BINARY_DIR}/reachable.cpp
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/make_fixture.py ${CMAKE_BINARY_DIR}/contract.bin
   COMMAND psvn-aot ${CMAKE_BINARY_DIR}/contract.bin 4096 ${CMAKE_BINARY_DIR}/contract.cpp
-  DEPENDS psvn-aot tests/make_fixture.py tests/arm_contract.S VERBATIM)
-add_executable(aot-contracts tests/aot_tests.cpp ${CMAKE_BINARY_DIR}/contract.cpp)
+  COMMAND psvn-aot ${CMAKE_BINARY_DIR}/contract.bin 4096 ${CMAKE_BINARY_DIR}/reachable.cpp reachable_code ${CMAKE_SOURCE_DIR}/tests/arm_entries.txt
+  DEPENDS psvn-aot tests/make_fixture.py tests/arm_contract.S tests/arm_entries.txt VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/split.cpp ${CMAKE_BINARY_DIR}/split_part0.cpp ${CMAKE_BINARY_DIR}/split_part1.cpp
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/make_fixture.py ${CMAKE_BINARY_DIR}/split.bin padded
+  COMMAND psvn-aot ${CMAKE_BINARY_DIR}/split.bin 4096 ${CMAKE_BINARY_DIR}/split.cpp split_code ${CMAKE_SOURCE_DIR}/tests/split_entries.txt
+  DEPENDS psvn-aot tests/make_fixture.py tests/split_entries.txt VERBATIM)
+add_executable(aot-contracts tests/aot_tests.cpp ${CMAKE_BINARY_DIR}/contract.cpp ${CMAKE_BINARY_DIR}/reachable.cpp
+  ${CMAKE_BINARY_DIR}/split.cpp ${CMAKE_BINARY_DIR}/split_part0.cpp ${CMAKE_BINARY_DIR}/split_part1.cpp)
 target_link_libraries(aot-contracts PRIVATE psvn_runtime)
 add_test(NAME native-aot-contracts COMMAND aot-contracts)
+add_test(NAME offline-module-discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_discovery.py $<TARGET_FILE:psvn-aot>)
 add_test(NAME repository COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -v)
 set_tests_properties(repository PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

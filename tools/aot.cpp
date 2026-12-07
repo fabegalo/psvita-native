@@ -8,6 +8,74 @@ extern "C" {
 #include <sstream>
 #include <iostream>
 #include <cctype>
+#include <set>
+#include <filesystem>
+
+static std::string emit(const arm_insn&);
+static bool decode_instruction(const std::vector<uint8_t>& bytes,uint32_t base,uint32_t pc,arm_mode mode,arm_insn& instruction){
+    if(!arm_decode(bytes.data(),base,uint32_t(bytes.size()),pc,mode,&instruction))return false;
+    if(mode==ARM_T32&&instruction.width==4){
+        unsigned head=instruction.raw>>16,tail=instruction.raw&65535,condition=(head>>6)&15;
+        // The pinned decoder mistakes some negative T3 branches for system instructions.
+        if((head&0xf800)==0xf000&&(tail&0xd000)==0x8000&&condition<14){
+            uint32_t encoded=(((head>>10)&1)<<20)|(((tail>>11)&1)<<19)|(((tail>>13)&1)<<18)|((head&63)<<12)|((tail&2047)<<1);
+            instruction.op=OP_B;instruction.cls=A_BRANCH;instruction.cond=uint8_t(condition);
+            instruction.conditional=instruction.has_target=1;instruction.target=pc+4+(encoded^0x100000u)-0x100000u;
+        }
+    }
+    return true;
+}
+static std::set<uint32_t> discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external) {
+    std::ifstream seeds(entries);if(!seeds)throw std::runtime_error("AOT entry manifest missing");
+    std::vector<std::pair<uint32_t,unsigned>> pending;
+    std::set<std::pair<uint32_t,unsigned>> visited,queued;std::set<uint32_t> sites;
+    auto push=[&](uint32_t pc,unsigned it){auto address=pc&~1u;if(address>=base&&uint64_t(address)<uint64_t(base)+bytes.size()&&((pc&1)||!(pc&3))&&!visited.contains({pc,it})&&queued.emplace(pc,it).second){
+        if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");pending.emplace_back(pc,it);
+        }else if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size())external.insert(pc);};
+    std::string value;while(seeds>>value){size_t used;auto pc=std::stoull(value,&used,0);
+        if(used!=value.size()||pc>0xffffffffull||(pc&~1ull)<base||(pc&~1ull)>=uint64_t(base)+bytes.size()||(!(pc&1)&&(pc&3)))throw std::runtime_error("invalid AOT entry/mode");
+        push(uint32_t(pc),0);if(pending.size()>262144)throw std::runtime_error("AOT entry manifest exceeds budget");}
+    if(!seeds.eof())throw std::runtime_error("invalid AOT entry manifest");
+    while(!pending.empty()) {
+        auto [pc,it]=pending.back();pending.pop_back();queued.erase({pc,it});if(!visited.emplace(pc,it).second)continue;
+        if(visited.size()>3000000||sites.size()>1500000)throw std::runtime_error("offline reachability exceeds site budget");
+        auto mode=pc&1?ARM_T32:ARM_A32;arm_insn instruction;
+        if(!decode_instruction(bytes,base,pc&~1u,mode,instruction))continue;
+        sites.insert(pc);bool conditional=mode==ARM_T32?it!=0:((instruction.raw>>28)!=14&&(instruction.raw>>28)!=15);
+        unsigned next_it=it?it-1:0;
+        if(mode==ARM_T32&&instruction.op==OP_IT&&instruction.it_mask)next_it=4-std::countr_zero(unsigned(instruction.it_mask));
+        std::string native;
+        try{native=emit(instruction);}catch(const std::runtime_error&){continue;}
+        bool writes_pc=native.find("r[15]=")!=std::string::npos;
+        bool call=instruction.cls==A_CALL||(writes_pc&&native.find("r[14]=")!=std::string::npos);
+        if(instruction.has_target)push(instruction.target|((mode==ARM_T32)^bool(instruction.switches_mode)?1u:0u),0);
+        if(instruction.op==OP_BX&&instruction.rm==15)push(instruction.addr+(mode==ARM_T32?4:8),0);
+        if(mode==ARM_T32&&instruction.width==2&&(instruction.raw&0xf800)==0xa000)
+            reads.insert(((instruction.addr+4)&~3u)+(instruction.raw&255)*4);
+        if(mode==ARM_T32&&instruction.width==4&&(instruction.raw>>16)==0xe8df&&(instruction.raw&0xffe0)==0xf000){
+            unsigned size=instruction.raw&16?2:1;uint64_t table=uint64_t(instruction.addr)+4,limit=uint64_t(base)+bytes.size();
+            // PC-relative tables end before their earliest forward destination; other indirect entries remain explicit misses.
+            for(unsigned index=0;index<(size==2?65536u:256u)&&table+size<=limit;index++,table+=size){
+                unsigned at=unsigned(table-base);uint32_t offset=bytes[at];if(size==2)offset|=uint32_t(bytes[at+1])<<8;
+                uint64_t target=uint64_t(instruction.addr)+4+offset*2;push(uint32_t(target)|1u,0);limit=std::min(limit,target);
+            }
+        }
+        uint32_t literal=0;bool load_literal=false,load_pc=false;
+        if(mode==ARM_A32&&(instruction.raw&0x0f7f0000)==0x051f0000){literal=instruction.addr+8;literal=instruction.raw&(1u<<23)?literal+(instruction.raw&4095):literal-(instruction.raw&4095);load_literal=true;load_pc=(instruction.raw>>12&15)==15;}
+        if(mode==ARM_T32&&instruction.width==4&&(instruction.raw>>16&0xff7f)==0xf85f){literal=(instruction.addr+4)&~3u;literal=instruction.raw&(1u<<23)?literal+(instruction.raw&4095):literal-(instruction.raw&4095);load_literal=true;load_pc=(instruction.raw>>12&15)==15;}
+        if(mode==ARM_T32&&instruction.width==2&&(instruction.raw&0xf800)==0x4800){literal=((instruction.addr+4)&~3u)+(instruction.raw&255)*4;load_literal=true;}
+        if(load_literal&&literal>=base&&uint64_t(literal)+4<=uint64_t(base)+bytes.size()){
+            reads.insert(literal);unsigned at=literal-base;uint32_t target=0;for(unsigned b=0;b<4;b++)target|=uint32_t(bytes[at+b])<<(8*b);if(load_pc)push(target,0);
+        }
+        if(mode==ARM_A32&&instruction.raw==0xe08cf00f&&uint64_t(instruction.addr)+8<=uint64_t(base)+bytes.size()&&instruction.addr>=base+4){
+            auto word=[&](uint32_t address){uint32_t value=0;for(unsigned b=0;b<4;b++)value|=uint32_t(bytes[address-base+b])<<(8*b);return value;};
+            if(word(instruction.addr-4)==0xe59fc000)push(instruction.addr+8+word(instruction.addr+4),0);
+        }
+        conditional=conditional||instruction.conditional;
+        if(!writes_pc||call||conditional)push((instruction.addr+instruction.width)|(pc&1),next_it);
+    }
+    return sites;
+}
 
 static std::string lit(uint32_t v) {return std::to_string(v)+"u";}
 static std::string reg(int n,const arm_insn& i) {
@@ -103,6 +171,12 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        if((i.mode==ARM_T32&&(h&0xfff0)==0xfac0&&(tail&0xf0f0)==0xf050)||
+           (i.mode==ARM_A32&&(w>>28)!=15&&(w&0x0ff00ff0u)==0x06600ff0u)){
+            unsigned left=i.mode==ARM_T32?h&15:(w>>16)&15,right=w&15,out=(w>>(i.mode==ARM_T32?8:12))&15;
+            if(left==15||right==15||out==15||(i.mode==ARM_T32&&(left==13||right==13||out==13)))throw std::runtime_error("invalid UQSUB8 register");
+            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t x=(a>>(j*8))&255,y=(b>>(j*8))&255;v|=(x>=y?x-y:0)<<(j*8);}"+D(out,"v")+"}";
+        }
         if((i.mode==ARM_T32&&w==0xf3bf8f2fu)||(i.mode==ARM_A32&&w==0xf57ff01fu))return "c.exclusive=false;";
         bool barrier=(i.mode==ARM_T32&&(w&0xffffff00u)==0xf3bf8f00u)||(i.mode==ARM_A32&&(w&0xffffff00u)==0xf57ff000u);
         unsigned type=(w>>4)&15,option=w&15;
@@ -411,23 +485,37 @@ static std::string emit(const arm_insn& i) {
 
 int main(int argc,char** argv) {
     try {
-        if(argc!=4&&argc!=5)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp [symbol]");
-        std::string symbol=argc==5?argv[4]:"native_code";
+        if(argc<4||argc>7)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp [symbol [entries.txt [report.txt]]]");
+        std::string symbol=argc>=5?argv[4]:"native_code";
         if(symbol.empty()||symbol.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")!=std::string::npos||std::isdigit(static_cast<unsigned char>(symbol[0])))throw std::runtime_error("invalid native symbol");
         std::ifstream f(argv[1],std::ios::binary|std::ios::ate);
         if(!f||f.tellg()<0||f.tellg()>16*1024*1024)throw std::runtime_error("invalid code input/budget");
         std::vector<uint8_t> bytes(size_t(f.tellg()));f.seekg(0);f.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
         uint32_t base=uint32_t(std::stoul(argv[2],nullptr,0));
         if(uint64_t(base)+bytes.size()>0x100000000ull)throw std::runtime_error("code address overflow");
-        std::ofstream out(argv[3]);if(!out)throw std::runtime_error("cannot create AOT output");
-        out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
+        std::set<uint32_t> reads,external;
+        auto sites=argc>=6?discover(bytes,base,argv[5],reads,external):std::set<uint32_t>{};
+        if(argc==7){std::ofstream report(argv[6]);for(auto pc:sites)report<<"code "<<pc<<"\n";for(auto address:reads)report<<"data "<<address<<"\n";for(auto pc:external)report<<"edge "<<pc<<"\n";if(!report)throw std::runtime_error("cannot write offline discovery report");}
+        if(std::string(argv[3])=="--scan"){if(argc!=7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<sites.size()<<"\n";return 0;}
+        std::ofstream main_out(argv[3]);if(!main_out)throw std::runtime_error("cannot create AOT output");
+        main_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
+        bool split=bytes.size()>262144;std::ofstream part_out;
         unsigned translated=0,traps=0;
         for(unsigned chunk=0;chunk*1024<bytes.size();chunk++) {
-            out<<"static void part"<<chunk<<"(Machine&m,Cpu&c){auto&r=c.r;switch(r[15]){\n";
+            auto name=symbol+"_part"+std::to_string(chunk);
+            if(split){
+                if(chunk%256==0){if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
+                    auto path=std::filesystem::path(argv[3]);path.replace_filename(path.stem().string()+"_part"+std::to_string(chunk/256)+".cpp");
+                    part_out.open(path);if(!part_out)throw std::runtime_error("cannot create AOT part");part_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";}
+                main_out<<"void "<<name<<"(Machine&,Cpu&);\n";
+            }
+            auto& out=split?part_out:main_out;
+            out<<(split?"void ":"static void ")<<name<<"(Machine&m,Cpu&c){auto&r=c.r;switch(r[15]){\n";
             for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(auto mode:{ARM_T32,ARM_A32}) {
                 if(mode==ARM_A32&&(off&3))continue;
+                if(argc>=6&&!sites.contains((base+off)|(mode==ARM_T32?1u:0u)))continue;
                 arm_insn i;
-                if(!arm_decode(bytes.data(),base,uint32_t(bytes.size()),base+off,mode,&i))continue;
+                if(!decode_instruction(bytes,base,base+off,mode,i))continue;
                 out<<"case "<<lit((base+off)|(mode==ARM_T32?1:0))<<": {";
                 out<<"auto oldit=c.it;bool flags="<<(mode==ARM_T32&&i.width==2?"oldit==0":"true")<<";";
                 out<<"r[15]="<<lit((i.addr+i.width)|(mode==ARM_T32?1:0))<<";";
@@ -439,11 +527,13 @@ int main(int argc,char** argv) {
             }
             out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}}\n";
         }
+        if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
+        auto& out=main_out;
         out<<"void "<<symbol<<"(Machine&m,Cpu&c,unsigned budget){for(unsigned n=0;n<budget&&m.running;n++){";
         out<<"if(m.service(c))return;auto pc=c.r[15]&~1u;if(pc<"<<lit(base)<<"||pc>="<<lit(base+uint32_t(bytes.size()))<<")";
-        out<<(argc==5?"return;":"m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");");
+        out<<(argc>=5?"return;":"m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");");
         out<<"switch((pc-"<<lit(base)<<")/1024u){";
-        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":part"<<k<<"(m,c);break;";
+        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":"<<symbol<<"_part"<<k<<"(m,c);break;";
         out<<"}c.instructions++;}}\n";
         if(!out)throw std::runtime_error("AOT output write failed");
         std::cout<<"native sites="<<translated<<" explicit unsupported sites="<<traps<<"\n";

@@ -82,3 +82,36 @@ arm_transfer:
     strex r1, r0, [r7]
     clrex
     dmb sy
+.thumb
+.thumb_func
+table_transfer:
+    movs r0, #1
+table_jump:
+    tbh [pc, r0, lsl #1]
+    .hword (table_zero-(table_jump+4))/2
+    .hword (table_one-(table_jump+4))/2
+table_zero:
+    movs r1, #17
+    b table_done
+table_one:
+    movs r1, #29
+table_done:
+    b table_done
+.balign 4
+wide_condition:
+    movs r0, #1
+    cmp r0, #0
+    ble.w wide_condition
+    movs r2, #37
+wide_done:
+    b wide_done
+.balign 4
+.arm
+uqsub_arm:
+    uqsub8 r2, r0, r1
+.thumb
+.thumb_func
+uqsub_thumb:
+    uqsub8 r2, r0, r1
+uqsub_done:
+    b uqsub_done

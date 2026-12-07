@@ -34,6 +34,19 @@ def module(library=0,nid=1,imports=None):
     return bytes(header+data+table)
 
 
+def variable_module(provider=False):
+    data=bytearray(module(0x123,3) if provider else module(imports=(0x123,3)))
+    if provider:
+        struct.pack_into('<HH',data,128+134,0,1)
+        struct.pack_into('<I',data,668,400)
+    else:
+        struct.pack_into('<H',data,128+198,0);struct.pack_into('<I',data,128+200,1)
+        struct.pack_into('<II',data,128+220,0x10f0,0x10f4)
+        struct.pack_into('<I',data,668,272)
+        struct.pack_into('<3I',data,128+272,12<<4,1|(2<<8),400)
+    return bytes(data)
+
+
 class BundleChecks(unittest.TestCase):
     def root(self,imports=None):
         data=module(imports=imports);_,info=psvn.inspect(data)
@@ -77,6 +90,20 @@ class BundleChecks(unittest.TestCase):
         data=module(1,1,imports=(1,1));_,info=psvn.inspect(data)
         info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')
         with self.assertRaisesRegex(psvn.ContentError,'self-referential'):psvn.bundle(data,info,[])
+
+    def test_original_variable_provider_is_bound_before_aot(self):
+        data=variable_module();_,info=psvn.inspect(data,inventory=True)
+        info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'provider.elf';original=variable_module(True);path.write_bytes(original)
+            modules,bindings=psvn.bundle(data,info,[path])
+            self.assertEqual(psvn.u32(modules[0][0],128+400),0x82000190)
+            self.assertEqual(modules[0][1]['variable_bindings'][0]['relocations'],1)
+            self.assertFalse(modules[0][1]['execution_blockers'])
+            self.assertEqual(bindings,{})
+            self.assertEqual(path.read_bytes(),original)
+            path.write_bytes(module(0x123,3))
+            with self.assertRaisesRegex(psvn.ContentError,'unresolved variable'):psvn.bundle(data,info,[path])
 
 
 if __name__=='__main__':unittest.main()

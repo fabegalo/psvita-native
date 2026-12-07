@@ -16,10 +16,12 @@ Research toward a single C++20/CMake runtime for PS Vita 1000, PS Vita 2000 and
 PlayStation TV. Windows x64 first; Linux x64 and macOS Apple Silicon later.
 Original project code and documentation use [BSD-3-Clause](LICENSE).
 
-**Current status: reference audit and architecture proposals. No recompiler,
-runtime, launcher or original software execution is implemented here. No model,
-firmware or game is certified compatible.** The [pending decisions](docs/architecture.md#decisions-awaiting-approval)
-require maintainer validation before execution integration.
+**Current status: early Windows x64 offline AOT execution.** Two unchanged VitaSDK
+homebrews execute original ARM/Thumb code in one shared runtime: framebuffer video,
+virtual controller input and raw PCM playback work on the observed paths. The
+maintainer confirmed hearing the audio sample's tone. GXM initialization stops
+explicitly; shaders, original LiveArea and commercial games do not run yet. No
+model or firmware is certified. [D1–D6 are approved](docs/architecture.md#approved-decisions).
 
 ## Required experience
 
@@ -42,9 +44,11 @@ Seven shared boundaries, following the [native project family](docs/reference-au
 6. Original system software, firmware, LiveArea and games.
 7. Session supervisor and host platform adapters.
 
-ARMv7-A/Cortex-A9, Thumb-2, VFP/NEON, multicore, memory/MMU/caches, interrupts,
-SGX543MP4+/GXM/USSE, modules/NIDs, audio/NGS/codecs/video, controls/touch/sensors,
-storage and lifecycle are required work, not implemented features.
+ARM/Thumb and VFP/NEON coverage is partial. The runtime currently runs one initial
+guest thread, with bounded mappings, imports, TLS slots, uncontended mutexes,
+framebuffer, raw audio-out and controls. Multicore scheduling, MMU/caches,
+interrupts, GXM/USSE, module lifecycle, NGS/codecs, storage and shell lifecycle
+remain substantial required work. Unsupported paths stop explicitly.
 
 No JIT or silent CPU interpreter fallback, per-game ports, invented service success,
 replacement shell or skipped effects. Unknown executable variants must stop and
@@ -61,18 +65,39 @@ working input; original LiveArea integration follows the same contracts.
 Supply authorized software and firmware locally. Never commit games, firmware,
 keys, personal state or translations of proprietary binaries. No such content is
 included. [deps.lock.json](deps.lock.json) separates pinned audit references from
-integrated dependencies; **none are integrated**. Vita3K and Nativ are technical
+integrated dependencies; only the pinned MIT offline decoder is integrated.
+Vita3K and Nativ are technical
 references. VitaRT source availability and license remain unconfirmed.
 
-## Checks
+## Build and run
+
+Use a Windows x64 developer environment with C++20, CMake 3.24+, Ninja, Python
+3.11+ and `clang-cl` on PATH. The preparation CLI currently expects the single
+configuration layout below. The native session links only this project's runtime
+and Windows display/audio/input libraries; guest CPU decoding happens offline.
 
 ```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+cmake --build build --parallel 3
+ctest --test-dir build --output-on-failure
 python -m unittest discover -s tests -v
+python scripts/psvn.py import content/homebrew/example.self
+python scripts/psvn.py prepare content/homebrew/example.self
+python scripts/psvn.py run content/homebrew/example.self --seconds 10
 ```
 
-This checks repository links and audit metadata only. There is no Vita build or
-run command yet. C++20/CMake execution targets will accompany the approved first
-functional implementation; an empty build would not demonstrate Vita execution.
+For import names, preparation reads pinned VitaSDK `db/360` YAML files from
+`.local/audit/vita-headers/db/360`, or `$VITASDK/share/vita-headers/db/360`.
+See [testing](docs/testing.md) for exact corpus/tool pins. `run` verifies an existing
+artifact and never prepares missing code. Arrows, Z/X/C/V, Enter, Space and Q/E
+map to D-pad, Cross/Circle/Square/Triangle, Start, Select and L/R while focused.
+Optional `--input-replay file` reads ordered `milliseconds button_mask` pairs.
+
+Local folders: `content/games/`, `content/homebrew/`, `firmware/`, `keys/` and
+`saves/`. Create them as needed; they are ignored by Git. PKG/PUP import currently
+identifies containers only. [External offline firmware preparation](docs/testing.md#original-pup-preparation)
+has extracted the user's PUP. Package installation and commercial game execution
+are not implemented.
 
 See [status and blockers](docs/compatibility.md), [test acceptance](docs/testing.md),
 [contributing](CONTRIBUTING.md) and [dependency policy](THIRD_PARTY_NOTICES.md).

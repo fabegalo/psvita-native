@@ -2,15 +2,102 @@
 
 ## Checks available now
 
-`python -m unittest discover -s tests -v` checks audit metadata and local Markdown
-file links. Negative cases check rejection of mutable reference pins and incomplete
-dependency provenance. CI runs those checks only. They do not test Vita semantics.
-No C++ target, runtime, AOT executable or original software session exists yet.
+`python -m unittest discover -s tests -v` checks repository/dependency hashes,
+links and strict ELF/SELF boundaries, including inventory-only unsupported flags
+and variable imports. `cmake --build build --parallel 3` and
+`ctest --test-dir build --output-on-failure` exercise CPU flags, memory protection,
+VFP rounding/conversion contracts and a native AOT ARM/Thumb/NEON fixture, including
+Thumb TEQ, an unprepared-PC stop and WFI rejection instead of a silent NOP. CI builds
+these real C++20 targets on Windows x64. Fixtures
+do not establish complete instruction semantics or original-software compatibility.
+Actual homebrew, audio confirmation and firmware progress are in
+[compatibility](compatibility.md).
 
-## Checks required with implementation
+## Local corpus and preparation tools
 
-Use C++20/CMake and CTest for affected runtime/loader/lifter tests after integration
-approval. Reuse one incremental Release build and the installed toolchain. Pin
+Only project-owned fixtures enter CI. Original firmware, homebrew outputs,
+translations, captures and private manifests stay ignored.
+
+- VitaSDK samples: `fe8fbef570f3280586c0c20157146e3faefb2181`, audio and ctrl,
+  unchanged, with their common debug screen/font. See separate notices.
+- VitaSDK Windows compiler: GNU 15.2.0, official autobuild
+  `master-win-v2.540/vitasdk-x86_64-w64-mingw32-2026-05-24_12-05-17.tar.bz2`,
+  SHA-256 `dc2b8a5fb72e162e9ebc3890897d4ab57ab8ed0aff729a6aca6fe94079155b0e`.
+  Bundled newlib: `fbb8375870d799758e0b4358d2f1708781aa26a6`,
+  vita-headers: `e37621bf80f5140b567c96782f8dc369e1108e0f`,
+  vita-toolchain: `71f3789342f610a4eb3ba50fc33292c4900c6666`.
+- Offline NID database actually used: vita-headers
+  `c00157c2abd6dfa05c126e7f2f4efb29e8431ba6`, `db/360`. Firmware 3.74 symbols
+  absent from that database are unresolved, never guessed.
+- Host: clang-cl 22.1.8 (`ca7933e47d3a3451d81e72ac174dcb5aa28b59d1`),
+  CMake 3.31.6, Ninja 1.13.1; tool binaries/settings are hashed by preparation.
+
+With the separately supplied SDK on PATH and VITASDK set, build each original
+sample using its own CMake project, and the own GXM probe separately:
+
+```powershell
+cmake -S .local/audit/samples/ctrl -B .local/homebrew-build/ctrl -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/homebrew-build/ctrl --parallel 3
+cmake -S .local/audit/samples/audio -B .local/homebrew-build/audio -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/homebrew-build/audio --parallel 3
+cmake -S tests/guest -B .local/homebrew-build/gxm -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/homebrew-build/gxm --parallel 3
+python scripts/psvn.py prepare .local/homebrew-build/ctrl/ctrl_sample.self
+python scripts/psvn.py run .local/homebrew-build/ctrl/ctrl_sample.self --seconds 8 --input-replay .local/right.input
+python scripts/psvn.py prepare .local/homebrew-build/audio/audio_sample.self
+python scripts/psvn.py run .local/homebrew-build/audio/audio_sample.self --seconds 8 --input-replay .local/square.input
+python scripts/psvn.py prepare .local/homebrew-build/gxm/gxm_probe.self
+python scripts/psvn.py run .local/homebrew-build/gxm/gxm_probe.self --seconds 3
+```
+
+The final command is currently an expected explicit failure at GXM initialization.
+Replay files contain `0 0` then `1500 0x20` for Right, or `0 0`, `1500 0x8000`,
+`1800 0` for Square. These are controller events, not title-specific runtime code.
+Native execution contains compiled guest operations, not runtime opcode decoding.
+Conservative emitted-site counts include data/overlapping modes, not code coverage.
+
+## Original PUP preparation
+
+The provided PUP can supply the original system files. A separate console dump
+was not required for the extraction/conversion observed here. Preparation used:
+
+- External portable Vita3K build 4541 at the reference pin in deps.lock.json;
+  Windows asset ID 843039509, archive SHA-256
+  `3b116058ede3f2f038cb228a5af64d3def2d4f59757ce64df433fea0029d4519`;
+  Vita3K.exe SHA-256 `f8be9c7a33177c7e5e08aa3b4dbb5fa919ddf5a8268ef989814063b92ced5ebd`.
+- External [sceutils](https://github.com/olebeck/sceutils/tree/c83b78405ca34603f46c15f2c4cdcd062ccc5179)
+  0.1.0 wheel, SHA-256
+  `f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676`, MIT,
+  including bundled unarzl. PyCryptodomex 3.23.0 Windows amd64 wheel, SHA-256
+  `52e5ca58c3a0b0bd5e100a9fbc8015059b05cffc6c66ce9d98b4b45e023443b9`,
+  BSD-2-Clause/public domain. Both are unpacked locally, without global installation.
+
+For this Vita3K version, create its portable directory and config.yml before the
+firmware command; set `pref-path` to the absolute existing extraction directory
+inside this workspace (here firmware/3.74). The fresh-config CLI path otherwise
+aborted before extraction. Invoke its `--firmware <absolute PUP path>` and wait
+for the process. Require exit 0 and 100% progress, then hash/inventory the output.
+The CLI only extracts packages/filesystems; module SELF encryption is a separate
+stage. Do not launch guest software in the external emulator as project evidence.
+
+Place the verified sceutils/PyCryptodomex wheels under
+`.local/tools/sceutils/wheels/` and their unpacked contents under `packages/`.
+The driver verifies wheel hashes and unpacked files before using the converter:
+
+```powershell
+python scripts/firmware_inventory.py firmware/3.74 --tools .local/tools/sceutils --pup firmware/PSVUPDAT.PUP
+python scripts/psvn.py inspect .local/firmware/<PUP-sha256>/vs0/vsh/shell/shell.self.elf
+```
+
+This produces a local manifest of original file hashes, converted module hashes,
+imports/exports and unmatched providers. It neither executes firmware nor claims
+complete binding. `inspect` may inventory unsupported attributes/variable imports;
+`prepare` rejects them. Unknown flags are never stripped to make execution pass.
+
+## Further fidelity checks
+
+Use C++20/CMake and CTest for affected runtime/loader/lifter tests after shared
+changes. Reuse one incremental Release build and the installed toolchain. Pin
 each selected dependency and verify adaptation hashes. Do not install a duplicate
 toolchain or claim Linux/macOS execution from cross-compilation.
 
@@ -32,10 +119,11 @@ Never vendor a proprietary trace, firmware shader corpus or generated guest code
 
 ## First real acceptance path
 
-After D1–D6 approval, record a legally usable homebrew source revision/license,
+Record a legally usable homebrew source revision/license,
 Vita toolchain and linked-library identities, resulting SELF/ELF hashes, host
 compiler/flags, project revision and model/firmware profile. VitaSDK audio/control
-sources are candidates; no binary was built or executed during this audit.
+sources have been built unchanged and executed. The GXM device probe stops at
+initialization; it is a negative device test, not shader/rendering acceptance.
 
 Run import → identify modules/dependencies → offline AOT → native compilation →
 runtime initialization → original module execution. Require the original code to
@@ -50,6 +138,11 @@ Check a cold cache, valid warm reuse, deliberately invalidated artifacts and an
 unknown opcode/import/code variant stopping explicitly. A second independent
 homebrew must use the same preparation/runtime without title-specific behavior.
 Then progress through unrelated authorized games, fixing shared causes.
+
+The initial cold preparation and later object reuse were exercised locally.
+Receipt mismatches for the native artifact hash and runtime identity were rejected
+before launching guest code; valid warm execution left native executable/object
+timestamps unchanged. These checks do not certify the future multi-module cache.
 
 ## Original LiveArea integration
 

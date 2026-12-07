@@ -10,7 +10,8 @@ failures in shared AOT/runtime/device contracts rather than adding game ports or
 substituting original logic. Preserve fidelity and all observable effects.
 
 Run `python -m unittest discover -s tests -v` for repository metadata changes.
-Future execution changes also need the focused semantic regressions and authorized
+Execution changes also need `cmake --build build` and `ctest --test-dir build
+--output-on-failure`, plus the focused semantic regressions and authorized
 software acceptance described in [testing](docs/testing.md). Report tests actually
 run, exact revisions and missing coverage; builds do not establish compatibility.
 

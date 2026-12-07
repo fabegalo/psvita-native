@@ -1,6 +1,7 @@
 """Repository integrity only; these checks do not establish Vita compatibility."""
 
 import json
+import hashlib
 from pathlib import Path
 import re
 import unittest
@@ -44,6 +45,13 @@ class RepositoryChecks(unittest.TestCase):
     def test_lock(self):
         lock = json.loads((ROOT / "deps.lock.json").read_text(encoding="utf-8"))
         validate_lock(lock)
+        for dependency in lock['dependencies']:
+            license_file=ROOT/dependency['license_path']
+            self.assertEqual(hashlib.sha256(license_file.read_bytes()).hexdigest(),dependency['license_sha256'])
+            for source in dependency['selected_files']:
+                path=(ROOT/source['path']).resolve()
+                self.assertTrue(path.is_relative_to(ROOT))
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),source['sha256'])
         workflow = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
         for tool in lock["tooling"]:
             self.assertIn(f'{tool["repository"]}@{tool["revision"]}', workflow)

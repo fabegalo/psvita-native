@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   metadata:
-    name: Documentation and audit metadata (no Vita execution)
+    name: C++ contracts and repository checks (no Vita certification)
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -18,3 +18,9 @@ jobs:
           persist-credentials: false
       - name: Check local links and locked metadata
         run: python -m unittest discover -s tests -v
+      - name: Configure C++20 targets
+        run: cmake -S . -B build -A x64
+      - name: Build native targets and AOT contract fixture
+        run: cmake --build build --config Release --parallel 3
+      - name: Check CPU, memory and generated native contracts
+        run: ctest --test-dir build -C Release --output-on-failure

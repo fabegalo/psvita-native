@@ -1,0 +1,113 @@
+"""Offline conversion/inventory of an extracted user firmware; never executes it.
+
+Use the separately downloaded, pinned sceutils wheels in --tools. No tool code,
+keys, originals or converted modules are redistributed by this project.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import stat
+import sys
+import zipfile
+
+import psvn
+
+WHEELS = {
+    'sceutils-0.1.0-py3-none-any.whl': 'f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676',
+    'pycryptodomex-3.23.0-cp37-abi3-win_amd64.whl': '52e5ca58c3a0b0bd5e100a9fbc8015059b05cffc6c66ce9d98b4b45e023443b9',
+}
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def verify_tools(folder):
+    packages = folder / 'packages'
+    for name, expected in WHEELS.items():
+        wheel = folder / 'wheels' / name
+        if digest(wheel) != expected:
+            raise psvn.ContentError(f'tool wheel integrity mismatch: {name}')
+        with zipfile.ZipFile(wheel) as archive:
+            for entry in archive.infolist():
+                target = (packages / entry.filename).resolve()
+                if not target.is_relative_to(packages.resolve()):
+                    raise psvn.ContentError('tool archive path escapes packages')
+                if not entry.is_dir() and target.read_bytes() != archive.read(entry):
+                    raise psvn.ContentError(f'unpacked tool mismatch: {entry.filename}')
+    return packages
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('--tools', type=Path, required=True)
+    parser.add_argument('--pup', type=Path, required=True)
+    args = parser.parse_args()
+    if args.source.is_symlink() or getattr(args.source.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise psvn.ContentError('firmware root reparse point unsupported')
+    source = args.source.resolve(strict=True)
+    if not source.is_relative_to((psvn.ROOT / 'firmware').resolve()):
+        raise psvn.ContentError('select extracted originals inside firmware/')
+    packages = verify_tools(args.tools.resolve())
+    sys.path.insert(0, str(packages))
+    from sceutils import keys, self2elf
+    keys.use_keys('keys_external.py')
+    target = psvn.LOCAL / 'firmware' / digest(args.pup)
+    target.mkdir(parents=True, exist_ok=True)
+    record = dict(pup_sha256=digest(args.pup), source=str(source), tools=WHEELS,
+                  status='offline conversion and inventory; no firmware executed', files=[], modules=[])
+    for path in sorted(source.rglob('*')):
+        if path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise psvn.ContentError('firmware links/reparse points unsupported')
+        if not path.is_file():
+            continue
+        relative = path.relative_to(source)
+        record['files'].append(dict(path=relative.as_posix(), sha256=digest(path), size=path.stat().st_size))
+        if path.suffix.lower() not in ('.self', '.suprx', '.skprx'):
+            continue
+        out = target / (relative.as_posix() + '.elf')
+        out.parent.mkdir(parents=True, exist_ok=True)
+        module = dict(path=relative.as_posix(), original_sha256=record['files'][-1]['sha256'])
+        try:
+            if path.stat().st_size > 256*1024*1024:
+                raise psvn.ContentError('module expansion/import budget exceeded')
+            with path.open('rb') as inf, out.open('wb') as outf:
+                self2elf(inf, outf, silent=True)
+            if out.stat().st_size > 256*1024*1024:
+                raise psvn.ContentError('converted module over budget')
+            module['elf_sha256'] = digest(out)
+            _, module['inventory'] = psvn.inspect(out.read_bytes(), inventory=True)
+        except (ValueError, OSError, KeyError, IndexError, EOFError) as exc:
+            module['blocker'] = str(exc)
+        record['modules'].append(module)
+    providers = {}
+    for module in record['modules']:
+        for library in module.get('inventory', {}).get('exports', []):
+            for symbol in library['symbols']:
+                providers.setdefault((library['library'], symbol['nid']), []).append(module['path'])
+    for module in record['modules']:
+        info = module.get('inventory', {})
+        imports = info.get('imports', []) + info.get('variable_imports', [])
+        module['unresolved_symbols'] = [dict(library=i['library'], nid=i['nid']) for i in imports
+                                       if (i['library'], i['nid']) not in providers]
+    receipt = target / 'inventory.json'
+    receipt.write_text(json.dumps(record, indent=2)+'\n', encoding='utf-8')
+    print(f'Inventoried {len(record["files"])} files, {len(record["modules"])} modules: {receipt}')
+    shell = next((m for m in record['modules'] if m['path'] == 'vs0/vsh/shell/shell.self'), None)
+    if shell:
+        info = shell.get('inventory', {})
+        print(json.dumps(dict(shell=info.get('name'), functions=len(info.get('imports', [])),
+                              variables=len(info.get('variable_imports', [])),
+                              unresolved=len(shell['unresolved_symbols']),
+                              blockers=info.get('execution_blockers', [])+([shell['blocker']] if 'blocker' in shell else []))))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        print(f'PSVN_BLOCKED: {exc}', file=sys.stderr)
+        sys.exit(3)

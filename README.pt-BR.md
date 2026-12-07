@@ -16,11 +16,12 @@ Pesquisa para um único runtime C++20/CMake para PS Vita 1000, PS Vita 2000 e
 PlayStation TV. Windows x64 primeiro; Linux x64 e macOS Apple Silicon depois.
 Código e documentação próprios sob [BSD-3-Clause](LICENSE).
 
-**Estado atual: auditoria das referências e propostas arquiteturais. Não há
-recompilador, runtime, launcher ou execução de software original implementados
-neste repositório. Nenhum modelo, firmware ou jogo tem compatibilidade certificada.**
-As [decisões pendentes](docs/architecture.md#decisions-awaiting-approval) precisam
-de validação do mantenedor antes da integração de execução.
+**Estado atual: execução AOT offline inicial em Windows x64.** Dois homebrews
+VitaSDK sem alterações executam código ARM/Thumb original no mesmo runtime, com
+vídeo por framebuffer, entrada virtual e reprodução de PCM. O mantenedor confirmou
+ouvir o tom do exemplo de áudio. GXM para explicitamente na inicialização;
+shaders, LiveArea e jogos comerciais ainda não executam. Nenhum modelo ou firmware
+está certificado. [D1–D6 estão aprovadas](docs/architecture.md#approved-decisions).
 
 ## Experiência obrigatória
 
@@ -43,9 +44,11 @@ Sete componentes compartilhados com a [família de projetos native](docs/referen
 6. Sistema original, firmware, LiveArea e jogos.
 7. Supervisor de sessões e adaptadores de plataforma.
 
-ARMv7-A/Cortex-A9, Thumb-2, VFP/NEON, multicore, memória/MMU/caches, interrupções,
-SGX543MP4+/GXM/USSE, módulos/NIDs, áudio/NGS/codecs/vídeo, controles/toque/sensores,
-armazenamento e ciclo de vida são trabalho necessário, não recursos já implementados.
+A cobertura ARM/Thumb e VFP/NEON é parcial. Há uma thread inicial, memória com
+limites e permissões, imports, slots TLS, mutexes sem contenção, framebuffer,
+áudio PCM e controles. Escalonamento multicore, MMU/caches, interrupções,
+GXM/USSE, ciclo de módulos, NGS/codecs, armazenamento e ciclo da LiveArea
+continuam sendo trabalho necessário. Caminhos sem suporte param explicitamente.
 
 Sem JIT ou fallback interpretado silencioso de CPU, ports individuais, sucesso
 falso de serviços, shell recriado ou efeitos omitidos. Variantes desconhecidas
@@ -62,19 +65,41 @@ programa original e entrada funcionando; a LiveArea utilizará os mesmos contrat
 Forneça software e firmware autorizados localmente. Não versionar jogos, firmware,
 chaves, estado pessoal ou traduções de binários proprietários. Nenhum conteúdo
 desse tipo é incluído. [deps.lock.json](deps.lock.json) separa referências fixadas
-para auditoria das dependências integradas; **nenhuma está integrada**.
+para auditoria das dependências integradas; somente o decoder offline MIT está integrado.
 Vita3K e Nativ são referências técnicas. Disponibilidade e licença do VitaRT
 continuam sem confirmação.
 
-## Verificações
+## Compilar e executar
+
+Use ambiente de desenvolvimento Windows x64 com C++20, CMake 3.24+, Ninja,
+Python 3.11+ e `clang-cl` no PATH. O CLI espera o layout abaixo. A sessão nativa
+usa o runtime deste projeto e os adaptadores Windows; a decodificação da CPU
+ocorre durante a preparação offline.
 
 ```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+cmake --build build --parallel 3
+ctest --test-dir build --output-on-failure
 python -m unittest discover -s tests -v
+python scripts/psvn.py import content/homebrew/exemplo.self
+python scripts/psvn.py prepare content/homebrew/exemplo.self
+python scripts/psvn.py run content/homebrew/exemplo.self --seconds 10
 ```
 
-Verifica apenas links locais e metadados da auditoria. Ainda não existe comando
-para compilar ou executar software Vita. Os alvos C++20/CMake acompanharão a
-primeira implementação funcional aprovada; um build vazio não comprovaria execução.
+A preparação lê nomes de imports da base VitaSDK `db/360` em
+`.local/audit/vita-headers/db/360` ou `$VITASDK/share/vita-headers/db/360`.
+As revisões utilizadas estão em [testes](docs/testing.md). `run` verifica um
+artefato existente e não recompila código ausente. Com a janela em foco:
+setas, Z/X/C/V, Enter, Espaço e Q/E correspondem a direcional,
+Cross/Circle/Square/Triangle, Start, Select e L/R.
+`--input-replay arquivo` aceita pares ordenados `milissegundos máscara_botões`.
+
+Pastas locais: `content/games/` para jogos, `content/homebrew/` para homebrews,
+`firmware/` para firmware, `keys/` e `saves/`. Crie conforme necessário; o Git
+ignora essas pastas. Importar PKG/PUP identifica o contêiner. A
+[preparação externa offline do firmware](docs/testing.md#original-pup-preparation)
+extraiu o PUP fornecido. Instalação de pacotes e execução de jogos comerciais
+continuam pendentes.
 
 Consulte [estado e bloqueios](docs/compatibility.md), [critérios de teste](docs/testing.md),
 [contribuição](CONTRIBUTING.md) e [dependências](THIRD_PARTY_NOTICES.md).

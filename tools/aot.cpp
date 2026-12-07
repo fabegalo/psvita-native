@@ -1,0 +1,395 @@
+// Offline ARM/Thumb decoder. Generated execution contains native statements only.
+#include <psvn/runtime.hpp>
+extern "C" {
+#include "decode.h"
+}
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <iostream>
+
+static std::string lit(uint32_t v) {return std::to_string(v)+"u";}
+static std::string reg(int n,const arm_insn& i) {
+    if(n<0||n>15) throw std::runtime_error("missing operand");
+    if(n==15) return lit(i.mode==ARM_T32 ? i.addr+4 : i.addr+8);
+    return "r["+std::to_string(n)+"]";
+}
+static std::string dst(int n,const std::string& v) {
+    if(n<0||n>15) throw std::runtime_error("missing destination");
+    return "r["+std::to_string(n)+"]="+v+";";
+}
+static std::string emit_arm(const arm_insn& i) {
+    uint32_t w=i.raw;
+    auto R=[&](unsigned n){return reg(int(n),i);};
+    unsigned rd=(w>>12)&15,rn=(w>>16)&15,rm=w&15;
+    if((w>>28)==15){
+        if((w&0xfe000000)==0xfa000000)return "r[14]="+lit(i.addr+4)+";r[15]="+lit(i.target|1)+";";
+        throw std::runtime_error("unsupported unconditional ARM encoding");
+    }
+    if((w&0x0ffffff0)==0x012fff10||(w&0x0ffffff0)==0x012fff30)
+        return std::string(w&0x20?"r[14]="+lit(i.addr+4)+";":"")+dst(15,R(rm));
+    if((w&0x0ff00000)==0x03000000||(w&0x0ff00000)==0x03400000){
+        uint32_t imm=((w>>4)&0xf000)|(w&0xfff);
+        return dst(rd,(w&0x00400000)?"("+R(rd)+"&65535u)|"+lit(imm<<16):lit(imm));
+    }
+    if((w&0x0e000000)==0x0a000000){
+        std::string s;if(w&0x01000000)s="r[14]="+lit(i.addr+4)+";";
+        return s+dst(15,lit(i.target|(i.switches_mode?1:0)));
+    }
+    if((w&0x0c000000)==0x04000000){
+        bool load=w&(1<<20),pre=w&(1<<24),up=w&(1<<23),wb=w&(1<<21);
+        auto offset=lit(w&4095);
+        if(w&(1<<25)){
+            if(w&16)throw std::runtime_error("undefined load/store");
+            unsigned kind=(w>>5)&3,n=(w>>7)&31;
+            if(!n&&(kind==1||kind==2))n=32;
+            if(!n&&kind==3)offset="((uint32_t((c.cpsr>>29)&1)<<31)|("+R(rm)+">>1))";
+            else offset="c.shift("+R(rm)+","+lit(kind)+","+lit(n)+",false)";
+        }
+        auto updated="("+R(rn)+(up?"+":"-")+offset+")";
+        std::string s="{uint32_t a="+(pre?updated:R(rn))+",wb="+updated+";";
+        unsigned bytes=w&(1<<22)?1:4;
+        s+=load?dst(rd,"m.read(a,"+lit(bytes)+")"):"m.write(a,"+R(rd)+","+lit(bytes)+");";
+        if(!pre||wb)s+=dst(rn,"wb");return s+"}";
+    }
+    if((w&0x0e000000)==0x08000000){
+        unsigned list=w&65535,n=std::popcount(list);bool up=w&(1<<23),pre=w&(1<<24),load=w&(1<<20),wb=w&(1<<21);
+        if(!n||(w&(1<<22))||(load&&wb&&(list&(1u<<rn))))throw std::runtime_error("unsupported banked/unpredictable block transfer");
+        auto start=R(rn)+(up?"+":"-")+lit(up?(pre?4:0):4*n-(pre?0:4));
+        std::string s="{uint32_t a="+start+",wb="+R(rn)+(up?"+":"-")+lit(4*n)+";";unsigned at=0;
+        for(unsigned j=0;j<16;j++)if(list&(1u<<j)){
+            s+=load?dst(j,"m.read(a+"+lit(at)+",4)"):"m.write(a+"+lit(at)+","+R(j)+",4);";at+=4;
+        }
+        if(wb)s+=dst(rn,"wb");return s+"}";
+    }
+    if((w&0x0fc000f0)==0x00000090){
+        unsigned dest=(w>>16)&15,acc=(w>>12)&15,rs=(w>>8)&15;
+        auto v="("+R(rm)+"*"+R(rs)+(w&(1<<21)?"+"+R(acc):"")+")";
+        return dst(dest,v)+(w&(1<<20)?"c.nz("+R(dest)+");":"");
+    }
+    if((w&0x0c000000)==0 && ((w&(1<<25))||!(w&0x90)||((w&0x90)!=0x90))){
+        unsigned op=(w>>21)&15;bool flags=w&(1<<20);
+        if(!flags&&op>=8&&op<=11)throw std::runtime_error("unsupported status instruction");
+        std::string b;
+        if(w&(1<<25)) b="c.shift("+lit(w&255)+",3,"+lit(((w>>8)&15)*2)+","+(flags?"true":"false")+")";
+        else {
+            unsigned kind=(w>>5)&3,n=(w>>7)&31;
+            auto amount=(w&16)?"("+R((w>>8)&15)+"&255u)":lit(!n&&(kind==1||kind==2)?32:n);
+            if(!(w&16)&&!n&&kind==3)b="((oldc<<31)|("+R(rm)+">>1))";
+            else b="c.shift("+R(rm)+","+lit(kind)+","+amount+","+(flags?"true":"false")+")";
+        }
+        std::string s="{uint32_t oldc=(c.cpsr>>29)&1,a="+R(rn)+",b="+b+",v=0;";
+        std::string f=flags?"true":"false";
+        switch(op){case 0:case 8:s+="v=a&b;";break;case 1:case 9:s+="v=a^b;";break;
+        case 2:case 10:s+="v=c.add(a,~b,1,"+f+");";break;case 3:s+="v=c.add(b,~a,1,"+f+");";break;
+        case 4:case 11:s+="v=c.add(a,b,0,"+f+");";break;case 5:s+="v=c.add(a,b,oldc,"+f+");";break;
+        case 6:s+="v=c.add(a,~b,oldc,"+f+");";break;case 7:s+="v=c.add(b,~a,oldc,"+f+");";break;
+        case 12:s+="v=a|b;";break;case 13:s+="v=b;";break;case 14:s+="v=a&~b;";break;case 15:s+="v=~b;";break;}
+        if(flags&&(op==0||op==1||op==8||op==9||op>=12))s+="c.nz(v);";
+        if(!(op>=8&&op<=11))s+=dst(rd,"v");return s+"}";
+    }
+    throw std::runtime_error("ARM operand form unsupported");
+}
+static std::string operand(const arm_insn& i) {
+    if(i.has_imm) return lit(i.imm);
+    auto value=reg(i.rm,i);
+    if(i.shift_amt) value="c.shift("+value+","+lit(i.shift_type)+","+lit(i.shift_amt)+",false)";
+    if(i.shift_is_reg) throw std::runtime_error("unimplemented shifted register operand");
+    return value;
+}
+static std::string emit(const arm_insn& i) {
+    if(i.mode==ARM_A32)return emit_arm(i);
+    auto R=[&](int n){return reg(n,i);};
+    auto D=[&](int n,const std::string& v){return dst(n,v);};
+    auto flags=i.sets_flags?"flags":"false";
+    if(i.width==2&&(i.raw&0xf000)==0xc000){
+        unsigned base=(i.raw>>8)&7,list=i.raw&255,at=0;bool load=i.raw&0x800;
+        auto s="{uint32_t a="+R(base)+";";
+        for(unsigned j=0;j<8;j++)if(list&(1u<<j)){
+            s+=load?D(j,"m.read(a+"+lit(at)+",4)"):"m.write(a+"+lit(at)+","+R(j)+",4);";at+=4;
+        }
+        if(!load||!(list&(1u<<base)))s+=D(base,"a+"+lit(at));return s+"}";
+    }
+    if(i.width==4){
+        unsigned h=i.raw>>16,form=h&0xffd0;
+        unsigned tail=i.raw&65535;
+        if((h&0xfff0)==0xe8d0&&(tail&0xffe0)==0xf000){
+            unsigned bytes=(tail&16)?2:1;
+            return D(15,lit(i.addr+4)+"+2*m.read("+R(h&15)+"+"+R(tail&15)+"*"+lit(bytes)+","+lit(bytes)+")+1u");
+        }
+        if((h&0xf800)==0xf000&&(tail&0xd000)==0x8000){
+            unsigned condition=(h>>6)&15;
+            if(condition>=14)throw std::runtime_error("system instruction in conditional branch space");
+            uint32_t encoded=(((h>>10)&1)<<20)|(((tail>>11)&1)<<19)|(((tail>>13)&1)<<18)|((h&63)<<12)|((tail&2047)<<1);
+            uint32_t delta=(encoded^0x100000u)-0x100000u;
+            return "if(c.cond("+lit(condition)+"))r[15]="+lit((i.addr+4+delta)|1)+";";
+        }
+        if((h&0xfe00)==0xea00&&((h>>5)&15)==3){
+            unsigned kind=(tail>>4)&3,amount=((tail>>12)&7)*4+((tail>>6)&3),base=h&15,target=(tail>>8)&15;
+            auto b="c.shift("+R(tail&15)+","+lit(kind)+","+lit(!amount&&(kind==1||kind==2)?32:amount)+","+((h&16)?"true":"false")+")";
+            auto s=D(target,(base==15?"~("+b+")":"("+R(base)+"|~("+b+"))"));
+            if(h&16)s+="c.nz("+R(target)+");";return s;
+        }
+        // PLD is an optional architectural cache hint, with no guest memory access.
+        if((h&0xfff0)==0xf890&&(tail&0xf000)==0xf000)return "";
+        if((h&0xfe00)==0xf800&&(!(h&256)||(h&16))){
+            unsigned size=(h>>5)&3,base=h&15,target=tail>>12;bool load=h&16,sign=h&256,pre=true,wb=false,up=true;
+            if(size>2||(!load&&target==15)||(target==15&&size!=2))throw std::runtime_error("unsupported load/store or hint form");
+            std::string offset;
+            if(base==15){offset=lit(tail&4095);up=h&128;}
+            else if(h&128)offset=lit(tail&4095);
+            else if(tail&0x800){pre=tail&0x400;up=tail&0x200;wb=tail&0x100;if(!pre&&!wb)throw std::runtime_error("invalid indexed transfer");offset=lit(tail&255);}
+            else if(!(tail&0xfc0))offset="("+R(tail&15)+"<<"+lit((tail>>4)&3)+")";
+            else throw std::runtime_error("unsupported register transfer");
+            if(wb&&(base==15||(load&&target==base)))throw std::runtime_error("unpredictable transfer writeback");
+            auto base_value=base==15?lit((i.addr+4)&~3u):R(base);
+            auto updated=base_value+(up?"+":"-")+offset;
+            auto s="{uint32_t a="+(pre?updated:base_value)+",wb="+updated+";";
+            auto value="m.read(a,"+lit(1u<<size)+")";
+            if(sign)value=size==0?"uint32_t(int32_t(int8_t("+value+")))":"uint32_t(int32_t(int16_t("+value+")))";
+            s+=load?D(target,value):"m.write(a,"+R(target)+","+lit(1u<<size)+");";
+            if(wb)s+=D(base,"wb");return s+"}";
+        }
+        if((h&0xfff0)==0xfa80&&(tail&0xf0f0)==0xf040){
+            auto out=(tail>>8)&15,left=h&15,right=tail&15;
+            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0,ge=0;for(unsigned j=0;j<4;j++){uint32_t sum=((a>>(j*8))&255)+((b>>(j*8))&255);v|=(sum&255)<<(j*8);if(sum>255)ge|=1u<<(16+j);}c.cpsr=(c.cpsr&~0x000f0000u)|ge;"+D(out,"v")+"}";
+        }
+        if((h&0xfff0)==0xfaa0&&(tail&0xf0f0)==0xf080){
+            auto out=(tail>>8)&15,left=h&15,right=tail&15;
+            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t mask=255u<<(j*8);v|=((c.cpsr&(1u<<(16+j)))?a:b)&mask;}"+D(out,"v")+"}";
+        }
+        if((h&0xfff0)==0xfab0&&(tail&0xf0f0)==0xf080)
+            return D((tail>>8)&15,"uint32_t(std::countl_zero("+R(tail&15)+"))");
+        if((h&0xfff0)==0xfb00&&!(tail&0xe0)){
+            auto value="("+R(h&15)+"*"+R(tail&15)+")";
+            unsigned acc=tail>>12;
+            if(acc!=15)value=(tail&16)?"("+R(acc)+"-"+value+")":"("+value+"+"+R(acc)+")";
+            else if(tail&16)throw std::runtime_error("invalid multiply accumulate");
+            return D((tail>>8)&15,value);
+        }
+        if((h&0xfff0)==0xfb10&&(tail&0xf0c0)==0xf000){
+            auto a="int32_t(int16_t("+R(h&15)+">>"+lit((tail&32)?16:0)+"))";
+            auto b="int32_t(int16_t("+R(tail&15)+">>"+lit((tail&16)?16:0)+"))";
+            return D((tail>>8)&15,"uint32_t("+a+"*"+b+")");
+        }
+        if(((h&0xfff0)==0xfb80||(h&0xfff0)==0xfba0||(h&0xfff0)==0xfbc0||(h&0xfff0)==0xfbe0)&&!(tail&0xf0)){
+            bool sign=(h&32)==0,acc=h&64;unsigned lo=tail>>12,hi=(tail>>8)&15;
+            auto value=sign?"uint64_t(int64_t(int32_t("+R(h&15)+"))*int64_t(int32_t("+R(tail&15)+")))":"(uint64_t("+R(h&15)+")*"+R(tail&15)+")";
+            if(acc)value="("+value+"+(uint64_t("+R(hi)+")<<32)+"+R(lo)+")";
+            return "{uint64_t product="+value+";"+D(lo,"uint32_t(product)")+D(hi,"uint32_t(product>>32)")+"}";
+        }
+        if((h&0xff80)==0xfa00&&(tail&0xf0f0)==0xf000){
+            auto out=(tail>>8)&15,source=h&15,amount=tail&15,kind=(h>>5)&3;
+            return D(out,"c.shift("+R(source)+","+lit(kind)+","+R(amount)+"&255u,"+((h&16)?"true":"false")+")")+((h&16)?"c.nz("+R(out)+");":"");
+        }
+        if((i.raw&0xefb80090u)==0xef800010u){
+            unsigned first=(((i.raw>>12)&15)|(((i.raw>>22)&1)<<4))*2,words=(i.raw&64)?4:2;
+            if(first+words>64||(words==4&&(first&3)))throw std::runtime_error("invalid NEON register group");
+            unsigned imm=(((i.raw>>28)&1)<<7)|(((i.raw>>16)&7)<<4)|(i.raw&15),cmode=(i.raw>>8)&15,op=(i.raw>>5)&1;
+            uint32_t value=0;uint64_t wide=0;
+            if(cmode<8&&!op&&!(cmode&1))value=imm<<((cmode/2)*8);
+            else if((cmode==8||cmode==10)&&!op){value=imm<<((cmode-8)*4);value|=value<<16;}
+            else if(cmode==12&&!op)value=(imm<<8)|255;
+            else if(cmode==13&&!op)value=(imm<<16)|65535;
+            else if(cmode==14&&!op)value=imm*0x01010101u;
+            else if(cmode==14&&op){for(unsigned j=0;j<8;j++)if(imm&(1u<<j))wide|=uint64_t(255)<<(j*8);}
+            else if(cmode==15&&!op)value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);
+            else throw std::runtime_error("NEON modified-immediate operation unsupported");
+            if(cmode!=14||!op)wide=(uint64_t(value)<<32)|value;
+            std::string s;for(unsigned j=0;j<words;j++)s+="c.v["+std::to_string(first+j)+"]="+lit(uint32_t(wide>>((j%2)*32)))+";";return s;
+        }
+        if((h&0xffb0)==0xeeb0&&!(tail&0xf0)&&(((tail>>8)&15)==10||((tail>>8)&15)==11)){
+            unsigned imm=((h&15)<<4)|(tail&15),d=((tail>>12)&15),extra=(h>>6)&1;
+            if(((tail>>8)&15)==10){d=d*2+extra;uint32_t value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);return "c.v["+std::to_string(d)+"]="+lit(value)+";";}
+            d=(d|(extra<<4))*2;uint64_t value=(uint64_t(imm&128)<<56)|((imm&64)?0x3fc0000000000000ull:0x4000000000000000ull)|(uint64_t(imm&63)<<48);
+            return "c.v["+std::to_string(d)+"]="+lit(uint32_t(value))+";c.v["+std::to_string(d+1)+"]="+lit(uint32_t(value>>32))+";";
+        }
+        if((h&0xffb0)==0xeeb0&&((tail>>8)&14)==10){
+            unsigned opc=h&15,dp=(tail>>8)&1,d=(tail>>12)&15,D=(h>>6)&1,vm=tail&15,M=(tail>>5)&1;
+            if(opc==8&&(tail&64))return "c.fp_from_int("+lit(dp)+","+((tail&128)?"false":"true")+","+lit(dp?(d|(D<<4)):(d*2+D))+","+lit(vm*2+M)+");";
+            if((opc==12||opc==13)&&(tail&64))return "c.fp_to_int("+lit(dp)+","+(opc==12?"true":"false")+","+((tail&128)?"true":"false")+","+lit(d*2+D)+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
+            if(opc==7&&(tail&0xc0)==0xc0)return "c.fp_convert("+std::string(dp?"false":"true")+","+lit(dp?(d*2+D):(d|(D<<4)))+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
+        }
+        if((i.raw&0xff800000u)==0xf9000000u){
+            unsigned type=(i.raw>>8)&15,count=type==7?1:type==10?2:type==6?3:type==2?4:0;
+            unsigned first=(((i.raw>>12)&15)|(((i.raw>>22)&1)<<4))*2,base=h&15,offset=tail&15;
+            bool load=i.raw&(1u<<21);
+            if(!count||base==15||first+count*2>64)throw std::runtime_error("unsupported NEON structure transfer");
+            auto s="{uint32_t a="+R(base)+";";
+            for(unsigned j=0;j<count*2;j++)s+=load?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
+            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(count*8):R(offset)));return s+"}";
+        }
+        if(form==0xe880||form==0xe890||form==0xe900||form==0xe910){
+            bool load=h&16,down=h&256,wb=h&32;unsigned base=h&15,list=i.raw&65535,n=std::popcount(list),at=0;
+            if(base==15||n<2||(load&&wb&&(list&(1u<<base))))throw std::runtime_error("unpredictable Thumb block transfer");
+            auto s="{uint32_t a="+R(base)+(down?"-"+lit(4*n):"")+",wb="+R(base)+(down?"-":"+")+lit(4*n)+";";
+            for(unsigned j=0;j<16;j++)if(list&(1u<<j)){
+                s+=load?D(j,"m.read(a+"+lit(at)+",4)"):"m.write(a+"+lit(at)+","+R(j)+",4);";at+=4;
+            }
+            if(wb)s+=D(base,"wb");return s+"}";
+        }
+    }
+    auto mem=[&]() {
+        auto a=i.rn==15?lit((i.addr+4)&~3u):R(i.rn);
+        if(i.has_imm) a+=" "+std::string(i.mem_add?"+":"-")+" "+lit(i.imm);
+        else if(i.rm>=0) a+=" "+std::string(i.mem_add?"+":"-")+" ("+R(i.rm)+" << "+lit(i.shift_amt)+")";
+        return a;
+    };
+    switch(i.op) {
+    case OP_MOV:return D(i.rd,operand(i))+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    case OP_MOVT:return D(i.rd,"("+R(i.rd)+"&65535u)|"+lit(i.imm<<16));
+    case OP_MVN:return D(i.rd,"~("+operand(i)+")")+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    case OP_ADD:case OP_SUB:case OP_ADC:case OP_SBC:case OP_CMP:case OP_CMN: {
+        bool sub=i.op==OP_SUB||i.op==OP_SBC||i.op==OP_CMP;
+        auto b=operand(i);if(sub)b="~("+b+")";
+        auto carry=(i.op==OP_ADC||i.op==OP_SBC)?"((c.cpsr>>29)&1)":(sub?"1u":"0u");
+        auto f=(i.op==OP_CMP||i.op==OP_CMN)?"true":flags;
+        auto expr="c.add("+R(i.rn)+","+b+","+carry+","+f+")";
+        return (i.op==OP_CMP||i.op==OP_CMN)?"(void)"+expr+";":D(i.rd,expr);
+    }
+    case OP_RSB:return D(i.rd,"c.add("+operand(i)+",~("+R(i.rn)+"),1,"+flags+")");
+    case OP_AND:case OP_ORR:case OP_EOR:case OP_BIC:case OP_TST: {
+        // The upstream decoder labels Thumb TEQ as TST; preserve XOR semantics.
+        bool teq=i.op==OP_TST&&i.width==4&&((i.raw>>21)&15)==4;
+        auto op=i.op==OP_ORR?"|":(i.op==OP_EOR||teq)?"^":"&";
+        auto b=operand(i);if(i.op==OP_BIC)b="~("+b+")";
+        auto expr="("+R(i.rn)+op+b+")";
+        return i.op==OP_TST ? "c.nz("+expr+");":D(i.rd,expr)+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    }
+    case OP_LSL:case OP_LSR:case OP_ASR:case OP_ROR: {
+        unsigned kind=i.op==OP_LSL?0:i.op==OP_LSR?1:i.op==OP_ASR?2:3;
+        auto amount=i.has_imm?lit(i.imm):"("+R(i.rm)+"&255u)";
+        if(i.has_imm&&i.imm==0&&(kind==1||kind==2))amount="32u";
+        auto source=i.has_imm?R(i.rm):R(i.rd);
+        return D(i.rd,"c.shift("+source+","+lit(kind)+","+amount+","+flags+")")+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    }
+    case OP_MUL:return D(i.rd,R(i.rd)+"*"+R(i.rm))+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    case OP_ADR:return D(i.rd,lit(((i.addr+4)&~3u)+i.imm));
+    case OP_LDR:case OP_LDRB:case OP_LDRH:case OP_LDRSB:case OP_LDRSH: {
+        unsigned bytes=(i.op==OP_LDR)?4:(i.op==OP_LDRH||i.op==OP_LDRSH)?2:1;
+        std::string expr="m.read("+mem()+","+lit(bytes)+")";
+        if(i.op==OP_LDRSB)expr="uint32_t(int32_t(int8_t("+expr+")))";
+        if(i.op==OP_LDRSH)expr="uint32_t(int32_t(int16_t("+expr+")))";
+        return "{uint32_t a="+mem()+";"+D(i.rt,expr)+(i.writeback?D(i.rn,"a"):"")+"}";
+    }
+    case OP_STR:case OP_STRB:case OP_STRH:
+        return "{uint32_t a="+mem()+";m.write(a,"+R(i.rt)+","+lit(i.op==OP_STR?4:i.op==OP_STRH?2:1)+");"+(i.writeback?D(i.rn,"a"):"")+"}";
+    case OP_LDRD:case OP_STRD:{
+        auto updated=mem();bool pre=(i.raw>>24)&1;
+        auto s="{uint32_t a="+(pre?updated:R(i.rn))+",wb="+updated+";";
+        if(i.op==OP_LDRD)s+=D(i.rt,"m.read(a,4)")+D(i.rt2,"m.read(a+4,4)");
+        else s+="m.write(a,"+R(i.rt)+",4);m.write(a+4,"+R(i.rt2)+",4);";
+        return s+((i.raw&(1u<<21))?D(i.rn,"wb"):"")+"}";
+    }
+    case OP_PUSH:case OP_POP: {
+        std::string s="{uint32_t a=r[13]";unsigned n=std::popcount(i.reglist);
+        if(i.op==OP_PUSH)s+="-"+lit(4*n);
+        s+=";";unsigned at=0;
+        for(int j=0;j<16;j++)if(i.reglist&(1u<<j)) {
+            s+=i.op==OP_PUSH?"m.write(a+"+lit(at)+","+R(j)+",4);":D(j,"m.read(a+"+lit(at)+",4)");at+=4;
+        }
+        return s+"r[13]"+(i.op==OP_PUSH?"-=":"+=")+lit(at)+";}";
+    }
+    case OP_B:return "if(c.cond("+lit(i.cond)+"))r[15]="+lit(i.target|(i.mode==ARM_T32?1:0))+";";
+    case OP_BL:break;
+    case OP_BX:case OP_BLX:
+        if(i.has_target)break;
+        return std::string(i.op==OP_BLX?"r[14]="+lit((i.addr+i.width)|(i.mode==ARM_T32?1:0))+";":"")+D(15,R(i.rm));
+    case OP_CBZ:case OP_CBNZ:return "if("+R(i.rn)+(i.op==OP_CBZ?"==":"!=")+"0)r[15]="+lit(i.target|1)+";";
+    case OP_SXTB:case OP_SXTH:case OP_UXTB:case OP_UXTH:
+        return D(i.rd,i.op==OP_SXTB?"uint32_t(int32_t(int8_t("+R(i.rm)+")))":i.op==OP_SXTH?"uint32_t(int32_t(int16_t("+R(i.rm)+")))":R(i.rm)+(i.op==OP_UXTB?"&255u":"&65535u"));
+    case OP_REV:return D(i.rd,"(("+R(i.rm)+"&255u)<<24)|(("+R(i.rm)+"&65280u)<<8)|(("+R(i.rm)+">>8)&65280u)|("+R(i.rm)+">>24)");
+    case OP_VLDM:case OP_VSTM:{
+        unsigned words=i.imm*(i.vfp_dp?2:1),first=i.vd*(i.vfp_dp?2:1);
+        if(first+words>64)throw std::runtime_error("VFP register range");
+        auto s="{uint32_t a="+R(i.rn)+(i.mem_add?"":"-"+lit(words*4))+";";
+        for(unsigned j=0;j<words;j++)s+=i.op==OP_VLDM?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
+        if(i.writeback)s+=D(i.rn,R(i.rn)+(i.mem_add?"+":"-")+lit(words*4));return s+"}";
+    }
+    case OP_VLDR:case OP_VSTR:{
+        unsigned first=i.vd*(i.vfp_dp?2:1),words=i.vfp_dp?2:1;
+        auto s="{uint32_t a="+mem()+";";
+        for(unsigned j=0;j<words;j++)s+=i.op==OP_VLDR?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
+        return s+"}";
+    }
+    case OP_VMOV_TO_C:return D(i.rt,"c.v["+std::to_string(i.vn)+"]");
+    case OP_VMOV_TO_V:return "c.v["+std::to_string(i.vn)+"]="+R(i.rt)+";";
+    case OP_VMOV:{
+        unsigned first=i.vd*(i.vfp_dp?2:1),from=i.vm*(i.vfp_dp?2:1);
+        auto s="c.v["+std::to_string(first)+"]=c.v["+std::to_string(from)+"];";
+        if(i.vfp_dp)s+="c.v["+std::to_string(first+1)+"]=c.v["+std::to_string(from+1)+"];";
+        return s;
+    }
+    case OP_VADD:case OP_VSUB:case OP_VMUL:case OP_VDIV:case OP_VSQRT:case OP_VMLA:case OP_VMLS:case OP_VNMUL:{
+        unsigned op=i.op==OP_VADD?0:i.op==OP_VSUB?1:i.op==OP_VMUL?2:i.op==OP_VDIV?3:i.op==OP_VSQRT?4:i.op==OP_VMLA?5:i.op==OP_VMLS?6:7;
+        return "c.fp_binary("+lit(op)+","+lit(i.vfp_dp)+","+lit(i.vd)+","+lit(i.op==OP_VSQRT?i.vm:i.vn)+","+lit(i.vm)+");";
+    }
+    case OP_VCMP:return "c.fp_compare("+lit(i.vfp_dp)+","+lit(i.vd)+","+std::to_string(i.vm)+");";
+    case OP_VMRS:
+        return i.rt==15?"c.cpsr=(c.cpsr&0x0fffffffu)|(c.fpscr&0xf0000000u);":D(i.rt,"c.fpscr");
+    case OP_VABS:case OP_VNEG:{
+        unsigned from=i.vm*(i.vfp_dp?2:1),to=i.vd*(i.vfp_dp?2:1);std::string s;
+        if(i.vfp_dp)s+="c.v["+std::to_string(to)+"]=c.v["+std::to_string(from)+"];";
+        unsigned bit=i.vfp_dp?1:0;
+        return s+"c.v["+std::to_string(to+bit)+"]=c.v["+std::to_string(from+bit)+"]"+(i.op==OP_VABS?"&0x7fffffffu;":"^0x80000000u;");
+    }
+    case OP_UBFX:case OP_SBFX:{
+        uint32_t mask=i.bf_width==32?~0u:(1u<<i.bf_width)-1;
+        auto value="(("+R(i.rn)+">>"+lit(i.bf_lsb)+")&"+lit(mask)+")";
+        if(i.op==OP_SBFX&&i.bf_width<32)value="uint32_t(int32_t("+value+"<<"+lit(32-i.bf_width)+")>>"+lit(32-i.bf_width)+")";
+        return D(i.rd,value);
+    }
+    case OP_BFI:case OP_BFC:{
+        uint32_t mask=(i.bf_width==32?~0u:(1u<<i.bf_width)-1)<<i.bf_lsb;
+        return D(i.rd,"("+R(i.rd)+"&"+lit(~mask)+")|("+(i.op==OP_BFC?"0u":R(i.rn)+"<<"+lit(i.bf_lsb))+"&"+lit(mask)+")");
+    }
+    case OP_IT:return "c.it="+lit((i.cond<<4)|i.it_mask)+";";
+    case OP_NOP:
+        if(i.width==2&&i.raw!=0xbf00)throw std::runtime_error("unimplemented wait/event hint");
+        return "";
+    default:break;
+    }
+    if(i.cls==A_CALL&&i.has_target)
+        return "r[14]="+lit((i.addr+i.width)|(i.mode==ARM_T32?1:0))+";r[15]="+lit(i.target|((i.mode==ARM_T32)^bool(i.switches_mode)?1:0))+";";
+    if(i.cls==A_RETURN && i.mode==ARM_T32 && i.width==2 && (i.raw&0xff87)==0x4700)return "r[15]=r[14];";
+    throw std::runtime_error(i.mnemonic);
+}
+
+int main(int argc,char** argv) {
+    try {
+        if(argc!=4)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp");
+        std::ifstream f(argv[1],std::ios::binary|std::ios::ate);
+        if(!f||f.tellg()<0||f.tellg()>16*1024*1024)throw std::runtime_error("invalid code input/budget");
+        std::vector<uint8_t> bytes(size_t(f.tellg()));f.seekg(0);f.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
+        uint32_t base=uint32_t(std::stoul(argv[2],nullptr,0));
+        if(uint64_t(base)+bytes.size()>0x100000000ull)throw std::runtime_error("code address overflow");
+        std::ofstream out(argv[3]);if(!out)throw std::runtime_error("cannot create AOT output");
+        out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
+        unsigned translated=0,traps=0;
+        for(unsigned chunk=0;chunk*1024<bytes.size();chunk++) {
+            out<<"static void part"<<chunk<<"(Machine&m,Cpu&c){auto&r=c.r;switch(r[15]){\n";
+            for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(auto mode:{ARM_T32,ARM_A32}) {
+                if(mode==ARM_A32&&(off&3))continue;
+                arm_insn i;
+                if(!arm_decode(bytes.data(),base,uint32_t(bytes.size()),base+off,mode,&i))continue;
+                out<<"case "<<lit((base+off)|(mode==ARM_T32?1:0))<<": {";
+                out<<"auto oldit=c.it;bool flags="<<(mode==ARM_T32&&i.width==2?"oldit==0":"true")<<";";
+                out<<"r[15]="<<lit((i.addr+i.width)|(mode==ARM_T32?1:0))<<";";
+                if(mode==ARM_T32)out<<"if(oldit)c.it=(oldit&7)?((oldit&224)|((oldit<<1)&31)):0;";
+                out<<"if("<<(mode==ARM_T32?"!oldit||c.cond(oldit>>4)":(i.raw>>28)==15?"true":"c.cond("+lit(i.raw>>28)+")")<<"){";
+                try {out<<emit(i);translated++;}
+                catch(const std::runtime_error&){out<<"m.fault("<<lit(i.addr|(mode==ARM_T32?1:0))<<","<<lit(i.raw)<<",\"untranslated ARM/Thumb instruction\");";traps++;}
+                out<<"}break;}\n";
+            }
+            out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}}\n";
+        }
+        out<<"void native_code(Machine&m,Cpu&c,unsigned budget){for(unsigned n=0;n<budget&&m.running;n++){";
+        out<<"if(m.service(c))return;auto pc=c.r[15]&~1u;if(pc<"<<lit(base)<<"||pc>="<<lit(base+uint32_t(bytes.size()))<<")m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");";
+        out<<"switch((pc-"<<lit(base)<<")/1024u){";
+        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":part"<<k<<"(m,c);break;";
+        out<<"}c.instructions++;}}\n";
+        if(!out)throw std::runtime_error("AOT output write failed");
+        std::cout<<"native sites="<<translated<<" explicit unsupported sites="<<traps<<"\n";
+        return 0;
+    }catch(const std::exception& e){std::cerr<<"PSVN_BLOCKED: "<<e.what()<<"\n";return 3;}
+}

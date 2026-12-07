@@ -12,8 +12,11 @@ generic offline AOT, three Vita model families, authentic LiveArea and the seven
 logical boundaries in docs/architecture.md. It authorizes initial repository,
 reference audit, documentation, tests and dependency/compatibility records.
 
-It does not select a recompiler dependency, HLE/firmware boundary, renderer,
-scheduler/process model or initial firmware corpus. Before implementing a new
+The maintainer approved D1–D6 on 2026-12-07 with the conditions recorded in
+docs/architecture.md: audited MIT offline components, homebrew first and original
+LiveArea over faithful HLE, software GXM/USSE with offline shaders, one host console
+process and shared guest scheduler/state, explicit dynamic-code misses, PCH-1000
+first. Do not request those approvals again. Before implementing a new
 architectural choice, present current behavior, proposal, alternatives, tradeoffs
 and effect on shared state. Ask the maintainer to validate it and wait for that
 decision. Record approvals in docs/architecture.md; do not ask again for settled
@@ -47,8 +50,8 @@ save/reload and suspend/resume. No model or platform inherits certification.
 
 Use focused incremental checks; broaden only for changed integration boundaries.
 Documentation changes need content/link/metadata checks, not game sessions.
-There is currently no Vita executable or CMake runtime target; do not invent one
-just to make CI green. Implement real targets after the relevant approval.
+Implement real C++20/CMake targets for the approved original-software path; do not
+invent empty targets just to make CI green.
 
 ## Dependencies and content
 

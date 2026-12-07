@@ -1,0 +1,358 @@
+"""Read-only Vita import and offline native preparation. No runtime compiler path."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL = ROOT / '.local'
+
+
+class ContentError(ValueError):
+    pass
+
+
+def span(data, offset, length):
+    if offset < 0 or length < 0 or offset > len(data) or length > len(data)-offset:
+        raise ContentError(f'truncated range: {offset:#x}+{length:#x}')
+    return data[offset:offset+length]
+
+
+def u16(data, off):
+    return struct.unpack('<H', span(data, off, 2))[0]
+
+
+def u32(data, off):
+    return struct.unpack('<I', span(data, off, 4))[0]
+
+
+def u64(data, off):
+    return struct.unpack('<Q', span(data, off, 8))[0]
+
+
+def plain_elf(data):
+    if data[:4] != b'SCE\0':
+        return data
+    if u32(data, 4) != 3:
+        raise ContentError('unsupported SELF version')
+    elf_off, ph_off, seg_off = (u64(data, p) for p in (0x40, 0x48, 0x58))
+    header = span(data, elf_off, 52)
+    if header[:7] != b'\x7fELF\x01\x01\x01':
+        raise ContentError('SELF is not ELF32 little-endian version 1')
+    n, entsize = u16(header, 44), u16(header, 42)
+    if not 0 < n <= 32 or entsize != 32:
+        raise ContentError('unsupported SELF segment table')
+    expected = u64(data, 0x18)
+    if expected > 256*1024*1024 or expected < 52:
+        raise ContentError('SELF expansion exceeds 256 MiB import budget')
+    out = bytearray(expected)
+    out[:52] = header
+    table = span(data, ph_off, n*32)
+    dst_ph = u32(header, 28)
+    span(out, dst_ph, len(table))
+    out[dst_ph:dst_ph+len(table)] = table
+    for i in range(n):
+        p = table[i*32:(i+1)*32]
+        off, size = u32(p, 4), u32(p, 16)
+        at = seg_off + i*32
+        stored, length, compression, encryption = (u64(data, at+j*8) for j in range(4))
+        if encryption != 2:
+            raise ContentError(f'encrypted SELF segment {i}; provide an authorized decrypted module')
+        if not size:
+            continue
+        src = span(data, stored, length)
+        span(out, off, size)
+        if compression == 2:
+            decoder = zlib.decompressobj()
+            src = decoder.decompress(src, size+1)
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                raise ContentError('invalid or oversized SELF zlib stream')
+        elif compression != 1:
+            raise ContentError('unknown SELF compression')
+        if len(src) != size:
+            raise ContentError('SELF expanded size mismatch')
+        out[off:off+size] = src
+    # SELF often omits non-loadable debug sections. Do not claim those bytes exist.
+    struct.pack_into('<I', out, 32, 0)
+    struct.pack_into('<HHH', out, 46, 0, 0, 0)
+    return bytes(out)
+
+
+def inspect(data, inventory=False):
+    elf = plain_elf(data)
+    span(elf, 0, 52)
+    if elf[:7] != b'\x7fELF\x01\x01\x01' or u16(elf, 18) != 40 or u32(elf, 20) != 1:
+        raise ContentError('requires ELF32 little-endian ARM version 1')
+    kind = u16(elf, 16)
+    if kind not in (2, 0xfe04):
+        raise ContentError(f'unsupported ELF type {kind:#x}')
+    phoff, n = u32(elf, 28), u16(elf, 44)
+    if u16(elf, 40) != 52 or u16(elf, 42) != 32 or not 0 < n <= 32:
+        raise ContentError('invalid ELF header or program header count/size')
+    span(elf, phoff, n*32)
+    segments = []
+    blockers = []
+    relocations = []
+    for i in range(n):
+        p = phoff+i*32
+        typ, off, va, _, size, mem, flags, align = struct.unpack('<8I', span(elf,p,32))
+        span(elf,off,size)
+        if typ != 1:
+            if typ == 0x60000000:
+                relocations.append(dict(offset=off,size=size,flags=flags))
+            continue
+        if size > mem or va+mem > 0x100000000 or mem > 128*1024*1024:
+            raise ContentError('invalid LOAD file/memory size')
+        # SCE VELF packs file segments independently of their virtual alignment.
+        if align and (align & (align-1) or (kind == 2 and (off-va) % align)):
+            raise ContentError('invalid LOAD alignment')
+        if flags & 3 == 3:
+            raise ContentError('unsupported executable permissions')
+        if flags & ~7:
+            if not inventory:raise ContentError(f'unsupported segment attributes {flags:#x}')
+            blockers.append(f'unsupported segment attributes {flags:#x}')
+        if any(va < s['address']+s['size'] and s['address'] < va+mem for s in segments):
+            raise ContentError('overlapping LOAD segments')
+        segments.append(dict(address=va,size=mem,flags=flags,offset=off,filesz=size,program_header=i))
+    code = [s for s in segments if s['flags'] & 1]
+    if len(code) != 1:
+        raise ContentError('one executable segment supported; multiple segments require explicit AOT support')
+    def va(address, length):
+        for s in segments:
+            if address >= s['address'] and address+length <= s['address']+s['filesz']:
+                return span(elf,s['offset']+address-s['address'],length)
+        raise ContentError(f'unbacked module pointer {address:#x}+{length:#x}')
+    entry = u32(elf,24)
+    imports = []
+    variable_imports = []
+    libraries = []
+    exports = []
+    name = 'ARM-ELF'
+    tls = dict(address=0,filesz=0,size=0)
+    if kind != 2:
+        index, rel = entry>>30, entry & 0x3fffffff
+        s=next((s for s in segments if s['program_header']==index),None)
+        if s is None:
+            raise ContentError('invalid module-info segment index')
+        mi = va(s['address']+rel, 0x5c)
+        name = mi[4:31].split(b'\0',1)[0].decode('ascii','strict')
+        start = u32(mi,0x44)
+        if start == 0xffffffff:
+            if not inventory:raise ContentError('module has no start entry; dependency loading required')
+            blockers.append('module has no start entry; dependency loading required')
+            entry=None
+        else:entry = s['address']+start
+        tls = dict(address=u32(mi,0x38),filesz=u32(mi,0x3c),size=u32(mi,0x40))
+        if tls['filesz']>tls['size']:raise ContentError('invalid TLS template size')
+        if tls['size']:blockers.append('static module TLS template binding not implemented')
+        p,end=u32(mi,0x24),u32(mi,0x28)
+        if p>end or end>s['filesz']:raise ContentError('out-of-range export table')
+        while p<end:
+            raw=va(s['address']+p,32)
+            if raw[0]!=32 or end-p<32:raise ContentError('unsupported export entry size')
+            nf,nv,nt=u16(raw,6),u16(raw,8),u16(raw,10)
+            count=nf+nv+nt
+            nids=va(u32(raw,24),count*4) if count else b''
+            addresses=va(u32(raw,28),count*4) if count else b''
+            exports.append(dict(library=u32(raw,16),symbols=[
+                dict(nid=u32(nids,j*4),address=u32(addresses,j*4),
+                     kind='function' if j<nf else 'variable' if j<nf+nv else 'tls')
+                for j in range(count)]))
+            p+=32
+        p,end = u32(mi,0x2c),u32(mi,0x30)
+        if p>end or end>s['filesz']:
+            raise ContentError('inverted/out-of-range import table')
+        while p<end:
+            raw=va(s['address']+p,4)
+            size=u16(raw,0)
+            if size not in (0x24,0x34) or size>end-p:
+                raise ContentError('invalid import entry size')
+            raw=va(s['address']+p,size)
+            nf=u16(raw,6)
+            nv,nt=(u32(raw,8),0) if size==0x24 else (u16(raw,8),u16(raw,10))
+            if nv or nt:
+                if not inventory:raise ContentError('variable/TLS imports require provider binding support')
+                blockers.append('variable/TLS imports require provider binding support')
+            lib_off=0xc if size==0x24 else 0x10
+            lib=u32(raw,lib_off)
+            libraries.append(dict(library=lib,functions=nf,variables=nv,tls_variables=nt))
+            if inventory:
+                for count,nid_at,entry_at,category in ((nv,0x1c if size==0x24 else 0x24,0x20 if size==0x24 else 0x28,'variable'),(nt,0x2c,0x30,'tls')):
+                    if not count:continue
+                    nids=va(u32(raw,nid_at),count*4)
+                    entries=va(u32(raw,entry_at),count*4)
+                    variable_imports.extend(dict(library=lib,nid=u32(nids,j*4),entry=u32(entries,j*4),kind=category) for j in range(count))
+            no=0x14 if size==0x24 else 0x1c
+            nids,stubs=(va(u32(raw,no),nf*4),va(u32(raw,no+4),nf*4)) if nf else (b'',b'')
+            for j in range(nf):
+                address=u32(stubs,j*4)
+                if not any(t['flags']&1 and t['address']<=address<t['address']+t['filesz'] for t in code):
+                    raise ContentError('import stub outside executable segment')
+                imports.append(dict(address=address,library=lib,nid=u32(nids,j*4)))
+            p+=size
+    if entry is not None and not any(s['flags']&1 and s['address'] <= (entry&~1) < s['address']+s['filesz'] for s in segments):
+        raise ContentError('entry is not executable')
+    return elf, dict(name=name,entry=entry,segments=segments,imports=imports,variable_imports=variable_imports,tls=tls,
+                     import_libraries=libraries,exports=exports,relocations=relocations,execution_blockers=sorted(set(blockers)),
+                     relocation_policy='retain linked virtual addresses; relocation to another base unsupported')
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command',choices=['import','inspect','prepare','run'])
+    parser.add_argument('source',type=Path)
+    parser.add_argument('--seconds',type=int,default=10)
+    parser.add_argument('--input-replay',type=Path)
+    args=parser.parse_args()
+    if not args.source.is_file():
+        raise ContentError('input file missing')
+    with args.source.open('rb') as f:
+        magic=f.read(8)
+    if magic[:4]==b'\x7fPKG' or magic[:5]==b'SCEUF':
+        inspect_container(args)
+        return
+    if args.source.stat().st_size>256*1024*1024:
+        raise ContentError('module missing or over import budget')
+    original=args.source.read_bytes()
+    digest=hashlib.sha256(original).hexdigest()
+    elf,info=inspect(original,inventory=args.command in ('inspect','import'))
+    info.update(sha256=digest,source=str(args.source.resolve()),profile='PCH-1000')
+    if args.command=='inspect':
+        print(json.dumps(info,indent=2));return
+    catalog=LOCAL/'catalog';catalog.mkdir(parents=True,exist_ok=True)
+    (catalog/(digest+'.json')).write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
+    if args.command=='import':
+        print(f'Imported {info["name"]}: {digest}');return
+    prepare(args,elf,info)
+
+
+def inspect_container(args):
+    initial=args.source.stat()
+    with args.source.open('rb') as f:
+        head=f.read(4096)
+        f.seek(0)
+        digest=hashlib.file_digest(f,'sha256').hexdigest()
+    final=args.source.stat()
+    if (initial.st_size,initial.st_mtime_ns)!=(final.st_size,final.st_mtime_ns):
+        raise ContentError('input changed while hashing')
+    info=dict(source=str(args.source.resolve()),sha256=digest,size=initial.st_size,
+              status='identified container; signature and executable payload not verified')
+    if head[:4]==b'\x7fPKG':
+        cid=span(head,0x30,48).split(b'\0',1)[0].decode('ascii','strict')
+        if not re.fullmatch(r'[A-Z0-9_-]+',cid):raise ContentError('invalid PKG content ID')
+        info.update(format='PKG',content_id=cid)
+    else:
+        count=u64(head,0x18)
+        if not 0<count<=128:raise ContentError('unsupported PUP entry count')
+        info.update(format='Vita PUP',entries=[])
+        with args.source.open('rb') as f:
+            f.seek(0x80);table=f.read(count*32)
+            for i in range(count):
+                ident,off,size,flags=struct.unpack('<4Q',span(table,i*32,32))
+                if off>initial.st_size or size>initial.st_size-off:raise ContentError('PUP entry outside file')
+                info['entries'].append(dict(id=ident,offset=off,size=size,flags=flags))
+                if ident==0x100:
+                    f.seek(off);info['version']=f.read(min(size,128)).rstrip(b'\0\r\n').decode('ascii','strict')
+    if args.command=='import':
+        catalog=LOCAL/'catalog';catalog.mkdir(parents=True,exist_ok=True)
+        (catalog/(digest+'.json')).write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
+        print(f'Cataloged {info["format"]}: {digest}; payload not prepared')
+    elif args.command=='inspect':print(json.dumps(info,indent=2))
+    else:raise ContentError(f'{info["format"]} payload preparation is not implemented; no executable content claimed')
+
+
+def prepare(args,elf,info):
+    db=LOCAL/'audit/vita-headers/db/360'
+    if not db.is_dir():
+        db=Path(os.environ.get('VITASDK',''))/'share/vita-headers/db/360'
+    compiler=os.environ.get('CXX','clang-cl')
+    version=subprocess.check_output([compiler,'--version'],text=True).splitlines()[0]
+    identity={'module':info['sha256'],'profile':info['profile'],'compiler':version,
+              'target':'windows-x64','flags':['/std:c++20','/Od','/MD','/fp:strict','/EHsc'],
+              'runtime':hashlib.sha256((ROOT/'build/psvn_runtime.lib').read_bytes()).hexdigest(),
+              'aot':hashlib.sha256((ROOT/'build/psvn-aot.exe').read_bytes()).hexdigest()}
+    identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
+    identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
+    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    identity['nid_database_sha256']=hashlib.sha256(b''.join(
+        p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
+    folder=LOCAL/'prepared'/info['sha256']
+    artifact=folder/'psvita-native.exe'
+    receipt=folder/'receipt.json'
+    if args.command=='run':
+        if not receipt.is_file() or not artifact.is_file():
+            raise ContentError('matching offline artifact missing; run prepare first')
+        recorded=json.loads(receipt.read_text(encoding='utf-8'))
+        if recorded['identity']!=identity:
+            raise ContentError('artifact was prepared with different tools/runtime/settings')
+        if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
+            raise ContentError('native artifact integrity mismatch')
+        command=[str(artifact),str(args.seconds)]
+        if args.input_replay:command.append(str(args.input_replay.resolve()))
+        subprocess.run(command,cwd=folder,check=True)
+        return
+    folder.mkdir(parents=True,exist_ok=True)
+    names={}
+    if db.is_dir():
+        for path in db.glob('*.yml'):
+            library=0
+            for line in path.read_text(encoding='utf-8').splitlines():
+                match=re.fullmatch(r'        nid: (0x[0-9A-Fa-f]+)',line)
+                if match: library=int(match[1],16)
+                match=re.fullmatch(r'          ([A-Za-z_][A-Za-z_0-9]*): (0x[0-9A-Fa-f]+)',line)
+                if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
+    code=next(s for s in info['segments'] if s['flags']&1)
+    (folder/'code.bin').write_bytes(span(elf,code['offset'],code['filesz']))
+    native=folder/'native.cpp'
+    before=native.read_bytes() if native.is_file() else None
+    stamp=native.stat().st_mtime_ns if before is not None else None
+    subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(folder/'code.bin'),hex(code['address']),str(native)],check=True)
+    if native.read_bytes()==before:os.utime(native,ns=(stamp,stamp))
+    if info['tls']['size']:
+        raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
+    lines=['#include <psvn/runtime.hpp>','using namespace psvn;',
+           'void native_code(Machine&,Cpu&,unsigned);','static void load(Machine&m){']
+    lines.append(f'm.modules.push_back(Module{{"{info["sha256"]}",{info["entry"]}u,{{}}}});')
+    for i,s in enumerate(info['segments']):
+        data=span(elf,s['offset'],s['filesz'])
+        lines.append(f'static const uint8_t data{i}[]={{'+','.join(map(str,data))+'};')
+        lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]},data{i},{len(data)}u);')
+    for im in info['imports']:
+        name=names.get((im['library'],im['nid']),'unresolved')
+        lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    lines+=['}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
+    load=folder/'load.cpp'
+    text='\n'.join(lines)+'\n'
+    if not load.is_file() or load.read_text(encoding='utf-8')!=text:
+        load.write_text(text,encoding='utf-8')
+    object_identity={k:identity[k] for k in ['compiler_sha256','headers_sha256','flags','target']}
+    object_receipt=folder/'objects.json'
+    same_tools=object_receipt.is_file() and json.loads(object_receipt.read_text())==object_identity
+    for source in ['native','load']:
+        src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
+        if same_tools and obj.is_file() and obj.stat().st_mtime_ns>src.stat().st_mtime_ns:continue
+        subprocess.run([compiler,'/nologo','/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict',
+                        '/I'+str(ROOT/'include'),'/c',str(folder/(source+'.cpp')),
+                        '/Fo'+str(folder/(source+'.obj'))],check=True)
+    object_receipt.write_text(json.dumps(object_identity,sort_keys=True),encoding='utf-8')
+    subprocess.run([compiler,'/nologo',str(folder/'native.obj'),str(folder/'load.obj'),
+                    str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
+                    '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
+    recorded={'identity':identity,'content':info,'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    receipt.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
+    print(f'Prepared native artifact: {artifact}')
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (ContentError,OSError,subprocess.CalledProcessError) as exc:
+        print(f'PSVN_BLOCKED: {exc}',file=sys.stderr)
+        sys.exit(3)

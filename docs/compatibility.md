@@ -1,53 +1,89 @@
 # Compatibility and current blockers
 
-Updated 2026-12-07. **No Vita software has executed in psvita-native.** Audit results
-from other projects are not compatibility evidence for this repository.
+Updated 2026-12-07. Original Vita homebrew instructions execute through offline
+native AOT on Windows x64. This is partial compatibility, not model certification.
+The first milestone remains open because GXM/shader rendering has not passed.
 
-| Target | Import/AOT/compiled | Video/audio/input | Original shell/PS/resume | Status |
-| --- | --- | --- | --- | --- |
-| PCH-1000 OLED | Not implemented | Not tested | Not tested | No firmware/model certification |
-| PCH-2000 Slim | Not implemented | Not tested | Not tested | No firmware/model certification |
-| PlayStation TV | Not implemented | Not tested | Not tested | No firmware/model certification |
-| VitaSDK audio/control homebrews | Sources reviewed as candidates; no binaries imported or prepared | Not tested | Not tested | Awaiting approved integration and reproducible corpus |
-| GXM/shader homebrew | No corpus selected | Not tested | Not tested | Source/assets/library review required |
-| Original SceShell/LiveArea | No user firmware supplied or modules inventoried | Not tested | Not tested | Original code/resources and service closure required |
-| Commercial games | No authorized binaries supplied | Not tested | Not tested | No game certified |
+| Corpus | Import / preparation / execution | Observed output | First remaining boundary |
+| --- | --- | --- | --- |
+| Unchanged VitaSDK ctrl | SELF parsed, original entry prepared and executed | 960×544 original debug-screen pixels; replayed Right displayed as Buttons:00000020 and highlighted RIGHT | Physical controller validation and broader services |
+| Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
+| Project-owned GXM probe | Guest probe compiled, prepared and executed to import | Explicit stop at sceGxmInitialize, NID 0xb0f1e4ec, PC 0x81003380, after 316 guest instructions | Actual GXM queues/context/device/shaders; no draw or shader pass claimed |
+| Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No firmware execution or UI | Variable/provider binding, relocation, dependency initialization and required HLE/kernel/GXM services |
+| User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
-Windows x64 is the initial implementation target, not validated runtime support.
-Linux x64 and macOS Apple Silicon remain future targets. No executable or package
-is available on any platform.
+PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
+physical reset, original shell launch, gameplay, saves and suspend/resume have not
+been validated. Homebrews use direct module entry and HLE without firmware boot.
+Their framebuffer drawing does not exercise GXM/USSE.
 
-## Evidence vocabulary
+## Reproducible corpus identity
 
-| State | Minimum evidence; never implies the next state |
+VitaSDK samples: fe8fbef570f3280586c0c20157146e3faefb2181. Original sources
+were not modified. CC0 sample code, separate BSD debug font and SDK/library
+licenses are distinguished in [notices](../THIRD_PARTY_NOTICES.md).
+
+| Input | SHA-256 |
 | --- | --- |
-| Identified | Parsed metadata and exact source hashes |
-| Imported | Catalog points to verified local content without altering originals |
-| Prepared | Module/dependency/codegen outputs and their limitations recorded |
-| Compiled | Verified native artifact exists for the matching ABI/inputs |
-| Executes | Original code reaches an observed entry/path without silent fallback |
-| Renders / PCM | Original guest output observed; audible playback/input still separate |
-| In-game | Actual gameplay reached with identified missing coverage |
-| Playable | Sustained progression, audio/input and relevant persistence validated |
-| Lifecycle verified | Original LiveArea launch, PS, return, same-state resume and close verified |
-| Physical reset boot | Original reset/boot chain and firmware/device startup actually observed |
+| ctrl_sample.self | 0e2c4f7554c8b4d7d8fcc91e5dfd7f8ca715ec1d7782ee19eb7eb267e4250872 |
+| audio_sample.self | 7c9628a06a713e757697e3de62f861164af82ddddd6a59dba81ef0603925b0e1 |
+| gxm_probe.self | f3dd7f25a93cab286ed60348acecbd751ef6a4a1e1fdb41c31be1421022d5761 |
+| User's PSVUPDAT.PUP, 133,834,240 bytes | 6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf |
+| Original vs0/vsh/shell/shell.self | b5fd5a6715779260e513106446b9d3dd744fd1d1418b2fed8fd6aedab166640e |
+| Converted original SceShell ELF | 04902ccb5eac43b512f3996b4537e8c797bf8724b90fe9da5e64df3d12f329bd |
+| User's PKG, 1,694,979,072 bytes | af86088cfa855a4f4cf9db6871b6827eea2f7b04b74658ede0e28b942e2aecb0 |
 
-No current row reaches Imported. Repository checks and CI are metadata evidence only.
+Host: Windows x64, clang-cl 22.1.8, MSVC 14.44.35207 libraries and Windows SDK
+10.0.26100.0. Native guest output uses /std:c++20 /Od /MD /fp:strict /EHsc;
+the runtime uses the incremental CMake Release build. Compiler binary, flags,
+headers, preparer, NID database, AOT tool, runtime and native artifact hashes are
+checked in local preparation receipts. See [testing](testing.md).
 
-## Blocking boundaries
+## Observed sessions
 
-1. [D1–D6](architecture.md#decisions-awaiting-approval) await maintainer approval,
-   as required by the initial request and [AGENTS.md](../AGENTS.md).
-2. No original firmware/app corpus exists in the workspace. Homebrew may be built
-   from reviewed open sources after integration approval; firmware/LiveArea requires
-   authorized originals and an exact matching revision/dependency inventory.
-3. No CMake or C++ compiler was found on this session's PATH. This is an environment
-   observation, not proof that the machine has no toolchain installed. No installation
-   was attempted and no C++ build was claimed.
-4. Candidate upstreams are incomplete or have different license/execution policies.
-   There is no verified drop-in BSD-compatible full Vita runtime in this audit.
-   [Concrete findings](reference-audit.md) define what must be implemented/reviewed.
+Bounded eight-second sessions used the same runtime without per-title changes.
+Control replay: neutral at 0 ms, Right (0x20) at 1500 ms. Audio replay: neutral at
+0 ms, Square (0x8000) at 1500 ms, release at 1800 ms. Recorded control run:
+115,767,657 guest instructions, 476 presentations, 817 input reads, 673 nonzero
+reads. Recorded audio run: 29,946,932 guest instructions, 365 presentations,
+90,880 PCM frames and 147,456 nonzero channel samples. Counts depend on host load;
+they do not measure Vita timing or unique guest-rendered frames.
 
-These limits do not satisfy the final execution goal. This revision completes the
-explicitly requested pre-implementation audit/publication phase; functional
-acceptance remains open and cannot be inferred from documentation or fixtures.
+An earlier 25-second square-wave session produced 293,120 PCM frames and
+551,936 nonzero channel samples; the maintainer explicitly confirmed audible
+playback in this chat. A neutral-input audio session produced zero nonzero samples.
+No host tone generator replaces the original guest waveform code. Framebuffer
+bytes, counters and fault evidence stay local in .local/prepared/<input-sha256>/.
+Input evidence is virtual replay; reliable physical keyboard/controller acceptance
+has not been established. A bounded session ending is not guest completion.
+
+## Original firmware progress
+
+External portable Vita3K build 4541 (825a2ff275e968c81906624f8ab559b622dfafcd)
+extracted the provided PUP offline to firmware/3.74/, preserving the PUP. The
+CLI completed with exit 0 and 100% progress, identifying version 3.74, build
+571880 and 36 entries. The result contains 1,542 files / 112,985,448 bytes,
+including original shell code, RCO resources and system libraries.
+
+External MIT sceutils 0.1.0 converted original modules to local ELF derivatives.
+The inventory contains 269 modules: 257 ARM module inventories and 12 rejected
+non-ARM modules. SceShell has 89 imported libraries, 2,541 function imports and
+49 variable imports, with two export libraries. Of its imported symbols, 357
+currently have no matching provider in this inventory; this does not prove the
+original firmware lacks them. Kernel/HLE providers and inventory coverage still
+need work. No TLS-variable imports were counted in this shell. Preparation stops
+at variable/provider binding instead of treating an inventory as runnable firmware.
+Unknown segment attributes in other modules are preserved by inventory and
+rejected for execution.
+
+Extractor/converter are separate preparation tools. Vita3K code is not linked,
+bundled or used as a second execution runtime. Firmware, key data, generated
+ELFs and per-symbol manifests are ignored. Hash identity is not signature or
+entitlement verification. Original LiveArea remains mandatory and unexecuted.
+
+## Evidence levels
+
+Identified → imported → prepared → compiled → executes → pixels/PCM → audible
+playback and input → gameplay → persistence → original shell/PS/resume → physical
+reset are distinct claims. Native fixtures and CI establish only the contracts
+they exercise. No target inherits certification from another.

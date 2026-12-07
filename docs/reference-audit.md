@@ -7,7 +7,10 @@ review, not an exhaustive correctness, security or legal audit. Upstream runtime
 results below are author-reported, not independently reproduced here.
 
 [deps.lock.json](../deps.lock.json) records immutable snapshots separately from
-integrated dependencies. There are no integrated execution dependencies.
+integrated dependencies. This section describes the initial audit; subsequent
+D1 adoption selected only the pristine MIT decoder. Current execution evidence
+and external preparation tools are recorded in [compatibility](compatibility.md)
+and [notices](../THIRD_PARTY_NOTICES.md).
 
 ## Native project family
 
@@ -155,6 +158,6 @@ No inspected reference demonstrates the complete requested generic offline AOT +
 authentic LiveArea + PS/suspend/resume cycle for this repository. Best current
 proposal: review/reuse permissive offline translation pieces, implement one runtime,
 measure a hybrid firmware/HLE boundary, and validate real homebrew before original
-shell and diverse games. See [D1–D6](architecture.md#decisions-awaiting-approval)
+shell and diverse games. See [approved D1–D6](architecture.md#approved-decisions)
 for concrete alternatives, costs and required approval. No license or architecture
 exception is silently taken from a reference project.

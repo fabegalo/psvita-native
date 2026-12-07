@@ -1,8 +1,8 @@
 # Architecture and decisions
 
-Status: proposed internal implementation, 2026-12-07. The seven boundaries and
-requirements below come from the maintainer's initial request. No execution
-implementation exists. **D1–D6 are recommendations awaiting approval.**
+Status: D1–D6 approved by the maintainer on 2026-12-07 with the conditions in
+the approval record below. Partial native homebrew execution is implemented; evidence is
+tracked separately in compatibility.md.
 
 ## Shared architecture
 
@@ -114,7 +114,7 @@ event order, which services continue, and timing follow observed firmware contra
 Crashes report a real failure and preserve persistent data; they do not certify
 an authentic return to LiveArea. Host process organization must not change these rules.
 
-## Decisions awaiting approval
+## Approved decisions
 
 Current implementation for every row: none. These choices refine the already
 approved seven boundaries; they do not change the goal or authorize silent fallbacks.
@@ -137,9 +137,27 @@ An unknown variant is a compatibility blocker, not success or a hidden fallback.
 
 ### Approval record
 
-2026-12-07: initial requirements accepted as given; D1–D6 proposed, **no maintainer
-approval recorded**. Repository/documentation publication does not approve them.
-Record accepted IDs, any amendment and the maintainer's decision date here.
+2026-12-07: the maintainer explicitly approved D1, D2, D3, D4, D5 and D6:
+
+- D1: integrate only audited MIT vitarecomp components; fix demonstrated loader,
+  ARM/Thumb, VFP/NEON, TLS and module gaps in shared components. No game profiles
+  or second runtime.
+- D2: homebrew first; original LiveArea/SceShell code and resources over faithful,
+  explicit HLE remain mandatory. No visually recreated system UI.
+- D3: software guest graphics/GXM/USSE is the initial fidelity reference; prepare
+  shaders offline and preserve every effect. Propose Vulkan/D3D12 acceleration
+  later over the same guest state.
+- D4: one host process per console with actual guest processes, memory, scheduler,
+  interrupts and synchronization owned by the shared runtime.
+- D5: unknown dynamic code stops explicitly with evidence for later offline AOT;
+  no silent interpreter/JIT fallback.
+- D6: PCH-1000 and authorized homebrews first; other models follow without title hacks.
+
+First required milestone: import → offline AOT → original code execution → video,
+audible audio and working input, validated with two independent homebrews and a
+separate GXM test. Then advance toward original LiveArea modules. Builds, fixtures
+and documentation alone do not fulfill that milestone. These decisions need no
+renewed approval; new architectural changes still follow AGENTS.md.
 
 ## Implementation sequence after approval
 
@@ -158,6 +176,27 @@ Record accepted IDs, any amendment and the maintainer's decision date here.
 6. Demonstrate original LiveArea → prepared app → PS → LiveArea → resume/close,
    save/reload and state preservation; then advance across unrelated games/models.
 
-No original software or firmware was supplied in this empty workspace. There is
-no approved execution integration or configured C++ toolchain on PATH. These are
-current blockers; none is a reason to fabricate a functional milestone.
+## Current implementation boundary
+
+The Windows runtime executes two unchanged VitaSDK homebrews through offline
+native C++ generated from their original ARM/Thumb instructions. It owns one
+initial thread, memory regions, module identities/imports, TLS slots, uncontended
+mutex state, display, raw audio and controls. Generated execution dispatches by
+prepared PC/mode to static native statements. The runtime contains no decoder,
+compiler or interpreter/JIT fallback. Unknown instructions, imports, addresses
+and protected executable writes stop with local evidence. The emitter is own code;
+only the pinned MIT decoder is adopted from vitarecomp.
+
+This is not a complete Vita kernel: process isolation, guest scheduling/multicore,
+interrupts, exclusive monitors/coherence, full module generations/relocation/TLS
+and lifecycle remain required. Host time and bounded initial memory pools are
+implementation limits, not hardware conformance evidence. Unsupported memory
+types/options, contended synchronization and unimplemented FP paths stop.
+
+The user's 3.74 PUP was extracted locally with a pinned external Vita3K CLI, then
+original SELF modules were converted offline with pinned MIT sceutils. Extracted
+originals and derivatives remain ignored. This preparation tool does not participate
+in guest execution. The original SceShell inventory exposes function and variable
+providers; binding/relocation and required services are execution blockers.
+GXM currently stops at initialization. Full software GXM/USSE and original
+LiveArea remain mandatory; the first milestone is still open until GXM passes.

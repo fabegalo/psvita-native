@@ -1,7 +1,29 @@
 {
   "schema_version": 1,
   "audited_on": "2026-12-07",
-  "dependencies": [],
+  "dependencies": [
+    {
+      "repository": "sp00nznet/vitarecomp",
+      "revision": "6ed4a5c59045706292c8ec03dfe5207ecc4033a4",
+      "license": "MIT",
+      "license_path": "third_party/vitarecomp/LICENSE",
+      "license_sha256": "b74f1450f6b98e06888f4ea0dd1710518ccb87c5b344a3e779e918c13773251e",
+      "approval": "D1 approved by maintainer on 2026-12-07; selected offline decoder only",
+      "selected_files": [
+        {
+          "path": "third_party/vitarecomp/decode.c",
+          "sha256": "aec59b6b1d44a64fd81a703c43e2af16f39710fb8b928949492b1ed74fb356cc",
+          "upstream_path": "tools/armrecomp/decode.c"
+        },
+        {
+          "path": "third_party/vitarecomp/decode.h",
+          "sha256": "89b568001eba5a6aa624c5a258c663d806bde90fec76d07c057addc5f392401a",
+          "upstream_path": "tools/armrecomp/decode.h"
+        }
+      ],
+      "adaptations": []
+    }
+  ],
   "tooling": [
     {
       "repository": "actions/checkout",

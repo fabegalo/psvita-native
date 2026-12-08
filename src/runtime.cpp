@@ -126,7 +126,11 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
 }
 [[noreturn]]void Machine::fault(uint32_t pc,uint32_t raw,const char* why){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
-    for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
+    for(size_t index=0;index<modules.size();index++){
+        auto& module=modules[index];auto instructions=module.instructions;auto& batch=kernel_objects->native_batch;
+        if(batch&&batch->module==index)instructions+=batch->cpu->instructions-batch->before;
+        evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<instructions<<std::hex<<"\n";
+    }
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
@@ -484,7 +488,10 @@ void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
     if(module->state==ModuleState::mapped||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
-    auto before=c.instructions;module->execute(*this,c,budget);auto used=c.instructions-before;module->instructions+=used;
+    if(kernel_objects->native_batch)fault(c.r[15],0,"nested host native dispatch is not implemented");
+    auto before=c.instructions;kernel_objects->native_batch=KernelObjects::NativeBatch{size_t(module-modules.begin()),&c,before};
+    try{module->execute(*this,c,budget);}catch(...){module->instructions+=c.instructions-before;kernel_objects->native_batch.reset();throw;}
+    kernel_objects->native_batch.reset();auto used=c.instructions-before;module->instructions+=used;
     if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
 }}
 int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int id){

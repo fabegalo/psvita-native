@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <fstream>
+#include <iterator>
 #include <chrono>
 #include <thread>
 using namespace psvn;
@@ -11,6 +13,14 @@ namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value)throw Fault(reason);}
 int main(){
+    Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
+    accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();
+    counted_module.state=ModuleState::started;counted_module.code_base=0x1000;counted_module.code_size=4;
+    counted_module.execute=[](Machine& m,Cpu& cpu,unsigned budget){cpu.instructions+=budget==3?3:2;if(budget!=3)m.fault(cpu.r[15],0,"owned native stop");};
+    accounted.dispatch(accounted_cpu,3);check(counted_module.instructions==3,"successful native batches count completed instructions");
+    bool accounting_stop=false;try{accounted.dispatch(accounted_cpu,5);}catch(const Fault&){accounting_stop=true;}
+    std::ifstream accounting_file("aot-stop.txt");std::string accounting_text((std::istreambuf_iterator<char>(accounting_file)),{});
+    check(accounting_stop&&accounting_text.find("instructions=5")!=std::string::npos&&counted_module.instructions==5&&!accounted.kernel_objects->native_batch,"fault evidence and final module counter include the interrupted native batch exactly once");
     Cpu c;
     check(c.add(0xffffffffu,0,1,true)==0,"ADC wraps");
     check(c.cond(0)&&c.cond(2)&&!c.cond(6),"ADC carry/zero without overflow");

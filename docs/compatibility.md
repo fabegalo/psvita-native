@@ -98,9 +98,9 @@ scratch buffer, copy a rectangle to the display buffer and fill a central stripe
 Replay Right changes the requested colors. The runtime implements these actual
 operations over mapped shared memory; it contains no test-pattern or title logic.
 
-In the four-second Right session, 5,420,032 guest instructions produced 148
-presentations and 130,874 input reads (80,431 nonzero). SceLibKernel executed
-2,409,400 instructions. GXM recorded eight fills, two copies and two finishes,
+In the four-second Right session, 6,340,023 guest instructions produced 160
+presentations and 153,312 input reads (98,597 nonzero). SceLibKernel executed
+2,813,302 instructions. GXM recorded eight fills, two copies and two finishes,
 covering 3,313,664 pixel writes. A neutral four-second control recorded four
 fills, one copy and one finish, covering 1,656,832 pixel writes. Every one of the
 522,240 final pixels matched the expected guest-requested colors in each session,
@@ -122,13 +122,15 @@ After the original module-list blocker was fixed, both unchanged VitaSDK samples
 completed their own cleanup and exited with status zero, before the six-second
 session limit. Control replay used Right at 1500 ms, neutral at 2500 ms and
 Select+Start+L+R (0x309) at 3000 ms. Audio replay used Square at 1500 ms, release
-at 1800 ms and Start (0x8) at 3000 ms. The control run recorded 45,118,213
-instructions and 173 presentations; the audio run recorded 11,539,697 instructions,
-138 presentations, 34,560 PCM frames and 34,816 nonzero channel samples.
-Original SceLibKernel executed 696,600 and 131,830 instructions respectively.
+at 1800 ms and Start (0x8) at 3000 ms. The control run recorded 45,693,471
+instructions and 173 presentations; the audio run recorded 12,219,580 instructions,
+138 presentations, 36,608 PCM frames and 38,400 nonzero channel samples.
+Original SceLibKernel executed 704,826 and 134,872 instructions respectively.
 The original debug-screen finalizer disables scanout with a null framebuffer,
 then frees the buffer; original library code also deletes actual lwmutex objects.
 These runs end with `guest_process_exit status=0`, not `bounded_session_end`.
+These latest sample/transfer records use code checkpoint `140c952`; original
+SceShell under the same runtime stops on its explicitly unspecified wakeup factor.
 
 The separate module probe executed 54,100 instructions and exited zero after
 requiring a nonempty ordinary list, unique positive UIDs and correct one-entry
@@ -274,6 +276,9 @@ The cancellation passed in original execution. SceShell next requested
 original permission check and raw shared word, but no hardware/startup source is
 selected. It stops on unspecified state. The explicit direct-entry startup
 proposal is [D9, awaiting validation](architecture.md#d9--explicit-console-startup-context-pending-validation).
+The original native session reproduced that precise missing-descriptor stop at
+`0x81457828`, NID `0x718b98bb`, after RTC cancellation. The checked startup value
+has not been fabricated to advance past it.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

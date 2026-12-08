@@ -116,7 +116,15 @@ barrier, unmatched unlocks, cross-thread release within one process and isolatio
 from another process. Thread exit/return preserves the process's locks; process
 exit with held locks stops pending original process-storage cleanup. Original
 Processmgr's storage getter and ScePower 3.74 establish the ownership. Only type
-zero is implemented; idle timers, suspend/resume and power callbacks remain unsupported.
+zero is implemented; suspend/resume and power callbacks remain unsupported.
+Default power-tick tests check all eight freshly cleared idle slots, calling-process
+activity, preservation of the first pending timestamp and rejection of other masks.
+Activity uses the shared monotonic clock. Callback registration, expiry and display/
+input policy are not implemented; no callback or physical interrupt timing is certified.
+The privileged VSH power-switch setter checks original capabilities, stores its
+single three-bit user policy argument and preserves state on invalid values.
+Its idle-expiry side effect is absent for the supported freshly cleared slots;
+callback/expiry configuration still stops before unsupported effects could be lost.
 
 ## Local corpus and preparation tools
 

@@ -381,10 +381,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"){
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
         if(!((*capability)[0]&0x40))result=0x80010058u;
+        else if(n=="vshPowerSetPowerSwMode"){
+            if(r[0]&~7u)result=0x802b0000u;
+            // Fresh idle slots cannot be expired; callback registration/expiry remains unsupported.
+            else kernel_objects->power_switch_mode=r[0];
+        }
         else{
             if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model service profile is not implemented for this model_info");
             if(n=="vshSblAimgrIsDolce"){
@@ -481,6 +486,13 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 --kernel_objects->power_locks;--process.power_suspend_locks;
             }
         }
+    }
+    else if(n=="sceKernelPowerTick"){
+        if(r[0]||!threads.contains(current))fault(r[15],im.nid,"only default power ticks with unconfigured idle callbacks are implemented");
+        auto& process=kernel_objects->processes.at(int(process_id(*this,c)));poll();
+        for(auto& pending:kernel_objects->pending_idle_activity)if(!pending)pending=microseconds;
+        if(!process.pending_power_activity)process.pending_power_activity=microseconds;
+        ++kernel_objects->power_ticks;
     }
     else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){
         if(kernel_objects->power_locks)fault(r[15],im.nid,"process exit with power locks requires original power/process-storage cleanup");

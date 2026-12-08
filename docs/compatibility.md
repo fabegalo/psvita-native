@@ -258,6 +258,13 @@ VRECPE and VRECPS subsequently passed in original execution. SceShell printed
 its original release/build identification and reached `sceKernelPowerLock(0)`.
 At that stop it had executed 213,115 instructions, Paf 793,786 and SceLibKernel
 386,782. GXM remained uninitialized, and no original LiveArea pixels had appeared.
+PowerLock(0) then retained one console lock and the original SceShell reached
+PowerTick(0), with 213,126 SceShell instructions. The lock's process ownership was
+corroborated through the original Processmgr process-local-storage getter; it is
+shared by threads of that process.
+The default tick then passed and SceShell requested the privileged power-switch
+policy setter with mode 4. The service has one argument; the other live register
+is not a hold-time parameter. Power callbacks and suspend/resume remain unvalidated.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

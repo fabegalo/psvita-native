@@ -352,6 +352,20 @@ int main(){
     power.current=2;auto& returning=power.threads.at(2).cpu;returning.r[15]=0xfffffffdu;power.dispatch(returning,1);check(power.threads.at(2).state==Thread::exited&&power.kernel_objects->power_locks==1,"implicit thread return also preserves process-local power ownership");
     power.current=1;
     power.imports.emplace(0x3030,Import{0x3030,1,4,"sceKernelExitProcess"});power_cpu.r[15]=0x3030;blocked=false;try{power.service(power_cpu);}catch(const Fault&){blocked=true;}check(blocked&&!power.process_exited&&power.running,"process exit cannot discard a live console power lock");
+    Machine activity;activity.threads.emplace(1,Thread{});activity.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelPowerTick"});auto& ticking=activity.threads.at(1).cpu;
+    ticking.r[15]=0x3000;ticking.r[0]=0;ticking.r[1]=0xdeadbeef;activity.service(ticking);
+    auto pending=activity.kernel_objects->pending_idle_activity;
+    check(!ticking.r[0]&&ticking.r[1]==0xdeadbeef&&std::all_of(pending.begin(),pending.end(),[&](const auto& stamp){return stamp&&*stamp==activity.microseconds;})&&activity.kernel_objects->processes.at(1).pending_power_activity==pending[0],"default power tick records actual shared-clock activity for every empty slot and its calling process");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));ticking.r[15]=0x3000;activity.service(ticking);
+    check(activity.kernel_objects->power_ticks==2&&activity.microseconds>*pending[0]&&activity.kernel_objects->pending_idle_activity==pending&&activity.kernel_objects->processes.at(1).pending_power_activity==pending[0],"repeated ticks preserve the first pending epoch until the power worker handles it");
+    ticking.r[15]=0x3000;ticking.r[0]=1;blocked=false;try{activity.service(ticking);}catch(const Fault&){blocked=true;}
+    check(blocked&&activity.kernel_objects->power_ticks==2&&activity.kernel_objects->pending_idle_activity==pending,"unsupported callback masks cannot fabricate timer activity");
+    activity.imports.emplace(0x3010,Import{0x3010,1,2,"vshPowerSetPowerSwMode"});ticking.r[15]=0x3010;ticking.r[0]=4;blocked=false;try{activity.service(ticking);}catch(const Fault&){blocked=true;}check(blocked&&!activity.kernel_objects->power_switch_mode,"switch policy cannot bypass absent process capabilities");
+    model_query.imports.emplace(0x3030,Import{0x3030,1,4,"vshPowerSetPowerSwMode"});model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    model_cpu.r[15]=0x3030;model_cpu.r[0]=4;model_query.service(model_cpu);check(model_cpu.r[0]==0x80010058u&&!model_query.kernel_objects->power_switch_mode,"switch policy retains the original system-program permission error");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    for(uint32_t mode:{4u,7u,0u}){model_cpu.r[15]=0x3030;model_cpu.r[0]=mode;model_cpu.r[1]=1000;model_query.service(model_cpu);check(!model_cpu.r[0]&&model_query.kernel_objects->power_switch_mode==mode&&model_cpu.r[1]==1000,"switch policy stores its sole mode argument in shared power state");}
+    model_cpu.r[15]=0x3030;model_cpu.r[0]=8;model_query.service(model_cpu);check(model_cpu.r[0]==0x802b0000u&&!model_query.kernel_objects->power_switch_mode,"invalid power-switch policy preserves state and returns the original power error");
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

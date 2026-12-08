@@ -123,6 +123,14 @@ int main(){try{
         discovered.r[15]=entry;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
         if(!stopped)throw Fault("invalid RBIT encoding/base must stop");
     }
+    for(auto test:std::array<std::array<uint32_t,5>,4>{{{0x1240,6,2,4,2},{0x1244,32,32,36,4},{0x124d,62,60,58,2},{0x1251,60,56,60,4}}}){
+        Cpu neon;neon.r[15]=test[0];neon.v.fill(0xcafebabe);neon.cpsr=0xf80f0000;neon.fpscr=0xfbf79f00;
+        for(unsigned lane=0;lane<test[4];lane++){neon.v[test[2]+lane]=lane&1?0x80000000:0x3fc00000;neon.v[test[3]+lane]=lane&1?0xc0000000:0x40000000;}
+        auto before=neon.v;reachable_code(reached,neon,1);
+        for(unsigned j=0;j<64;j++)if(neon.v[j]!=(j>=test[1]&&j<test[1]+test[4]?((j-test[1])&1?0u:0x40400000u):before[j]))throw Fault("NEON floating multiply lane/register/alias mismatch");
+        if(neon.cpsr!=0xf80f0000||neon.fpscr!=0xfbf79f00)throw Fault("exact NEON floating multiply changed status");
+    }
+    for(auto pc:{0x1259u,0x125du,0x1260u,0x1264u}){discovered.r[15]=pc;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}if(!stopped)throw Fault("invalid NEON floating multiply encoding must stop");}
     struct ListCase {uint32_t pc;bool load;unsigned first,words,base;int writeback;};
     for(auto test:std::array<ListCase,10>{{
         {0x114c,false,40,4,1,0},{0x1150,true,60,4,2,0},{0x1154,false,1,3,3,0},{0x1158,true,29,3,4,0},

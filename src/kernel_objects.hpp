@@ -23,6 +23,8 @@ struct KernelObjects {
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;
+    struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
+    std::map<uint32_t,LwCond> lwconds;
     struct MessagePipe {
         std::string name;
         uint32_t type,attributes,creator,caller;

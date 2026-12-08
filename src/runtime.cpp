@@ -256,7 +256,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         auto found=lwmutexes.find(r[0]);
         if(found==lwmutexes.end()||read(r[0]+16,4)!=uint32_t(found->second))fault(r[15],im.nid,"unknown lwmutex deletion");
         if(read(r[0]+4,4))fault(r[15],im.nid,"lwmutex deletion needs unimplemented waiter wakeup");
+        for(const auto& [work,condition]:kernel_objects->lwconds)if(condition.mutex_uid==uint32_t(found->second))fault(r[15],im.nid,"lwmutex deletion with attached conditions is not implemented");
         lwmutexes.erase(found);
+    }
+    else if(n=="sceKernelCreateLwCond"||n=="_sceKernelCreateLwCond"){
+        uint32_t mutex=r[3],option;
+        if(n=="_sceKernelCreateLwCond"){ptr(r[3],16);mutex=read(r[3],4);option=read(r[3]+4,4);}
+        else option=read(r[13],4);
+        if(!r[0]||r[0]%4||(r[2]&~0x2000u)||kernel_objects->lwconds.contains(r[0]))fault(r[15],im.nid,"unsupported lwcond work area/attributes");
+        if(option&&read(option,4)>4)fault(r[15],im.nid,"extended lwcond options are not implemented");
+        auto found=lwmutexes.find(mutex);
+        if(found==lwmutexes.end()||read(mutex+16,4)!=uint32_t(found->second))fault(r[15],im.nid,"lwcond requires a live registered lwmutex");
+        auto name=string(r[1]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid lwcond name");
+        auto output=ptr(r[0],16,true);
+        if(kernel_objects->lwconds.size()>=2048)fault(r[15],im.nid,"lwcond process object budget exhausted");
+        uint32_t uid=uint32_t(next_id++);
+        kernel_objects->lwconds.emplace(r[0],KernelObjects::LwCond{name,r[2],mutex,uint32_t(found->second),uid});
+        std::memset(output,0,16);write(r[0],uid,4);write(r[0]+4,uint32_t(found->second),4);
+    }
+    else if(n=="sceKernelDeleteLwCond"||n=="_sceKernelDeleteLwCond"){
+        auto found=kernel_objects->lwconds.find(r[0]);
+        if(found==kernel_objects->lwconds.end()||read(r[0],4)!=found->second.uid)result=0xc00281c1u;
+        else{ptr(r[0],16,true);kernel_objects->lwconds.erase(found);write(r[0],0xffffffffu,4);write(r[0]+4,0xffffffffu,4);}
     }
     else if(n=="sceKernelCreateSema"||n=="_sceKernelCreateSema"){
         auto name=string(r[0]);uint32_t maximum=r[3],options;

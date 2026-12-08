@@ -180,6 +180,12 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        bool vector_multiply=i.mode==ARM_T32?(w&0xffa00f10u)==0xff000d10u:(w&0xffa00f10u)==0xf3000d10u;
+        if(vector_multiply){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
+            if((w&(1u<<20))||(words==4&&((dest|left|right)&1)))throw std::runtime_error("invalid/unsupported NEON floating multiply encoding");
+            return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary(8,false,"+lit(dest*2)+"+j,"+lit(left*2)+"+j,"+lit(right*2)+"+j);}";
+        }
         bool reverse=i.mode==ARM_T32?(h&0xfff0)==0xfa90&&(tail&0xf0f0)==0xf0a0:
             (w>>28)!=15&&(w&0x0fff0ff0u)==0x06ff0f30u;
         if(reverse){

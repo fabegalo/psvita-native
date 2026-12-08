@@ -12,7 +12,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initializer completed successfully with the caller's 24-byte startup arguments; SceShell resumed | 65,495 SceShell instructions and 547,012 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
+| Original 3.74 SceShell/LiveArea | Original Paf initializer completed successfully with the caller's 24-byte startup arguments; SceShell resumed | 109,429 SceShell instructions and 552,803 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -98,10 +98,10 @@ scratch buffer, copy a rectangle to the display buffer and fill a central stripe
 Replay Right changes the requested colors. The runtime implements these actual
 operations over mapped shared memory; it contains no test-pattern or title logic.
 
-In the four-second Right session, 6,160,024 guest instructions produced 158
-presentations and 148,922 input reads (96,582 nonzero). SceLibKernel executed
-2,734,277 instructions. GXM recorded eight fills, two copies and two finishes,
-covering 3,313,664 pixel writes. A neutral three-second control recorded four
+In the four-second Right session, 5,420,032 guest instructions produced 148
+presentations and 130,874 input reads (80,431 nonzero). SceLibKernel executed
+2,409,400 instructions. GXM recorded eight fills, two copies and two finishes,
+covering 3,313,664 pixel writes. A neutral four-second control recorded four
 fills, one copy and one finish, covering 1,656,832 pixel writes. Every one of the
 522,240 final pixels matched the expected guest-requested colors in each session,
 including the border and copied rectangle. These are device transfers, not USSE
@@ -122,10 +122,10 @@ After the original module-list blocker was fixed, both unchanged VitaSDK samples
 completed their own cleanup and exited with status zero, before the six-second
 session limit. Control replay used Right at 1500 ms, neutral at 2500 ms and
 Select+Start+L+R (0x309) at 3000 ms. Audio replay used Square at 1500 ms, release
-at 1800 ms and Start (0x8) at 3000 ms. The control run recorded 45,837,293
-instructions and 172 presentations; the audio run recorded 12,049,871 instructions,
-139 presentations, 36,096 PCM frames and 37,888 nonzero channel samples.
-Original SceLibKernel executed 706,880 and 134,080 instructions respectively.
+at 1800 ms and Start (0x8) at 3000 ms. The control run recorded 45,118,213
+instructions and 173 presentations; the audio run recorded 11,539,697 instructions,
+138 presentations, 34,560 PCM frames and 34,816 nonzero channel samples.
+Original SceLibKernel executed 696,600 and 131,830 instructions respectively.
 The original debug-screen finalizer disables scanout with a null framebuffer,
 then frees the buffer; original library code also deletes actual lwmutex objects.
 These runs end with `guest_process_exit status=0`, not `bounded_session_end`.
@@ -245,6 +245,11 @@ and the waiting SceShell caller resumed. At the next stop, `vshSblAimgrIsDolce`,
 SceShell had executed 65,495 instructions, Paf 547,012 and SceLibKernel 280,124.
 These Paf counts include calls after its initializer returned. Common GUI Dialog
 remained mapped without being started, and GXM remained uninitialized.
+The privileged Dolce query then passed for the initial retail PCH-1000 profile.
+SceShell reached `_sceKernelCreateLwCond` after 103,488 instructions. Following
+real condition-object creation, it reached a NEON floating-point vector multiply
+at `0x811440b9`, with 109,429 SceShell, 552,803 Paf and 283,187 SceLibKernel
+instructions. GXM still had not initialized; there were no original UI pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

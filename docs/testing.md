@@ -41,6 +41,10 @@ Event-flag contracts check the initial/current patterns, OR set, AND clear,
 clear-all by zero, full info layout and invalid user UID after deletion. The raw
 packed ABIs and PUID error prefixes were corroborated against original Threadmgr
 3.74; no kernel disassembly or original instruction bytes are published.
+Lightweight-condition checks cover the original packed create ABI, a live shared
+mutex association, unique object UID, exact 16-byte work layout, invalid attributes,
+deletion/invalidation and the unknown-condition error. Destruction of an attached
+mutex and condition waits/signals remain explicit unsupported paths.
 The timed-initializer regression runs other ready work during an actual guest
 wait, checks the wake deadline and verifies the module is not marked initialized
 until its original return. Process ownership and absent AppMgr launch context are
@@ -72,6 +76,14 @@ Scalar RBIT follows [Armv7 A8.8.145](https://documentation-service.arm.com/stati
 Owned fixtures check bit endpoints, alternating/dense patterns, in-place results,
 ARM conditions, status preservation, ARM's allowed SP operand, Thumb's forbidden
 SP/PC operands and its duplicate-source consistency rule.
+NEON VMUL.f32 uses integer significand multiplication and nearest-even rounding,
+with default NaNs, signed zeros, input flush/IDC, pre-rounding output flush/UFC,
+overflow and sticky exceptions. It does not inherit scalar VFP control modes.
+Owned cases cover both ISA modes, D/Q registers, high banks, aliases, unsupported
+sizes, odd quad groups, NaNs/infinities, tiny results and both tie directions.
+The arithmetic follows [VMUL, Armv7 A8.8.352](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=961),
+[flush-to-zero](https://documentation-service.arm.com/static/5f8dc043f86e16515cdbbc92#page=68)
+and [cumulative exceptions](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=69).
 VFP register-list fixtures cover ARM/Thumb increment-after forms without
 writeback, high double registers, odd-numbered single registers, writeback and
 decrement-before loads. They check exact memory/register ranges, preserved status,

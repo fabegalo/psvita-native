@@ -30,8 +30,34 @@ template<class T>T binary(unsigned op,T aa,T bb,T old){
     case 6:{volatile T product=a*b;v=supported(old)-product;break;}case 7:v=-(a*b);break;
     default:throw Fault("unsupported VFP arithmetic");}return supported(T(v));
 }
+uint32_t neon_multiply(Cpu& cpu,uint32_t a,uint32_t b){
+    auto unpack=[&](uint32_t value){if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;};
+    a=unpack(a);b=unpack(b);
+    uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu,sign=(a^b)&0x80000000u;
+    if(aa>0x7f800000u||bb>0x7f800000u){
+        if((aa>0x7f800000u&&!(a&0x400000u))||(bb>0x7f800000u&&!(b&0x400000u)))cpu.fpscr|=1;
+        return 0x7fc00000u;
+    }
+    if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa)){cpu.fpscr|=1;return 0x7fc00000u;}
+    if(aa==0x7f800000u||bb==0x7f800000u)return sign|0x7f800000u;
+    if(!aa||!bb)return sign;
+    uint64_t product=uint64_t((a&0x7fffffu)|0x800000u)*((b&0x7fffffu)|0x800000u);
+    unsigned shift=product&(1ull<<47)?24:23;
+    int exponent=int(aa>>23)+int(bb>>23)-127+int(shift-23);
+    // Advanced SIMD flushes a tiny exact result before rounding, without setting IXC.
+    if(exponent<=0){cpu.fpscr|=8;return sign;}
+    uint32_t significand=uint32_t(product>>shift);
+    uint64_t remainder=product&((1ull<<shift)-1),half=1ull<<(shift-1);
+    if(remainder)cpu.fpscr|=16;
+    if(remainder>half||(remainder==half&&(significand&1)))++significand;
+    if(significand==0x1000000u){significand>>=1;++exponent;}
+    if(exponent>=255){cpu.fpscr|=0x14;return sign|0x7f800000u;}
+    return sign|(uint32_t(exponent)<<23)|(significand&0x7fffffu);
 }
-void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){Environment env(*this);
+}
+void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
+    if(op==8){if(dp)throw Fault("Advanced SIMD multiply requires a 32-bit lane");v.at(vd)=neon_multiply(*this,v.at(vn),v.at(vm));return;}
+    Environment env(*this);
     if(dp)df(vd,binary(op,df(vn),df(vm),df(vd)));else sf(vd,binary(op,sf(vn),sf(vm),sf(vd)));
 }
 void Cpu::fp_compare(bool dp,unsigned vd,int vm){Environment env(*this);

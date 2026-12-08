@@ -224,3 +224,20 @@ rbit_thumb:
 .arm
     .word 0xe6ff4f3f // ARM PC source.
     .word 0xe6ffff31 // ARM PC destination.
+.arm
+neon_multiply_arm:
+    vmul.f32 d3, d1, d2
+    vmul.f32 q8, q8, q9
+    bx lr
+.thumb
+.thumb_func
+neon_multiply_thumb:
+    vmul.f32 d31, d30, d29
+    vmul.f32 q15, q14, q15
+    bx lr
+.balign 4
+    .hword 0xff00, 0x1d52 // Odd quad destination.
+    .hword 0xff10, 0x0d12 // Unsupported size.
+.arm
+    .word 0xf3001d52 // Odd quad destination.
+    .word 0xf3100d12 // Unsupported size.

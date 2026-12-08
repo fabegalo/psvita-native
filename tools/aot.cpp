@@ -14,6 +14,15 @@ extern "C" {
 static std::string emit(const arm_insn&);
 static bool decode_instruction(const std::vector<uint8_t>& bytes,uint32_t base,uint32_t pc,arm_mode mode,arm_insn& instruction){
     if(!arm_decode(bytes.data(),base,uint32_t(bytes.size()),pc,mode,&instruction))return false;
+    uint32_t raw=instruction.raw;
+    if(instruction.width==4&&((mode==ARM_T32&&(raw&0xffa00e00u)==0xec800a00u)||
+       (mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0fa00e00u)==0x0c800a00u))){
+        // The pinned decoder omits increment-after VFP lists without writeback.
+        instruction.op=raw&(1u<<20)?OP_VLDM:OP_VSTM;instruction.cls=raw&(1u<<20)?A_LOADM:A_STOREM;
+        instruction.rn=(raw>>16)&15;instruction.vfp_dp=(raw>>8)&1;
+        instruction.vd=instruction.vfp_dp?((raw>>12)&15)|((raw>>18)&16):((raw>>11)&30)|((raw>>22)&1);
+        instruction.imm=(raw&255)/(instruction.vfp_dp?2:1);instruction.mem_add=1;instruction.writeback=0;
+    }
     if(mode==ARM_T32&&instruction.width==4){
         unsigned head=instruction.raw>>16,tail=instruction.raw&65535,condition=(head>>6)&15;
         // The pinned decoder mistakes some negative T3 branches for system instructions.
@@ -171,6 +180,26 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        unsigned immediate=((w>>16)&63)|((w>>1)&64);
+        bool right=i.mode==ARM_T32?(w&0xef800f10u)==0xef800010u:(w&0xfe800f10u)==0xf2800010u;
+        bool vector_shift=right||(i.mode==ARM_T32?(w&0xff800f10u)==0xef800510u:(w&0xff800f10u)==0xf2800510u);
+        if(vector_shift&&immediate>=8){
+            unsigned width=1u<<(31-std::countl_zero(immediate)),shift=right?2*width-immediate:immediate-width;
+            unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16),count=(w&64)?2:1;
+            if(count==2&&((dest|source)&1))throw std::runtime_error("invalid NEON quad shift register group");
+            auto mask=width==64?"~uint64_t(0)":std::to_string((uint64_t(1)<<width)-1)+"ull";
+            std::string shifted="((element<<"+lit(shift)+")&"+mask+")";
+            if(right){
+                shifted=shift==width?"0ull":"(element>>"+lit(shift)+")";
+                bool sign=!(w&(i.mode==ARM_T32?1u<<28:1u<<24));
+                if(sign){uint64_t bits=width==64?~uint64_t(0):(uint64_t(1)<<width)-1,fill=shift==width?bits:bits^(bits>>shift);
+                    shifted+="|((element&"+std::to_string(uint64_t(1)<<(width-1))+"ull)?"+std::to_string(fill)+"ull:0ull)";}
+            }
+            std::string s="{uint64_t input[2]={";
+            for(unsigned j=0;j<count;j++){if(j)s+=",";s+="uint64_t(c.v["+std::to_string((source+j)*2)+"])|(uint64_t(c.v["+std::to_string((source+j)*2+1)+"])<<32)";}
+            s+="};for(unsigned bank=0;bank<"+lit(count)+";bank++){uint64_t value=0;for(unsigned lane=0;lane<64;lane+="+lit(width)+"){uint64_t element=(input[bank]>>lane)&"+mask+";value|=("+shifted+")<<lane;}c.v["+lit(dest*2)+"+bank*2]=uint32_t(value);c.v["+lit(dest*2+1)+"+bank*2]=uint32_t(value>>32);}}";
+            return s;
+        }
         if((i.mode==ARM_T32&&(h&0xfff0)==0xfac0&&(tail&0xf0f0)==0xf050)||
            (i.mode==ARM_A32&&(w>>28)!=15&&(w&0x0ff00ff0u)==0x06600ff0u)){
             unsigned left=i.mode==ARM_T32?h&15:(w>>16)&15,right=w&15,out=(w>>(i.mode==ARM_T32?8:12))&15;
@@ -226,6 +255,17 @@ static std::string emit(const arm_insn& i) {
             if(to_core)return D(rt,"c.v["+std::to_string(d)+"]")+D(rt2,"c.v["+std::to_string(d+1)+"]");
             return "c.v["+std::to_string(d)+"]="+R(rt)+";c.v["+std::to_string(d+1)+"]="+R(rt2)+";";
         }
+    }
+    if(i.op==OP_VLDM||i.op==OP_VSTM){
+        unsigned words=i.imm*(i.vfp_dp?2:1),first=i.vd*(i.vfp_dp?2:1);
+        if(i.vd<0||!words||first+words>(i.vfp_dp?64u:32u)||(i.vfp_dp&&(words>32||(i.raw&1)))||
+           (i.writeback&&((i.raw>>24)&1)==((i.raw>>23)&1))||
+           (i.mode==ARM_A32&&(i.raw>>28)==15)||
+           (i.rn==15&&(i.mode==ARM_T32||i.writeback)))throw std::runtime_error("unsupported VFP register-list range/base or legacy odd count");
+        auto s="{uint32_t a="+R(i.rn)+(i.mem_add?"":"-"+lit(words*4))+";";
+        s+="if(a&3u)m.fault("+lit(i.addr)+",a,\"unaligned VFP register-list transfer\");";
+        for(unsigned j=0;j<words;j++)s+=i.op==OP_VLDM?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
+        if(i.writeback)s+=D(i.rn,R(i.rn)+(i.mem_add?"+":"-")+lit(words*4));return s+"}";
     }
     if(i.mode==ARM_A32)return emit_arm(i);
     auto flags=i.sets_flags?"flags":"false";
@@ -427,13 +467,6 @@ static std::string emit(const arm_insn& i) {
     case OP_SXTB:case OP_SXTH:case OP_UXTB:case OP_UXTH:
         return D(i.rd,i.op==OP_SXTB?"uint32_t(int32_t(int8_t("+R(i.rm)+")))":i.op==OP_SXTH?"uint32_t(int32_t(int16_t("+R(i.rm)+")))":R(i.rm)+(i.op==OP_UXTB?"&255u":"&65535u"));
     case OP_REV:return D(i.rd,"(("+R(i.rm)+"&255u)<<24)|(("+R(i.rm)+"&65280u)<<8)|(("+R(i.rm)+">>8)&65280u)|("+R(i.rm)+">>24)");
-    case OP_VLDM:case OP_VSTM:{
-        unsigned words=i.imm*(i.vfp_dp?2:1),first=i.vd*(i.vfp_dp?2:1);
-        if(first+words>64)throw std::runtime_error("VFP register range");
-        auto s="{uint32_t a="+R(i.rn)+(i.mem_add?"":"-"+lit(words*4))+";";
-        for(unsigned j=0;j<words;j++)s+=i.op==OP_VLDM?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
-        if(i.writeback)s+=D(i.rn,R(i.rn)+(i.mem_add?"+":"-")+lit(words*4));return s+"}";
-    }
     case OP_VLDR:case OP_VSTR:{
         unsigned first=i.vd*(i.vfp_dp?2:1),words=i.vfp_dp?2:1;
         auto s="{uint32_t a="+mem()+";";

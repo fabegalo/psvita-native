@@ -115,3 +115,67 @@ uqsub_thumb:
     uqsub8 r2, r0, r1
 uqsub_done:
     b uqsub_done
+.balign 4
+.arm
+vshl_arm:
+    vshl.i8 d3, d1, #0
+    vshl.i16 q2, q1, #15
+    vshl.i32 d7, d31, #31
+    vshl.i64 q8, q8, #63
+    bx lr
+.thumb
+.thumb_func
+vshl_thumb:
+    vshl.i64 d19, d16, #32
+    vshl.i8 q1, q2, #7
+    vshl.i16 d31, d3, #0
+    vshl.i32 q8, q8, #31
+    bx lr
+.balign 4
+.arm
+vshl_invalid:
+    .word 0xf29f5552
+.arm
+vfp_lists_arm:
+    vstmia r1, {d20-d21}
+    vldmia r2, {d30-d31}
+    vstmia r3, {s1-s3}
+    vldmia r4, {s29-s31}
+.thumb
+.thumb_func
+vfp_lists_thumb:
+    vstmia r1, {d20-d21}
+    vldmia r2, {d30-d31}
+    vstmia r3, {s1-s3}
+    vldmia r4, {s29-s31}
+    vstmia r1!, {d16-d17}
+    vldmdb r2!, {d18-d19}
+    vstr d20, [r1, #4]
+    vmov d31, r0, r1
+    .hword 0xecc1, 0x4b05 // Unsupported legacy odd-count list.
+    .hword 0xec9f, 0x0b04 // Invalid Thumb PC list base.
+    .hword 0xecc1, 0xfa02 // Single list exceeds S31.
+.arm
+vfp_list_conditional:
+    vstmiaeq r1, {d20-d21}
+.thumb
+    .hword 0xeda1, 0x0b04 // Undefined P == U with writeback.
+.arm
+vshr_arm:
+    vshr.s8 d3, d1, #8
+    vshr.u16 q2, q1, #1
+    vshr.s32 d7, d31, #31
+    vshr.u64 q8, q8, #64
+    bx lr
+.thumb
+.thumb_func
+vshr_thumb:
+    vshr.u64 d16, d17, #32
+    vshr.s8 q1, q2, #1
+    vshr.u16 d31, d3, #16
+    vshr.s32 q8, q8, #32
+    bx lr
+.balign 4
+.arm
+vshr_invalid:
+    .word 0xf39f5052

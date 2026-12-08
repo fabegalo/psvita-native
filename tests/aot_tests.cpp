@@ -48,6 +48,64 @@ int main(){try{
         reachable_code(reached,discovered,1);
         if(discovered.r[2]!=0x00007f7f||discovered.cpsr!=0xf80f0000u)throw Fault("UQSUB8 lane saturation or preserved flags mismatch");
     }
+    struct ShiftCase {uint32_t pc;unsigned source,dest,count;std::array<uint32_t,4> input,expected;};
+    for(auto test:std::array<ShiftCase,16>{{
+        {0x1120,2,6,2,{0x89abcdef,0x01234567},{0x89abcdef,0x01234567}},
+        {0x1124,4,8,4,{0x0001ffff,0x80000002,0x7fff0001,0x00008001},{0x80008000,0,0x80008000,0x8000}},
+        {0x1128,62,14,2,{0xffffffff,0x80000000},{0x80000000,0}},
+        {0x112c,32,32,4,{0x11223345,0xffffffff,0xdeadbeee,0xffffffff},{0,0x80000000,0,0}},
+        {0x1135,32,38,2,{0x89abcdef,0xfedcba98},{0,0x89abcdef}},
+        {0x1139,8,4,4,{0x00010203,0x7f80feff,0xff010101,0x80808080},{0x00800080,0x80000080,0x80808080,0}},
+        {0x113d,6,62,2,{0x89abcdef,0x01234567},{0x89abcdef,0x01234567}},
+        {0x1141,32,32,4,{1,2,0xffffffff,0x80000000},{0x80000000,0,0x80000000,0}},
+        {0x1190,2,6,2,{0x89abcdef,0x01234567},{0xffffffff,0}},
+        {0x1194,4,8,4,{0x0001ffff,0x80000002,0x7fff0001,0x00008001},{0x00007fff,0x40000001,0x3fff0000,0x00004000}},
+        {0x1198,62,14,2,{0xffffffff,0x7fffffff},{0xffffffff,0}},
+        {0x119c,32,32,4,{0xffffffff,0xffffffff,0x12345678,0x89abcdef},{0,0,0,0}},
+        {0x11a5,34,32,2,{0x89abcdef,0xfedcba98},{0xfedcba98,0}},
+        {0x11a9,8,4,4,{0x00010203,0x7f80feff,0xff010101,0x80808080},{0x00000101,0x3fc0ffff,0xff000000,0xc0c0c0c0}},
+        {0x11ad,6,62,2,{0x89abcdef,0x01234567},{0,0}},
+        {0x11b1,32,32,4,{0,0x7fffffff,0x80000000,0xffffffff},{0,0,0xffffffff,0xffffffff}}
+    }}){
+        Cpu shifted;shifted.r[15]=test.pc;shifted.cpsr=0xf80f0000;shifted.fpscr=0xf800009f;
+        for(unsigned j=0;j<64;j++)shifted.v[j]=0xcafe0000+j;
+        for(unsigned j=0;j<test.count;j++)shifted.v[test.source+j]=test.input[j];auto before=shifted.v;
+        reachable_code(reached,shifted,1);
+        for(unsigned j=0;j<64;j++)if(shifted.v[j]!=(j>=test.dest&&j<test.dest+test.count?test.expected[j-test.dest]:before[j]))throw Fault("NEON immediate shift lane/register/overlap mismatch");
+        if(shifted.cpsr!=0xf80f0000||shifted.fpscr!=0xf800009f)throw Fault("NEON immediate shift changed integer or floating-point status");
+    }
+    discovered.r[15]=0x1148;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("misaligned NEON quad shift register group must stop");
+    discovered.r[15]=0x11b8;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("misaligned NEON right-shift quad group must stop");
+    struct ListCase {uint32_t pc;bool load;unsigned first,words,base;int writeback;};
+    for(auto test:std::array<ListCase,10>{{
+        {0x114c,false,40,4,1,0},{0x1150,true,60,4,2,0},{0x1154,false,1,3,3,0},{0x1158,true,29,3,4,0},
+        {0x115d,false,40,4,1,0},{0x1161,true,60,4,2,0},{0x1165,false,1,3,3,0},{0x1169,true,29,3,4,0},
+        {0x116d,false,32,4,1,16},{0x1171,true,36,4,2,-16}
+    }}){
+        Cpu list;list.r[15]=test.pc;list.cpsr=0xf80f0000;list.fpscr=0xf800009f;
+        for(unsigned j=0;j<64;j++)list.v[j]=0xcafe0000+j;
+        for(unsigned j=0;j<15;j++)list.r[j]=0xaabb0000+j;
+        list.r[test.base]=test.writeback<0?0x3110:0x3100;auto before=list.v;auto registers=list.r;
+        for(unsigned j=0;j<6;j++)reached.write(0x30fc+j*4,0x87650000+j,4);
+        reachable_code(reached,list,1);
+        for(unsigned j=0;j<64;j++)if(list.v[j]!=(test.load&&j>=test.first&&j<test.first+test.words?0x87650001+j-test.first:before[j]))throw Fault("VFP list load range/order mismatch");
+        for(unsigned j=0;j<6;j++)if(reached.read(0x30fc+j*4,4)!=(!test.load&&j>=1&&j<=test.words?before[test.first+j-1]:0x87650000+j))throw Fault("VFP list store range/order mismatch");
+        for(unsigned j=0;j<15;j++)if(list.r[j]!=registers[j]+(j==test.base?test.writeback:0))throw Fault("VFP list writeback or unrelated core register mismatch");
+        if(list.cpsr!=0xf80f0000||list.fpscr!=0xf800009f)throw Fault("VFP list changed status registers");
+    }
+    Cpu offset;offset.r[15]=0x1175;offset.r[1]=0x3100;offset.v[40]=0x12345678;offset.v[41]=0x89abcdef;
+    reachable_code(reached,offset,1);if(reached.read(0x3104,4)!=0x12345678||reached.read(0x3108,4)!=0x89abcdef||offset.r[1]!=0x3100)throw Fault("VFP list normalization captured VSTR offset");
+    offset.r[15]=0x1179;offset.r[0]=0x12345678;offset.r[1]=0x89abcdef;reachable_code(reached,offset,1);
+    if(offset.v[62]!=0x12345678||offset.v[63]!=0x89abcdef)throw Fault("VFP list normalization captured core/double move");
+    for(auto entry:{0x117du,0x1181u,0x1185u,0x118du}){offset.r[15]=entry;stopped=false;try{reachable_code(reached,offset,1);}catch(const Fault&){stopped=true;}if(!stopped)throw Fault("invalid/legacy VFP list must stop");}
+    offset.r[15]=0x115d;offset.r[1]=0x3102;reached.write(0x3100,0xdeadbeef,4);stopped=false;
+    try{reachable_code(reached,offset,1);}catch(const Fault&){stopped=true;}if(!stopped||reached.read(0x3100,4)!=0xdeadbeef)throw Fault("unaligned VFP list must stop before transfer");
+    offset.r[15]=0x1188;offset.r[1]=0x3100;offset.cpsr=0;reachable_code(reached,offset,1);
+    if(reached.read(0x3100,4)!=0xdeadbeef)throw Fault("conditional ARM VFP list ignored condition");
+    offset.r[15]=0x1188;offset.cpsr=1u<<30;reachable_code(reached,offset,1);
+    if(reached.read(0x3100,4)!=0x12345678)throw Fault("conditional ARM VFP list failed when condition passed");
     Machine split;split.map(0x3000,4096,6);Cpu partitioned;
     partitioned.r[15]=0x1001;partitioned.r[14]=0x5001;partitioned.r[5]=0x12345678;
     split_code(split,partitioned,2);

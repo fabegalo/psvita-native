@@ -22,9 +22,12 @@ struct KernelObjects {
     std::map<int,int> thread_process{{1,1}};
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
+    std::optional<uint32_t> wakeup_factor;
     // ScePower 3.74 clears all eight slots at initialization; callback configuration is unsupported.
     std::array<std::optional<uint64_t>,8> pending_idle_activity;
     uint64_t power_ticks=0;
+    struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;};
+    std::optional<RtcAlarm> rtc_alarm;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

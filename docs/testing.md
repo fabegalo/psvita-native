@@ -125,6 +125,14 @@ The privileged VSH power-switch setter checks original capabilities, stores its
 single three-bit user policy argument and preserves state on invalid values.
 Its idle-expiry side effect is absent for the supported freshly cleared slots;
 callback/expiry configuration still stops before unsupported effects could be lost.
+RTC regressions cover null/zero-tick alarm cancellation, the VSH copy-before-
+permission order, shared software/Syscon disarm state, unchanged caller buffers
+and explicit stops for arming or alternate modes. Initial alarm state remains
+unspecified until a supported write. This does not certify a physical Syscon
+revision, wire protocol, wakeup interrupt, persistent alarm or wall-clock origin.
+The wakeup getter rejects unspecified startup state, retains VSH permissions and
+returns a supplied raw word without truncating its high bits. Owned state is used
+only in its regression; D9's production startup initializer remains unimplemented.
 
 ## Local corpus and preparation tools
 

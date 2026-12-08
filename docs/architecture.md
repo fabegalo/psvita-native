@@ -227,10 +227,37 @@ initializer stack; the caller waits for its actual return. Successful repeated
 loads retain references without rerunning initialization. Unknown providers,
 concurrent starts, unsupported flags and failed/nonresident returns stop. This
 does not implement filesystem loading, unload or generation replacement.
-Original SceShell has executed its 24-byte Paf load request through this path;
-the Paf initializer progressed beyond its former null-argument fault and stopped
-at a required import. The caller remained waiting and Paf remained `starting`.
-This is not completed Paf initialization or a LiveArea rendering claim.
+Original SceShell executed its 24-byte Paf load request through this path. Paf
+completed its original initializer with status zero and the waiting caller resumed.
+Subsequent original execution reached power/RTC startup services and printed the
+original SceShell build identification. No LiveArea pixels have been produced.
+
+### D9 — explicit console startup context (pending validation)
+
+Current behavior: the original 3.74 SceShell requests the privileged wakeup-factor
+getter after power policy and RTC alarm cancellation. ScePower returns a raw word
+captured through a Syscon command during initialization. The PUP does not contain
+the running controller's response. The shared runtime therefore leaves this word
+unspecified and stops explicitly; it does not select zero to pass the call.
+
+Proposal: add a generic, explicit `direct-entry` startup context selected before
+any guest module/thread starts. It declares a fresh virtual console with no resume
+event and supplies raw wakeup factor zero as a simulation input. This value is not
+a measured PCH-1000 reset response or proof of physical boot. Original SceShell and
+direct apps use the same descriptor, independent of title/module identity.
+
+Alternatives are an authorized matching controller/startup capture or execution
+from the physical reset/privileged boot boundary. These offer stronger hardware
+evidence but require additional inputs and substantially more device/boot work.
+The proposed context permits D2's original-shell-over-HLE path with a documented
+initial condition; it does not certify physical reset or suspend/resume.
+
+Impact: one immutable startup descriptor belongs to the console's shared kernel/
+power/session state. Starting another guest process cannot reset it. Future reset
+and resume paths must derive and update their actual device state; unsupported
+contexts, devices and services still stop. No new runtime, UI, JIT, interpreter or
+per-title return override is proposed. Maintainer validation is pending; the
+descriptor initializer and its default value have not been implemented.
 
 ### Shared runtime execution
 

@@ -366,6 +366,19 @@ int main(){
     model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
     for(uint32_t mode:{4u,7u,0u}){model_cpu.r[15]=0x3030;model_cpu.r[0]=mode;model_cpu.r[1]=1000;model_query.service(model_cpu);check(!model_cpu.r[0]&&model_query.kernel_objects->power_switch_mode==mode&&model_cpu.r[1]==1000,"switch policy stores its sole mode argument in shared power state");}
     model_cpu.r[15]=0x3030;model_cpu.r[0]=8;model_query.service(model_cpu);check(model_cpu.r[0]==0x802b0000u&&!model_query.kernel_objects->power_switch_mode,"invalid power-switch policy preserves state and returns the original power error");
+    Machine alarm;alarm.map(0x1000,32,6);alarm.imports.emplace(0x3000,Import{0x3000,1,1,"_vshRtcSetAlarmTick"});
+    initialize_process_auth(alarm,0x2800000000008005ull);initialize_process_capability(alarm,{});Cpu alarm_cpu;
+    auto cancel_alarm=[&](uint32_t address,uint32_t mode=1){alarm_cpu.r[15]=0x3000;alarm_cpu.r[0]=address;alarm_cpu.r[1]=mode;alarm_cpu.r[2]=0xdeadbeef;alarm.service(alarm_cpu);};
+    cancel_alarm(0);check(alarm_cpu.r[0]==0x80010058u&&!alarm.kernel_objects->rtc_alarm,"alarm cancellation cannot bypass VSH permissions or fabricate initial RTC state");
+    blocked=false;try{cancel_alarm(0xdead0000);}catch(const Fault&){blocked=true;}check(blocked&&!alarm.kernel_objects->rtc_alarm,"raw RTC wrapper validates its eight input bytes before permission denial");
+    alarm.kernel_objects->processes.at(1).capability->at(0)=0x40;alarm.kernel_objects->rtc_alarm=KernelObjects::RtcAlarm{12345678,1,42};
+    cancel_alarm(0);check(!alarm_cpu.r[0]&&alarm_cpu.r[2]==0xdeadbeef&&alarm.kernel_objects->rtc_alarm->tick==0&&alarm.kernel_objects->rtc_alarm->mode==1&&alarm.kernel_objects->rtc_alarm->syscon_counter==0xffffffffu,"null alarm request applies the original RTC/software and Syscon disarm state");
+    cancel_alarm(0x1000);check(!alarm_cpu.r[0]&&!alarm.read(0x1000,4)&&!alarm.read(0x1004,4),"an explicit zero tick cancels without changing the input buffer");
+    alarm.write(0x1000,1,4);blocked=false;try{cancel_alarm(0x1000);}catch(const Fault&){blocked=true;}check(blocked&&alarm.kernel_objects->rtc_alarm->tick==0,"arming without a clock/device contract cannot alter the disabled alarm");
+    blocked=false;try{cancel_alarm(0,2);}catch(const Fault&){blocked=true;}check(blocked&&alarm.kernel_objects->rtc_alarm->mode==1,"unknown RTC alarm modes preserve shared state and stop");
+    alarm.imports.emplace(0x3010,Import{0x3010,1,2,"vshPowerGetWakeupFactor"});alarm_cpu.r[15]=0x3010;blocked=false;try{alarm.service(alarm_cpu);}catch(const Fault&){blocked=true;}check(blocked&&!alarm.kernel_objects->wakeup_factor,"missing console startup state cannot fabricate a wakeup cause");
+    alarm.kernel_objects->wakeup_factor=0x87654321u;alarm_cpu.r[15]=0x3010;alarm_cpu.r[1]=0xdeadbeef;alarm.service(alarm_cpu);check(alarm_cpu.r[0]==0x87654321u&&alarm_cpu.r[1]==0xdeadbeef,"wakeup getter preserves the whole shared raw value without interpreting its bits");
+    alarm.kernel_objects->processes.at(1).capability->at(0)=0;alarm_cpu.r[15]=0x3010;alarm.service(alarm_cpu);check(alarm_cpu.r[0]==0x80010058u,"wakeup query retains original VSH permission denial");
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

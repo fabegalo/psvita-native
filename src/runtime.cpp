@@ -381,7 +381,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"){
+        uint64_t alarm_tick=0;
+        if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
         if(!((*capability)[0]&0x40))result=0x80010058u;
@@ -389,6 +391,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(r[0]&~7u)result=0x802b0000u;
             // Fresh idle slots cannot be expired; callback registration/expiry remains unsupported.
             else kernel_objects->power_switch_mode=r[0];
+        }
+        else if(n=="_vshRtcSetAlarmTick"){
+            if(alarm_tick||r[1]!=1)fault(r[15],im.nid,"RTC alarm arming/alternate modes require clock, Syscon and callback support");
+            // RTC 3.74 disarms with a zero software tick and Syscon counter -1 in both wire formats.
+            kernel_objects->rtc_alarm=KernelObjects::RtcAlarm{0,r[1],0xffffffffu};
+        }
+        else if(n=="vshPowerGetWakeupFactor"){
+            if(!kernel_objects->wakeup_factor)fault(r[15],im.nid,"console wakeup factor is unspecified; an explicit startup descriptor is required");
+            result=*kernel_objects->wakeup_factor;
         }
         else{
             if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model service profile is not implemented for this model_info");

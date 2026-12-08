@@ -12,6 +12,7 @@ import subprocess
 import sys
 import zlib
 import relocation
+import aot_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
@@ -453,12 +454,12 @@ def prepare(args,elf,info):
     compiler=os.environ.get('CXX','clang-cl')
     version=subprocess.check_output([compiler,'--version'],text=True).splitlines()[0]
     identity={'module':info['sha256'],'profile':info['profile'],'compiler':version,
-              'target':'windows-x64','flags':['/std:c++20','/Od','/MD','/fp:strict','/EHsc'],
+              'target':'windows-x64','flags':['/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict'],
               'runtime':hashlib.sha256((ROOT/'build/psvn_runtime.lib').read_bytes()).hexdigest(),
               'aot':hashlib.sha256((ROOT/'build/psvn-aot.exe').read_bytes()).hexdigest()}
     identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
-    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()).hexdigest()
+    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()).hexdigest()
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
     identity.update(discovery='offline-reachability-v1',extra_entries=extra)
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
@@ -491,7 +492,8 @@ def prepare(args,elf,info):
                 match=re.fullmatch(r'          ([A-Za-z_][A-Za-z_0-9]*): (0x[0-9A-Fa-f]+)',line)
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
-    lines += [f'void native_{i}(Machine&,Cpu&,unsigned);' for i in range(len(modules))]
+    symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
+    lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
@@ -501,19 +503,20 @@ def prepare(args,elf,info):
         if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
         code=next(s for s in metadata['segments'] if s['flags']&1)
         raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
-        native=folder/f'native_{index}.cpp';sources.append(f'native_{index}')
+        symbol=symbols[index]
+        native=folder/f'{symbol}.cpp';sources.append(symbol)
         entry_file=folder/f'entries_{index}.txt'
         generated=[native]
         if code['filesz']>262144:
-            generated.extend(folder/f'native_{index}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
+            generated.extend(folder/f'{symbol}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
             sources.extend(path.stem for path in generated[1:])
         before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
-        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),f'native_{index}',str(entry_file)],check=True)
+        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),symbol,str(entry_file)],check=True)
         for path,(digest,stamp) in before.items():
             if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
         lines.append('m.modules.back().uid=m.next_id++;')
-        lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute=native_{index};m.modules.back().dependency={str(index!=0).lower()};')
+        lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
         for i,s in enumerate(metadata['segments']):
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
             lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
@@ -528,23 +531,28 @@ def prepare(args,elf,info):
     if not load.is_file() or load.read_text(encoding='utf-8')!=text:
         load.write_text(text,encoding='utf-8')
     object_identity={k:identity[k] for k in ['compiler_sha256','headers_sha256','flags','target']}
-    object_receipt=folder/'objects.json'
-    same_tools=object_receipt.is_file() and json.loads(object_receipt.read_text())==object_identity
     sources.append('load')
+    cache=LOCAL/'native-objects';aot_cache.bounded(ROOT,cache)
+    def compile_object(source,target):
+        headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
+        if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
+        subprocess.run([compiler,'/nologo',*identity['flags'],'/I'+str(ROOT/'include'),'/c',str(source),'/Fo'+str(target)],check=True)
+        headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
+        if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during compilation')
     def compile_source(source):
         src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
-        if same_tools and obj.is_file() and obj.stat().st_mtime_ns>src.stat().st_mtime_ns:return
-        subprocess.run([compiler,'/nologo','/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict',
-                        '/I'+str(ROOT/'include'),'/c',str(folder/(source+'.cpp')),
-                        '/Fo'+str(folder/(source+'.obj'))],check=True)
+        return aot_cache.compile_cached(src,obj,cache,object_identity,compile_object)
     with ThreadPoolExecutor(max_workers=3) as workers:
-        list(workers.map(compile_source,sources))
-    object_receipt.write_text(json.dumps(object_identity,sort_keys=True),encoding='utf-8')
+        objects=list(workers.map(compile_source,sources))
+    headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
+    if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
+    (folder/'objects.json').write_text(json.dumps(dict(identity=object_identity,objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
+    print(f'Verified native object reuse: {sum(item["cache_hit"] for item in objects)}/{len(objects)}',flush=True)
     subprocess.run([compiler,'/nologo',*[str(folder/(source+'.obj')) for source in sources],
                     str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
                     '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
-              'bindings':bindings,'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
+              'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
     receipt.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
     print(f'Prepared native artifact: {artifact}')
 

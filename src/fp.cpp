@@ -8,11 +8,11 @@ namespace psvn {
 namespace {
 struct Environment {
     Cpu& cpu;fenv_t saved{};
-    explicit Environment(Cpu& c):cpu(c){
-        if(c.fpscr&0x03371f00u)throw Fault("VFP control mode/traps require further implementation");
+    explicit Environment(Cpu& c,bool standard=false):cpu(c){
+        if(!standard&&(c.fpscr&0x03371f00u))throw Fault("VFP control mode/traps require further implementation");
         if(std::feholdexcept(&saved))throw Fault("host FP environment unavailable");
         static const int rounding[]={FE_TONEAREST,FE_UPWARD,FE_DOWNWARD,FE_TOWARDZERO};
-        if(std::fesetround(rounding[(c.fpscr>>22)&3])){std::fesetenv(&saved);throw Fault("host FP rounding unavailable");}
+        if(std::fesetround(rounding[standard?0:(c.fpscr>>22)&3])){std::fesetenv(&saved);throw Fault("host FP rounding unavailable");}
     }
     ~Environment(){int flags=std::fetestexcept(FE_ALL_EXCEPT);uint32_t guest=0;
         if(flags&FE_INVALID)guest|=1;if(flags&FE_DIVBYZERO)guest|=2;if(flags&FE_OVERFLOW)guest|=4;
@@ -30,9 +30,11 @@ template<class T>T binary(unsigned op,T aa,T bb,T old){
     case 6:{volatile T product=a*b;v=supported(old)-product;break;}case 7:v=-(a*b);break;
     default:throw Fault("unsupported VFP arithmetic");}return supported(T(v));
 }
+uint32_t neon_unpack(Cpu& cpu,uint32_t value){
+    if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;
+}
 uint32_t neon_multiply(Cpu& cpu,uint32_t a,uint32_t b){
-    auto unpack=[&](uint32_t value){if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;};
-    a=unpack(a);b=unpack(b);
+    a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
     uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu,sign=(a^b)&0x80000000u;
     if(aa>0x7f800000u||bb>0x7f800000u){
         if((aa>0x7f800000u&&!(a&0x400000u))||(bb>0x7f800000u&&!(b&0x400000u)))cpu.fpscr|=1;
@@ -54,9 +56,36 @@ uint32_t neon_multiply(Cpu& cpu,uint32_t a,uint32_t b){
     if(exponent>=255){cpu.fpscr|=0x14;return sign|0x7f800000u;}
     return sign|(uint32_t(exponent)<<23)|(significand&0x7fffffu);
 }
+uint32_t neon_reciprocal(Cpu& cpu,uint32_t value){
+    value=neon_unpack(cpu,value);uint32_t magnitude=value&0x7fffffffu,sign=value&0x80000000u;
+    if(magnitude>0x7f800000u){if(!(value&0x400000u))cpu.fpscr|=1;return 0x7fc00000u;}
+    if(magnitude==0x7f800000u)return sign;
+    if(!magnitude){cpu.fpscr|=2;return sign|0x7f800000u;}
+    unsigned exponent=magnitude>>23;
+    if(exponent>=253){cpu.fpscr|=8;return sign;}
+    // Quantize the normalized operand to a 1/512 bin and round its midpoint reciprocal to 1/256.
+    unsigned denominator=2*(256+((value&0x7fffffu)>>15))+1;
+    unsigned estimate=262144/denominator+(2*(262144%denominator)>=denominator?1:0);
+    return sign|((253-exponent)<<23)|((estimate-256)<<15);
+}
+uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b){
+    a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
+    uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu;
+    if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa))return 0x40000000u;
+    auto product=neon_multiply(cpu,a,b);
+    if((product&0x7fffffffu)>0x7f800000u)return 0x7fc00000u;
+    if((product&0x7fffffffu)==0x7f800000u)return product^0x80000000u;
+    Environment env(cpu,true);
+    // Armv7 rounds the product before subtracting it from two. This difference cannot be subnormal.
+    volatile float operand=std::bit_cast<float>(product),result=2.0f-operand;
+    return std::bit_cast<uint32_t>(float(result));
+}
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
-    if(op==8){if(dp)throw Fault("Advanced SIMD multiply requires a 32-bit lane");v.at(vd)=neon_multiply(*this,v.at(vn),v.at(vm));return;}
+    if(op>=8&&op<=10){
+        if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
+        v.at(vd)=op==8?neon_multiply(*this,v.at(vn),v.at(vm)):op==9?neon_reciprocal(*this,v.at(vn)):neon_reciprocal_step(*this,v.at(vn),v.at(vm));return;
+    }
     Environment env(*this);
     if(dp)df(vd,binary(op,df(vn),df(vm),df(vd)));else sf(vd,binary(op,sf(vn),sf(vm),sf(vd)));
 }

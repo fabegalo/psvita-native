@@ -60,6 +60,28 @@ int main(){
         neon.fp_binary(8,false,0,0,1);
         check(neon.v[0]==test[2]&&neon.fpscr==(controls|2|test[3])&&neon.cpsr==0xf80f0000,"Advanced SIMD multiply uses nearest-even/default NaN/flush-to-zero and cumulative exceptions independently of VFP controls");
     }
+    for(auto test:std::array<std::array<uint32_t,3>,20>{{
+        {0x3f800000,0x3f7f8000,0},{0xbf800000,0xbf7f8000,0},{0x40000000,0x3eff8000,0},
+        {0x437f0000,0x3b808000,0},{0x00800000,0x7e7f8000,0},{0x7e000000,0x00ff8000,0},
+        {0x7e800000,0,8},{0xff7fffff,0x80000000,8},{0x7f800000,0,0},{0xff800000,0x80000000,0},
+        {0,0x7f800000,2},{0x80000000,0xff800000,2},{0x80000001,0xff800000,0x82},
+        {0xffc12345,0x7fc00000,0},{0x7f812345,0x7fc00000,1},
+        {0x3f807fff,0x3f7f8000,0},{0x3f808000,0x3f7e8000,0},{0x3f80ffff,0x3f7e8000,0},
+        {0x3fc00000,0x3f2a8000,0},{0x3fffffff,0x3f000000,0}
+    }}){
+        Cpu reciprocal;reciprocal.v[63]=test[0];reciprocal.fpscr=0xfbf79f00;reciprocal.fp_binary(9,false,63,63,0);
+        check(reciprocal.v[63]==test[1]&&reciprocal.fpscr==(0xfbf79f00|test[2]),"reciprocal estimate retains Arm's precision, special values and cumulative exceptions");
+    }
+    for(auto test:std::array<std::array<uint32_t,4>,10>{{
+        {0x3f800000,0x3f800000,0x3f800000,0},{0x3fc00000,0x40000000,0xbf800000,0},
+        {0xbf800000,0x3f800000,0x40400000,0},{0,0x7f800000,0x40000000,0},
+        {0x80000001,0xff800000,0x40000000,0x80},{0x7f812345,0,0x7fc00000,1},
+        {0x7f800000,0xbf800000,0x7f800000,0},{0x00800000,0x3f000000,0x40000000,8},
+        {0x7f000000,0x40000000,0xff800000,0x14},{0x3f800001,0x3fc00000,0x3efffff8,16}
+    }}){
+        Cpu reciprocal;reciprocal.v[0]=test[0];reciprocal.v[1]=test[1];reciprocal.fpscr=0xfbf79f00;reciprocal.fp_binary(10,false,0,0,1);
+        check(reciprocal.v[0]==test[2]&&reciprocal.fpscr==(0xfbf79f00|test[3]),"Armv7 reciprocal step rounds its multiply separately, handles zero-times-infinity and retains sticky exceptions");
+    }
     Machine m;m.map(0x1000,16,6);m.write(0x1001,0x12345678,4);
     check(m.read(0x1001,4)==0x12345678,"unaligned little-endian memory");
     try{m.map(0x1008,8,6);throw std::runtime_error("overlap accepted");}catch(const Fault&){}
@@ -130,9 +152,14 @@ int main(){
     check(blocked&&kernel.next_id==next_condition&&!kernel.kernel_objects->lwconds.contains(0x12c0),"unsupported condition attributes cannot create phantom objects");
     kernel.imports.emplace(0x3060,Import{0x3060,1,7,"_sceKernelDeleteLwMutex"});call.r[15]=0x3060;call.r[0]=0x1280;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}
     check(blocked&&kernel.lwmutexes.contains(0x1280),"attached condition prevents unsupported mutex destruction");
-    kernel.imports.emplace(0x3080,Import{0x3080,1,9,"_sceKernelDeleteLwCond"});call.r[15]=0x3080;call.r[0]=0x12a0;kernel.service(call);
+    kernel.imports.emplace(0x3080,Import{0x3080,1,9,"_sceKernelDeleteLwCond"});kernel.write(0x12c0,condition_uid,4);
+    call.r[15]=0x3080;call.r[0]=0x12c0;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}
+    check(blocked&&kernel.kernel_objects->lwconds.contains(0x12a0),"unimplemented condition work aliases cannot report a false unknown UID or destroy the object");
+    call.r[15]=0x3080;call.r[0]=0x12a0;kernel.service(call);
     check(!call.r[0]&&kernel.kernel_objects->lwconds.empty()&&kernel.read(0x12a0,4)==0xffffffffu&&kernel.read(0x12a4,4)==0xffffffffu,"condition deletion releases the object and invalidates both original work IDs");
     call.r[15]=0x3080;call.r[0]=0x12a0;kernel.service(call);check(call.r[0]==0xc00281c1u,"repeated condition deletion returns the original unknown-condition error");
+    call.r[15]=0x3080;call.r[0]=0;kernel.service(call);check(call.r[0]==0x80020006u,"null condition work retains the original invalid-argument error");
+    call.r[15]=0x3080;call.r[0]=0xdead0000;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"unknown condition work still validates the caller's memory");
     kernel.imports.emplace(0x3060,Import{0x3060,1,7,"_sceKernelDeleteLwMutex"});call.r[15]=0x3060;call.r[0]=0x1280;kernel.service(call);
     check(!kernel.lwmutexes.contains(0x1280),"lwmutex deletion removes the actual shared kernel object");
     call.r[15]=0x3060;call.r[0]=0x1280;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"repeated lwmutex deletion cannot fabricate success");

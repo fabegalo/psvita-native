@@ -241,3 +241,24 @@ neon_multiply_thumb:
 .arm
     .word 0xf3001d52 // Odd quad destination.
     .word 0xf3100d12 // Unsupported size.
+.arm
+reciprocal_arm:
+    vrecpe.f32 d3, d2
+    vrecpe.f32 q8, q8
+    vrecps.f32 d5, d3, d2
+    vrecps.f32 q15, q14, q15
+    bx lr
+.thumb
+.thumb_func
+reciprocal_thumb:
+    vrecpe.f32 d31, d30
+    vrecpe.f32 q15, q15
+    vrecps.f32 d31, d31, d30
+    vrecps.f32 q8, q9, q10
+    bx lr
+.balign 4
+    .hword 0xffbb, 0x1540 // Odd reciprocal quad destination.
+    .hword 0xef01, 0x0f52 // Odd reciprocal-step quad source.
+.arm
+    .word 0xf3bb1540
+    .word 0xf2010f52

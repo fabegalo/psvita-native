@@ -43,7 +43,8 @@ packed ABIs and PUID error prefixes were corroborated against original Threadmgr
 3.74; no kernel disassembly or original instruction bytes are published.
 Lightweight-condition checks cover the original packed create ABI, a live shared
 mutex association, unique object UID, exact 16-byte work layout, invalid attributes,
-deletion/invalidation and the unknown-condition error. Destruction of an attached
+deletion/invalidation, null/unmapped work, copied-work rejection and the
+unknown-condition error. Destruction of an attached
 mutex and condition waits/signals remain explicit unsupported paths.
 The timed-initializer regression runs other ready work during an actual guest
 wait, checks the wake deadline and verifies the module is not marked initialized
@@ -84,6 +85,13 @@ sizes, odd quad groups, NaNs/infinities, tiny results and both tie directions.
 The arithmetic follows [VMUL, Armv7 A8.8.352](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=961),
 [flush-to-zero](https://documentation-service.arm.com/static/5f8dc043f86e16515cdbbc92#page=68)
 and [cumulative exceptions](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=69).
+Reciprocal-estimate checks retain the specified 1/512 operand bins and 1/256
+estimate precision, including bin boundaries and out-of-range inputs. Reciprocal
+steps use Armv7's separately rounded multiply/subtract, with zero-times-infinity
+producing two and exceptions retained across both stages. ARM/Thumb native
+fixtures check D/Q registers, high banks, aliases and invalid quad groups; scalar
+goldens distinguish the step from fused arithmetic and a precise reciprocal.
+See [Armv7 reciprocal estimate and step](https://documentation-service.arm.com/static/5f8dc043f86e16515cdbbc92#page=85).
 VFP register-list fixtures cover ARM/Thumb increment-after forms without
 writeback, high double registers, odd-numbered single registers, writeback and
 decrement-before loads. They check exact memory/register ranges, preserved status,

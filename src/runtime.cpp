@@ -275,9 +275,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         std::memset(output,0,16);write(r[0],uid,4);write(r[0]+4,uint32_t(found->second),4);
     }
     else if(n=="sceKernelDeleteLwCond"||n=="_sceKernelDeleteLwCond"){
-        auto found=kernel_objects->lwconds.find(r[0]);
-        if(found==kernel_objects->lwconds.end()||read(r[0],4)!=found->second.uid)result=0xc00281c1u;
-        else{ptr(r[0],16,true);kernel_objects->lwconds.erase(found);write(r[0],0xffffffffu,4);write(r[0]+4,0xffffffffu,4);}
+        if(!r[0])result=0x80020006u;
+        else{
+            ptr(r[0],16);auto uid=read(r[0],4);auto found=kernel_objects->lwconds.find(r[0]);
+            if(found==kernel_objects->lwconds.end()||uid!=found->second.uid){
+                for(const auto& [work,condition]:kernel_objects->lwconds)if(uid==condition.uid)fault(r[15],im.nid,"copied lwcond work areas are not implemented");
+                result=0xc00281c1u;
+            }else{ptr(r[0],16,true);kernel_objects->lwconds.erase(found);write(r[0],0xffffffffu,4);write(r[0]+4,0xffffffffu,4);}
+        }
     }
     else if(n=="sceKernelCreateSema"||n=="_sceKernelCreateSema"){
         auto name=string(r[0]);uint32_t maximum=r[3],options;

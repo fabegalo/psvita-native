@@ -131,6 +131,21 @@ int main(){try{
         if(neon.cpsr!=0xf80f0000||neon.fpscr!=0xfbf79f00)throw Fault("exact NEON floating multiply changed status");
     }
     for(auto pc:{0x1259u,0x125du,0x1260u,0x1264u}){discovered.r[15]=pc;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}if(!stopped)throw Fault("invalid NEON floating multiply encoding must stop");}
+    for(auto test:std::array<std::array<uint32_t,4>,4>{{{0x1268,6,4,2},{0x126c,32,32,4},{0x127d,62,60,2},{0x1281,60,60,4}}}){
+        Cpu reciprocal;reciprocal.r[15]=test[0];reciprocal.v.fill(0xcafebabe);reciprocal.fpscr=0xfbf79f00;
+        for(unsigned lane=0;lane<test[3];lane++)reciprocal.v[test[2]+lane]=lane&1?0xbf800000:0x3f800000;
+        auto before=reciprocal.v;reachable_code(reached,reciprocal,1);
+        for(unsigned j=0;j<64;j++)if(reciprocal.v[j]!=(j>=test[1]&&j<test[1]+test[3]?((j-test[1])&1?0xbf7f8000u:0x3f7f8000u):before[j]))throw Fault("NEON reciprocal estimate lane/register/alias mismatch");
+        if(reciprocal.fpscr!=0xfbf79f00)throw Fault("ordinary reciprocal estimate changed status");
+    }
+    for(auto test:std::array<std::array<uint32_t,5>,4>{{{0x1270,10,6,4,2},{0x1274,60,56,60,4},{0x1285,62,62,60,2},{0x1289,32,36,40,4}}}){
+        Cpu reciprocal;reciprocal.r[15]=test[0];reciprocal.v.fill(0xcafebabe);reciprocal.fpscr=0xfbf79f00;
+        for(unsigned lane=0;lane<test[4];lane++){reciprocal.v[test[2]+lane]=0x3f800000;reciprocal.v[test[3]+lane]=0x3f800000;}
+        auto before=reciprocal.v;reachable_code(reached,reciprocal,1);
+        for(unsigned j=0;j<64;j++)if(reciprocal.v[j]!=(j>=test[1]&&j<test[1]+test[4]?0x3f800000u:before[j]))throw Fault("NEON reciprocal step lane/register/alias mismatch");
+        if(reciprocal.fpscr!=0xfbf79f00)throw Fault("exact reciprocal step changed status");
+    }
+    for(auto pc:{0x1291u,0x1295u,0x1298u,0x129cu}){discovered.r[15]=pc;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}if(!stopped)throw Fault("invalid NEON reciprocal register group must stop");}
     struct ListCase {uint32_t pc;bool load;unsigned first,words,base;int writeback;};
     for(auto test:std::array<ListCase,10>{{
         {0x114c,false,40,4,1,0},{0x1150,true,60,4,2,0},{0x1154,false,1,3,3,0},{0x1158,true,29,3,4,0},

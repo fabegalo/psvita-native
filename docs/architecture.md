@@ -209,6 +209,19 @@ and checks it against the module-info offset. Own normalization of negative T3
 conditional-branch metadata corrects the pinned decoder's misclassification for
 offline control flow without modifying its source or introducing runtime decoding.
 
+### D8 — module lifecycle proposal awaiting maintainer validation
+
+The current eager dependency initialization passes null start arguments to every
+module. Original Paf 3.74 immediately reads at least 24 argument bytes, so this
+policy is insufficient. The proposed change distinguishes prepared, mapped and
+started modules and invokes starts with arguments from original load calls.
+Unknown load/start contracts remain explicit stops. An alternative is retaining
+eager starts while reproducing their full firmware caller context first. Both use
+the same Machine and shared kernel/memory/GPU; the proposal requires explicit
+module transitions and refcounts. This decision has not been approved or implemented.
+
+### Shared runtime execution
+
 The Windows runtime executes two unchanged VitaSDK homebrews through offline
 native C++ generated from their original ARM/Thumb instructions. It owns one
 application thread and separate dependency-initialization threads, memory regions,
@@ -235,6 +248,36 @@ Guest exit is recorded separately from bounded-session termination, and its stat
 propagates to the host process result. Immediate null-framebuffer disable and
 uncontended lwmutex deletion now allow both unchanged samples to finish cleanup.
 This does not implement dynamic load/unload, module-info queries or shell return.
+
+Message-pipe objects belong to the same Machine through a private KernelObjects
+representation; they do not introduce another runtime or kernel owner. The observed
+3.74 packed create-with-LR ABI, page-rounded kernel buffer allocation, UID registration,
+complete info layout and deletion are implemented. Unsupported options, memory
+types, partial info layouts and duplicate published names stop. Message transfer,
+open/close handle lifetime and waiter scheduling remain unimplemented.
+
+Semaphore creation also accepts the observed 3.74 packed maximum/options block
+and openable attributes. Event flags register their actual initial/current pattern,
+set by OR, clear by AND with the supplied keep mask, expose the complete info
+layout and delete the registered object. Published-name handle aliases, waits,
+timeouts and cancellation stop until their shared-state semantics are implemented.
+User UID errors retain the observed Threadmgr PUID error prefixes.
+
+Threads have registered process ownership. Direct entry creates a process without
+an AppMgr launch context. The audited raw status query for that calling process
+returns NOT_FOUND and copies the original zero status block; a registered context
+or named/permission-dependent query stops until its lifecycle/layout is supported.
+No successful application status or IPC connection is invented.
+
+Positive non-callback DelayThread requests suspend the actual guest thread until
+its deadline, with the observed 200-microsecond minimum. The shared dispatcher
+selects ready work by priority and rotates equals at bounded instruction quanta.
+An initializer remains pending through its waits and completes only after its
+original return/exit. Zero-delay and callback variants remain unsupported. This
+initial timer scheduler does not certify multicore, interrupt or hardware timing.
+The uninitialized motion device reports not-ready; its observed failure state
+retains the firmware error. Sampling/calibration and a physical sensor adapter
+remain unimplemented, so no initialized sensor data is fabricated.
 
 The process budget descriptor class is explicit run context (`--process-budget`
 `full-game`, `other` or the default `unspecified`). The observed Processmgr 3.74

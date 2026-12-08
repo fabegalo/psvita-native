@@ -27,12 +27,26 @@ Actual homebrew, audio confirmation and firmware progress are in
 
 Module-start regressions retain the ISA bit from the original LIB0 export and
 reject a conflicting module-info offset. Semaphore contracts exercise actual
-private object creation, count consumption, overflow preservation, deletion and
-named-lookup absence. Openable objects, shared handle lifetime and blocking waits
+private and packed openable object creation, count consumption, overflow preservation, deletion and
+named-lookup absence. Shared handle lifetime and blocking waits
 remain explicit unsupported paths; no clipboard service object is precreated.
 Process stdout resolves to an actual registered host stream. Budget-class tests
 distinguish the full-game descriptor, other descriptors and unspecified context;
 the unspecified case stops instead of choosing a title-dependent answer.
+Message-pipe checks exercise the actual 3.74 packed create-with-LR argument block,
+page rounding, UID/name/attributes/free-capacity info, deletion and rejection of
+overflowing allocations, partial info layouts and duplicate publication. These
+object contracts do not establish interprocess transfer or waiter scheduling.
+Event-flag contracts check the initial/current patterns, OR set, AND clear,
+clear-all by zero, full info layout and invalid user UID after deletion. The raw
+packed ABIs and PUID error prefixes were corroborated against original Threadmgr
+3.74; no kernel disassembly or original instruction bytes are published.
+The timed-initializer regression runs other ready work during an actual guest
+wait, checks the wake deadline and verifies the module is not marked initialized
+until its original return. Process ownership and absent AppMgr launch context are
+checked separately from unsupported positive status/permission paths. Motion
+readiness checks distinguish uninitialized state from the observed failure code;
+they do not certify sensor data or hardware timing.
 UQSUB8 follows [Arm's instruction reference](https://documentation-service.arm.com/static/5e7b6a6216d2907d594035c4#page=362):
 unsigned per-byte saturation preserves NZCV, Q and GE; SP/PC restrictions are
 checked separately for A32 and T32. The fixture bytes were checked against the
@@ -86,6 +100,12 @@ are split into bounded translation units and compiled with at most three workers
 If an indirect entry is missed, `prepare --entry 0xADDRESS` creates a separate
 artifact variant; use the same option with `run`. `run` checks identities and
 hashes and never starts the guest CPU decoder or compiler.
+Offline object reuse additionally verifies generated source, compiler, public
+runtime headers, target, flags and object hashes. Compilation writes a fresh
+temporary object and replaces the local result, preserving previous variants.
+Cache checks reject corrupted objects and changed inputs, and stop if a source
+changes during compilation. Cache reuse does not change guest discovery or
+permit a missing entry to execute.
 
 ## Original PUP preparation
 
@@ -300,6 +320,12 @@ guessed module list. Exercise navigation, app selection, PS transition, resume o
 the same guest state, close, return, save/reload and repeated cycles. Record which
 threads/services run during suspension and verify clocks/audio/graphics at matched
 boundaries. A newly started app after returning to shell is a failed resume test.
+
+The offline inventory also reads the `sceKernelBootimageEntries` export from the
+converted bootimage and validates its directory, bounded embedded ELFs, canonical
+device paths and nonoverlapping payloads. It never discovers modules by scanning
+for ELF magic. The local 3.74 image contains 56 embedded modules, including AppMgr;
+these expand the inventory to 325 modules without modifying the original PUP.
 
 Each evidence entry records content hashes, model/firmware, runtime/recompiler and
 compiler identity, exact command, host/backend, bounded duration, observed output,

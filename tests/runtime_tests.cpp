@@ -1,4 +1,7 @@
 #include <psvn/runtime.hpp>
+#include "../src/kernel_objects.hpp"
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -134,7 +137,60 @@ int main(){
     check(invoke(3,uid,2)==0&&invoke(3,uid,1)==0x80028103&&sema.semaphores.at(int(uid)).count==2,"signal overflow preserves token count");
     check(invoke(4,uid,2)==0,"uncontended wait consumes requested tokens");
     blocked=false;try{invoke(4,uid,1);}catch(const Fault&){blocked=true;}check(blocked,"blocking semaphore wait cannot fabricate acquisition");
-    check(invoke(5,uid)==0&&invoke(2,uid,1)==0x80028101,"deleted semaphore cannot be polled");
+    check(invoke(5,uid)==0&&invoke(2,uid,1)==0xc0028101,"deleted semaphore reports the user-handle translation error");
+    sema.imports.emplace(0x3080,Import{0x3080,1,1,"_sceKernelCreateSema"});sema.write(0x1100,3,4);
+    token.r[15]=0x3080;token.r[0]=0x1000;token.r[1]=0x2080;token.r[2]=0;token.r[3]=0x1100;sema.service(token);auto shared_uid=token.r[0];
+    check(sema.semaphores.at(int(shared_uid)).attributes==0x2080&&sema.semaphores.at(int(shared_uid)).count==0&&sema.semaphores.at(int(shared_uid)).maximum==3,"raw semaphore creation preserves actual count and priority/openable attributes");
+    blocked=false;try{invoke(1,0x1000);}catch(const Fault&){blocked=true;}check(blocked,"opening an existing shared semaphore stops until handle lifetime is implemented");
+    Machine ipc;ipc.map(0x1000,4096,6);Cpu endpoint;
+    std::vector<std::string> pipe_calls={"_sceKernelCreateMsgPipeWithLR","_sceKernelGetMsgPipeInfo","sceKernelDeleteMsgPipe"};
+    for(unsigned i=0;i<pipe_calls.size();i++)ipc.imports.emplace(0x3000+i*16,Import{0x3000+i*16,1,i,pipe_calls[i]});
+    for(unsigned i=0;i<5;i++)ipc.write(0x1000+i,"pipe"[i],1);
+    ipc.write(0x1100,37,4);ipc.write(0x1108,0x12345679,4);
+    endpoint.r[15]=0x3000;endpoint.r[0]=0x1000;endpoint.r[1]=0x40;endpoint.r[2]=0x83;endpoint.r[3]=0x1100;ipc.service(endpoint);
+    auto pipe_uid=endpoint.r[0];auto next_uid=ipc.next_id;
+    ipc.write(0x1200,60,4);auto pipe_info=[&](){endpoint.r[15]=0x3010;endpoint.r[0]=pipe_uid;endpoint.r[1]=0x1300;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
+    check(pipe_info()==0&&ipc.read(0x1304,4)==pipe_uid&&ipc.string(0x1308)=="pipe"&&ipc.read(0x1328,4)==0x83,"raw message pipe ABI creates a registered named object");
+    check(ipc.read(0x132c,4)==4096&&ipc.read(0x1330,4)==4096&&!ipc.read(0x1334,4)&&!ipc.read(0x1338,4),"message pipe capacity rounds to pages and begins empty with no waiters");
+    ipc.write(0x1100,0xffffffffu,4);endpoint.r[15]=0x3000;endpoint.r[0]=0x1000;endpoint.r[1]=0x40;endpoint.r[2]=0x83;endpoint.r[3]=0x1100;blocked=false;
+    try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&ipc.next_id==next_uid,"overflowing pipe allocation cannot wrap or consume a UID");ipc.write(0x1100,37,4);
+    endpoint.r[15]=0x3000;endpoint.r[0]=0x1000;endpoint.r[1]=0x40;endpoint.r[2]=0x83;endpoint.r[3]=0x1100;blocked=false;
+    try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&ipc.next_id==next_uid,"unsupported duplicate publication cannot fabricate another object");
+    ipc.write(0x1200,56,4);blocked=false;try{pipe_info();}catch(const Fault&){blocked=true;}check(blocked,"unimplemented partial pipe info stops");
+    endpoint.r[15]=0x3020;endpoint.r[0]=pipe_uid;ipc.service(endpoint);ipc.write(0x1200,60,4);
+    check(pipe_info()==0xc0028221,"deleted message pipe returns the observed user-handle translation error");
+    std::vector<std::string> flag_calls={"_sceKernelCreateEventFlag","sceKernelSetEventFlag","sceKernelClearEventFlag","sceKernelGetEventFlagInfo","sceKernelDeleteEventFlag"};
+    for(unsigned i=0;i<flag_calls.size();i++)ipc.imports.emplace(0x3100+i*16,Import{0x3100+i*16,1,i,flag_calls[i]});
+    endpoint.r[15]=0x3100;endpoint.r[0]=0x1000;endpoint.r[1]=0x1080;endpoint.r[2]=0xf0;endpoint.r[3]=0;ipc.service(endpoint);auto flag_uid=endpoint.r[0];
+    auto flag_call=[&](unsigned index,uint32_t argument){endpoint.r[15]=0x3100+index*16;endpoint.r[0]=flag_uid;endpoint.r[1]=argument;ipc.service(endpoint);return endpoint.r[0];};
+    check(flag_call(1,5)==0&&flag_call(2,0xfb)==0,"event flag set and AND-mask clear update the actual pattern");
+    ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
+    check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
+    check(flag_call(4,0)==0&&flag_call(1,1)==0xc00280e1,"deleted event flag cannot be signaled");
+    ipc.imports.emplace(0x3200,Import{0x3200,1,1,"_sceAppMgrGetStatusByName"});
+    auto app_status=[&](){endpoint.r[15]=0x3200;endpoint.r[0]=0;endpoint.r[1]=0x1500;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
+    std::memset(ipc.ptr(0x1500,128,true),0xaa,128);
+    check(app_status()==0x80802012,"direct-entry process has no invented AppMgr launch context");
+    check(std::all_of(ipc.ptr(0x1500,128),ipc.ptr(0x1500,128)+128,[](uint8_t v){return v==0;}),"original syscall copies its zero status block on context absence");
+    ipc.kernel_objects->processes.at(1).app_name="registered";blocked=false;
+    try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"registered status cannot be replaced by fabricated success or absence");
+    ipc.kernel_objects->processes.at(1).app_name.reset();ipc.kernel_objects->thread_process[1]=99;blocked=false;
+    try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"status lookup requires an actual current process owner");
+    ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
+    check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
+    ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");
+    Machine scheduled;bool slept=false,worker_ran=false,resumed=false;uint64_t wake=0;
+    scheduled.modules.push_back(Module{"own-initializer",0x2001,{}});scheduled.modules.back().dependency=true;
+    scheduled.imports.emplace(0x4000,Import{0x4000,1,1,"sceKernelDelayThread"});
+    auto worker=scheduled.create_thread(0x3001,4096,0x10000110);
+    scheduled.native=[&](Machine& m,Cpu& cpu,unsigned){
+        if(cpu.r[15]==0x2001){cpu.r[0]=2000;cpu.r[14]=0x2003;cpu.r[15]=0x4000;m.service(cpu);wake=m.threads.at(m.current).wake;slept=true;}
+        else if(cpu.r[15]==0x3001){check(slept&&!m.modules[0].initialized,"initializer remains pending while another thread runs");worker_ran=true;m.threads.at(worker).state=Thread::exited;}
+        else if(cpu.r[15]==0x2003){check(worker_ran&&m.microseconds>=wake&&!m.modules[0].initialized,"timer wakes only after its deadline without completing module initialization early");resumed=true;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
+        else if(cpu.r[15]==0x1001){check(resumed&&m.modules[0].initialized,"root entry follows completed initializer");m.running=false;}
+        else throw Fault("unexpected scheduler contract PC");
+    };
+    scheduled.run(0x1001,1);check(resumed&&worker_ran,"timed wait schedules independent ready work and resumes original state");
 #ifdef _WIN32
     Machine stdio;stdio.map(0x1000,4096,6);Cpu stream;
     stdio.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelGetStdout"});

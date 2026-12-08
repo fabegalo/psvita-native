@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include "kernel_objects.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -15,6 +16,11 @@
 #endif
 
 namespace psvn {
+static uint32_t process_id(Machine& m,Cpu& c){
+    auto owner=m.kernel_objects->thread_process.find(m.current);
+    if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
+    return uint32_t(owner->second);
+}
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
@@ -57,7 +63,7 @@ static void wait_audio(Machine& m,Host& h){
     }
 }
 #endif
-Machine::Machine(){host=new Host;}
+Machine::Machine():kernel_objects(std::make_unique<KernelObjects>()){host=new Host;}
 Machine::~Machine(){auto h=static_cast<Host*>(host);
 #ifdef _WIN32
     if(h->wave){waveOutReset(h->wave);waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header));waveOutClose(h->wave);}
@@ -108,6 +114,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
+    evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -129,7 +136,7 @@ void Machine::present(){auto h=static_cast<Host*>(host);
     }
 #ifdef _WIN32
     if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
-        h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original homebrew | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
+        h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
     auto pixels=ptr(framebuffer,pitch*height*4);std::vector<uint32_t> rgb(width*height);
     for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++){auto p=pixels+(y*pitch+x)*4;rgb[y*width+x]=(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
     BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-int(height);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
@@ -214,21 +221,24 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(read(r[0]+4,4))fault(r[15],im.nid,"lwmutex deletion needs unimplemented waiter wakeup");
         lwmutexes.erase(found);
     }
-    else if(n=="sceKernelCreateSema"){
-        auto name=string(r[0]);
-        if(name.empty()||name.size()>31||(r[1]&~0x2000u)||r[2]>r[3]||!r[3]||r[3]>0x7fffffffu||read(r[13],4))fault(r[15],im.nid,"semaphore name/attributes/count/options unsupported");
-        int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(r[3])});result=uint32_t(uid);
+    else if(n=="sceKernelCreateSema"||n=="_sceKernelCreateSema"){
+        auto name=string(r[0]);uint32_t maximum=r[3],options;
+        if(n=="_sceKernelCreateSema"){ptr(r[3],16);maximum=read(r[3],4);options=read(r[3]+4,4);}else options=read(r[13],4);
+        if(name.empty()||name.size()>31||(r[1]&~0x2080u)||r[2]>maximum||!maximum||maximum>0x7fffffffu||options)fault(r[15],im.nid,"semaphore name/attributes/count/options unsupported");
+        if(r[1]&0x80)for(auto&[uid,existing]:semaphores)if((existing.attributes&0x80)&&existing.name==name)
+            fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
+        int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
     }
     else if(n=="sceKernelOpenSema"){
         auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"semaphore lookup name outside supported bounds");
         auto object=std::find_if(semaphores.begin(),semaphores.end(),[&](auto& item){return item.second.name==name&&(item.second.attributes&0x80);});
-        // shortcut: only private creation is supported; shared publication needs audited UID open/close lifetime semantics.
+        // shortcut: existing shared handles need audited UID open/close lifetime semantics.
         if(object!=semaphores.end())fault(r[15],im.nid,"named semaphore handle lifetime is not implemented");
         result=0x8002450au;
     }
     else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"||n=="sceKernelWaitSema"){
         auto found=semaphores.find(int(r[0]));
-        if(found==semaphores.end())result=0x80028101u;
+        if(found==semaphores.end())result=0xc0028101u;
         else if(n=="sceKernelDeleteSema")semaphores.erase(found);
         else{
             auto& object=found->second;
@@ -242,8 +252,76 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }else{if(n=="sceKernelWaitSema"&&r[2])fault(r[15],im.nid,"semaphore timeout accounting is not implemented");object.count-=int(r[1]);}
         }
     }
+    else if(n=="sceKernelCreateMsgPipe"||n=="_sceKernelCreateMsgPipeWithLR"){
+        auto name=string(r[0]);uint32_t size=r[3],options=0,caller=r[14];
+        if(n=="_sceKernelCreateMsgPipeWithLR"){ptr(r[3],16);size=read(r[3],4);options=read(r[3]+4,4);caller=read(r[3]+8,4);}
+        else options=read(r[13],4);
+        uint64_t capacity=(uint64_t(size)+4095)&~4095ull;
+        if(name.empty()||name.size()>31||r[1]!=0x40||(r[2]&~0x8fu)||options||!capacity||capacity>128*1024*1024||kernel_objects->pipe_bytes+capacity>128*1024*1024)
+            fault(r[15],im.nid,"message pipe name/type/attributes/options/allocation outside supported contract");
+        if(r[2]&0x80)for(auto&[uid,existing]:kernel_objects->message_pipes)if((existing.attributes&0x80)&&existing.name==name)
+            fault(r[15],im.nid,"duplicate published message pipe name requires namespace lifetime support");
+        KernelObjects::MessagePipe pipe{name,r[1],r[2],1,caller,std::vector<uint8_t>(size_t(capacity))};
+        int uid=next_id++;kernel_objects->message_pipes.emplace(uid,std::move(pipe));kernel_objects->pipe_bytes+=uint32_t(capacity);result=uint32_t(uid);
+    }
+    else if(n=="sceKernelDeleteMsgPipe"||n=="sceKernelGetMsgPipeInfo"||n=="_sceKernelGetMsgPipeInfo"){
+        auto found=kernel_objects->message_pipes.find(int(r[0]));
+        if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
+        else if(n=="sceKernelDeleteMsgPipe"){kernel_objects->pipe_bytes-=uint32_t(found->second.buffer.size());kernel_objects->message_pipes.erase(found);}
+        else{
+            uint32_t size;
+            if(n=="_sceKernelGetMsgPipeInfo"){ptr(r[2],8);size=read(r[2],4);}else size=read(r[1],4);
+            if(size!=60)fault(r[15],im.nid,"partial message pipe info layout is not implemented");
+            auto& pipe=found->second;std::memset(ptr(r[1],60,true),0,60);write(r[1],60,4);write(r[1]+4,r[0],4);
+            std::memcpy(ptr(r[1]+8,uint32_t(pipe.name.size()),true),pipe.name.data(),pipe.name.size());
+            write(r[1]+40,pipe.attributes,4);write(r[1]+44,uint32_t(pipe.buffer.size()),4);write(r[1]+48,uint32_t(pipe.buffer.size())-pipe.used,4);
+        }
+    }
+    else if(n=="sceKernelCreateEventFlag"||n=="_sceKernelCreateEventFlag"){
+        auto name=string(r[0]);
+        if(name.empty()||name.size()>31||(r[1]&~0x3080u)||r[3])fault(r[15],im.nid,"event flag name/attributes/options unsupported");
+        if(r[1]&0x80)for(auto&[uid,existing]:kernel_objects->event_flags)if((existing.attributes&0x80)&&existing.name==name)
+            fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
+        int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
+    }
+    else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
+        auto found=kernel_objects->event_flags.find(int(r[0]));
+        if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
+        else if(n=="sceKernelDeleteEventFlag")kernel_objects->event_flags.erase(found);
+        else if(n=="sceKernelSetEventFlag")found->second.pattern|=r[1];
+        else if(n=="sceKernelClearEventFlag")found->second.pattern&=r[1];
+        else{
+            uint32_t size;
+            if(n=="_sceKernelGetEventFlagInfo"){ptr(r[2],8);size=read(r[2],4);}else size=read(r[1],4);
+            if(size!=56)fault(r[15],im.nid,"partial event flag info layout is not implemented");
+            auto& flag=found->second;std::memset(ptr(r[1],56,true),0,56);write(r[1],56,4);write(r[1]+4,r[0],4);
+            std::memcpy(ptr(r[1]+8,uint32_t(flag.name.size()),true),flag.name.data(),flag.name.size());
+            write(r[1]+40,flag.attributes,4);write(r[1]+44,flag.initial,4);write(r[1]+48,flag.pattern,4);
+        }
+    }
+    else if(n=="sceMotionDevIsReady"){
+        auto state=kernel_objects->motion_state;
+        result=(state==1||state==2)?1u:state==128?0x80360006u:0u;
+    }
+    else if(n=="sceKernelDelayThread"){
+        if(!r[0])fault(r[15],im.nid,"zero-delay scheduling contract is not implemented");
+        poll();auto& thread=threads.at(current);
+        thread.wake=microseconds+std::max(200u,r[0]);thread.state=Thread::waiting;
+    }
     else if(n=="sceKernelGetThreadId")result=current;
-    else if(n=="sceKernelGetProcessId")result=1;
+    else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
+    else if(n=="_sceAppMgrGetStatusByName"){
+        // The original DriverUser wrapper supplies the ignored 3.74 option words.
+        ptr(r[2],8);
+        if(r[0])fault(r[15],im.nid,"named application status requires process permission checks");
+        if(!r[1])result=0x80802016u;
+        else{
+            auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
+            if(process.app_name)fault(r[15],im.nid,"registered application status layout/lifecycle is not implemented");
+            // Direct entry has no AppMgr launch context; the original syscall copies a zero status on NOT_FOUND.
+            std::memset(ptr(r[1],128,true),0,128);result=0x80802012u;
+        }
+    }
     else if(n=="sceKernelIsGameBudget"){
         if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
         // Processmgr 3.74 compares the calling process descriptor to its built-in full-game descriptor.
@@ -347,13 +425,26 @@ int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int i
     t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=libkernel_addresses[0]?libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
     t.cpu.tls=allocate(4096);t.cpu.tpidruro=t.cpu.tls+0x800;
     write(t.cpu.tls+4,uint32_t(id),4);write(t.cpu.tls+8,t.stack_base,4);write(t.cpu.tls+12,stack_size,4);
-    write(t.cpu.tls+28,std::random_device{}(),4);threads.emplace(id,t);return id;
+    write(t.cpu.tls+28,std::random_device{}(),4);kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
+}
+static void run_ready(Machine& machine,unsigned budget){
+    machine.poll();
+    int selected=0;
+    for(auto&[id,thread]:machine.threads){
+        if(thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake){thread.wake=0;thread.state=Thread::ready;}
+        if(thread.state!=Thread::ready)continue;
+        if(!selected||thread.priority<machine.threads.at(selected).priority||
+            (thread.priority==machine.threads.at(selected).priority&&((id>machine.current&&selected<=machine.current)||((id>machine.current)==(selected>machine.current)&&id<selected))))selected=id;
+    }
+    if(!selected){std::this_thread::sleep_for(std::chrono::milliseconds(1));return;}
+    if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
+    machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
 }
 void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024,0x10000100,1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
     for(auto& module:modules)if(module.dependency){
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,0x10000100);auto& thread=threads.at(current);auto& cpu=thread.cpu;
-            while(running&&thread.state==Thread::ready&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");poll();native(*this,cpu,1);}
+            while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
             if(thread.state==Thread::ready){thread.state=Thread::exited;thread.exit_status=int(cpu.r[0]);}
             if(!running||thread.exit_status)fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");
             current=1;threads.at(1).state=Thread::ready;
@@ -361,12 +452,13 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     }
     auto& cpu=threads.at(1).cpu;
     cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
-    while(running&&std::chrono::steady_clock::now()<until){poll();native(*this,threads.at(current).cpu,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
+    while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
     auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;
         if(process_exited)out<<"guest_process_exit status="<<process_exit_status;else out<<"bounded_session_end";
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
+    receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";

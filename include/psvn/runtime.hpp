@@ -39,6 +39,7 @@ struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited} state=r
     uint32_t stack_base=0,stack_size=0;int exit_status=0;};
 struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
+struct KernelObjects;
 enum class ProcessBudget {unspecified,full_game,other};
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
@@ -75,6 +76,7 @@ struct Machine {
     std::vector<std::pair<uint64_t,uint32_t>> input_replay;
     void* host=nullptr;
     std::function<void(Machine&,Cpu&,unsigned)> native;
+    std::unique_ptr<KernelObjects> kernel_objects;
     explicit Machine();
     ~Machine();
     void map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data=nullptr,uint32_t count=0);

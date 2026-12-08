@@ -150,6 +150,14 @@ a separate observation. The transfer homebrew also exited zero after 4,915,963
 instructions. Its bounded Right/neutral controls again matched all 522,240 final
 pixels and retained the same hashes above. No USSE scene/shader pass is implied.
 
+After the IPC/process-ownership/timed-initializer changes, both unchanged samples
+again exited zero: control recorded 44,542,877 instructions / 172 presentations;
+audio recorded 11,880,860 instructions / 139 presentations / 35,584 PCM frames /
+38,400 nonzero channel samples. The transfer test exited zero after 4,237,454
+instructions. Its separate Right/neutral sessions again matched every final pixel
+and the hashes above. This repeats native execution and host audio submission;
+the earlier human confirmation remains the audible observation.
+
 ## Original firmware progress
 
 External portable Vita3K build 4541 (825a2ff275e968c81906624f8ab559b622dfafcd)
@@ -159,12 +167,13 @@ CLI completed with exit 0 and 100% progress, identifying version 3.74, build
 including original shell code, RCO resources and system libraries.
 
 External MIT sceutils 0.1.0 converted original modules to local ELF derivatives.
-The inventory contains 269 modules: 257 ARM module inventories and 12 rejected
-non-ARM modules. SceShell has 89 imported libraries, 2,541 function imports and
-49 variable imports, with two export libraries. Of its imported symbols, 357
-currently have no matching provider in this inventory; this does not prove the
-original firmware lacks them. Kernel/HLE providers and inventory coverage still
-need work. No TLS-variable imports were counted in this shell. Ordinary variable
+The inventory initially contained 269 modules. Reading the exported bootimage
+directory adds 56 embedded modules, giving 325 modules: 313 ARM inventories and
+12 rejected non-ARM modules. SceShell has 89 imported libraries, 2,541 function
+imports and 49 variable imports, with two export libraries. Six imported symbols
+now lack a matching provider in this inventory, reduced from 357; this does not
+prove the original firmware lacks them. Kernel/HLE providers and inventory coverage
+still need work. No TLS-variable imports were counted in this shell. Ordinary variable
 providers now bind offline: the exact user-mode closure contains SceLibKernel,
 SceShellSvc, SceNpCommonPs4, ScePaf and SceCommonGuiDialog. SceShell's 49 variable
 imports require 54,101 checked relocation writes; original function bindings total
@@ -181,11 +190,26 @@ and callbacks to a registered stdout stream. No clipboard semaphore or successfu
 IPC reply is invented. The explicit `other` process-budget context passes the
 observed current-descriptor comparison.
 
-Execution next stopped at an unprepared original SceLibKernel formatting callback,
-PC/mode `0x820089bd`, with the recorded module hash and register context. This
-requires an offline `--entry` preparation pass, using the same option at launch;
-the running session performs no decoding/compilation or automatic continuation.
-SceShell itself has not executed yet.
+Execution stopped at an unprepared original SceLibKernel formatting callback,
+PC/mode `0x820089bd`, with the recorded module hash and register context. An
+explicit offline `--entry` pass prepared that callback. Subsequent execution
+created six real message pipes with 114,688 bytes of kernel buffers, semaphores
+and event flags, then stopped at another unprepared callback, PC/mode
+`0x82013417` in SceShellSvc. LibKernel and ShellSvc had executed 32,597 and
+1,754 instructions respectively. The running session performs no decoding,
+compilation or automatic continuation. SceShell itself has not executed yet.
+
+Preparing both recorded entries and adding original SceDriverUser (ELF SHA-256
+`7a7bbaa1452bf604ee83d65011de956a892413aff6e1b456da2683d38700439b`)
+gives 1,653 exact original function bindings. SceDriverUser's initialization polls
+the uninitialized motion device and uses actual timed guest waits. LibKernel,
+DriverUser and ShellSvc complete initialization. The original ShellSvc code emits
+its IPC-server-unavailable warning after AppMgr reports the absent direct-entry
+launch context. Their instruction counts at the next stop were 35,330, 179 and
+1,929 respectively. The next module, Paf, reads null start arguments after two
+instructions. Its loader argument/lifecycle contract is the current blocker;
+zero-filled fake arguments are not supplied. The module-lifecycle proposal D8 is
+awaiting maintainer validation. Original SceShell still has zero executed instructions.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

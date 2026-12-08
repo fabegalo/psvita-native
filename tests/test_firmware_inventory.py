@@ -1,6 +1,7 @@
 import hashlib
 from pathlib import Path
 import sys
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -8,9 +9,47 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import firmware_inventory as firmware
+from test_content import elf
+
+
+def bootimage():
+    data=bytearray(640)
+    struct.pack_into('<II',data,0,2,0x1010)
+    struct.pack_into('<III',data,16,0x1040,0x1080,128)
+    struct.pack_into('<III',data,28,0x1060,0x1100,128)
+    data[64:64+len(b'os0:kd/one.skprx\0')]=b'os0:kd/one.skprx\0'
+    data[96:96+len(b'os0:kd/two.skprx\0')]=b'os0:kd/two.skprx\0'
+    data[128:256]=elf();data[256:384]=elf()
+    info=dict(segments=[dict(address=0x1000,offset=0,filesz=len(data),flags=4)],
+              exports=[dict(library=0x17e65bd7,symbols=[dict(nid=0x9c08e88a,address=0x1000,kind='variable')])])
+    return data,info
+
+
+def replace_bytes(data,offset,value):
+    data[offset:offset+len(value)]=value
 
 
 class FirmwareToolChecks(unittest.TestCase):
+    def test_bootimage_exported_directory(self):
+        data,info=bootimage();entries=firmware.bootimage_entries(data,info)
+        self.assertEqual([p.as_posix() for p,_,_ in entries],['os0/kd/one.skprx','os0/kd/two.skprx'])
+        self.assertEqual(entries[0][1],elf())
+        # Unreferenced magic does not create a directory entry.
+        data[512:640]=elf();self.assertEqual(len(firmware.bootimage_entries(data,info)),2)
+
+    def test_bootimage_invalid_ranges_paths_and_payloads(self):
+        for mutation,error in (
+            (lambda d:struct.pack_into('<I',d,0,129),'count'),
+            (lambda d:struct.pack_into('<I',d,4,0x1fff),'range'),
+            (lambda d:replace_bytes(d,64,b'os0:../outside.skprx\0'),'traversal'),
+            (lambda d:replace_bytes(d,96,b'os0:kd/ONE.skprx\0'),'duplicate'),
+            (lambda d:struct.pack_into('<I',d,32,0x1080),'overlapping'),
+            (lambda d:struct.pack_into('<I',d,24,111),'range'),
+            (lambda d:d.__setitem__(128,0),'ELF')):
+            with self.subTest(error=error):
+                data,info=bootimage();mutation(data)
+                with self.assertRaisesRegex(ValueError,error):firmware.bootimage_entries(data,info)
+
     def check_tool(self, entry, tamper=False):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

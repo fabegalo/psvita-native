@@ -6,7 +6,8 @@ keys, originals or converted modules are redistributed by this project.
 import argparse
 import hashlib
 import json
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 import stat
 import sys
 import zipfile
@@ -38,6 +39,47 @@ def verify_tools(folder):
                 if not entry.is_dir() and target.read_bytes() != archive.read(entry):
                     raise psvn.ContentError(f'unpacked tool mismatch: {entry.filename}')
     return packages
+
+
+def bootimage_entries(elf,info):
+    """Read the exported bootfs directory, never scan payload bytes for ELF magic."""
+    entries=[symbol['address'] for library in info['exports'] if library['library']==0x17e65bd7
+             for symbol in library['symbols'] if symbol['nid']==0x9c08e88a and symbol['kind']=='variable']
+    if len(entries)!=1:raise psvn.ContentError('bootimage directory export missing or ambiguous')
+    def offset(address,size):
+        matches=[s['offset']+address-s['address'] for s in info['segments']
+                 if s['flags']&4 and s['address']<=address and address+size<=s['address']+s['filesz']]
+        if len(matches)!=1:raise psvn.ContentError('bootimage directory range outside file-backed memory')
+        return matches[0]
+    header=offset(entries[0],8);count=psvn.u32(elf,header);table=psvn.u32(elf,header+4)
+    if not 0<count<=128:raise psvn.ContentError('bootimage directory count outside budget')
+    directory=offset(table,count*12);names=set();ranges=[];result=[]
+    for index in range(count):
+        item=directory+index*12;name_address=psvn.u32(elf,item);address=psvn.u32(elf,item+4);size=psvn.u32(elf,item+8)
+        name=bytearray()
+        for n in range(256):
+            value=elf[offset(name_address+n,1)]
+            if not value:break
+            name.append(value)
+        else:raise psvn.ContentError('unterminated bootimage path')
+        try:name=name.decode('ascii')
+        except UnicodeError as exc:raise psvn.ContentError('invalid bootimage path encoding') from exc
+        if not re.fullmatch(r'os0:[A-Za-z0-9_./-]+',name):raise psvn.ContentError('unsupported bootimage device/path')
+        relative=PurePosixPath(name[4:])
+        if not relative.parts or relative.is_absolute() or any(p in ('.','..') for p in name[4:].split('/')) or relative.as_posix()!=name[4:]:
+            raise psvn.ContentError('bootimage path traversal/noncanonical path')
+        if any(p.endswith('.') or p.split('.')[0].upper() in {'CON','PRN','AUX','NUL',*(f'COM{i}' for i in range(1,10)),*(f'LPT{i}' for i in range(1,10))} for p in relative.parts):
+            raise psvn.ContentError('bootimage path is not representable on the host')
+        canonical=relative.as_posix().casefold()
+        if canonical in names:raise psvn.ContentError('duplicate bootimage path')
+        names.add(canonical)
+        if not 0<size<=256*1024*1024:raise psvn.ContentError('bootimage payload outside module budget')
+        start=offset(address,size)
+        if any(start<end and previous<start+size for previous,end in ranges):raise psvn.ContentError('overlapping bootimage payloads')
+        ranges.append((start,start+size));payload=psvn.span(elf,start,size)
+        _,metadata=psvn.inspect(payload,inventory=True)
+        result.append((Path('os0')/relative,payload,metadata))
+    return result
 
 
 def main():
@@ -83,6 +125,14 @@ def main():
         except (ValueError, OSError, KeyError, IndexError, EOFError) as exc:
             module['blocker'] = str(exc)
         record['modules'].append(module)
+        if module.get('inventory',{}).get('name')=='SceKernelBootimage':
+            for embedded,payload,metadata in bootimage_entries(out.read_bytes(),module['inventory']):
+                relative=Path('bootimage')/embedded
+                destination=(target/(relative.as_posix()+'.elf')).resolve()
+                if not destination.is_relative_to(target.resolve()):raise psvn.ContentError('bootimage output escapes firmware derivatives')
+                destination.parent.mkdir(parents=True,exist_ok=True);destination.write_bytes(payload)
+                record['modules'].append(dict(path=relative.as_posix(),container=module['path'],
+                    container_elf_sha256=module['elf_sha256'],elf_sha256=hashlib.sha256(payload).hexdigest(),inventory=metadata))
     providers = {}
     for module in record['modules']:
         for library in module.get('inventory', {}).get('exports', []):

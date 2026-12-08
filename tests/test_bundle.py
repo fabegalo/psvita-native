@@ -48,6 +48,16 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_system_module_registration_requires_exact_prepared_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'library.elf';path.write_bytes(b'own')
+            modules=[(b'',{}),(b'',dict(source=str(path)))]
+            psvn.system_modules(modules,[f'0x80000008={path}'])
+            self.assertEqual(modules[1][1]['system_id'],0x80000008)
+            with self.assertRaisesRegex(psvn.ContentError,'one supplied'):psvn.system_modules(modules,[f'0x8000000c={path}'])
+            modules=[(b'',{}),(b'',dict(source=str(path)))]
+            with self.assertRaisesRegex(psvn.ContentError,'duplicate'):psvn.system_modules(modules,[f'8={path}',f'8={path}'])
+            with self.assertRaisesRegex(psvn.ContentError,'requires'):psvn.system_modules(modules,['invalid'])
     def root(self,imports=None):
         data=module(imports=imports);_,info=psvn.inspect(data)
         info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')

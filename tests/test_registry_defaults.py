@@ -1,0 +1,68 @@
+"""Owned registry format fixtures, not proprietary configuration or keys."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import psvn
+import registry_defaults as registry
+from test_content import elf
+
+
+KEY=bytes(range(16))
+
+
+def config(value=0):
+    fields=['0','4','1']+['0']*12+[str(value)]
+    return '[BASE\n1=CONFIG/\n2=ACCESSIBILITY/\n3=large_text\n[REG-BAS\n/1/2/3='+':'.join(fields)+':\n'
+
+
+def encode(text):return b';# owned fixture\n'+bytes(value^KEY[index%16] for index,value in enumerate(text.encode()))
+
+
+def module():
+    data=elf()+bytearray(4096-128);struct.pack_into('<II',data,52+16,4000,4000)
+    struct.pack_into('<I',data,96,7);data[100:104]=bytes([0,1,0,0])
+    for at,value in ((352,b'/CONFIG/ACCESSIBILITY\0'),(608,b'large_text\0'),(4000,KEY)):data[at:at+len(value)]=value
+    return data
+
+
+TABLES=dict(ids=0x1000,records=0x1004,categories=0x1100,names=0x1200,count=1)
+
+
+class RegistryDefaultsChecks(unittest.TestCase):
+    def values(self,text):
+        data,info=psvn.inspect(module(),inventory=True)
+        return registry.integer_parameters(data,info,registry.defaults(encode(text),KEY),**TABLES)
+
+    def test_original_value_and_ambiguous_context(self):
+        values,unresolved=self.values(config(-1));self.assertEqual(values[0]['value'],0xffffffff);self.assertFalse(unresolved)
+        overlay=config(1).split('[REG-BAS\n',1)[1]
+        values,unresolved=self.values(config()+'[REG-J1\n'+overlay)
+        self.assertFalse(values);self.assertIn('context',unresolved[0]['reason'])
+
+    def test_invalid_paths_layout_and_table_ranges(self):
+        with self.assertRaisesRegex(ValueError,'unknown name'):self.values(config().replace('/1/2/3=','/1/9/3='))
+        with self.assertRaisesRegex(ValueError,'duplicate'):self.values(config()+config().split('[REG-BAS\n',1)[1])
+        with self.assertRaisesRegex(ValueError,'layout'):self.values(config().replace('0:4:1:','0:4:'))
+        data,info=psvn.inspect(module(),inventory=True)
+        with self.assertRaisesRegex(ValueError,'file-backed'):registry.integer_parameters(data,info,{},**dict(TABLES,ids=0xffffffff))
+        with self.assertRaisesRegex(ValueError,'key'):registry.defaults(b'input',b'short')
+
+    def test_manifest_recomputes_values_and_hashes_sources(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            root=Path(directory);paths=[root/name for name in ('defaults','key','module')]
+            for path,data in zip(paths,(encode(config()),KEY,module())):path.write_bytes(data)
+            values,unresolved=self.values(config())
+            record=dict(schema_version=1,inputs=[dict(path=str(p.resolve()),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],tables=TABLES,values=values,unresolved=unresolved)
+            manifest=root/'receipt.json';manifest.write_text(json.dumps(record))
+            self.assertEqual(psvn.registry_manifest(manifest)['values'],values)
+            record['values'][0]['value']=1;manifest.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError,'does not match'):psvn.registry_manifest(manifest)
+            paths[0].write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError,'identity'):psvn.registry_manifest(manifest)

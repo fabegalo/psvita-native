@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <array>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
@@ -7,10 +9,16 @@
 
 namespace psvn {
 struct KernelObjects {
-    struct Process {std::optional<std::string> app_name;};
+    struct Process {std::optional<std::string> app_name;int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability;};
     std::map<int,Process> processes{{1,{}}};
+    // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
+    uint8_t panel_hardware_flags=0;
+    uint32_t model_info=0x10100;
+    std::map<uint32_t,uint32_t> registry_ints;
     std::map<int,int> thread_process{{1,1}};
     uint32_t motion_state=0;
+    struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
+    std::map<int,ModuleStart> module_starts;
     struct MessagePipe {
         std::string name;
         uint32_t type,attributes,creator,caller;

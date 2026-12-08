@@ -41,10 +41,12 @@ struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
 struct KernelObjects;
 enum class ProcessBudget {unspecified,full_game,other};
+enum class ModuleState {mapped,starting,started,failed};
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
-    bool dependency=false,initialized=false;uint64_t instructions=0;
-    int uid=0;uint32_t load_flags=0;};
+    bool dependency=false;ModuleState state=ModuleState::mapped;uint64_t instructions=0;
+    int uid=0;uint32_t load_flags=0,system_id=0,references=0;
+    bool initialized()const{return state==ModuleState::started;}};
 struct Machine {
     Gxm gxm;
     std::vector<Region> memory;

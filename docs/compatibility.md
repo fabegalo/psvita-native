@@ -1,6 +1,6 @@
 # Compatibility and current blockers
 
-Updated 2026-12-07. Original Vita homebrew instructions execute through offline
+Updated 2026-12-08. Original Vita homebrew instructions execute through offline
 native AOT on Windows x64. This is partial compatibility, not model certification.
 The first milestone remains open because GXM/shader rendering has not passed.
 
@@ -12,7 +12,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | PUP extracted; SELF converted; imports/exports inventoried | No SceShell execution or UI | Variable/provider binding, remaining relocation forms and required HLE/kernel/GXM services |
+| Original 3.74 SceShell/LiveArea | Original SceShell entry and constructors execute; Paf receives the original caller's 24-byte startup arguments | 96 SceShell instructions and over 14,000 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -150,12 +150,12 @@ a separate observation. The transfer homebrew also exited zero after 4,915,963
 instructions. Its bounded Right/neutral controls again matched all 522,240 final
 pixels and retained the same hashes above. No USSE scene/shader pass is implied.
 
-After the IPC/process-ownership/timed-initializer changes, both unchanged samples
-again exited zero: control recorded 44,542,877 instructions / 172 presentations;
-audio recorded 11,880,860 instructions / 139 presentations / 35,584 PCM frames /
-38,400 nonzero channel samples. The transfer test exited zero after 4,237,454
-instructions. Its separate Right/neutral sessions again matched every final pixel
-and the hashes above. This repeats native execution and host audio submission;
+After the demand-start/process-metadata changes, both unchanged samples
+again exited zero: control recorded 36,920,227 instructions / 170 presentations;
+audio recorded 11,116,646 instructions / 133 presentations / 33,280 PCM frames /
+35,328 nonzero channel samples. Separate Right/neutral GXM sessions again matched
+every final pixel and the hashes above, with eight/four fills and two/one copies.
+These runs preceded the subsequent VFP list correction. They repeat native execution and host audio submission;
 the earlier human confirmation remains the audible observation.
 
 ## Original firmware progress
@@ -197,7 +197,7 @@ created six real message pipes with 114,688 bytes of kernel buffers, semaphores
 and event flags, then stopped at another unprepared callback, PC/mode
 `0x82013417` in SceShellSvc. LibKernel and ShellSvc had executed 32,597 and
 1,754 instructions respectively. The running session performs no decoding,
-compilation or automatic continuation. SceShell itself has not executed yet.
+compilation or automatic continuation. SceShell itself had not executed at that stop.
 
 Preparing both recorded entries and adding original SceDriverUser (ELF SHA-256
 `7a7bbaa1452bf604ee83d65011de956a892413aff6e1b456da2683d38700439b`)
@@ -208,13 +208,39 @@ its IPC-server-unavailable warning after AppMgr reports the absent direct-entry
 launch context. Their instruction counts at the next stop were 35,330, 179 and
 1,929 respectively. The next module, Paf, reads null start arguments after two
 instructions. Its loader argument/lifecycle contract is the current blocker;
-zero-filled fake arguments are not supplied. The module-lifecycle proposal D8 is
-awaiting maintainer validation. Original SceShell still has zero executed instructions.
+zero-filled fake arguments were not supplied. The module-lifecycle proposal D8
+was awaiting maintainer validation at that stop. Original SceShell had zero executed instructions then.
+
+After the instruction to continue with D8, Paf/Common GUI Dialog were registered
+as demand-started system modules. The next original session executed 96 SceShell
+instructions, including its request for Paf with a 24-byte argument block. Paf
+executed 223 instructions on its guest initializer thread and reached the
+unimplemented GetExtraTty import. The caller remained waiting and Paf remained
+`starting`; it was not marked initialized. No start arguments were fabricated.
+This demonstrates initial original SceShell code execution, not LiveArea rendering.
+
+Further original execution passed the absent extra TTY, the low system timer,
+ARM/Thumb VSHL immediate, invariant registry defaults, separate game/non-game
+classification and privileged model queries. The registry manifest admits 36
+invariant integer defaults and leaves 27 other/context-dependent parameters
+unresolved. The original Paf requested accessibility `large_text`; its original
+invariant value was supplied without inventing regional settings. At the next
+recorded stop Paf had executed 11,769 instructions and requested
+`sceKernelGetModelForCDialog`; SceLibKernel had executed 40,722 instructions.
+After that getter was implemented from the original shared model word, Paf reached
+14,387 instructions and stopped at a VFP increment-after store without writeback,
+PC/mode `0x820b7389`. SceLibKernel had reached 41,954 instructions. Paf was still
+`starting`, SceShell's caller was waiting and GXM was not initialized.
+After preparing the VFP correction, the original store completed and execution
+reached VSHR.u64 at `0x820b8aad`. The shared offline emitter now has focused native
+regressions for both operations; original execution must still validate each new
+prepared artifact and expose the next blocker.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated
 ELFs and per-symbol manifests are ignored. Hash identity is not signature or
-entitlement verification. Original LiveArea remains mandatory and unexecuted.
+entitlement verification. Original LiveArea remains mandatory; no UI pixels have
+been produced.
 
 ## Evidence levels
 

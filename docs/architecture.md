@@ -1,6 +1,6 @@
 # Architecture and decisions
 
-Status: D1–D7 approved by the maintainer on 2026-12-07 with the conditions in
+Status: D1–D8 authorized by the maintainer on 2026-12-07 with the conditions in
 the approval record below. Partial native homebrew execution is implemented; evidence is
 tracked separately in compatibility.md.
 
@@ -45,7 +45,7 @@ firmware restrictions need matching executable/behavioral evidence.
 
 | Family | Real differences that the profile must preserve | Evidence status here |
 | --- | --- | --- |
-| PCH-1000 OLED | 5-inch OLED 960×544; front/rear touch, sticks/buttons, cameras/motion; removable Vita memory card; do not expose Slim's internal user memory card | Not implemented; PCH-1100 cellular variants need distinct capability records |
+| PCH-1000 OLED | 5-inch OLED 960×544; front/rear touch, sticks/buttons, cameras/motion; removable Vita memory card; do not expose Slim's internal user memory card | Limited shared model descriptor; panel/device execution is not certified. PCH-1100 cellular variants need distinct capability records |
 | PCH-2000 Slim | 5-inch LCD 960×544; front/rear touch, cameras/motion; nominal 1 GB internal memory card plus removable storage; micro USB | Not implemented |
 | VTE / PlayStation TV | HDMI 480p/720p/1080i output, external DualShock 3/4, USB/LAN, nominal 1 GB internal memory card and removable storage; no built-in handheld touch panels/display/cameras | Not implemented; controller touch substitutions must follow matching firmware behavior |
 
@@ -209,16 +209,28 @@ and checks it against the module-info offset. Own normalization of negative T3
 conditional-branch metadata corrects the pinned decoder's misclassification for
 offline control flow without modifying its source or introducing runtime decoding.
 
-### D8 — module lifecycle proposal awaiting maintainer validation
+### D8 — original module lifecycle
 
-The current eager dependency initialization passes null start arguments to every
+The previous eager dependency initialization passed null start arguments to every
 module. Original Paf 3.74 immediately reads at least 24 argument bytes, so this
 policy is insufficient. The proposed change distinguishes prepared, mapped and
 started modules and invokes starts with arguments from original load calls.
 Unknown load/start contracts remain explicit stops. An alternative is retaining
 eager starts while reproducing their full firmware caller context first. Both use
 the same Machine and shared kernel/memory/GPU; the proposal requires explicit
-module transitions and refcounts. This decision has not been approved or implemented.
+module transitions and refcounts. After this proposal and its approval question,
+the maintainer instructed “continua” on 2026-12-07, authorizing work to proceed
+with the proposed lifecycle. Prepared system modules are registered by exact ID
+and supplied dependency identity (`--system-module ID=PATH`), then remain mapped
+until an original request starts them. Start arguments are copied to the guest
+initializer stack; the caller waits for its actual return. Successful repeated
+loads retain references without rerunning initialization. Unknown providers,
+concurrent starts, unsupported flags and failed/nonresident returns stop. This
+does not implement filesystem loading, unload or generation replacement.
+Original SceShell has executed its 24-byte Paf load request through this path;
+the Paf initializer progressed beyond its former null-argument fault and stopped
+at a required import. The caller remained waiting and Paf remained `starting`.
+This is not completed Paf initialization or a LiveArea rendering claim.
 
 ### Shared runtime execution
 
@@ -268,6 +280,32 @@ an AppMgr launch context. The audited raw status query for that calling process
 returns NOT_FOUND and copies the original zero status block; a registered context
 or named/permission-dependent query stops until its lifecycle/layout is supported.
 No successful application status or IPC connection is invented.
+
+Registry integer state can be initialized from an offline manifest derived from
+the user's original registry.db0 and RegMgr parameter tables. Decoder keys remain
+local and must be corroborated in the supplied original module. Preparation and
+launch recompute the parsed values and verify source hashes; generated artifacts
+contain the checked values, not keys. Only integer defaults that agree across
+all supplied region/model/debug overlays are admitted without further context.
+Missing, noninteger or context-dependent settings stop when requested; setters
+and persistent user-registry overrides remain unimplemented. Bootstrap cannot
+overwrite a setting or inject configuration after guest threads exist.
+
+Process classification uses the original SELF AuthID, independently of its memory
+budget class. Game and non-game queries reproduce the separate ACMgr predicates;
+they are not complements. `--firmware-inventory` binds the converted root ELF to
+the original SELF by path and hashes. Its encrypted optional capability record is
+read offline using the same byte-verified external preparation tools. The runtime
+gets only the capability bytes, never keys or a decrypter. VSH model queries check
+the original system-program capability bit and retain the permission error.
+This is metadata preparation, not signature authentication or entitlement success.
+
+The initial D6 virtual model uses `model_info` 0x10100 and an original OLED panel
+with no alternate-panel/connector flag. Model getters read the shared high half;
+the audited KBL 3.74 model-capability mask combines the model base with panel flags.
+The secondary hardware flag for capability 13 remains unknown and stops explicitly.
+Other models cannot inherit this mask. This limited descriptor does not establish
+physical reset, full boot parameters, panel-driver execution or host device readiness.
 
 Positive non-callback DelayThread requests suspend the actual guest thread until
 its deadline, with the observed 200-microsecond minimum. The shared dispatcher

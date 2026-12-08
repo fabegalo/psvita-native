@@ -6,6 +6,9 @@
 #include <chrono>
 #include <thread>
 using namespace psvn;
+namespace psvn {void initialize_registry_int(Machine&,uint32_t,uint32_t);}
+namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
+namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value)throw Fault(reason);}
 int main(){
     Cpu c;
@@ -51,6 +54,8 @@ int main(){
     linked.modules.back().execute=[](Machine&,Cpu&cpu,unsigned){cpu.instructions++;cpu.r[15]=0x2001;};
     linked.modules.push_back(Module{"second",0,{}});linked.modules.back().code_base=0x2000;linked.modules.back().code_size=4;
     linked.modules.back().execute=[](Machine&,Cpu&cpu,unsigned){cpu.instructions++;cpu.r[15]=0x1001;};
+    c.r[15]=0x1001;blocked=false;try{linked.dispatch(c,1);}catch(const Fault&){blocked=true;}check(blocked,"mapped module cannot execute before a start request");
+    for(auto& module:linked.modules)module.state=ModuleState::started;
     c.r[15]=0x1001;linked.dispatch(c,3);
     check(linked.modules[0].instructions==2&&linked.modules[1].instructions==1,"one dispatcher accounts cross-module execution");
     c.r[15]=0x8001;blocked=false;try{linked.dispatch(c,1);}catch(const Fault&){blocked=true;}check(blocked,"unknown module target must stop");
@@ -185,12 +190,79 @@ int main(){
     auto worker=scheduled.create_thread(0x3001,4096,0x10000110);
     scheduled.native=[&](Machine& m,Cpu& cpu,unsigned){
         if(cpu.r[15]==0x2001){cpu.r[0]=2000;cpu.r[14]=0x2003;cpu.r[15]=0x4000;m.service(cpu);wake=m.threads.at(m.current).wake;slept=true;}
-        else if(cpu.r[15]==0x3001){check(slept&&!m.modules[0].initialized,"initializer remains pending while another thread runs");worker_ran=true;m.threads.at(worker).state=Thread::exited;}
-        else if(cpu.r[15]==0x2003){check(worker_ran&&m.microseconds>=wake&&!m.modules[0].initialized,"timer wakes only after its deadline without completing module initialization early");resumed=true;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
-        else if(cpu.r[15]==0x1001){check(resumed&&m.modules[0].initialized,"root entry follows completed initializer");m.running=false;}
+        else if(cpu.r[15]==0x3001){check(slept&&!m.modules[0].initialized(),"initializer remains pending while another thread runs");worker_ran=true;m.threads.at(worker).state=Thread::exited;}
+        else if(cpu.r[15]==0x2003){check(worker_ran&&m.microseconds>=wake&&!m.modules[0].initialized(),"timer wakes only after its deadline without completing module initialization early");resumed=true;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
+        else if(cpu.r[15]==0x1001){check(resumed&&m.modules[0].initialized(),"root entry follows completed initializer");m.running=false;}
         else throw Fault("unexpected scheduler contract PC");
     };
     scheduled.run(0x1001,1);check(resumed&&worker_ran,"timed wait schedules independent ready work and resumes original state");
+    Machine demand;demand.map(0x5000,4096,6);unsigned starts=0;bool argument_copy=false;
+    demand.modules.push_back(Module{"own-caller",0x1001,{}});demand.modules.back().uid=demand.next_id++;
+    demand.modules.push_back(Module{"own-demand-module",0x2001,{}});auto& dynamic=demand.modules.back();dynamic.uid=demand.next_id++;dynamic.dependency=true;dynamic.system_id=0x80000008;
+    for(unsigned i=0;i<6;i++)demand.write(0x5000+4*i,0x100+i,4);
+    demand.write(0x5100,0xdeadbeef,4);demand.write(0x5204,0x5100,4);
+    demand.imports.emplace(0x4000,Import{0x4000,1,1,"sceSysmoduleLoadModuleInternalWithArg"});
+    demand.imports.emplace(0x4010,Import{0x4010,1,2,"sceKernelDelayThread"});
+    demand.native=[&](Machine& m,Cpu& cpu,unsigned){
+        if(cpu.r[15]==0x1001){
+            check(dynamic.state==ModuleState::mapped&&!starts,"system module remains mapped until original request");
+            cpu.r[0]=dynamic.system_id;cpu.r[1]=24;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[4]=0x12345678;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);
+            check(m.threads.at(1).state==Thread::waiting&&dynamic.state==ModuleState::starting&&m.read(0x5100,4)==0xdeadbeef,"caller and output wait for actual module return");m.write(0x5000,0xbad,4);
+        }else if(cpu.r[15]==0x2001){
+            check(cpu.r[0]==24&&cpu.r[1]!=0x5000,"module receives copied argument size and guest stack pointer");
+            for(unsigned i=0;i<6;i++)check(m.read(cpu.r[1]+4*i,4)==0x100+i,"module arguments preserve all original bytes");
+            starts++;argument_copy=true;cpu.r[0]=2000;cpu.r[14]=0x2003;cpu.r[15]=0x4010;m.service(cpu);
+        }else if(cpu.r[15]==0x2003){check(m.threads.at(1).state==Thread::waiting&&!dynamic.initialized(),"module wait cannot complete caller early");cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
+        else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
+        else if(cpu.r[15]==0x1003){
+            check(dynamic.initialized()&&dynamic.references==1&&cpu.r[0]==0&&cpu.r[4]==0x12345678&&m.read(0x5100,4)==0,"real initializer completion restores caller with actual result");
+            cpu.r[0]=dynamic.system_id;cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x5200;cpu.r[14]=0x1005;cpu.r[15]=0x4000;m.service(cpu);
+        }else if(cpu.r[15]==0x1005){check(starts==1&&dynamic.references==2,"repeated system load retains a reference without another initialization");m.running=false;}
+        else throw Fault("unexpected demand-start PC");
+    };
+    demand.run(0x1001,1);check(argument_copy&&starts==1,"shared scheduler carries demand initialization to original return");
+    Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
+    initialize_registry_int(settings,7,0x87654321);settings.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrSystemParamGetInt"});
+    parameter.r[15]=0x3000;parameter.r[0]=7;parameter.r[1]=0x1000;settings.service(parameter);
+    check(!parameter.r[0]&&settings.read(0x1000,4)==0x87654321,"registry getter reads the prepared firmware value with exact 32-bit bits");
+    settings.write(0x1000,0xdeadbeef,4);parameter.r[15]=0x3000;parameter.r[0]=8;blocked=false;try{settings.service(parameter);}catch(const Fault&){blocked=true;}
+    check(blocked&&settings.read(0x1000,4)==0xdeadbeef,"unresolved registry state cannot fabricate a default or change output");
+    blocked=false;try{initialize_registry_int(settings,7,0);}catch(const Fault&){blocked=true;}check(blocked,"firmware bootstrap cannot overwrite a registry setting");
+    settings.create_thread(0x4001,4096,0x10000100);blocked=false;try{initialize_registry_int(settings,9,0);}catch(const Fault&){blocked=true;}check(blocked,"registry boot configuration cannot be injected into an executing session");
+    for(auto [auth,expected]:std::array<std::pair<uint64_t,uint32_t>,5>{{
+        {0x210abcde12345678ull,1},{0x2110000000000000ull,0},{0x2f00000000000001ull,1},{0x2f00000000000002ull,0},{0x2800000000008005ull,0}
+    }}){
+        Machine identity;Cpu query;identity.process_budget=ProcessBudget::full_game;initialize_process_auth(identity,auth);
+        identity.imports.emplace(0x3000,Import{0x3000,1,1,"sceAppMgrIsGameProgram"});query.r[15]=0x3000;query.r[1]=0x12345678;identity.service(query);
+        check(query.r[0]==expected&&query.r[1]==0x12345678,"game-program classification follows original AuthID rules independently of budget class");
+        identity.imports.emplace(0x3010,Import{0x3010,1,2,"sceAppMgrIsNonGameProgram"});query.r[15]=0x3010;identity.service(query);
+        check(query.r[0]==(uint32_t(auth>>32&0xfff00000u)==0x2f000000u),"non-game classification is not the inverse of game classification");
+        blocked=false;try{initialize_process_auth(identity,0);}catch(const Fault&){blocked=true;}check(blocked,"process AuthID cannot be overwritten by another bootstrap");
+    }
+    Machine unknown_identity;Cpu unknown_query;unknown_identity.imports.emplace(0x3000,Import{0x3000,1,1,"sceAppMgrIsGameProgram"});unknown_query.r[15]=0x3000;
+    blocked=false;try{unknown_identity.service(unknown_query);}catch(const Fault&){blocked=true;}check(blocked,"missing SELF metadata cannot fabricate a program classification");
+    Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
+    blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");
+    initialize_process_auth(model_query,0x2800000000008005ull);std::array<uint8_t,32> capability{};initialize_process_capability(model_query,capability);
+    model_cpu.r[15]=0x3000;model_query.service(model_cpu);check(model_cpu.r[0]==0x80010058u,"system AuthID alone cannot grant VSH permission");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
+        model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
+    }
+    for(unsigned panel_flags:{0u,1u,8u}){
+        model_query.kernel_objects->panel_hardware_flags=uint8_t(panel_flags);
+        for(unsigned index:{7u,8u}){model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==uint32_t(index==((panel_flags&9)?8u:7u)),"model panel capability follows actual shared boot flag state");}
+    }
+    model_cpu.r[15]=0x3000;model_cpu.r[0]=13;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown boot hardware capability remains explicit");
+    blocked=false;try{initialize_process_capability(model_query,capability);}catch(const Fault&){blocked=true;}check(blocked,"capability bootstrap cannot overwrite process permissions");
+    for(auto name:{"sceKernelGetModelForCDialog","sceKernelGetModel"}){
+        model_query.imports[0x3010]=Import{0x3010,1,2,name};
+        for(uint32_t info:{0x10100u,0x20110u,0x12345678u}){model_query.kernel_objects->model_info=info;model_cpu.r[15]=0x3010;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);check(model_cpu.r[0]==(info&0xffff0000u)&&model_cpu.r[1]==0xdeadbeef,"model getter preserves shared high-half state without touching an unrelated pointer");}
+    }
+    model_cpu.r[15]=0x3000;model_cpu.r[0]=2;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"another model cannot inherit PCH-1000 capabilities");
+    Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
+    clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");
 #ifdef _WIN32
     Machine stdio;stdio.map(0x1000,4096,6);Cpu stream;
     stdio.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelGetStdout"});
@@ -200,6 +272,9 @@ int main(){
     check(stream.r[0]==output&&stdio.next_id==next,"process stdout has one stable registered handle");
     stream.r[15]=0x3010;stream.r[0]=output;stream.r[1]=0x1000;stream.r[2]=0;stdio.service(stream);
     check(stream.r[0]==0,"stdout handle resolves to the actual host stream for I/O");
+    stdio.imports.emplace(0x3020,Import{0x3020,1,3,"sceKernelGetExtraTty"});stream.r[15]=0x3020;stdio.service(stream);
+    check(stream.r[0]==0xffffffffu,"unconfigured extra TTY retains the actual -1 process slot");
+    stdio.kernel_objects->processes.at(1).extra_tty=0x1234;stream.r[15]=0x3020;blocked=false;try{stdio.service(stream);}catch(const Fault&){blocked=true;}check(blocked,"extra TTY cannot invent a stream descriptor");
 #endif
     std::cout<<"CPU flags, bank aliases and memory contracts passed\n";
 }

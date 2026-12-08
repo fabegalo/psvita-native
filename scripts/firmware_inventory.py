@@ -5,10 +5,12 @@ keys, originals or converted modules are redistributed by this project.
 """
 import argparse
 import hashlib
+import io
 import json
 import re
 from pathlib import Path, PurePosixPath
 import stat
+import struct
 import sys
 import zipfile
 
@@ -39,6 +41,44 @@ def verify_tools(folder):
                 if not entry.is_dir() and target.read_bytes() != archive.read(entry):
                     raise psvn.ContentError(f'unpacked tool mismatch: {entry.filename}')
     return packages
+
+
+def optional_capability(data):
+    """Read the capability record from decrypted SELF optional metadata."""
+    result=None;offset=0;types=set()
+    while offset<len(data):
+        kind,size,more=struct.unpack('<IIQ',psvn.span(data,offset,16))
+        if kind in types or size<16 or size%16 or more not in (0,1):
+            raise psvn.ContentError('invalid SELF optional metadata record')
+        types.add(kind);payload=psvn.span(data,offset+16,size-16);offset+=size
+        if bool(more)!=(offset<len(data)):raise psvn.ContentError('SELF optional metadata chain mismatch')
+        if kind==1:
+            if len(payload)!=32:raise psvn.ContentError('unsupported SELF capability layout')
+            result=payload
+    if result is None:raise psvn.ContentError('SELF capability record missing')
+    return result
+
+
+def process_capability(data,tools):
+    """Decrypt only offline, using the same immutable tools as module inventory."""
+    packages=verify_tools(tools);sys.path.insert(0,str(packages))
+    from sceutils import keys
+    from sceutils.scetypes import SceHeader,SelfType,KeyType,MetadataInfo,MetadataHeader
+    from Cryptodome.Cipher import AES
+    keys.use_keys('keys_external.py')
+    psvn.self_auth_id(data);header=SceHeader.unpack(io.BytesIO(data))
+    app=psvn.u64(data,0x38);version=psvn.u64(data,app+16);kind=SelfType(psvn.u32(data,app+12))
+    if kind==SelfType.APP:raise psvn.ContentError('application NPDRM capability preparation is not implemented')
+    if not 0<header.header_length<=1024*1024:raise psvn.ContentError('SELF metadata exceeds header budget')
+    encrypted=psvn.span(data,header.metadata_offset+48,header.header_length-header.metadata_offset-48)
+    if len(encrypted)<96 or len(encrypted)%16:raise psvn.ContentError('invalid encrypted SELF metadata size')
+    key,iv=keys.SCE_KEYS.get(KeyType.METADATA,header.sce_type,version,header.key_revision,kind)
+    info=MetadataInfo.unpack(AES.new(key,AES.MODE_CBC,iv).decrypt(encrypted[:64]))
+    decoded=AES.new(info.key,AES.MODE_CBC,info.iv).decrypt(encrypted[64:])
+    metadata=MetadataHeader.unpack(psvn.span(decoded,0,32))
+    if metadata.section_count>32 or metadata.key_count>1024:raise psvn.ContentError('SELF metadata table exceeds budget')
+    start=32+metadata.section_count*48+metadata.key_count*16
+    return optional_capability(psvn.span(decoded,start,metadata.opt_header_size))
 
 
 def bootimage_entries(elf,info):

@@ -16,6 +16,21 @@
 #endif
 
 namespace psvn {
+void initialize_registry_int(Machine& machine,uint32_t identifier,uint32_t value){
+    if(!identifier||!machine.threads.empty()||!machine.kernel_objects->registry_ints.emplace(identifier,value).second)throw Fault("invalid or late registry bootstrap entry");
+}
+void initialize_process_auth(Machine& machine,uint64_t auth_id){
+    auto& process=machine.kernel_objects->processes.at(1);
+    if(!machine.threads.empty()||process.auth_id)throw Fault("invalid or late process metadata bootstrap");
+    process.auth_id=auth_id;
+}
+void initialize_process_capability(Machine& machine,const std::array<uint8_t,32>& capability){
+    auto& process=machine.kernel_objects->processes.at(1);
+    if(!machine.threads.empty()||!process.auth_id||process.capability)throw Fault("invalid or late process capability bootstrap");
+    process.capability=capability;
+}
+static void begin_module_start(Machine&,Cpu&,size_t,uint32_t,uint32_t,uint32_t);
+static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";default:return "failed";}}
 static uint32_t process_id(Machine& m,Cpu& c){
     auto owner=m.kernel_objects->thread_process.find(m.current);
     if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
@@ -111,7 +126,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
 }
 [[noreturn]]void Machine::fault(uint32_t pc,uint32_t raw,const char* why){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
-    for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
+    for(auto& module:modules)evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<module.instructions<<std::hex<<"\n";
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
@@ -147,7 +162,25 @@ void Machine::present(){auto h=static_cast<Host*>(host);
 bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
-    if(n.starts_with("sceGxm"))result=gxm.service(*this,c,im);
+    if(n=="sceRegMgrSystemParamGetInt"){
+        auto value=kernel_objects->registry_ints.find(r[0]);
+        if(value==kernel_objects->registry_ints.end())fault(r[15],im.nid,"registry parameter has no verified invariant firmware value; explicit setting context is required");
+        write(r[1],value->second,4);
+    }
+    else if(n=="sceSysmoduleLoadModuleInternalWithArg"){
+        auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.system_id==r[0]&&m.system_id;});
+        if(module==modules.end())fault(r[15],im.nid,"system module ID has no verified prepared provider");
+        uint32_t output=0;
+        ptr(r[3],16);if(read(r[3],4))fault(r[15],im.nid,"system module start flags are not implemented");output=read(r[3]+4,4);if(output)ptr(output,4,true);
+        if(r[1]>65536)fault(r[15],im.nid,"module start arguments exceed copy budget");
+        if(r[1])ptr(r[2],r[1]);
+        if(module->state==ModuleState::started){
+            if(module->references>=65535)fault(r[15],im.nid,"system module reference count exceeds supported range");
+            module->references++;if(output)write(output,0,4);
+        }else if(module->state==ModuleState::mapped)begin_module_start(*this,c,size_t(module-modules.begin()),r[1],r[2],output);
+        else fault(r[15],im.nid,"concurrent or failed module start requires explicit lifecycle handling");
+    }
+    else if(n.starts_with("sceGxm"))result=gxm.service(*this,c,im);
     else if(n=="_sceKernelRegisterLibkernelAddresses"){
         if(read(r[0],4)!=28)fault(r[15],im.nid,"unsupported LibKernel registration size");
         for(unsigned j=0;j<6;j++)if(!libkernel_addresses[j]){
@@ -310,6 +343,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
+    else if(n=="sceAppMgrIsGameProgram"||n=="sceAppMgrIsNonGameProgram"){
+        auto auth=kernel_objects->processes.at(int(process_id(*this,c))).auth_id;
+        if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
+        uint32_t category=uint32_t(*auth>>32)&0xfff00000u;
+        result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
+    }
+    else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
+    else if(n=="vshKernelCheckModelCapability"){
+        const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
+        if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
+        if(!((*capability)[0]&0x40))result=0x80010058u;
+        else{
+            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model capability profile is not implemented for this model_info");
+            unsigned index=r[0]&255;
+            // KBL 3.74 combines model_info 0x10100's 0x604 mask with its panel flags.
+            if(index==13)fault(r[15],im.nid,"PCH-1000 secondary boot hardware flags are not established");
+            uint32_t mask=0x604u|((kernel_objects->panel_hardware_flags&9)?0x100u:0x80u);
+            result=index<32?((mask>>index)&1u):0u;
+        }
+    }
     else if(n=="_sceAppMgrGetStatusByName"){
         // The original DriverUser wrapper supplies the ignored 3.74 option words.
         ptr(r[2],8);
@@ -331,6 +384,18 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     else if(n=="sceKernelGetThreadTLSAddr"){auto t=threads.find(r[0]?int(r[0]):current);if(t==threads.end()||r[1]>=256)fault(r[15],im.nid,"TLS thread/key unsupported");result=t->second.cpu.tls+r[1]*4;}
     else if(n=="sceClibMemset"){std::memset(ptr(r[0],r[2],true),r[1]&255,r[2]);result=r[0];}
     else if(n=="sceClibMemcpy"||n=="sceClibMemmove"){auto to=ptr(r[0],r[2],true),from=ptr(r[1],r[2]);std::memmove(to,from,r[2]);result=r[0];}
+    else if(n=="sceKernelGetExtraTty"){
+        int descriptor=kernel_objects->processes.at(int(process_id(*this,c))).extra_tty;
+        // Processmgr 3.74 leaves this slot at -1 unless the extra debug TTY is opened.
+        if(descriptor!=-1){
+#ifdef _WIN32
+            if(!static_cast<Host*>(host)->files.contains(descriptor))fault(r[15],im.nid,"extra TTY descriptor has no registered stream");
+#else
+            fault(r[15],im.nid,"extra TTY adapter unavailable");
+#endif
+        }
+        result=uint32_t(descriptor);
+    }
     else if(n=="sceKernelGetStdin"||n=="sceKernelGetStdout"||n=="sceKernelGetStderr"){
 #ifdef _WIN32
         unsigned index=n=="sceKernelGetStdin"?0:n=="sceKernelGetStdout"?1:2;
@@ -364,7 +429,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
     }
-    else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
+    else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
     else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){for(auto&[id,t]:threads)t.state=Thread::exited;threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];}
     else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];}
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
@@ -414,8 +480,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
 }
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
+    if(c.r[15]==0xfffffffdu&&threads.contains(current)){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(c.r[0]);return;}
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
+    if(module->state==ModuleState::mapped||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
     auto before=c.instructions;module->execute(*this,c,budget);auto used=c.instructions-before;module->instructions+=used;
     if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
 }}
@@ -427,8 +495,34 @@ int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int i
     write(t.cpu.tls+4,uint32_t(id),4);write(t.cpu.tls+8,t.stack_base,4);write(t.cpu.tls+12,stack_size,4);
     write(t.cpu.tls+28,std::random_device{}(),4);kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
 }
+static void begin_module_start(Machine& machine,Cpu& caller,size_t index,uint32_t size,uint32_t address,uint32_t output){
+    auto& module=machine.modules.at(index);
+    if(!machine.threads.contains(machine.current)||machine.kernel_objects->module_starts.size()>=16)machine.fault(caller.r[15],module.uid,"module start caller/nesting outside supported contract");
+    if(!module.entry){module.state=ModuleState::started;module.references=1;if(output)machine.write(output,0,4);return;}
+    std::vector<uint8_t> arguments;if(size){auto bytes=machine.ptr(address,size);arguments.assign(bytes,bytes+size);}
+    int owner=machine.current,id=machine.create_thread(module.entry,1024*1024,0x10000100);
+    auto& thread=machine.threads.at(id);auto& cpu=thread.cpu;
+    if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),arguments.data(),size);}
+    cpu.r[0]=size;cpu.r[1]=size?cpu.r[13]:0;
+    machine.kernel_objects->module_starts.emplace(id,KernelObjects::ModuleStart{index,owner,output});
+    module.state=ModuleState::starting;machine.threads.at(owner).state=Thread::waiting;
+}
+static void finish_module_starts(Machine& machine){
+    auto& starts=machine.kernel_objects->module_starts;
+    for(auto start=starts.begin();start!=starts.end();){
+        auto& thread=machine.threads.at(start->first);
+        if(thread.state!=Thread::exited){++start;continue;}
+        auto& module=machine.modules.at(start->second.module);
+        if(thread.exit_status){module.state=ModuleState::failed;machine.fault(thread.cpu.r[15],uint32_t(thread.exit_status),"original module start returned a nonresident/failure status; unload semantics not implemented");}
+        module.state=ModuleState::started;module.references=1;
+        if(start->second.result_address)machine.write(start->second.result_address,uint32_t(thread.exit_status),4);
+        auto& caller=machine.threads.at(start->second.caller);caller.cpu.r[0]=0;caller.state=Thread::ready;
+        start=starts.erase(start);
+    }
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
+    finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){
         if(thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake){thread.wake=0;thread.state=Thread::ready;}
@@ -442,14 +536,16 @@ static void run_ready(Machine& machine,unsigned budget){
 }
 void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024,0x10000100,1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
-    for(auto& module:modules)if(module.dependency){
+    for(auto& module:modules)if(module.dependency&&!module.system_id){
+        module.state=ModuleState::starting;
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,0x10000100);auto& thread=threads.at(current);auto& cpu=thread.cpu;
             while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
             if(thread.state==Thread::ready){thread.state=Thread::exited;thread.exit_status=int(cpu.r[0]);}
-            if(!running||thread.exit_status)fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");
+            if(!running||thread.exit_status){module.state=ModuleState::failed;fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");}
             current=1;threads.at(1).state=Thread::ready;
-        }module.initialized=true;
+        }module.state=ModuleState::started;module.references=1;
     }
+    for(auto& module:modules)if(!module.dependency){module.state=ModuleState::started;module.references=1;}
     auto& cpu=threads.at(1).cpu;
     cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
     while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
@@ -459,7 +555,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
     receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
-    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
+    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
     receipt<<"module_list_queries="<<module_list_queries<<" module_list_type="<<module_list_type<<" module_list_matches="<<module_list_matches<<" module_list_returned="<<module_list_returned<<"\n";

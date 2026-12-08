@@ -221,6 +221,9 @@ def main():
     parser.add_argument('--input-replay',type=Path)
     parser.add_argument('--process-budget',choices=['unspecified','full-game','other'],default='unspecified',help='run context: current process budget descriptor class; memory reservations are not yet implemented')
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
+    parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
+    parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
+    parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     args=parser.parse_args()
     if args.command!='run' and args.process_budget!='unspecified':raise ContentError('process budget class is a run context option')
@@ -236,6 +239,7 @@ def main():
     original=args.source.read_bytes()
     digest=hashlib.sha256(original).hexdigest()
     elf,info=inspect(original,inventory=True)
+    if magic[:4]==b'SCE\0':info['auth_id']=self_auth_id(original)
     info.update(sha256=digest,source=str(args.source.resolve()),profile='PCH-1000')
     if args.command=='inspect':
         print(json.dumps(info,indent=2));return
@@ -281,6 +285,30 @@ def inspect_container(args):
     else:raise ContentError(f'{info["format"]} payload preparation is not implemented; no executable content claimed')
 
 
+def self_auth_id(data):
+    if data[:4]!=b'SCE\0' or u32(data,4)!=3:raise ContentError('process metadata requires SELF version 3')
+    address=u64(data,0x38);span(data,address,32)
+    if address<0x80 or address+32>u64(data,0x10):raise ContentError('SELF application info outside header')
+    return u64(data,address)
+
+
+def firmware_process(path,metadata):
+    if not path.is_file() or path.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
+    raw=path.read_bytes()
+    try:
+        record=json.loads(raw)
+        matches=[entry for entry in record['modules'] if entry.get('elf_sha256')==metadata['sha256'] and (path.parent/(entry['path']+'.elf')).resolve()==Path(metadata['source']).resolve()]
+        if len(matches)!=1:raise ContentError('firmware inventory does not bind one exact root ELF')
+        root=Path(record['source']).resolve(strict=True);original=(root/matches[0]['path']).resolve(strict=True)
+        if not root.is_relative_to((ROOT/'firmware').resolve()) or not original.is_relative_to(root) or original.stat().st_size>256*1024*1024:raise ContentError('original SELF path/size outside firmware input contract')
+        data=original.read_bytes();digest=hashlib.sha256(data).hexdigest()
+        if digest!=matches[0]['original_sha256']:raise ContentError('original SELF identity mismatch')
+        import firmware_inventory
+        capability=firmware_inventory.process_capability(data,LOCAL/'tools'/'sceutils')
+        return dict(auth_id=self_auth_id(data),capability=list(capability),self_sha256=digest,inventory_sha256=hashlib.sha256(raw).hexdigest())
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware process metadata: {exc}') from exc
+
+
 def bundle(elf,info,paths):
     variable_blocker='variable/TLS imports require provider binding support'
     bad=[b for b in info['execution_blockers'] if b!=variable_blocker]
@@ -290,7 +318,7 @@ def bundle(elf,info,paths):
         elf,count=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
     elf,checked=inspect(elf,inventory=True)
-    checked.update({k:info[k] for k in ('sha256','source','profile') if k in info})
+    checked.update({k:info[k] for k in ('sha256','source','profile','auth_id') if k in info})
     checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at linked LOAD addresses')
     checked['relocation_entries']=entries
     info=checked
@@ -442,9 +470,49 @@ def discover_entries(modules,bindings,extra,folder,aot):
     raise ContentError('offline module reachability did not converge within 128 passes')
 
 
+def system_modules(modules,assignments):
+    used=set()
+    for assignment in assignments:
+        try:
+            key,path=assignment.split('=',1);identifier=int(key,0);path=Path(path).resolve(strict=True)
+        except (ValueError,OSError) as exc:raise ContentError('system module requires ID=existing module path') from exc
+        if not 0<identifier<=0xffffffff or identifier in used:raise ContentError('invalid or duplicate system-module ID')
+        matches=[metadata for _,metadata in modules[1:] if Path(metadata['source']).resolve()==path]
+        if len(matches)!=1 or 'system_id' in matches[0]:raise ContentError('system module must identify one supplied dependency')
+        matches[0]['system_id']=identifier;used.add(identifier)
+
+
+def registry_manifest(path):
+    if path is None:return None
+    if not path.is_file() or path.stat().st_size>2*1024*1024:raise ContentError('registry manifest outside budget')
+    raw=path.read_bytes()
+    try:
+        record=json.loads(raw);inputs=record['inputs'];tables=record['tables'];values=record['values']
+        if record['schema_version']!=1 or len(inputs)!=3 or len(values)>256:raise ContentError('unsupported registry manifest schema/budget')
+        content=[];seen=set()
+        for entry in inputs:
+            source=Path(entry['path']).resolve(strict=True)
+            if not source.is_relative_to(ROOT) or source in seen or source.stat().st_size>16*1024*1024:raise ContentError('registry source path/size outside local input contract')
+            seen.add(source);data=source.read_bytes()
+            if hashlib.sha256(data).hexdigest()!=entry['sha256']:raise ContentError('registry source identity mismatch')
+            content.append(data)
+        if any(type(row['id']) is not int or type(row['value']) is not int for row in values) or any(type(tables[name]) is not int for name in ('ids','records','categories','names','count')):raise ContentError('registry manifest has invalid numeric fields')
+        source,key,module=content
+        if len(key)!=16 or module.count(key)!=1:raise ContentError('registry key/module provenance mismatch')
+        import registry_defaults
+        elf,info=inspect(module,inventory=True)
+        checked,unresolved=registry_defaults.integer_parameters(elf,info,registry_defaults.defaults(source,key),**tables)
+        if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values)
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,args.module)
+    system_modules(modules,args.system_module)
+    registry=registry_manifest(args.registry_defaults)
     elf,info=modules[0]
+    process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
     extra=sorted(set(args.entry))
     if any(not 0<=entry<=0xffffffff or (not entry&1 and entry&3) or not any(s['flags']&1 and s['address']<=(entry&~1)<s['address']+s['filesz'] for _,m in modules for s in m['segments']) for entry in extra):
         raise ContentError('additional AOT entry is outside the prepared executable modules')
@@ -459,9 +527,11 @@ def prepare(args,elf,info):
               'aot':hashlib.sha256((ROOT/'build/psvn-aot.exe').read_bytes()).hexdigest()}
     identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
-    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()).hexdigest()
-    identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
+    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()).hexdigest()
+    identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256'),**({'system_id':m['system_id']} if 'system_id' in m else {})) for _,m in modules[1:]]
     identity.update(discovery='offline-reachability-v1',extra_entries=extra)
+    if registry:identity['registry_defaults']=registry['sha256']
+    if process:identity['process_metadata']=process
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
         p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
     folder=LOCAL/'prepared'/info['sha256']
@@ -492,9 +562,15 @@ def prepare(args,elf,info):
                 match=re.fullmatch(r'          ([A-Za-z_][A-Za-z_0-9]*): (0x[0-9A-Fa-f]+)',line)
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
+    if registry:lines.append('namespace psvn {void initialize_registry_int(Machine&,uint32_t,uint32_t);}')
+    if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
+    if process and 'capability' in process:lines.append('namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
     lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
+    if registry:lines.extend(f'initialize_registry_int(m,{row["id"]}u,{row["value"]}u);' for row in registry['values'])
+    if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
+    if process and 'capability' in process:lines.append('initialize_process_capability(m,{'+','.join(map(str,process['capability']))+'});')
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
@@ -516,6 +592,7 @@ def prepare(args,elf,info):
             if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
         lines.append('m.modules.back().uid=m.next_id++;')
+        if 'system_id' in metadata:lines.append(f'm.modules.back().system_id={metadata["system_id"]}u;')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
         for i,s in enumerate(metadata['segments']):
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'

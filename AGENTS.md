@@ -18,7 +18,8 @@ LiveArea over faithful HLE, software GXM/USSE with offline shaders, one host con
 process and shared guest scheduler/state, explicit dynamic-code misses, PCH-1000
 first. D7 offline reachability preparation was also approved on 2026-12-07,
 with explicit offline entry additions and no runtime fallback. Do not request
-these approvals again. Before implementing another architectural choice,
+these approvals again. D8 module lifecycle work was authorized by the maintainer's
+instruction to continue after the recorded proposal on 2026-12-07. Before implementing another architectural choice,
 present current behavior, proposal, alternatives, tradeoffs
 and effect on shared state. Ask the maintainer to validate it and wait for that
 decision. Record approvals in docs/architecture.md; do not ask again for settled

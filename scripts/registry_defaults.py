@@ -1,0 +1,107 @@
+"""Prepare invariant integer settings from user firmware; keys/content stay local."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+import psvn
+
+
+def defaults(data,key):
+    if len(key)!=16 or len(data)>1024*1024:raise psvn.ContentError('registry input/key outside budget')
+    cursor=0
+    while data[cursor:cursor+2]==b';#':
+        end=data.find(b'\n',cursor)
+        if end<0:raise psvn.ContentError('unterminated registry header')
+        cursor=end+1
+    try:text=bytes(value^key[index%16] for index,value in enumerate(data[cursor:])).decode('utf-8')
+    except UnicodeError as exc:raise psvn.ContentError('registry decode is not UTF-8') from exc
+    names={};settings={};section=None;seen=set()
+    for line in text.splitlines():
+        if not line:continue
+        if line.startswith('['):
+            section=line[1:]
+            if section in seen or not re.fullmatch(r'BASE|REG-[A-Z0-9_]+',section):raise psvn.ContentError('registry section is duplicate or unsupported')
+            seen.add(section);continue
+        if section=='BASE':
+            match=re.fullmatch(r'([1-9][0-9]*)=([^=\x00]+)',line)
+            if not match or match[1] in names:raise psvn.ContentError('invalid registry name dictionary')
+            names[match[1]]=match[2]
+        elif section and section.startswith('REG-'):
+            match=re.fullmatch(r'(/(?:[1-9][0-9]*/)*[1-9][0-9]*)=(.*)',line)
+            if not match:raise psvn.ContentError('invalid registry setting record')
+            try:path='/'+''.join(names[part] for part in match[1].split('/')[1:])
+            except KeyError as exc:raise psvn.ContentError('registry path references an unknown name') from exc
+            fields=match[2].split(':')
+            if len(fields)!=17 or fields[-1]!='':raise psvn.ContentError('unsupported registry value layout')
+            rows=settings.setdefault(path,{})
+            if section in rows:raise psvn.ContentError('duplicate registry setting in a section')
+            rows[section]=fields
+        else:raise psvn.ContentError('registry data appears before a section')
+    if 'BASE' not in seen or 'REG-BAS' not in seen:raise psvn.ContentError('registry base sections missing')
+    return settings
+
+
+def integer_parameters(elf,info,settings,ids,records,categories,names,count):
+    if not 0<count<=256:raise psvn.ContentError('registry parameter count outside budget')
+    def span(address,size):
+        for segment in info['segments']:
+            if segment['flags']&4 and segment['address']<=address and address+size<=segment['address']+segment['filesz']:
+                return psvn.span(elf,segment['offset']+address-segment['address'],size)
+        raise psvn.ContentError('registry table outside file-backed memory')
+    def string(address,size):
+        raw=span(address,size);end=raw.find(b'\0')
+        if end<0:raise psvn.ContentError('unterminated registry table name')
+        try:return raw[:end].decode('ascii')
+        except UnicodeError as exc:raise psvn.ContentError('invalid registry table name') from exc
+    result=[];unresolved=[];seen=set();table=span(ids,count*4);metadata=span(records,count*4)
+    for index in range(count):
+        identifier=psvn.u32(table,index*4);record=metadata[index*4:index*4+4]
+        if not identifier or identifier in seen:raise psvn.ContentError('invalid or duplicate registry parameter ID')
+        seen.add(identifier)
+        if record[1]!=1:continue
+        if record[2]>=128 or record[3]>=128:raise psvn.ContentError('negative registry category/name table index')
+        category=string(categories+record[2]*256,256);name=string(names+record[3]*28,28)
+        if not re.fullmatch(r'/[A-Z0-9_/]+',category) or not re.fullmatch(r'[A-Za-z0-9_]+',name):raise psvn.ContentError('unsupported registry category/name')
+        rows=settings.get(category+'/'+name,{})
+        if 'REG-BAS' not in rows:
+            unresolved.append(dict(id=identifier,reason='original base default missing'));continue
+        if any(fields[0]!='0' or fields[1]!='4' for fields in rows.values()):
+            unresolved.append(dict(id=identifier,reason='original default is not an invariant 32-bit integer'));continue
+        values=set()
+        for fields in rows.values():
+            if not re.fullmatch(r'-?[0-9]+',fields[15]):raise psvn.ContentError('integer registry parameter has unsupported value syntax')
+            value=int(fields[15])
+            if not -0x80000000<=value<=0xffffffff:raise psvn.ContentError('registry integer outside 32-bit range')
+            values.add(value&0xffffffff)
+        if len(values)!=1:
+            unresolved.append(dict(id=identifier,reason='default depends on region/model/debug context'));continue
+        result.append(dict(id=identifier,value=values.pop(),category=category,name=name))
+    return result,unresolved
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source',type=Path);parser.add_argument('--key',type=Path,required=True)
+    parser.add_argument('--module',type=Path,required=True);parser.add_argument('--output',type=Path,required=True)
+    for name in ('ids','records','categories','names','count'):parser.add_argument('--'+name,type=lambda value:int(value,0),required=True)
+    args=parser.parse_args();inputs=[]
+    for path in (args.source,args.key,args.module):
+        if not path.is_file() or path.stat().st_size>16*1024*1024:raise psvn.ContentError('registry preparation input outside budget')
+        inputs.append(dict(path=str(path.resolve()),sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    key=args.key.read_bytes();module=args.module.read_bytes()
+    if len(key)!=16 or module.count(key)!=1:raise psvn.ContentError('registry decoder key is not corroborated in the supplied module')
+    elf,info=psvn.inspect(module,inventory=True)
+    values,unresolved=integer_parameters(elf,info,defaults(args.source.read_bytes(),key),args.ids,args.records,args.categories,args.names,args.count)
+    target=args.output.resolve()
+    if not target.is_relative_to(psvn.LOCAL.resolve()):raise psvn.ContentError('registry derivative must remain inside ignored local storage')
+    record=dict(schema_version=1,inputs=inputs,tables={name:getattr(args,name) for name in ('ids','records','categories','names','count')},values=values,unresolved=unresolved)
+    target.parent.mkdir(parents=True,exist_ok=True);target.write_text(json.dumps(record,indent=2)+'\n',encoding='utf-8')
+    print(f'Prepared {len(values)} invariant integer defaults; {len(unresolved)} require explicit context: {target}')
+
+
+if __name__=='__main__':
+    try:main()
+    except (ValueError,OSError) as exc:print(f'PSVN_BLOCKED: {exc}',file=sys.stderr);sys.exit(3)

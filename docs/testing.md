@@ -51,6 +51,34 @@ UQSUB8 follows [Arm's instruction reference](https://documentation-service.arm.c
 unsigned per-byte saturation preserves NZCV, Q and GE; SP/PC restrictions are
 checked separately for A32 and T32. The fixture bytes were checked against the
 separately supplied Vita assembler locally.
+VSHL immediate follows [Arm's Armv7 reference](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=1047).
+Owned ARM/Thumb fixtures cover 8/16/32/64-bit lanes, zero and maximum shifts,
+high register banks, in-place quad operations, unchanged neighboring registers
+and preserved CPSR/FPSCR. Invalid odd quad groups stop. The readable assembly and
+embedded bytes were compared byte-for-byte against VitaSDK assembler output.
+The same native lane path supports signed/unsigned VSHR immediate according to
+[Armv7 A8.8.399](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=1053).
+Fixtures include shifts by a full lane width, signed negative/positive lanes,
+unsigned truncation and 64-bit shifts without undefined host shifts.
+VFP register-list fixtures cover ARM/Thumb increment-after forms without
+writeback, high double registers, odd-numbered single registers, writeback and
+decrement-before loads. They check exact memory/register ranges, preserved status,
+alignment, conditional ARM execution, and that VSTR/core-register moves are not
+misclassified. Invalid ranges, Thumb PC bases and unsupported legacy odd counts
+stop. Semantics were checked against Armv7's
+[VLDM](https://support.arm.com/documentation/ddi0406/cb/Application-Level-Architecture/Instruction-Details/Alphabetical-list-of-instructions/VLDM?lang=en)
+and [VSTM reference, A8.6.399](https://www.cs.utexas.edu/~simon/378/resources/ARMv7-AR_TRM.pdf#page=1096).
+Registry fixtures use owned names, values and an owned XOR key. Checks cover
+decode/layout/path bounds, region-dependent values, source identity and manifest
+tampering. Runtime checks require the exact prepared value, preserve output on
+unresolved context and reject duplicate/late bootstrap. No proprietary defaults
+or decoder key enter the tests or repository.
+Process metadata fixtures check SELF application-info bounds, exact original/ELF
+identity, optional capability record sizes/chains, and game/non-game AuthID
+boundaries. VSH permission checks distinguish absent capability metadata, denied
+access and the real system-program bit. Model queries exercise the shared model
+word, low-byte ARM shift counts, panel flag changes and explicit unknown-model/
+secondary-flag stops. These fixtures do not certify a physical hardware profile.
 
 ## Local corpus and preparation tools
 
@@ -143,9 +171,20 @@ python scripts/psvn.py inspect .local/firmware/<PUP-sha256>/vs0/vsh/shell/shell.
 This produces a local manifest of original file hashes, converted module hashes,
 imports/exports and unmatched providers. It neither executes firmware nor claims
 complete binding. `inspect` may inventory unsupported attributes/variable imports;
-`prepare` rejects them. Unknown flags are never stripped to make execution pass.
+`prepare` binds supported ordinary variables and rejects unknown flags or
+unresolved/TLS providers. Unknown flags are never stripped to make execution pass.
 
 ## Original library execution
+
+For demand-started system libraries, supply the same `--module` and
+`--system-module ID=PATH` registrations to `prepare` and `run`. IDs are audited
+firmware API identifiers, never title profiles. Paf is `0x80000008` and Common
+GUI Dialog is `0x8000000c` in the pinned header/database revision. The exact
+dependency bytes and system ID enter the artifact identity. Registered modules
+remain mapped until an original load request supplies their start arguments.
+The caller cannot observe success before the initializer returns. Own regressions
+cover argument copying, a waiting initializer, callee-saved caller state, actual
+completion/output and repeated load references; they do not certify firmware UI.
 
 Use the same explicit dependency for offline preparation and execution:
 

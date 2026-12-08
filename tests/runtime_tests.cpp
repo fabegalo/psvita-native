@@ -334,6 +334,21 @@ int main(){
     }
     model_cpu.r[15]=0x3000;model_cpu.r[0]=2;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"another model cannot inherit PCH-1000 capabilities");
     model_cpu.r[15]=0x3020;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown product profiles cannot inherit a retail Dolce result");
+    Machine power;power.threads.emplace(1,Thread{});power.threads.emplace(2,Thread{});power.kernel_objects->thread_process.emplace(2,1);
+    power.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelPowerLock"});power.imports.emplace(0x3010,Import{0x3010,1,2,"sceKernelPowerUnlock"});
+    auto power_call=[&](int thread,bool lock,uint32_t type=0){power.current=thread;auto& cpu=power.threads.at(thread).cpu;cpu.r[15]=lock?0x3000:0x3010;cpu.r[0]=type;cpu.r[1]=0xdeadbeef;power.service(cpu);check(!cpu.r[0]&&cpu.r[1]==0xdeadbeef,"power operation retains its return and unrelated argument contract");};
+    power_call(1,false);check(!power.kernel_objects->power_locks&&power.kernel_objects->power_thread_locks.empty(),"unmatched process power unlock does not create or underflow a lock");
+    power_call(1,true);power_call(1,true);power_call(2,true);
+    check(power.kernel_objects->processes.at(1).power_locks==3&&power.kernel_objects->power_locks==3&&power.kernel_objects->power_thread_locks.at(1)==2&&power.kernel_objects->power_thread_locks.at(2)==1,"nested locks retain separate process, console and thread ownership");
+    power_call(1,false);power_call(2,false);power_call(1,false);
+    check(!power.kernel_objects->processes.at(1).power_locks&&!power.kernel_objects->power_locks&&power.kernel_objects->power_thread_locks.empty(),"last matching power unlock releases the console's suspend barrier");
+    blocked=false;try{power_call(1,true,1);}catch(const Fault&){blocked=true;}check(blocked&&!power.kernel_objects->power_locks,"unsupported power lock types stop without fabricated state");
+    power_call(1,true);power_call(2,false);
+    check(!power.kernel_objects->processes.at(1).power_locks&&power.kernel_objects->power_locks==1&&power.kernel_objects->power_thread_locks.at(1)==1,"another thread's unlock preserves the original two-level ownership behavior");
+    power.imports.emplace(0x3020,Import{0x3020,1,3,"sceKernelExitThread"});power.current=1;auto& power_cpu=power.threads.at(1).cpu;power_cpu.r[15]=0x3020;
+    blocked=false;try{power.service(power_cpu);}catch(const Fault&){blocked=true;}check(blocked&&power.threads.at(1).state==Thread::ready,"held power locks cannot silently lose their TLS cleanup on thread exit");
+    power_cpu.r[15]=0xfffffffdu;blocked=false;try{power.dispatch(power_cpu,1);}catch(const Fault&){blocked=true;}check(blocked,"implicit thread return also requires held-lock cleanup");
+    power.imports.emplace(0x3030,Import{0x3030,1,4,"sceKernelExitProcess"});power_cpu.r[15]=0x3030;blocked=false;try{power.service(power_cpu);}catch(const Fault&){blocked=true;}check(blocked&&!power.process_exited&&power.running,"process exit cannot discard a live console power lock");
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

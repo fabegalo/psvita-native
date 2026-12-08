@@ -12,7 +12,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initializer completed successfully with the caller's 24-byte startup arguments; SceShell resumed | 114,522 SceShell instructions and 553,341 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | 213,115 SceShell instructions and 793,786 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -254,6 +254,10 @@ The native-prepared VMUL.f32 then passed in original SceShell execution. The
 next stop was VRECPE.f32 at `0x81155813`, with 114,522 SceShell, 553,341 Paf
 and 283,465 SceLibKernel instructions. The following original VRECPS refines that
 estimate; its precision must match Armv7 rather than a host reciprocal/division.
+VRECPE and VRECPS subsequently passed in original execution. SceShell printed
+its original release/build identification and reached `sceKernelPowerLock(0)`.
+At that stop it had executed 213,115 instructions, Paf 793,786 and SceLibKernel
+386,782. GXM remained uninitialized, and no original LiveArea pixels had appeared.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

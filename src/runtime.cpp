@@ -134,6 +134,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
+    evidence<<"power_locks="<<kernel_objects->power_locks<<" power_lock_threads="<<kernel_objects->power_thread_locks.size()<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -466,8 +467,30 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
-    else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){for(auto&[id,t]:threads)t.state=Thread::exited;threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];}
-    else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];}
+    else if(n=="sceKernelPowerLock"||n=="sceKernelPowerUnlock"){
+        if(r[0]||!threads.contains(current))fault(r[15],im.nid,"unsupported power lock type/calling thread");
+        auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
+        auto found=kernel_objects->power_thread_locks.find(current);
+        if(n=="sceKernelPowerLock"){
+            if(process.power_locks==0xffffffffu||kernel_objects->power_locks==0xffffffffu||(found!=kernel_objects->power_thread_locks.end()&&found->second==0xffffffffu))fault(r[15],im.nid,"power lock counter overflow is not implemented");
+            ++process.power_locks;++kernel_objects->power_locks;++kernel_objects->power_thread_locks[current];
+        }else if(process.power_locks){
+            --process.power_locks;
+            // Processmgr decrements its count even when ScePower's calling thread owns no lock.
+            if(found!=kernel_objects->power_thread_locks.end()){
+                if(!kernel_objects->power_locks)fault(r[15],im.nid,"inconsistent console power lock ownership");
+                --kernel_objects->power_locks;if(!--found->second)kernel_objects->power_thread_locks.erase(found);
+            }
+        }
+    }
+    else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){
+        if(kernel_objects->power_locks)fault(r[15],im.nid,"process exit with power locks requires original power/TLS cleanup");
+        for(auto&[id,t]:threads)t.state=Thread::exited;threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
+    }
+    else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){
+        if(kernel_objects->power_thread_locks.contains(current))fault(r[15],im.nid,"thread exit with power locks requires original power/TLS cleanup");
+        threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];
+    }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
         else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}}
@@ -515,7 +538,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
 }
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
-    if(c.r[15]==0xfffffffdu&&threads.contains(current)){threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(c.r[0]);return;}
+    if(c.r[15]==0xfffffffdu&&threads.contains(current)){
+        if(kernel_objects->power_thread_locks.contains(current))fault(c.r[15],0,"thread return with power locks requires original power/TLS cleanup");
+        threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(c.r[0]);return;
+    }
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
     if(module->state==ModuleState::mapped||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
@@ -593,6 +619,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
     receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
+    receipt<<"power_locks="<<kernel_objects->power_locks<<" power_lock_threads="<<kernel_objects->power_thread_locks.size()<<"\n";
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";

@@ -12,7 +12,7 @@ struct Cpu;
 struct KernelObjects {
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
-    struct Process {std::optional<std::string> app_name;int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability;uint32_t power_locks=0;};
+    struct Process {std::optional<std::string> app_name;int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability;uint32_t power_locks=0,power_suspend_locks=0;};
     std::map<int,Process> processes{{1,{}}};
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
@@ -21,7 +21,6 @@ struct KernelObjects {
     std::map<uint32_t,uint32_t> registry_ints;
     std::map<int,int> thread_process{{1,1}};
     uint32_t power_locks=0;
-    std::map<int,uint32_t> power_thread_locks;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

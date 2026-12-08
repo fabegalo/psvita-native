@@ -111,11 +111,12 @@ boundaries. VSH permission checks distinguish absent capability metadata, denied
 access and the real system-program bit. Model queries exercise the shared model
 word, low-byte ARM shift counts, panel flag changes and explicit unknown-model/
 secondary-flag stops. These fixtures do not certify a physical hardware profile.
-Power-lock regressions check nested process/thread ownership, the shared suspend
-barrier count, unmatched and cross-thread unlocks, unsupported types and held-lock
-exit/return stops. The two-level counts follow original Processmgr and ScePower
-3.74. Only type zero is implemented; idle timers, suspend/resume, power callbacks
-and original power/TLS exit cleanup remain unsupported.
+Power-lock regressions check both original process-local counts, the shared suspend
+barrier, unmatched unlocks, cross-thread release within one process and isolation
+from another process. Thread exit/return preserves the process's locks; process
+exit with held locks stops pending original process-storage cleanup. Original
+Processmgr's storage getter and ScePower 3.74 establish the ownership. Only type
+zero is implemented; idle timers, suspend/resume and power callbacks remain unsupported.
 
 ## Local corpus and preparation tools
 

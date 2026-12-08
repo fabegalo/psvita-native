@@ -264,12 +264,21 @@ int main(){
         for(unsigned index:{7u,8u}){model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==uint32_t(index==((panel_flags&9)?8u:7u)),"model panel capability follows actual shared boot flag state");}
     }
     model_cpu.r[15]=0x3000;model_cpu.r[0]=13;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown boot hardware capability remains explicit");
+    model_query.imports.emplace(0x3020,Import{0x3020,1,3,"vshSblAimgrIsDolce"});
+    for(uint32_t flags:{0u,1u,0x1000000u,0x1000001u}){
+        model_query.kernel_objects->sdk_flags=flags;model_cpu.r[15]=0x3020;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);
+        check(model_cpu.r[0]==((flags>>24)&1u)&&model_cpu.r[1]==0xdeadbeef,"retail PCH-1000 Dolce query honors shared SDK DIP 152 and preserves unrelated arguments");
+    }
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0;model_cpu.r[15]=0x3020;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80010058u,"Dolce query retains original VSH system-program permission check");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
     blocked=false;try{initialize_process_capability(model_query,capability);}catch(const Fault&){blocked=true;}check(blocked,"capability bootstrap cannot overwrite process permissions");
     for(auto name:{"sceKernelGetModelForCDialog","sceKernelGetModel"}){
         model_query.imports[0x3010]=Import{0x3010,1,2,name};
         for(uint32_t info:{0x10100u,0x20110u,0x12345678u}){model_query.kernel_objects->model_info=info;model_cpu.r[15]=0x3010;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);check(model_cpu.r[0]==(info&0xffff0000u)&&model_cpu.r[1]==0xdeadbeef,"model getter preserves shared high-half state without touching an unrelated pointer");}
     }
     model_cpu.r[15]=0x3000;model_cpu.r[0]=2;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"another model cannot inherit PCH-1000 capabilities");
+    model_cpu.r[15]=0x3020;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown product profiles cannot inherit a retail Dolce result");
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

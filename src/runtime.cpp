@@ -354,17 +354,22 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"){
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
         if(!((*capability)[0]&0x40))result=0x80010058u;
         else{
-            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model capability profile is not implemented for this model_info");
+            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model service profile is not implemented for this model_info");
+            if(n=="vshSblAimgrIsDolce"){
+                // Sysmem 3.74: the retail PCH-1000 product is not Dolce; DIP 152 overrides it.
+                result=(kernel_objects->sdk_flags>>24)&1u;
+            }else{
             unsigned index=r[0]&255;
             // KBL 3.74 combines model_info 0x10100's 0x604 mask with its panel flags.
             if(index==13)fault(r[15],im.nid,"PCH-1000 secondary boot hardware flags are not established");
             uint32_t mask=0x604u|((kernel_objects->panel_hardware_flags&9)?0x100u:0x80u);
             result=index<32?((mask>>index)&1u):0u;
+            }
         }
     }
     else if(n=="_sceAppMgrGetStatusByName"){

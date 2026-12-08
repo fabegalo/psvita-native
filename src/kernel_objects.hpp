@@ -17,6 +17,7 @@ struct KernelObjects {
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
     uint32_t model_info=0x10100;
+    uint32_t sdk_flags=0; // Retail profile: no development DIP-switch overrides.
     std::map<uint32_t,uint32_t> registry_ints;
     std::map<int,int> thread_process{{1,1}};
     uint32_t motion_state=0;

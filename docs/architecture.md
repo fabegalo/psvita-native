@@ -306,6 +306,10 @@ the audited KBL 3.74 model-capability mask combines the model base with panel fl
 The secondary hardware flag for capability 13 remains unknown and stops explicitly.
 Other models cannot inherit this mask. This limited descriptor does not establish
 physical reset, full boot parameters, panel-driver execution or host device readiness.
+The profile is retail, with SDK DIP-switch flags initially clear. The audited
+3.74 Dolce query retains the VSH capability check and reads SDK DIP 152 as its
+development override; an unknown product profile stops instead of inheriting the
+PCH-1000 result. This does not emulate a development kit or validate its boot path.
 
 Positive non-callback DelayThread requests suspend the actual guest thread until
 its deadline, with the observed 200-microsecond minimum. The shared dispatcher

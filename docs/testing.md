@@ -60,6 +60,18 @@ The same native lane path supports signed/unsigned VSHR immediate according to
 [Armv7 A8.8.399](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=1053).
 Fixtures include shifts by a full lane width, signed negative/positive lanes,
 unsigned truncation and 64-bit shifts without undefined host shifts.
+NEON logical-register fixtures cover AND, BIC, ORR/vector move, ORN, EOR, BSL,
+BIT and BIF in both modes, with double/quad vectors, high registers and source/
+destination aliases. Explicit golden results and preserved status follow Arm's
+[bitwise operation table](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=260)
+and [mask selection rules](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=844).
+An invalid odd quad group stops. Fault-accounting checks require the diagnostic
+and retained module counter to include completed instructions from an interrupted
+native batch exactly once. Older stop records counted completed batches only.
+Scalar RBIT follows [Armv7 A8.8.145](https://documentation-service.arm.com/static/5f8daeb7f86e16515cdb8c4e#page=561).
+Owned fixtures check bit endpoints, alternating/dense patterns, in-place results,
+ARM conditions, status preservation, ARM's allowed SP operand, Thumb's forbidden
+SP/PC operands and its duplicate-source consistency rule.
 VFP register-list fixtures cover ARM/Thumb increment-after forms without
 writeback, high double registers, odd-numbered single registers, writeback and
 decrement-before loads. They check exact memory/register ranges, preserved status,
@@ -352,6 +364,9 @@ matching prepared artifact before guest launch. Valid warm runs retained video,
 replay input and PCM. These checks do not certify future unload/generation caches.
 
 ## Original LiveArea integration
+
+The model-service regression checks the original VSH permission error, the retail
+PCH-1000 Dolce result, SDK DIP 152, unrelated flags and unknown-profile rejection.
 
 Inventory the user's original shell, firmware libraries, resources, revisions and
 imports before selecting a module set. Do not substitute a PC UI or hard-code a

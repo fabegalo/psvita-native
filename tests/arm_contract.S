@@ -179,3 +179,48 @@ vshr_thumb:
 .arm
 vshr_invalid:
     .word 0xf39f5052
+.arm
+logical_arm:
+    vand d3, d1, d2
+    vbic q2, q1, q3
+    vorr d19, d25, d25
+    vorn q8, q8, q9
+    veor q15, q14, q15
+    vbsl d31, d3, d30
+    vbit q2, q3, q2
+    vbif q2, q2, q3
+    bx lr
+.thumb
+.thumb_func
+logical_thumb:
+    vand q8, q9, q10
+    vbic d31, d30, d29
+    vorr q1, q2, q2
+    vorn d20, d21, d22
+    veor d3, d3, d3
+    vbsl q15, q14, q13
+    vbit d31, d31, d30
+    vbif q8, q9, q10
+    bx lr
+.balign 4
+    .hword 0xef42, 0x11f4 // Odd destination in a logical quad group.
+.arm
+rbit_arm:
+    rbit r4, r1
+    rbit r2, r2
+    rbiteq r3, r5
+    rbit sp, r12
+    bx lr
+.thumb
+.thumb_func
+rbit_thumb:
+    rbit r4, r1
+    rbit r2, r2
+    .hword 0xfa91, 0xf4a2 // Inconsistent duplicate source fields.
+    .hword 0xfa9d, 0xf4ad // Thumb SP source.
+    .hword 0xfa91, 0xfda1 // Thumb SP destination.
+    .hword 0xfa91, 0xffa1 // PC destination.
+    .hword 0xfa9f, 0xf4af // PC source.
+.arm
+    .word 0xe6ff4f3f // ARM PC source.
+    .word 0xe6ffff31 // ARM PC destination.

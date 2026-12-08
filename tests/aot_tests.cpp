@@ -78,6 +78,51 @@ int main(){try{
     if(!stopped)throw Fault("misaligned NEON quad shift register group must stop");
     discovered.r[15]=0x11b8;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("misaligned NEON right-shift quad group must stop");
+    struct LogicCase {uint32_t pc;unsigned dest,words;std::array<uint32_t,4> expected;};
+    for(auto test:std::array<LogicCase,16>{{
+        {0x11bc,6,2,{0x2048d201,0x306e8301}},
+        {0x11c0,8,4,{0x09c04a00,0x10441200,0x04406490,0x10880008}},
+        {0x11c4,38,2,{0x7bd18543,0x2267fcf3}},
+        {0x11c8,32,4,{0xdfffdadb,0x82fdefff,0x5f59dedb,0x7effff73}},
+        {0x11cc,60,4,{0x89621b24,0x89fee924,0x996ff924,0x98dee91c}},
+        {0x11d0,62,2,{0x4ddcff97,0xd0981caf}},
+        {0x11d4,8,4,{0x700d9419,0x26098459,0x329c804b,0x6210d0c3}},
+        {0x11d8,8,4,{0x712ffd19,0x2f09845d,0x32be806b,0x6bbaf1cb}},
+        {0x11e1,32,4,{0x20180421,0x741a1411,0x648d0083,0x3088008b}},
+        {0x11e5,62,2,{0x45e00884,0x404c3d80}},
+        {0x11e9,4,4,{0x712ffd19,0x2f09845d,0x32be806b,0x6bbaf1cb}},
+        {0x11ed,40,2,{0xefefe8eb,0xb3abefaf}},
+        {0x11f1,6,2,{0,0}},
+        {0x11f5,60,4,{0x7684a0d9,0x5e90d6c9,0x0215963b,0x1521c63b}},
+        {0x11f9,62,2,{0x117a4e1f,0x8cfd2b27}},
+        {0x11fd,32,4,{0x88fa2905,0x093d6d35,0xcd2b39b7,0xb9aa4b27}}
+    }}){
+        Cpu logic;logic.r[15]=test.pc;logic.cpsr=0xf80f0000;logic.fpscr=0xf800009f;
+        for(unsigned j=0;j<64;j++)logic.v[j]=0x9e3779b9u*(j+1)^(j&1?0x01234567u:0xfedcba98u);auto before=logic.v;
+        reachable_code(reached,logic,1);
+        for(unsigned j=0;j<64;j++)if(logic.v[j]!=(j>=test.dest&&j<test.dest+test.words?test.expected[j-test.dest]:before[j]))throw Fault("NEON logic/mask/alias/register range mismatch");
+        if(logic.cpsr!=0xf80f0000||logic.fpscr!=0xf800009f)throw Fault("NEON logic changed status registers");
+    }
+    discovered.r[15]=0x1205;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("invalid NEON logical quad group must stop");
+    for(auto [input,expected]:std::array<std::pair<uint32_t,uint32_t>,8>{{
+        {0,0},{0xffffffff,0xffffffff},{1,0x80000000},{0x80000000,1},
+        {0x89abcdef,0xf7b3d591},{0x01234567,0xe6a2c480},{0xaaaaaaaa,0x55555555},{0xf0f0f0f0,0x0f0f0f0f}
+    }})for(auto test:std::array<std::array<uint32_t,3>,5>{{{0x1208,1,4},{0x120c,2,2},{0x1214,12,13},{0x121d,1,4},{0x1221,2,2}}}){
+        Cpu reversed;for(unsigned j=0;j<15;j++)reversed.r[j]=0xcafe0000+j;
+        reversed.r[15]=test[0];reversed.r[test[1]]=input;auto before=reversed.r;reversed.cpsr=0xf80f0000;reversed.fpscr=0xf800009f;
+        reachable_code(reached,reversed,1);
+        for(unsigned j=0;j<15;j++)if(reversed.r[j]!=(j==test[2]?expected:before[j]))throw Fault("RBIT value/alias/register preservation mismatch");
+        if(reversed.cpsr!=0xf80f0000||reversed.fpscr!=0xf800009f)throw Fault("RBIT changed status registers");
+    }
+    Cpu reverse_condition;reverse_condition.r[15]=0x1210;reverse_condition.r[3]=0xdeadbeef;reverse_condition.r[5]=0x89abcdef;
+    reachable_code(reached,reverse_condition,1);if(reverse_condition.r[3]!=0xdeadbeef)throw Fault("RBIT ignored ARM condition");
+    reverse_condition.r[15]=0x1210;reverse_condition.cpsr=1u<<30;reachable_code(reached,reverse_condition,1);
+    if(reverse_condition.r[3]!=0xf7b3d591||reverse_condition.cpsr!=(1u<<30))throw Fault("conditional RBIT result/flags mismatch");
+    for(auto entry:{0x1225u,0x1229u,0x122du,0x1231u,0x1235u,0x1238u,0x123cu}){
+        discovered.r[15]=entry;stopped=false;try{reachable_code(reached,discovered,1);}catch(const Fault&){stopped=true;}
+        if(!stopped)throw Fault("invalid RBIT encoding/base must stop");
+    }
     struct ListCase {uint32_t pc;bool load;unsigned first,words,base;int writeback;};
     for(auto test:std::array<ListCase,10>{{
         {0x114c,false,40,4,1,0},{0x1150,true,60,4,2,0},{0x1154,false,1,3,3,0},{0x1158,true,29,3,4,0},

@@ -180,6 +180,21 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        bool reverse=i.mode==ARM_T32?(h&0xfff0)==0xfa90&&(tail&0xf0f0)==0xf0a0:
+            (w>>28)!=15&&(w&0x0fff0ff0u)==0x06ff0f30u;
+        if(reverse){
+            unsigned source=w&15,dest=(w>>(i.mode==ARM_T32?8:12))&15;
+            if(source==15||dest==15||(i.mode==ARM_T32&&(source==13||dest==13||(h&15)!=source)))throw std::runtime_error("invalid RBIT register encoding");
+            return "{uint32_t value="+R(source)+",result=0;for(unsigned bit=0;bit<32;bit++)result|=((value>>bit)&1u)<<(31-bit);"+D(dest,"result")+"}";
+        }
+        bool logical=i.mode==ARM_T32?(w&0xef800f10u)==0xef000110u:(w&0xfe800f10u)==0xf2000110u;
+        if(logical){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
+            if(words==4&&((dest|left|right)&1))throw std::runtime_error("invalid NEON logical quad group");
+            unsigned operation=((w>>(i.mode==ARM_T32?28:24))&1)*4+((w>>20)&3);
+            static const char* expressions[]={"n&v","n&~v","n|v","n|~v","n^v","(d&n)|(~d&v)","(d&~v)|(n&v)","(d&v)|(n&~v)"};
+            return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t d=c.v["+lit(dest*2)+"+j],n=c.v["+lit(left*2)+"+j],v=c.v["+lit(right*2)+"+j];c.v["+lit(dest*2)+"+j]="+expressions[operation]+";}}";
+        }
         unsigned immediate=((w>>16)&63)|((w>>1)&64);
         bool right=i.mode==ARM_T32?(w&0xef800f10u)==0xef800010u:(w&0xfe800f10u)==0xf2800010u;
         bool vector_shift=right||(i.mode==ARM_T32?(w&0xff800f10u)==0xef800510u:(w&0xff800f10u)==0xf2800510u);

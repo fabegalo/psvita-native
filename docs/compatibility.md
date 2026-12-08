@@ -12,7 +12,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original SceShell entry and constructors execute; Paf receives the original caller's 24-byte startup arguments | 96 SceShell instructions and over 14,000 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
+| Original 3.74 SceShell/LiveArea | Original Paf initializer completed successfully with the caller's 24-byte startup arguments; SceShell resumed | 65,495 SceShell instructions and 547,012 Paf instructions observed; no UI pixels | Remaining CPU/import coverage and kernel/GXM/resource services |
 | User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -234,7 +234,17 @@ PC/mode `0x820b7389`. SceLibKernel had reached 41,954 instructions. Paf was stil
 After preparing the VFP correction, the original store completed and execution
 reached VSHR.u64 at `0x820b8aad`. The shared offline emitter now has focused native
 regressions for both operations; original execution must still validate each new
-prepared artifact and expose the next blocker.
+prepared artifact and expose the next blocker. VSHR then passed in the original
+Paf path, which reached vector OR/move at `0x820b8b65`. After preparing the logical
+operation correction, Paf reached RBIT at `0x82060d3b`, with 18,907 completed
+Paf instructions, 43,523 SceLibKernel instructions and the same 96 SceShell
+instructions. This record includes the interrupted native batch; older per-module
+fault counts were lower bounds that omitted that batch. GXM remained uninitialized.
+RBIT subsequently passed. Paf completed its original initializer with status zero,
+and the waiting SceShell caller resumed. At the next stop, `vshSblAimgrIsDolce`,
+SceShell had executed 65,495 instructions, Paf 547,012 and SceLibKernel 280,124.
+These Paf counts include calls after its initializer returned. Common GUI Dialog
+remained mapped without being started, and GXM remained uninitialized.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

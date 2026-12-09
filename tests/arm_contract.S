@@ -270,3 +270,31 @@ halfword_arm:
     bx lr
     .word 0xe1f000b2 // Unpredictable writeback aliases destination.
     .word 0xe0f010b2 // Unprivileged LDRHT is a separate contract.
+.arm
+smmul_arm:
+    smmul r4, r1, r2
+    smmulr r5, r1, r2
+    smmla r6, r1, r2, r3
+    bx lr
+    .word 0xe75ff211 // ARM PC destination.
+.thumb
+.thumb_func
+smmul_thumb:
+    smmul r4, r1, r2
+    smmlar r6, r1, r2, r3
+    bx lr
+.balign 4
+    .hword 0xfb5d, 0xf402 // Thumb SP operand.
+.thumb
+.thumb_func
+mov_pc_thumb:
+    adr r3, 1f
+    mov pc, r3
+.balign 4
+1:  movs r0, #7
+    bx lr
+add_pc_thumb:
+    add pc, r1
+    movs r0, #1
+    movs r0, #9
+    bx lr

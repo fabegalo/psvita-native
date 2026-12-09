@@ -247,6 +247,13 @@ static std::string emit(const arm_insn& i) {
             if(left==15||right==15||out==15||(i.mode==ARM_T32&&(left==13||right==13||out==13)))throw std::runtime_error("invalid UQSUB8 register");
             return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t x=(a>>(j*8))&255,y=(b>>(j*8))&255;v|=(x>=y?x-y:0)<<(j*8);}"+D(out,"v")+"}";
         }
+        if((i.mode==ARM_T32&&(h&0xfff0)==0xfb50&&(tail&0xe0)==0)||(i.mode==ARM_A32&&(w>>28)!=15&&(w&0x0ff000d0u)==0x07500010u)){
+            // SMMUL/SMMLA{R}: most significant word of Ra:0 + Rn*Rm, optionally rounded; flags unchanged.
+            bool t=i.mode==ARM_T32;unsigned rn=t?h&15:w&15,rm=t?w&15:(w>>8)&15,rd=t?(tail>>8)&15:(w>>16)&15,ra=t?tail>>12:(w>>12)&15;
+            if(rn==15||rm==15||rd==15||(t&&(rn==13||rm==13||rd==13||ra==13)))throw std::runtime_error("invalid SMMUL/SMMLA register");
+            std::string sum="(int64_t(int32_t("+R(rn)+"))*int64_t(int32_t("+R(rm)+"))"+(ra==15?"":"+(int64_t(uint64_t("+R(ra)+")<<32))")+((w&(t?16u:32u))?"+0x80000000ll":"")+")";
+            return D(rd,"uint32_t(uint64_t"+sum+">>32)");
+        }
         if((i.mode==ARM_T32&&w==0xf3bf8f2fu)||(i.mode==ARM_A32&&w==0xf57ff01fu))return "c.exclusive=false;";
         bool barrier=(i.mode==ARM_T32&&(w&0xffffff00u)==0xf3bf8f00u)||(i.mode==ARM_A32&&(w&0xffffff00u)==0xf57ff000u);
         unsigned type=(w>>4)&15,option=w&15;
@@ -503,6 +510,8 @@ static std::string emit(const arm_insn& i) {
     case OP_BL:break;
     case OP_BX:case OP_BLX:
         if(i.has_target)break;
+        // The decoder labels Thumb hi-register MOV/ADD PC,Rm as BX; they are BranchWritePC (no interworking), ADD adds PC.
+        if(i.mode==ARM_T32&&i.width==2&&(i.raw&0xfc00)==0x4400&&(i.raw&0x300)!=0x300)return D(15,"(("+std::string((i.raw&0x300)==0?lit(i.addr+4)+"+":"")+R(i.rm)+")|1u)");
         return std::string(i.op==OP_BLX?"r[14]="+lit((i.addr+i.width)|(i.mode==ARM_T32?1:0))+";":"")+D(15,R(i.rm));
     case OP_CBZ:case OP_CBNZ:return "if("+R(i.rn)+(i.op==OP_CBZ?"==":"!=")+"0)r[15]="+lit(i.target|1)+";";
     case OP_SXTB:case OP_SXTH:case OP_UXTB:case OP_UXTH:

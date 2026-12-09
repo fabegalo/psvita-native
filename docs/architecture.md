@@ -1,7 +1,7 @@
 # Architecture and decisions
 
-Status: the maintainer authorized D1–D8 on 2026-12-07, D9 on 2026-12-08 and D10
-on 2026-12-09.
+Status: the maintainer authorized D1–D8 on 2026-12-07, D9 on 2026-12-08, and D10
+and D11 on 2026-12-09.
 Partial native homebrew execution is implemented; evidence is
 tracked separately in compatibility.md.
 
@@ -314,7 +314,7 @@ and StartCallback marks the slot started. With no category, starting watches
 every key. Notification and delivery are not implemented. A watched category
 with no key in the store stops, because only store keys are known.
 
-### D11 — console wall clock (awaiting validation)
+### D11 — console wall clock
 
 Current behavior: after its registry callback setup, original SceShell calls
 `_sceRtcGetCurrentClockLocalTime` after 213,341 instructions. No console wall
@@ -324,7 +324,7 @@ time-zone and DST offsets in minutes. Before the RTC is initialized it returns
 a fixed firmware tick with error 0x80251002. The UC2 store holds
 `/CONFIG/DATE/time_zone=12`, `summer_time=0` and `auto_summer_time=1`.
 
-Proposal: give each console profile one persistent battery-backed RTC. At
+On 2026-12-09 the maintainer approved one persistent battery-backed RTC per console profile. At
 session start its UTC base tick is the host UTC clock plus a per-console offset
 kept in ignored local storage, initially 0. Original setters change only that
 offset. The guest system time keeps advancing from the shared machine clock.

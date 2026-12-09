@@ -21,7 +21,8 @@ with explicit offline entry additions and no runtime fallback. Do not request
 these approvals again. D8 module lifecycle work was authorized by the maintainer's
 instruction to continue after the recorded proposal on 2026-12-07. On 2026-12-08
 the maintainer approved D9 for an explicitly selected fresh direct-entry session.
-On 2026-12-09 the maintainer approved D10, the persistent console registry store.
+On 2026-12-09 the maintainer approved D10, the persistent console registry store,
+and D11, the persistent console wall clock.
 Before implementing another architectural choice,
 present current behavior, proposal, alternatives, tradeoffs
 and effect on shared state. Ask the maintainer to validate it and wait for that

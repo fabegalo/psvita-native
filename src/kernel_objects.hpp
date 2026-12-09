@@ -37,6 +37,10 @@ struct KernelObjects {
     uint64_t power_ticks=0;
     struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;};
     std::optional<RtcAlarm> rtc_alarm;
+    // D11 console RTC: UTC tick (microseconds since 0001-01-01) at session microsecond 0.
+    std::optional<uint64_t> rtc_base_tick;
+    // Set only by the original VSH through vshRtcSetConf; RTC 3.74 starts with both at zero.
+    int32_t rtc_time_zone_minutes=0,rtc_dst_minutes=0;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

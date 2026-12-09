@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 import zlib
 import relocation
 import aot_cache
@@ -226,6 +227,8 @@ def main():
     parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
     parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
     parser.add_argument('--product-code',type=lambda value:int(value,0),default=0x104,help='retail SBL product code of the console profile; selects the RegMgr region overlay when the store is created (maintainer choice: 0x104, UC2)')
+    parser.add_argument('--clock-store',type=Path,default=LOCAL/'consoles/pch-1000/clock.txt',help='persistent console RTC offset (D11), created at 0 on first run')
+    parser.add_argument('--clock-start',type=int,help='pin the console RTC UTC tick (microseconds since 0001-01-01) at session start, for reproducible replays')
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
@@ -536,6 +539,23 @@ def registry_store(path,registry):
     return path
 
 
+UNIX_EPOCH_TICK=62135596800000000
+
+
+def console_clock(path,pinned=None):
+    """D11: UTC RTC tick at session start = host UTC + persistent per-console offset, unless pinned."""
+    path=path.resolve()
+    if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console clock store must remain in ignored local storage')
+    if not path.exists():
+        path.parent.mkdir(parents=True,exist_ok=True)
+        temporary=path.with_suffix('.tmp');temporary.write_bytes(b'psvn-clock 1 0\n');temporary.replace(path)
+    fields=path.read_bytes()[:64].decode('ascii','replace').split()
+    if len(fields)!=3 or fields[:2]!=['psvn-clock','1'] or not re.fullmatch(r'-?[0-9]{1,19}',fields[2]):raise ContentError('unsupported console clock store')
+    tick=pinned if pinned is not None else UNIX_EPOCH_TICK+time.time_ns()//1000+int(fields[2])
+    if not 0<=tick<2**63:raise ContentError('console RTC tick out of range')
+    return tick
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,args.module)
     system_modules(modules,args.system_module)
@@ -582,7 +602,7 @@ def prepare(args,elf,info):
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
         store=str(registry_store(args.registry_store,registry)) if registry else ''
-        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store]
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start))]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

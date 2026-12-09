@@ -45,6 +45,19 @@ class RegistryDefaultsChecks(unittest.TestCase):
         values,unresolved=self.values(config()+'[REG-J1\n'+overlay)
         self.assertFalse(values);self.assertIn('context',unresolved[0]['reason'])
 
+    def test_console_clock_offset_persists_and_can_be_pinned(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            clock=Path(directory)/'console'/'clock.txt'
+            self.assertEqual(psvn.console_clock(clock,123),123)
+            self.assertEqual(clock.read_text(),'psvn-clock 1 0\n')
+            clock.write_text('psvn-clock 1 -60000000\n')
+            now=psvn.UNIX_EPOCH_TICK+psvn.time.time_ns()//1000
+            self.assertLess(abs(psvn.console_clock(clock)-(now-60000000)),5000000)
+            clock.write_text('psvn-clock 1 x\n')
+            with self.assertRaisesRegex(ValueError,'unsupported'):psvn.console_clock(clock)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_clock(Path(directory).parents[2]/'clock.txt')
+
     def test_console_store_is_created_once_from_invariant_keys(self):
         keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))
         self.assertEqual(keys,[('/CONFIG/ACCESSIBILITY/large_text',0xffffffff)])

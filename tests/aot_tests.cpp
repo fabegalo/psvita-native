@@ -185,6 +185,27 @@ int main(){try{
         half.r[15]=pc;stopped=false;try{reachable_code(reached,half,1);}catch(const Fault&){stopped=true;}
         if(!stopped||half.r[0]!=0x3100)throw Fault("unsupported ARM halfword writeback must stop before access");
     }
+    // Expected values: signed 64-bit products computed independently (Ra=0x7fffffff, R rounds by 2^31).
+    for(auto test:std::array<std::array<uint32_t,3>,5>{{{0x12b8,4,0xf795e368},{0x12bc,5,0xf795e369},{0x12c0,6,0x7795e367},{0x12cd,4,0xf795e368},{0x12d1,6,0x7795e368}}}){
+        Cpu product;for(unsigned j=0;j<15;j++)product.r[j]=0xcafe0000+j;
+        product.r[1]=0x89abcdef;product.r[2]=0x12345678;product.r[3]=0x7fffffff;product.cpsr=0xf80f0000|(test[0]&1?0x20:0);product.r[15]=test[0];auto before=product.r;
+        reachable_code(reached,product,1);
+        for(unsigned j=0;j<15;j++)if(product.r[j]!=(j==test[1]?test[2]:before[j]))throw Fault("SMMUL/SMMLA value, rounding or register preservation mismatch");
+        if((product.cpsr&~0x20u)!=0xf80f0000)throw Fault("SMMUL/SMMLA changed flags");
+    }
+    for(auto pc:{0x12c8u,0x12d9u}){
+        half.r[15]=pc;stopped=false;try{reachable_code(reached,half,1);}catch(const Fault&){stopped=true;}
+        if(!stopped)throw Fault("invalid SMMUL register must stop");
+    }
+    Cpu computed;computed.r[15]=0x12dd;
+    reachable_code(reached,computed,1);reachable_code(reached,computed,1);
+    if(computed.r[15]!=0x12e1)throw Fault("Thumb MOV PC must branch without leaving Thumb state");
+    reachable_code(reached,computed,1);if(computed.r[0]!=7)throw Fault("Thumb computed branch target mismatch");
+    computed.r[15]=0x12e5;computed.r[1]=0;reachable_code(reached,computed,1);
+    if(computed.r[15]!=0x12e9)throw Fault("Thumb ADD PC must add the PC and stay in Thumb state");
+    reachable_code(reached,computed,1);if(computed.r[0]!=9)throw Fault("Thumb ADD PC target mismatch");
+    computed.r[15]=0x12e3;computed.r[14]=0x12b8;reachable_code(reached,computed,1);
+    if(computed.r[15]!=0x12b8)throw Fault("Thumb BX must interwork to ARM state");
     Machine split;split.map(0x3000,4096,6);Cpu partitioned;
     partitioned.r[15]=0x1001;partitioned.r[14]=0x5001;partitioned.r[5]=0x12345678;
     split_code(split,partitioned,2);

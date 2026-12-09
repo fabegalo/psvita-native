@@ -65,6 +65,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
     out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<"\n";
+    out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<"\n";
 }
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
@@ -403,6 +404,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[1]&0x80)for(auto&[uid,existing]:kernel_objects->event_flags)if((existing.attributes&0x80)&&existing.name==name)
             fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
         int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
+    }
+    else if(n=="_sceRtcGetCurrentClockLocalTime"){
+        // RTC 3.74: base tick + system time + (time zone + DST) minutes, copied out as a 16-byte SceDateTime.
+        if(!r[0])result=0x80251001u;
+        else{
+            if(!kernel_objects->rtc_base_tick)fault(r[15],im.nid,"console RTC has no base tick; D11 clock state is required");
+            uint64_t tick=*kernel_objects->rtc_base_tick+microseconds+uint64_t(int64_t(kernel_objects->rtc_time_zone_minutes+kernel_objects->rtc_dst_minutes)*60000000);
+            // Days since 0001-01-01 to the civil date (H. Hinnant's algorithm, March-based years).
+            uint64_t us=tick%86400000000ull;int64_t z=int64_t(tick/86400000000ull)-719162+719468;
+            int64_t era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153;
+            uint32_t day=uint32_t(doy-(153*mp+2)/5+1),month=uint32_t(mp<10?mp+3:mp-9),year=uint32_t(yoe+era*400+(month<=2));
+            uint32_t fields[6]={year,month,day,uint32_t(us/3600000000ull),uint32_t(us/60000000ull%60),uint32_t(us/1000000%60)};
+            ptr(r[0],16,true);for(int i=0;i<6;i++)write(r[0]+2*i,fields[i],2);write(r[0]+12,uint32_t(us%1000000),4);
+        }
     }
     else if(n=="sceKernelCreateCallback"){
         // ThreadMgr 3.74: null name, then nonzero attributes, then a non-executable function are rejected.
@@ -791,11 +806,14 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>6)throw Fault("unexpected runtime arguments");
+    if(argc>7)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
     if(argc>5&&argv[5][0])load_registry_store(m,argv[5]);
+    if(argc>6&&argv[6][0]){std::string tick=argv[6];
+        if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
+        m.kernel_objects->rtc_base_tick=std::stoull(tick);}
     if(argc>3){std::string budget=argv[3];if(budget=="full-game")m.process_budget=ProcessBudget::full_game;else if(budget=="other")m.process_budget=ProcessBudget::other;else if(budget!="unspecified")throw Fault("unknown process budget descriptor class");}
     load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
     if(argc>2&&argv[2][0]){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}

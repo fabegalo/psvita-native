@@ -404,6 +404,15 @@ int main(){
     auto start_callback=[&](uint32_t uid){model_cpu.r[15]=0x30a0;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
     check(start_callback(116)==0x800d0027u&&start_callback(101)==1&&model_query.kernel_objects->registry_callbacks[1]->started&&model_query.kernel_objects->registry_callbacks[1]->categories.size()==1,"started registry callback keeps its categories and returns its slot");
     check(start_callback(102)==2&&model_query.kernel_objects->registry_callbacks[2]->categories==std::vector<std::string>{""},"starting without categories watches every key");
+    model_query.imports.emplace(0x30b0,Import{0x30b0,0x3503487e,0x41a6c861,"_sceRtcGetCurrentClockLocalTime"});
+    auto local_time=[&](uint32_t out){model_cpu.r[15]=0x30b0;model_cpu.r[0]=out;model_query.service(model_cpu);return model_cpu.r[0];};
+    blocked=false;try{local_time(0x6200);}catch(const Fault&){blocked=true;}check(blocked,"local time without D11 clock state stops");
+    check(local_time(0)==0x80251001u,"local time rejects a null output");
+    auto date=[&](unsigned i){return model_query.read(0x6200+2*i,2);};
+    model_query.kernel_objects->rtc_base_tick=63932416496789012ull-model_query.microseconds;
+    check(local_time(0x6200)==0&&date(0)==2026&&date(1)==12&&date(2)==9&&date(3)==12&&date(4)==34&&date(5)==56&&model_query.read(0x620c,4)==789012,"local time converts the console tick to a date");
+    model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
+    check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

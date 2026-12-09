@@ -20,8 +20,14 @@ struct KernelObjects {
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
     uint32_t model_info=0x10100;
-    uint32_t sdk_flags=0; // Retail profile: no development DIP-switch overrides.
-    std::map<uint32_t,uint32_t> registry_ints;
+    // KBL parameter DIP switches (offset 0x60, 256 bits). Retail profile: all clear.
+    std::array<uint32_t,8> dip_switches{};
+    // Syscon hardware-info bit 7: D6's retail consumer unit is not an IDU (kiosk) unit. Other bits are unmodeled.
+    bool idu_mode=false;
+    // D10 console registry: integer values by full key path, loaded from the persistent store.
+    std::map<std::string,uint32_t> registry;
+    std::optional<std::string> registry_store;
+    std::map<uint32_t,std::string> registry_parameters;
     std::map<int,int> thread_process{{1,1}};
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;

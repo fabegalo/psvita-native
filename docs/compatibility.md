@@ -13,7 +13,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | GXM triangle sample velf (provenance/license review not yet recorded) | Same offline AOT; four GXP primary programs prepared offline | Render target, surfaces, sync objects, shader patcher creation and four program registrations pass; 2,255 app and 263,069 SceLibKernel instructions | `sceGxmShaderPatcherCreateVertexProgram`, then scenes, draws and USSE rasterization |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With the D9 direct-entry context: 213,147 SceShell instructions and 793,791 Paf instructions observed; no UI pixels | Registry key `/CONFIG/SYSTEM/initialize` needs the console registry store proposed in D10 (awaiting validation) |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry and the D10 store: 213,194 SceShell instructions and 793,795 Paf instructions observed; no UI pixels | `/CONFIG/DATE/date_format` has a region-dependent default; the console region overlay has not been selected |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -305,7 +305,13 @@ wakeup_factor=0x0`. The original wakeup query passed. At 213,147 SceShell
 instructions, SceShell called `sceRegMgrGetKeyInt` for `/CONFIG/SYSTEM/initialize`
 at `0x81457928`. The firmware default is 0 (initial setup not done). A configured
 console stores another value. The named read stops; no value was supplied. The
-registry store proposal is [D10](architecture.md#d10--persistent-console-registry-store-pending-validation).
+registry store proposal is [D10](architecture.md#d10--persistent-console-registry-store).
+After D10 approval the store was created with 277 invariant integer keys. The read
+returned `initialize=0`. SceShell then passed `sceSblPmMgrGetCurrentMode` (DIP 98
+clear) and `vshSysconIsIduMode` (consumer unit) and read more registry keys. At
+213,194 SceShell instructions it requested `/CONFIG/DATE/date_format`. That default
+differs between region overlays, and no console region has been selected. The
+read stops. GXM is still not initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

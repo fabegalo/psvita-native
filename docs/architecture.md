@@ -1,6 +1,7 @@
 # Architecture and decisions
 
-Status: the maintainer authorized D1–D8 on 2026-12-07 and D9 on 2026-12-08.
+Status: the maintainer authorized D1–D8 on 2026-12-07, D9 on 2026-12-08 and D10
+on 2026-12-09.
 Partial native homebrew execution is implemented; evidence is
 tracked separately in compatibility.md.
 
@@ -257,7 +258,7 @@ power/session state. Starting another guest process cannot reset it. Future rese
 and resume paths must derive and update their actual device state. Sessions
 without a selected startup context still stop on the unspecified word.
 
-### D10 — persistent console registry store (pending validation)
+### D10 — persistent console registry store
 
 Current behavior: with D9 direct entry, the original 3.74 SceShell passes the
 wakeup-factor query and calls `sceRegMgrGetKeyInt("/CONFIG/SYSTEM", "initialize")`
@@ -267,7 +268,7 @@ bounds, then stop. The firmware default for this key is 0 (initial setup not don
 A console that completed setup stores a different value. Defaults alone do not
 describe the console's current registry.
 
-Proposal: one persistent virtual registry per console profile in ignored local
+On 2026-12-09 the maintainer approved one persistent virtual registry per console profile in ignored local
 storage. On first creation it is initialized from the verified firmware defaults
 for the selected model/region overlay. Named and ID reads use the same store.
 Original RegMgr setters update the store, and writes persist across sessions. With
@@ -283,7 +284,20 @@ lost and setters must stop); (c) an explicit command-line value for selected key
 Impact: the registry becomes shared persistent console state owned by the
 kernel/RegMgr boundary. All processes, direct launch and LiveArea launch read and
 write the same store. Bootstrap cannot overwrite an existing store. Deleting it is
-a factory reset and stays a user action. Awaiting maintainer validation; not implemented.
+a factory reset and stays a user action.
+
+Implementation: `psvn.py run --registry-defaults` creates the store once at
+`--registry-store` (default `.local/consoles/pch-1000/registry.txt`). It holds the
+integer keys whose default is the same in every overlay. Ranged template paths
+such as `/CONFIG/NET/01-30/...` are left out, because how they expand into
+instances is not verified. The header records the SHA-256 of the firmware
+defaults. A store created from other defaults stops, since migration is not
+implemented. The runtime loads the store before any guest thread exists. System-
+parameter IDs map to key paths, and named reads look up the same values. Setters
+and the selection of a region overlay are not implemented yet. Original RegMgr 3.74
+holds a region table indexed by `region_no` (BAS, J1, UC2, AU3, CEK, CEL, KR2,
+E12, TW1, RU3, MX2, TOL, BR2, CN9) plus `_D` and DEX variants. Their application
+order has not been audited.
 
 ### Shared runtime execution
 
@@ -359,7 +373,10 @@ the audited KBL 3.74 model-capability mask combines the model base with panel fl
 The secondary hardware flag for capability 13 remains unknown and stops explicitly.
 Other models cannot inherit this mask. This limited descriptor does not establish
 physical reset, full boot parameters, panel-driver execution or host device readiness.
-The profile is retail, with SDK DIP-switch flags initially clear. The audited
+The profile is retail, with all KBL DIP-switch flags initially clear. It is a
+consumer unit, not an IDU (kiosk) unit: VshBridge 3.74 reads bit 7 of the Syscon
+hardware-info word, and only that bit is modeled. SblPostSsMgr 3.74 caches DIP
+switch 98 as the PM current mode. The audited
 3.74 Dolce query retains the VSH capability check and reads SDK DIP 152 as its
 development override; an unknown product profile stops instead of inheriting the
 PCH-1000 result. This does not emulate a development kit or validate its boot path.

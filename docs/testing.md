@@ -314,6 +314,14 @@ vita-headers reference. Own C++ regressions check strided rectangles, offsets,
 signed pitch, padding, read/write permissions, full preflight before pixel writes,
 unmap/free lifetimes, shared CDRAM reuse, unsupported formats/sync and overlap stops.
 
+Registry store regressions reject a bad header, duplicate keys, values outside
+32 bits, relative paths and non-integer records. They check that ID and named
+reads return exact store values, that missing keys stop without writing output,
+and that bootstrap after guest threads exists stops. Python checks cover creating
+the store once, keeping later edits, and stopping on other firmware defaults or a
+path outside `.local`. PM-mode and IDU checks cover the system-program error, the
+null output and one-byte copy-out, and the shared DIP/hardware-info state.
+
 Shader patcher regressions follow the original 3.74 code. They check parameter
 validation and host allocation failure. They check guest allocator callbacks,
 returning to the caller, heap nodes and buffer splits. Literal copies, accounting,

@@ -45,6 +45,22 @@ class RegistryDefaultsChecks(unittest.TestCase):
         values,unresolved=self.values(config()+'[REG-J1\n'+overlay)
         self.assertFalse(values);self.assertIn('context',unresolved[0]['reason'])
 
+    def test_console_store_is_created_once_from_invariant_keys(self):
+        keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))
+        self.assertEqual(keys,[('/CONFIG/ACCESSIBILITY/large_text',0xffffffff)])
+        overlay=config(1).split('[REG-BAS\n',1)[1]
+        self.assertEqual(registry.invariant_keys(registry.defaults(encode(config()+'[REG-J1\n'+overlay),KEY)),[])
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,keys=keys)
+            self.assertEqual(psvn.registry_store(store,record),store.resolve())
+            self.assertEqual(store.read_text(),f'psvn-registry 1 {"ab"*32}\nint /CONFIG/ACCESSIBILITY/large_text 4294967295\n')
+            store.write_text(f'psvn-registry 1 {"ab"*32}\nint /CONFIG/ACCESSIBILITY/large_text 1\n')
+            psvn.registry_store(store,record)
+            self.assertIn('large_text 1\n',store.read_text())
+            with self.assertRaisesRegex(ValueError,'other firmware'):psvn.registry_store(store,dict(record,source_sha256='cd'*32))
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.registry_store(Path(directory).parents[2]/'registry.txt',record)
+
     def test_invalid_paths_layout_and_table_ranges(self):
         with self.assertRaisesRegex(ValueError,'unknown name'):self.values(config().replace('/1/2/3=','/1/9/3='))
         with self.assertRaisesRegex(ValueError,'duplicate'):self.values(config()+config().split('[REG-BAS\n',1)[1])

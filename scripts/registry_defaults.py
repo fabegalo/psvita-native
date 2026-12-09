@@ -44,6 +44,21 @@ def defaults(data,key):
     return settings
 
 
+def invariant_keys(settings):
+    """D10 initial console store: integer keys whose default agrees in every overlay."""
+    keys=[]
+    for path,rows in sorted(settings.items()):
+        # Ranged template paths (e.g. /CONFIG/NET/01-30/...) have unverified instance expansion; they stay unresolved.
+        if '-' in path or 'REG-BAS' not in rows or any(fields[0]!='0' or fields[1]!='4' for fields in rows.values()):continue
+        values={fields[15] for fields in rows.values()}
+        if len(values)!=1:continue
+        value=values.pop()
+        if not re.fullmatch(r'-?[0-9]+',value) or not -0x80000000<=int(value)<=0xffffffff:raise psvn.ContentError('integer registry key has unsupported value syntax')
+        if not re.fullmatch(r'/[A-Za-z0-9_/]+',path) or len(path)>282:raise psvn.ContentError('unsupported registry key path')
+        keys.append((path,int(value)&0xffffffff))
+    return keys
+
+
 def integer_parameters(elf,info,settings,ids,records,categories,names,count):
     if not 0<count<=256:raise psvn.ContentError('registry parameter count outside budget')
     def span(address,size):

@@ -8,7 +8,7 @@
 #include <chrono>
 #include <thread>
 using namespace psvn;
-namespace psvn {void initialize_registry_int(Machine&,uint32_t,uint32_t);}
+namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value)throw Fault(reason);}
@@ -298,13 +298,26 @@ int main(){
     };
     demand.run(0x1001,1);check(argument_copy&&starts==1,"shared scheduler carries demand initialization to original return");
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
-    initialize_registry_int(settings,7,0x87654321);settings.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrSystemParamGetInt"});
+    auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
+    const std::string header="psvn-registry 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    for(std::string bad:{std::string("psvn-registry 2 x\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
+        header+std::string("int /A/b 4294967296\n"),header+std::string("int A/b 1\n"),header+std::string("str /A/b x\n")}){
+        Machine invalid;blocked=false;
+        try{load_registry_store(invalid,store(bad.c_str()));}catch(const Fault&){blocked=true;}
+        check(blocked,"malformed registry store stops before a session");
+    }
+    load_registry_store(settings,store((header+"int /CONFIG/X/y 2271560481\nint /CONFIG/SYSTEM/initialize 0\n").c_str()));
+    initialize_registry_parameter(settings,7,"/CONFIG/X/y");initialize_registry_parameter(settings,8,"/CONFIG/X/missing");
+    settings.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrSystemParamGetInt"});
     parameter.r[15]=0x3000;parameter.r[0]=7;parameter.r[1]=0x1000;settings.service(parameter);
-    check(!parameter.r[0]&&settings.read(0x1000,4)==0x87654321,"registry getter reads the prepared firmware value with exact 32-bit bits");
-    settings.write(0x1000,0xdeadbeef,4);parameter.r[15]=0x3000;parameter.r[0]=8;blocked=false;try{settings.service(parameter);}catch(const Fault&){blocked=true;}
-    check(blocked&&settings.read(0x1000,4)==0xdeadbeef,"unresolved registry state cannot fabricate a default or change output");
-    blocked=false;try{initialize_registry_int(settings,7,0);}catch(const Fault&){blocked=true;}check(blocked,"firmware bootstrap cannot overwrite a registry setting");
-    settings.create_thread(0x4001,4096,0x10000100);blocked=false;try{initialize_registry_int(settings,9,0);}catch(const Fault&){blocked=true;}check(blocked,"registry boot configuration cannot be injected into an executing session");
+    check(!parameter.r[0]&&settings.read(0x1000,4)==0x87654321,"registry parameter reads the console store with exact 32-bit bits");
+    for(uint32_t id:{8u,9u}){
+        settings.write(0x1000,0xdeadbeef,4);parameter.r[15]=0x3000;parameter.r[0]=id;blocked=false;try{settings.service(parameter);}catch(const Fault&){blocked=true;}
+        check(blocked&&settings.read(0x1000,4)==0xdeadbeef,"unresolved registry state cannot fabricate a default or change output");
+    }
+    blocked=false;try{initialize_registry_parameter(settings,7,"/CONFIG/X/z");}catch(const Fault&){blocked=true;}check(blocked,"parameter bootstrap cannot be replaced");
+    blocked=false;try{load_registry_store(settings,"registry-test.txt");}catch(const Fault&){blocked=true;}check(blocked,"console registry store loads once");
+    settings.create_thread(0x4001,4096,0x10000100);blocked=false;try{initialize_registry_parameter(settings,9,"/CONFIG/X/y");}catch(const Fault&){blocked=true;}check(blocked,"registry boot configuration cannot be injected into an executing session");
     for(auto [auth,expected]:std::array<std::pair<uint64_t,uint32_t>,5>{{
         {0x210abcde12345678ull,1},{0x2110000000000000ull,0},{0x2f00000000000001ull,1},{0x2f00000000000002ull,0},{0x2800000000008005ull,0}
     }}){
@@ -337,6 +350,30 @@ int main(){
     model_query.write(0x4019,0,1);
     blocked=false;try{named_key(0x4100,0x4000,0x4090);}catch(const Fault&){blocked=true;}
     check(blocked&&model_query.read(0x4090,4)==0x78787878u,"a named registry read with no backing store preserves its output");
+    load_registry_store(model_query,store((header+"int /CONFIG/SYSTEM/initialize 7\n").c_str()));
+    std::memcpy(model_query.ptr(0x4100,16,true),"/CONFIG/SYSTEM",15);std::memcpy(model_query.ptr(0x4140,11,true),"initialize",11);
+    check(named_key(0x4100,0x4140,0x4090)==0&&model_query.read(0x4090,4)==7,"named registry read uses the console store");
+    std::memcpy(model_query.ptr(0x4140,9,true),"language",9);
+    blocked=false;try{named_key(0x4100,0x4140,0x4090);}catch(const Fault&){blocked=true;}
+    check(blocked&&model_query.read(0x4090,4)==7,"context-dependent key absent from the store stops");
+    model_query.imports.emplace(0x3060,Import{0x3060,0xa9ce5795,0xda4edebf,"sceSblPmMgrGetCurrentMode"});
+    auto pm_mode=[&](uint32_t output){model_cpu.r[15]=0x3060;model_cpu.r[0]=output;model_query.service(model_cpu);return model_cpu.r[0];};
+    model_query.write(0x41c0,0xaaaaaaaa,4);
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(pm_mode(0x41c0)==0x80010058u&&model_query.read(0x41c0,4)==0xaaaaaaaa,"PM mode requires a system program");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    check(pm_mode(0)==0x800f0a16u,"PM mode rejects a null output");
+    check(pm_mode(0x41c0)==0&&model_query.read(0x41c0,4)==0xaaaaaa00,"retail profile copies one clear DIP 98 byte");
+    model_query.kernel_objects->dip_switches[3]=4;
+    check(pm_mode(0x41c0)==0&&model_query.read(0x41c0,4)==0xaaaaaa01,"PM mode follows DIP switch 98");
+    model_query.kernel_objects->dip_switches[3]=0;
+    model_query.imports.emplace(0x3070,Import{0x3070,0x35c5aced,0xe493eff4,"vshSysconIsIduMode"});
+    auto idu=[&]{model_cpu.r[15]=0x3070;model_cpu.r[0]=0xdeadbeef;model_query.service(model_cpu);return model_cpu.r[0];};
+    check(idu()==0,"retail consumer profile is not an IDU unit");
+    model_query.kernel_objects->idu_mode=true;check(idu()==1,"IDU query reads the shared hardware-info bit");
+    model_query.kernel_objects->idu_mode=false;model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(idu()==0x80010058u,"IDU query requires a system program");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }
@@ -347,7 +384,7 @@ int main(){
     model_cpu.r[15]=0x3000;model_cpu.r[0]=13;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown boot hardware capability remains explicit");
     model_query.imports.emplace(0x3020,Import{0x3020,1,3,"vshSblAimgrIsDolce"});
     for(uint32_t flags:{0u,1u,0x1000000u,0x1000001u}){
-        model_query.kernel_objects->sdk_flags=flags;model_cpu.r[15]=0x3020;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);
+        model_query.kernel_objects->dip_switches[4]=flags;model_cpu.r[15]=0x3020;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);
         check(model_cpu.r[0]==((flags>>24)&1u)&&model_cpu.r[1]==0xdeadbeef,"retail PCH-1000 Dolce query honors shared SDK DIP 152 and preserves unrelated arguments");
     }
     model_query.kernel_objects->processes.at(1).capability->at(0)=0;model_cpu.r[15]=0x3020;model_query.service(model_cpu);

@@ -1,6 +1,7 @@
 #include <psvn/runtime.hpp>
 #include "kernel_objects.hpp"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -16,8 +17,29 @@
 #endif
 
 namespace psvn {
-void initialize_registry_int(Machine& machine,uint32_t identifier,uint32_t value){
-    if(!identifier||!machine.threads.empty()||!machine.kernel_objects->registry_ints.emplace(identifier,value).second)throw Fault("invalid or late registry bootstrap entry");
+static bool registry_path(const std::string& path){
+    return path.size()>1&&path.size()<=256+26&&path[0]=='/'&&path.back()!='/'&&
+        std::all_of(path.begin(),path.end(),[](char c){return std::isalnum(static_cast<unsigned char>(c))||c=='_'||c=='/';});
+}
+void initialize_registry_parameter(Machine& machine,uint32_t identifier,const char* path){
+    if(!identifier||!registry_path(path)||!machine.threads.empty()||!machine.kernel_objects->registry_parameters.emplace(identifier,path).second)throw Fault("invalid or late registry parameter bootstrap entry");
+}
+// Store format: "psvn-registry 1 <firmware defaults SHA-256>", then "int <path> <u32>" lines.
+void load_registry_store(Machine& machine,const std::string& file){
+    auto& kernel=*machine.kernel_objects;
+    if(kernel.registry_store||!machine.threads.empty())throw Fault("registry store must be loaded once before guest threads exist");
+    std::ifstream input(file,std::ios::binary);
+    if(!input)throw Fault("registry store is missing");
+    std::string magic,digest,type,path,value;unsigned version=0;
+    if(!(input>>magic>>version>>digest)||magic!="psvn-registry"||version!=1||digest.size()!=64)throw Fault("unsupported registry store header");
+    while(input>>type){
+        if(type!="int"||!(input>>path>>value)||!registry_path(path)||value.empty()||value.size()>10||
+           !std::all_of(value.begin(),value.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid registry store record");
+        auto number=std::stoull(value);
+        if(number>0xffffffffull||kernel.registry.size()>=4096||!kernel.registry.emplace(path,uint32_t(number)).second)throw Fault("registry store value out of range, duplicate or over budget");
+    }
+    if(!input.eof())throw Fault("registry store read failed");
+    kernel.registry_store=file;
 }
 void initialize_process_auth(Machine& machine,uint64_t auth_id){
     auto& process=machine.kernel_objects->processes.at(1);
@@ -41,7 +63,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
-    out<<"\n";
+    out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<"\n";
 }
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
@@ -197,8 +219,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
     if(n=="sceRegMgrSystemParamGetInt"){
-        auto value=kernel_objects->registry_ints.find(r[0]);
-        if(value==kernel_objects->registry_ints.end())fault(r[15],im.nid,"registry parameter has no verified invariant firmware value; explicit setting context is required");
+        auto parameter=kernel_objects->registry_parameters.find(r[0]);
+        if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified invariant firmware value; explicit setting context is required");
+        auto value=kernel_objects->registry.find(parameter->second);
+        if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+parameter->second).c_str());
         write(r[1],value->second,4);
     }
     else if(n=="sceSysmoduleLoadModuleInternalWithArg"){
@@ -412,12 +436,19 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"){
         uint64_t alarm_tick=0;
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
         if(!((*capability)[0]&0x40))result=0x80010058u;
+        // VshBridge 3.74 returns bit 7 of the Syscon hardware info word.
+        else if(n=="vshSysconIsIduMode")result=kernel_objects->idu_mode;
+        else if(n=="sceSblPmMgrGetCurrentMode"){
+            // SblPostSsMgr 3.74 caches KBL DIP switch 98 at initialization and copies that byte out.
+            if(!r[0])result=0x800f0a16u;
+            else write(r[0],(kernel_objects->dip_switches[98/32]>>(98%32))&1u,1);
+        }
         else if(n=="sceRegMgrGetKeyInt"){
             auto terminated=[&](uint32_t address,unsigned capacity){
                 for(unsigned i=0;i<capacity;i++){
@@ -429,7 +460,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(!r[0]||!r[1]||!r[2])result=0x800d0004u;
             else if(!terminated(r[0],256))result=0x800d000au;
             else if(!terminated(r[1],26))result=0x800d0014u;
-            else fault(r[15],im.nid,("named registry read "+string(r[0])+"/"+string(r[1])+" requires the active registry store; firmware defaults alone do not establish the stored value").c_str());
+            else{
+                auto path=string(r[0])+"/"+string(r[1]);
+                auto value=kernel_objects->registry.find(path);
+                if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+path+"; its default depends on region/model context or it is not an integer").c_str());
+                write(r[2],value->second,4);
+            }
         }
         else if(n=="vshPowerSetPowerSwMode"){
             if(r[0]&~7u)result=0x802b0000u;
@@ -449,7 +485,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model service profile is not implemented for this model_info");
             if(n=="vshSblAimgrIsDolce"){
                 // Sysmem 3.74: the retail PCH-1000 product is not Dolce; DIP 152 overrides it.
-                result=(kernel_objects->sdk_flags>>24)&1u;
+                result=(kernel_objects->dip_switches[152/32]>>(152%32))&1u;
             }else{
             unsigned index=r[0]&255;
             // KBL 3.74 combines model_info 0x10100's 0x604 mask with its panel flags.
@@ -712,10 +748,11 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>5)throw Fault("unexpected runtime arguments");
+    if(argc>6)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
+    if(argc>5&&argv[5][0])load_registry_store(m,argv[5]);
     if(argc>3){std::string budget=argv[3];if(budget=="full-game")m.process_budget=ProcessBudget::full_game;else if(budget=="other")m.process_budget=ProcessBudget::other;else if(budget!="unspecified")throw Fault("unknown process budget descriptor class");}
     load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
     if(argc>2&&argv[2][0]){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}

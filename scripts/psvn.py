@@ -225,6 +225,7 @@ def main():
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
     parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
     parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
+    parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
@@ -511,10 +512,27 @@ def registry_manifest(path):
         if len(key)!=16 or module.count(key)!=1:raise ContentError('registry key/module provenance mismatch')
         import registry_defaults
         elf,info=inspect(module,inventory=True)
-        checked,unresolved=registry_defaults.integer_parameters(elf,info,registry_defaults.defaults(source,key),**tables)
+        settings=registry_defaults.defaults(source,key)
+        checked,unresolved=registry_defaults.integer_parameters(elf,info,settings,**tables)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values)
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],keys=registry_defaults.invariant_keys(settings))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
+
+
+def registry_store(path,registry):
+    """D10: create the console store once from verified defaults; never overwrite it."""
+    path=path.resolve()
+    if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console registry store must remain in ignored local storage')
+    header=f'psvn-registry 1 {registry["source_sha256"]}'
+    if path.exists():
+        with path.open('rb') as f:first=f.readline(128).decode('ascii','replace').rstrip('\r\n')
+        if first!=header:raise ContentError('console registry store was created from other firmware defaults; migration is not implemented')
+        return path
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temporary=path.with_suffix('.tmp')
+    temporary.write_bytes((header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])).encode('ascii'))
+    temporary.replace(path)
+    return path
 
 
 def prepare(args,elf,info):
@@ -562,7 +580,8 @@ def prepare(args,elf,info):
             raise ContentError('artifact was prepared with different tools/runtime/settings')
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
-        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context]
+        store=str(registry_store(args.registry_store,registry)) if registry else ''
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)
@@ -585,14 +604,14 @@ def prepare(args,elf,info):
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
     lines.extend(f'void {symbol}(Gxm&);' for symbol in shader_sources)
-    if registry:lines.append('namespace psvn {void initialize_registry_int(Machine&,uint32_t,uint32_t);}')
+    if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
     if process and 'capability' in process:lines.append('namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
     lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
-    if registry:lines.extend(f'initialize_registry_int(m,{row["id"]}u,{row["value"]}u);' for row in registry['values'])
+    if registry:lines.extend(f'initialize_registry_parameter(m,{row["id"]}u,"{row["category"]}/{row["name"]}");' for row in registry['values'])
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
     if process and 'capability' in process:lines.append('initialize_process_capability(m,{'+','.join(map(str,process['capability']))+'});')
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']

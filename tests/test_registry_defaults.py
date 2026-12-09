@@ -68,6 +68,11 @@ class RegistryDefaultsChecks(unittest.TestCase):
         self.assertEqual(registry.invariant_keys(settings,0x104),[('/CONFIG/ACCESSIBILITY/large_text',5)])
         self.assertEqual(registry.invariant_keys(settings,0x105),[('/CONFIG/ACCESSIBILITY/large_text',0)])
         with self.assertRaises(psvn.ContentError):registry.invariant_keys(settings,0x102)
+        watched=config().replace('=0:4:1:0:0:','=0:4:1:32:44:').split('[REG-BAS\n',1)[1]
+        overlaid=registry.defaults(encode(config()+'[REG-UC2\n'+watched),KEY);key=[('/CONFIG/ACCESSIBILITY/large_text',0)]
+        self.assertEqual(registry.key_attributes(overlaid,key,0x104),[('/CONFIG/ACCESSIBILITY/large_text',32,44)])
+        self.assertEqual(registry.key_attributes(overlaid,key,0x103),[('/CONFIG/ACCESSIBILITY/large_text',0,0)])
+        with self.assertRaisesRegex(ValueError,'differ'):registry.key_attributes(overlaid,key)
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,product_code=0x104,keys=keys)
@@ -79,6 +84,8 @@ class RegistryDefaultsChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'other firmware'):psvn.registry_store(store,dict(record,source_sha256='cd'*32))
             with self.assertRaisesRegex(ValueError,'product code'):psvn.registry_store(store,dict(record,product_code=0x108))
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.registry_store(Path(directory).parents[2]/'registry.txt',record)
+            attributes=psvn.registry_attributes(Path(directory)/'attributes.txt',dict(record,attributes=[('/CONFIG/ACCESSIBILITY/large_text',8224,0)]))
+            self.assertEqual(attributes.read_text(),f'psvn-registry-attributes 1 {"ab"*32}\n/CONFIG/ACCESSIBILITY/large_text 8224 0\n')
 
     def test_invalid_paths_layout_and_table_ranges(self):
         with self.assertRaisesRegex(ValueError,'unknown name'):self.values(config().replace('/1/2/3=','/1/9/3='))

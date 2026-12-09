@@ -27,6 +27,9 @@ struct KernelObjects {
     // D10 console registry: integer values by full key path, loaded from the persistent store.
     std::map<std::string,uint32_t> registry;
     std::optional<std::string> registry_store;
+    // RegMgr 3.74 record field 3 (access class) and field 4 (console-mode mask) of each store key.
+    struct RegistryAttributes {uint16_t access;uint8_t modes;};
+    std::map<std::string,RegistryAttributes> registry_attributes;
     std::map<uint32_t,std::string> registry_parameters;
     std::map<int,int> thread_process{{1,1}};
     uint32_t power_locks=0;

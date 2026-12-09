@@ -68,6 +68,20 @@ def invariant_keys(settings,product_code=None):
     return keys
 
 
+def key_attributes(settings,keys,product_code=None):
+    """RegMgr 3.74 record field 3 (access class) and field 4 (console-mode mask) of each store key, as applied last."""
+    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
+    attributes=[]
+    for path,_ in keys:
+        rows=settings[path]
+        applied={(int(fields[3]),int(fields[4])) for fields in ([rows.get(section,rows['REG-BAS'])] if section else rows.values())}
+        if len(applied)!=1:raise psvn.ContentError('registry key attributes differ between overlays')
+        access,modes=applied.pop()
+        if not 0<=access<=0xffff or not 0<=modes<=0xff:raise psvn.ContentError('registry key attributes out of range')
+        attributes.append((path,access,modes))
+    return attributes
+
+
 def integer_parameters(elf,info,settings,ids,records,categories,names,count):
     if not 0<count<=256:raise psvn.ContentError('registry parameter count outside budget')
     def span(address,size):

@@ -293,8 +293,8 @@ such as `/CONFIG/NET/01-30/...` are left out, because how they expand into
 instances is not verified. The header records the SHA-256 of the firmware
 defaults. A store created from other defaults stops, since migration is not
 implemented. The runtime loads the store before any guest thread exists. System-
-parameter IDs map to key paths, and named reads look up the same values. Setters
-are not implemented yet. Original RegMgr 3.74 derives `region_no` from
+parameter IDs map to key paths, and named reads look up the same values. Original
+RegMgr 3.74 derives `region_no` from
 `ksceSblAimgrGetProductCode`. Retail codes 0x103-0x10d map to J1, UC2, CEL, KR2, CEK, MX2, AU3,
 E12, TW1, RU3 and CN9. TEST/TOOL/DEX codes 0x100-0x102 choose a region from
 development state; only on those units are BAS (0), TOL (11) and BR2 (12) reachable.
@@ -311,8 +311,32 @@ RegMgr notification follows 3.74. `sceKernelCreateCallback` binds a callback to
 its creating thread. RegMgr has 16 slots: RegisterCallback fills the next slot
 and returns its index. AddRegistryCallback watches up to five keys or categories,
 and StartCallback marks the slot started. With no category, starting watches
-every key. Notification and delivery are not implemented. A watched category
-with no key in the store stops, because only store keys are known.
+every key. A watched category with no key in the store stops, because only
+store keys are known.
+
+Key attributes come from RegMgr 3.74's record parser. Field 0 is the type,
+field 1 the size, field 3 the access class and field 4 the console-mode mask.
+Fields 5 and 8-13 are flag bits. `psvn.py run` writes the access class and mode
+mask of each store key, from the applied overlay, to the session file
+`registry-attributes.txt`. Its header carries the firmware-defaults SHA-256, and
+the runtime requires the file to cover exactly the store keys.
+
+Named reads and `sceRegMgrSetKeyInt` follow the 3.74 system-program path:
+- An access class of 15 or less (ignoring bits 0x6000) returns 0x800d0015.
+- A nonzero mask without the console mode returns 0x800d000e. Retail product
+  codes run in mode 1; on Dolce the mode is 4. On retail this hides debug and
+  development keys such as `/CONFIG/SYSTEM/debug_mode`.
+- Writing the current value neither writes nor notifies.
+- Access class 0x1000 keeps a new value in RegMgr memory only.
+- Any other new value replaces its store record. The runtime writes the whole
+  file to a temporary and swaps it in, so a failed write keeps the old store.
+- After a store write, RegMgr notifies (argument 0) every started slot that
+  watches the key, its category or every key, and frees slots whose callback was
+  deleted. Delivering notified callbacks to their threads is not implemented.
+
+RegMgr's external write hook is never installed: no 3.74 module imports the
+library that sets it. The volatile mode, which forces class 0x1000, is only
+entered after a store failure.
 
 ### D11 — console wall clock
 

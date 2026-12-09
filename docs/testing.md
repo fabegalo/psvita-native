@@ -328,7 +328,19 @@ are returned in that order and consume no UID. RegMgr callback checks cover the
 system-program error, the slot index returned, duplicate and full slots, null,
 overlong and unregistered categories, the five-category limit, and starting with
 no category, which watches every key. Unknown UIDs and categories with no store
-keys stop. The registry setter rejects null names and stops before writing.
+keys stop. Registry attribute checks cover:
+- loading attributes that match the store digest and cover each key once;
+- access class 0 and mode-masked keys failing with their original errors on reads
+  and writes;
+- a Dolce mode reading a mask that includes it;
+- an unchanged write leaving the store and callbacks untouched;
+- class 0x1000 changing memory only;
+- a changed value replacing exactly its record and notifying matching started
+  slots with argument 0;
+- slots whose callback was deleted being freed.
+
+Python checks cover attributes taken from the applied overlay, rejecting
+attributes that differ between overlays, and the session attributes file.
 
 Clock checks cover the null-output error, stopping without D11 state, exact date
 conversion with microseconds, and time-zone/DST minutes across a leap day. Python

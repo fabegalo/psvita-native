@@ -519,7 +519,9 @@ def registry_manifest(path,product_code=None):
         settings=registry_defaults.defaults(source,key)
         checked,unresolved=registry_defaults.integer_parameters(elf,info,settings,**tables)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=registry_defaults.invariant_keys(settings,product_code))
+        keys=registry_defaults.invariant_keys(settings,product_code)
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,
+                    attributes=registry_defaults.key_attributes(settings,keys,product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -536,6 +538,12 @@ def registry_store(path,registry):
     temporary=path.with_suffix('.tmp')
     temporary.write_bytes((header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])).encode('ascii'))
     temporary.replace(path)
+    return path
+
+
+def registry_attributes(path,registry):
+    """Session copy of the firmware-derived RegMgr attributes for the store keys; regenerated on every run."""
+    path.write_bytes((f'psvn-registry-attributes 1 {registry["source_sha256"]}\n'+''.join(f'{key} {access} {modes}\n' for key,access,modes in registry['attributes'])).encode('ascii'))
     return path
 
 
@@ -602,7 +610,8 @@ def prepare(args,elf,info):
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
         store=str(registry_store(args.registry_store,registry)) if registry else ''
-        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start))]
+        attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

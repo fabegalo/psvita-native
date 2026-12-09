@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <cstdio>
 #include <iostream>
@@ -25,7 +26,7 @@ void initialize_registry_parameter(Machine& machine,uint32_t identifier,const ch
     if(!identifier||!registry_path(path)||!machine.threads.empty()||!machine.kernel_objects->registry_parameters.emplace(identifier,path).second)throw Fault("invalid or late registry parameter bootstrap entry");
 }
 // Store format: "psvn-registry 2 <firmware defaults SHA-256> <retail product code>", then "int <path> <u32>" lines.
-void load_registry_store(Machine& machine,const std::string& file){
+void load_registry_store(Machine& machine,const std::string& file,const std::string& attributes){
     auto& kernel=*machine.kernel_objects;
     if(kernel.registry_store||!machine.threads.empty())throw Fault("registry store must be loaded once before guest threads exist");
     std::ifstream input(file,std::ios::binary);
@@ -40,7 +41,34 @@ void load_registry_store(Machine& machine,const std::string& file){
         if(number>0xffffffffull||kernel.registry.size()>=4096||!kernel.registry.emplace(path,uint32_t(number)).second)throw Fault("registry store value out of range, duplicate or over budget");
     }
     if(!input.eof())throw Fault("registry store read failed");
+    if(!attributes.empty()){
+        std::ifstream records(attributes,std::ios::binary);std::string source;unsigned access=0,modes=0;
+        if(!(records>>magic>>version>>source)||magic!="psvn-registry-attributes"||version!=1||source!=digest)throw Fault("registry attributes do not match the store's firmware defaults");
+        while(records>>path){
+            if(!(records>>access>>modes)||access>0xffff||modes>0xff||!kernel.registry.contains(path)||
+               !kernel.registry_attributes.emplace(path,KernelObjects::RegistryAttributes{uint16_t(access),uint8_t(modes)}).second)throw Fault("invalid registry attribute record");
+        }
+        if(!records.eof()||kernel.registry_attributes.size()!=kernel.registry.size())throw Fault("registry attributes do not cover the store");
+    }
     kernel.registry_store=file;
+}
+// Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
+static void persist_registry_value(const std::string& file,const std::string& path,uint32_t value){
+    std::ifstream input(file,std::ios::binary);std::string data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    auto needle="\nint "+path+" ";auto at=data.find(needle);auto end=at==std::string::npos?at:data.find('\n',at+1);
+    if(!input||end==std::string::npos||data.find(needle,at+1)!=std::string::npos)throw Fault("registry store record cannot be updated");
+    input.close();
+    data.replace(at+needle.size(),end-at-needle.size(),std::to_string(value));
+    auto temporary=file+".tmp";
+    {std::ofstream output(temporary,std::ios::binary|std::ios::trunc);output<<data;if(!output.flush())throw Fault("registry store write failed");}
+    std::error_code error;
+    // Windows scanners briefly hold freshly written files without delete sharing: retry the whole-file swap, never skip it.
+    for(int attempt=0;attempt<=50;attempt++){
+        std::filesystem::rename(temporary,file,error);
+        if(!error)break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if(error)throw Fault(("registry store replace failed: "+error.message()).c_str());
 }
 void initialize_process_auth(Machine& machine,uint64_t auth_id){
     auto& process=machine.kernel_objects->processes.at(1);
@@ -521,11 +549,31 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else if(!terminated(r[1],26))result=0x800d0014u;
             else{
                 auto path=string(r[0])+"/"+string(r[1]);
-                // RegMgr 3.74 checks per-key write permission, read-only state, type/size and watchers before writing.
-                if(set)fault(r[15],im.nid,("registry setter needs audited per-key attributes and notification: "+path+"="+std::to_string(r[2])).c_str());
                 auto value=kernel_objects->registry.find(path);
                 if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+path+"; its default depends on region/model context or it is not an integer").c_str());
-                write(r[2],value->second,4);
+                auto attributes=kernel_objects->registry_attributes.find(path);
+                if(attributes==kernel_objects->registry_attributes.end())fault(r[15],im.nid,("registry store has no RegMgr attributes for "+path).c_str());
+                // System programs pass RegMgr's caller check; retail consoles run in mode 1, Dolce in mode 4.
+                unsigned access=attributes->second.access&~0x6000u,mode=(kernel_objects->dip_switches[152/32]>>(152%32))&1u?4:1,modes=attributes->second.modes;
+                if(access<=15)result=0x800d0015u;
+                else if(modes&&(modes&mode)!=mode)result=0x800d000eu;
+                else if(set&&value->second!=r[2]){
+                    value->second=r[2];
+                    // Access class 0x1000 keeps the value in RegMgr memory only: no store write and no callback notification.
+                    if(access!=0x1000){
+                        persist_registry_value(*kernel_objects->registry_store,path,r[2]);
+                        for(auto& slot:kernel_objects->registry_callbacks){
+                            if(!slot)continue;
+                            bool watched=slot->started&&std::any_of(slot->categories.begin(),slot->categories.end(),[&](const std::string& category){
+                                return category.empty()||category==path||path.starts_with(category+"/");});
+                            auto callback=kernel_objects->callbacks.find(slot->callback);
+                            // RegMgr frees slots whose callback no longer exists while scanning them.
+                            if(callback==kernel_objects->callbacks.end()){if(!slot->started||watched)slot.reset();}
+                            else if(watched){callback->second.notify_count++;callback->second.notify_argument=0;}
+                        }
+                    }
+                }
+                if(!set&&!result)write(r[2],value->second,4);
             }
         }
         else if(n=="vshPowerSetPowerSwMode"){
@@ -809,11 +857,11 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>7)throw Fault("unexpected runtime arguments");
+    if(argc>8)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
-    if(argc>5&&argv[5][0])load_registry_store(m,argv[5]);
+    if(argc>5&&argv[5][0])load_registry_store(m,argv[5],argc>7?argv[7]:"");
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

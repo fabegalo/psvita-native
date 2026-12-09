@@ -8,11 +8,11 @@
 #include <chrono>
 #include <thread>
 using namespace psvn;
-namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&);}
+namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
-static void check(bool value,const char* reason){if(!value)throw Fault(reason);}
-int main(){
+static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
+int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
     accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();
     counted_module.state=ModuleState::started;counted_module.code_base=0x1000;counted_module.code_size=4;
@@ -311,10 +311,10 @@ int main(){
         std::string("psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x102\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
         header+std::string("int /A/b 4294967296\n"),header+std::string("int A/b 1\n"),header+std::string("str /A/b x\n")}){
         Machine invalid;blocked=false;
-        try{load_registry_store(invalid,store(bad.c_str()));}catch(const Fault&){blocked=true;}
+        try{load_registry_store(invalid,store(bad.c_str()),"");}catch(const Fault&){blocked=true;}
         check(blocked,"malformed registry store stops before a session");
     }
-    load_registry_store(settings,store((header+"int /CONFIG/X/y 2271560481\nint /CONFIG/SYSTEM/initialize 0\n").c_str()));
+    load_registry_store(settings,store((header+"int /CONFIG/X/y 2271560481\nint /CONFIG/SYSTEM/initialize 0\n").c_str()),"");
     initialize_registry_parameter(settings,7,"/CONFIG/X/y");initialize_registry_parameter(settings,8,"/CONFIG/X/missing");
     settings.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrSystemParamGetInt"});
     parameter.r[15]=0x3000;parameter.r[0]=7;parameter.r[1]=0x1000;settings.service(parameter);
@@ -324,7 +324,7 @@ int main(){
         check(blocked&&settings.read(0x1000,4)==0xdeadbeef,"unresolved registry state cannot fabricate a default or change output");
     }
     blocked=false;try{initialize_registry_parameter(settings,7,"/CONFIG/X/z");}catch(const Fault&){blocked=true;}check(blocked,"parameter bootstrap cannot be replaced");
-    blocked=false;try{load_registry_store(settings,"registry-test.txt");}catch(const Fault&){blocked=true;}check(blocked,"console registry store loads once");
+    blocked=false;try{load_registry_store(settings,"registry-test.txt","");}catch(const Fault&){blocked=true;}check(blocked,"console registry store loads once");
     settings.create_thread(0x4001,4096,0x10000100);blocked=false;try{initialize_registry_parameter(settings,9,"/CONFIG/X/y");}catch(const Fault&){blocked=true;}check(blocked,"registry boot configuration cannot be injected into an executing session");
     for(auto [auth,expected]:std::array<std::pair<uint64_t,uint32_t>,5>{{
         {0x210abcde12345678ull,1},{0x2110000000000000ull,0},{0x2f00000000000001ull,1},{0x2f00000000000002ull,0},{0x2800000000008005ull,0}
@@ -358,12 +358,31 @@ int main(){
     model_query.write(0x4019,0,1);
     blocked=false;try{named_key(0x4100,0x4000,0x4090);}catch(const Fault&){blocked=true;}
     check(blocked&&model_query.read(0x4090,4)==0x78787878u,"a named registry read with no backing store preserves its output");
-    load_registry_store(model_query,store((header+"int /CONFIG/SYSTEM/initialize 7\n").c_str()));
+    auto attributes=[](const char* text){std::ofstream("registry-attributes-test.txt",std::ios::binary)<<text;return std::string("registry-attributes-test.txt");};
+    const std::string keys="int /CONFIG/SYSTEM/initialize 7\nint /CONFIG/SYSTEM/launch_check 0\nint /CONFIG/SPECIFIC/idu_mode 0\nint /REGISTRY/region_no 4\n";
+    const std::string digest="psvn-registry-attributes 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    const std::string records="/CONFIG/SYSTEM/initialize 32 0\n/CONFIG/SYSTEM/launch_check 32 44\n/CONFIG/SPECIFIC/idu_mode 4096 15\n/REGISTRY/region_no 0 0\n";
+    for(std::string bad:{"psvn-registry-attributes 1 "+std::string(64,'f')+"\n"+records,digest+"/CONFIG/SYSTEM/initialize 32 0\n",digest+records+"/CONFIG/X/y 32 0\n",digest+records+"/CONFIG/SYSTEM/initialize 32 0\n",
+        digest+"/CONFIG/SYSTEM/initialize 65536 0\n/CONFIG/SYSTEM/launch_check 32 44\n/CONFIG/SPECIFIC/idu_mode 4096 15\n/REGISTRY/region_no 0 0\n"}){
+        Machine invalid;blocked=false;
+        try{load_registry_store(invalid,store((header+keys).c_str()),attributes(bad.c_str()));}catch(const Fault&){blocked=true;}
+        check(blocked,"registry attributes must match the store digest and cover each key once");
+    }
+    load_registry_store(model_query,store((header+keys).c_str()),attributes((digest+records).c_str()));
     std::memcpy(model_query.ptr(0x4100,16,true),"/CONFIG/SYSTEM",15);std::memcpy(model_query.ptr(0x4140,11,true),"initialize",11);
     check(named_key(0x4100,0x4140,0x4090)==0&&model_query.read(0x4090,4)==7,"named registry read uses the console store");
-    std::memcpy(model_query.ptr(0x4140,9,true),"language",9);
+    std::memcpy(model_query.ptr(0x4140,13,true),"launch_check",13);model_query.write(0x4090,0x55555555,4);
+    check(named_key(0x4100,0x4140,0x4090)==0x800d000eu&&model_query.read(0x4090,4)==0x55555555,"retail mode 1 cannot read a key whose mode mask lacks it");
+    model_query.kernel_objects->dip_switches[152/32]|=1u<<(152%32);
+    check(named_key(0x4100,0x4140,0x4090)==0&&model_query.read(0x4090,4)==0,"Dolce mode 4 reads a key whose mask includes it");
+    model_query.kernel_objects->dip_switches[152/32]=0;
+    std::memcpy(model_query.ptr(0x4100,10,true),"/REGISTRY",10);std::memcpy(model_query.ptr(0x4140,10,true),"region_no",10);
+    check(named_key(0x4100,0x4140,0x4090)==0x800d0015u,"access class 0 keys are not readable by name");
+    std::memcpy(model_query.ptr(0x4100,16,true),"/CONFIG/SPECIFIC",17);std::memcpy(model_query.ptr(0x4140,9,true),"idu_mode",9);
+    check(named_key(0x4100,0x4140,0x4090)==0&&model_query.read(0x4090,4)==0,"a mask including mode 1 is readable on retail");
+    std::memcpy(model_query.ptr(0x4100,16,true),"/CONFIG/SYSTEM",15);std::memcpy(model_query.ptr(0x4140,9,true),"language",9);
     blocked=false;try{named_key(0x4100,0x4140,0x4090);}catch(const Fault&){blocked=true;}
-    check(blocked&&model_query.read(0x4090,4)==7,"context-dependent key absent from the store stops");
+    check(blocked&&model_query.read(0x4090,4)==0,"context-dependent key absent from the store stops");
     model_query.imports.emplace(0x3060,Import{0x3060,0xa9ce5795,0xda4edebf,"sceSblPmMgrGetCurrentMode"});
     auto pm_mode=[&](uint32_t output){model_cpu.r[15]=0x3060;model_cpu.r[0]=output;model_query.service(model_cpu);return model_cpu.r[0];};
     model_query.write(0x41c0,0xaaaaaaaa,4);
@@ -414,11 +433,21 @@ int main(){
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
     model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});
-    auto set_key=[&](uint32_t category,uint32_t name){model_cpu.r[15]=0x30c0;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=0;model_query.service(model_cpu);return model_cpu.r[0];};
+    auto set_key=[&](uint32_t category,uint32_t name,uint32_t value){model_cpu.r[15]=0x30c0;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=value;model_query.service(model_cpu);return model_cpu.r[0];};
+    auto store_text=[]{std::ifstream input("registry-test.txt",std::ios::binary);return std::string((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());};
+    auto& callbacks=model_query.kernel_objects->callbacks;auto& slots=model_query.kernel_objects->registry_callbacks;
     std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);std::memcpy(model_query.ptr(0x6020,11,true),"initialize",11);
-    check(set_key(0,0x6020)==0x800d0004u&&set_key(0x6000,0)==0x800d0004u,"registry setter rejects null category and name");
-    blocked=false;try{set_key(0x6000,0x6020);}catch(const Fault&){blocked=true;}
-    check(blocked&&model_query.kernel_objects->registry.at("/CONFIG/SYSTEM/initialize")==7,"registry setter stops before writing without audited key attributes");
+    std::memcpy(model_query.ptr(0x6040,13,true),"launch_check",13);std::memcpy(model_query.ptr(0x6060,17,true),"/CONFIG/SPECIFIC",17);
+    std::memcpy(model_query.ptr(0x6080,9,true),"idu_mode",9);std::memcpy(model_query.ptr(0x60a0,10,true),"/REGISTRY",10);std::memcpy(model_query.ptr(0x60c0,10,true),"region_no",10);
+    check(set_key(0,0x6020,1)==0x800d0004u&&set_key(0x6000,0,1)==0x800d0004u,"registry setter rejects null category and name");
+    check(set_key(0x6000,0x6040,1)==0x800d000eu&&set_key(0x60a0,0x60c0,1)==0x800d0015u&&store_text()==header+keys,"registry setter keeps mode-masked and access-class-0 keys");
+    check(set_key(0x6000,0x6020,7)==0&&store_text()==header+keys&&!callbacks.at(101).notify_count&&!callbacks.at(102).notify_count,"rewriting the same value neither writes the store nor notifies");
+    check(set_key(0x6060,0x6080,1)==0&&model_query.kernel_objects->registry.at("/CONFIG/SPECIFIC/idu_mode")==1&&store_text()==header+keys&&!callbacks.at(102).notify_count,"access class 0x1000 changes RegMgr memory only");
+    callbacks.at(101).notify_argument=9;
+    check(set_key(0x6000,0x6020,3)==0&&model_query.kernel_objects->registry.at("/CONFIG/SYSTEM/initialize")==3&&store_text().find("int /CONFIG/SYSTEM/initialize 3\nint /CONFIG/SYSTEM/launch_check 0\n")!=std::string::npos,"a changed value replaces its store record");
+    check(callbacks.at(101).notify_count==1&&!callbacks.at(101).notify_argument&&callbacks.at(102).notify_count==1&&!callbacks.at(100).notify_count&&!callbacks.at(103).notify_count,"a changed value notifies started callbacks watching its key, its category or every key");
+    callbacks.erase(101);callbacks.erase(103);callbacks.erase(104);slots[4]->started=true;slots[4]->categories={"/REGISTRY"};
+    check(set_key(0x6000,0x6020,4)==0&&!slots[1]&&!slots[3]&&slots[4]&&callbacks.at(102).notify_count==2,"RegMgr frees idle or watching slots whose callback was deleted");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

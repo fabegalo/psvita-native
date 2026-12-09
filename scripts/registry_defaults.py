@@ -44,13 +44,22 @@ def defaults(data,key):
     return settings
 
 
-def invariant_keys(settings):
-    """D10 initial console store: integer keys whose default agrees in every overlay."""
+# RegMgr 3.74 maps retail (CEX) product codes to region_no; TEST/TOOL/DEX units select it from development state.
+RETAIL_REGIONS={0x103:'J1',0x104:'UC2',0x105:'CEL',0x106:'KR2',0x107:'CEK',0x108:'MX2',0x109:'AU3',0x10a:'E12',0x10b:'TW1',0x10c:'RU3',0x10d:'CN9'}
+
+
+def invariant_keys(settings,product_code=None):
+    """D10 initial console store: integer keys whose default agrees in every overlay,
+    or, for a retail non-Dolce product code, RegMgr's REG-BAS section followed by its region section."""
+    if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
+    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
     keys=[]
     for path,rows in sorted(settings.items()):
+        if 'REG-BAS' not in rows:continue
+        applied=[rows['REG-BAS']]+([rows[section]] if section in rows else []) if section else list(rows.values())
         # Ranged template paths (e.g. /CONFIG/NET/01-30/...) have unverified instance expansion; they stay unresolved.
-        if '-' in path or 'REG-BAS' not in rows or any(fields[0]!='0' or fields[1]!='4' for fields in rows.values()):continue
-        values={fields[15] for fields in rows.values()}
+        if '-' in path or any(fields[0]!='0' or fields[1]!='4' for fields in applied):continue
+        values={applied[-1][15]} if section else {fields[15] for fields in applied}
         if len(values)!=1:continue
         value=values.pop()
         if not re.fullmatch(r'-?[0-9]+',value) or not -0x80000000<=int(value)<=0xffffffff:raise psvn.ContentError('integer registry key has unsupported value syntax')

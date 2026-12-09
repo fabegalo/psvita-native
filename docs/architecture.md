@@ -294,10 +294,15 @@ instances is not verified. The header records the SHA-256 of the firmware
 defaults. A store created from other defaults stops, since migration is not
 implemented. The runtime loads the store before any guest thread exists. System-
 parameter IDs map to key paths, and named reads look up the same values. Setters
-and the selection of a region overlay are not implemented yet. Original RegMgr 3.74
-holds a region table indexed by `region_no` (BAS, J1, UC2, AU3, CEK, CEL, KR2,
-E12, TW1, RU3, MX2, TOL, BR2, CN9) plus `_D` and DEX variants. Their application
-order has not been audited.
+are not implemented yet. Original RegMgr 3.74 derives `region_no` from
+`ksceSblAimgrGetProductCode`. Retail codes 0x103-0x10d map to J1, UC2, CEL, KR2, CEK, MX2, AU3,
+E12, TW1, RU3 and CN9. TEST/TOOL/DEX codes 0x100-0x102 choose a region from
+development state; only on those units are BAS (0), TOL (11) and BR2 (12) reachable.
+The firmware defaults contain no `[REG-BR2` section. On a non-Dolce unit RegMgr
+applies `[BASE`, `[REG-BAS` and the region section, in file order, and the region
+section overrides BAS. On Dolce units (`ksceSblAimgrIsDolce`) it uses the `_D`
+sections. `registry_defaults.invariant_keys` can select the overlay for a
+retail product code. The virtual console's product code is not chosen yet.
 
 ### Shared runtime execution
 

@@ -49,7 +49,12 @@ class RegistryDefaultsChecks(unittest.TestCase):
         keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))
         self.assertEqual(keys,[('/CONFIG/ACCESSIBILITY/large_text',0xffffffff)])
         overlay=config(1).split('[REG-BAS\n',1)[1]
-        self.assertEqual(registry.invariant_keys(registry.defaults(encode(config()+'[REG-J1\n'+overlay),KEY)),[])
+        settings=registry.defaults(encode(config()+'[REG-J1\n'+overlay+'[REG-UC2\n'+overlay.replace(':1:',':5:')),KEY)
+        self.assertEqual(registry.invariant_keys(settings),[])
+        self.assertEqual(registry.invariant_keys(settings,0x103),[('/CONFIG/ACCESSIBILITY/large_text',1)])
+        self.assertEqual(registry.invariant_keys(settings,0x104),[('/CONFIG/ACCESSIBILITY/large_text',5)])
+        self.assertEqual(registry.invariant_keys(settings,0x105),[('/CONFIG/ACCESSIBILITY/large_text',0)])
+        with self.assertRaises(psvn.ContentError):registry.invariant_keys(settings,0x102)
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,keys=keys)

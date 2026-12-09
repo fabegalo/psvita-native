@@ -15,7 +15,7 @@ target_include_directories(vita_decode PUBLIC third_party/vitarecomp)
 add_executable(psvn-aot tools/aot.cpp)
 target_include_directories(psvn-aot PRIVATE include)
 target_link_libraries(psvn-aot PRIVATE vita_decode)
-add_library(psvn_runtime STATIC src/runtime.cpp src/fp.cpp src/gxm.cpp)
+add_library(psvn_runtime STATIC src/runtime.cpp src/fp.cpp src/gxm.cpp src/gxm_program.cpp src/gxm_patcher.cpp src/usse.cpp)
 target_include_directories(psvn_runtime PUBLIC include)
 if(WIN32)
   target_link_libraries(psvn_runtime PUBLIC user32 gdi32 winmm)
@@ -32,6 +32,12 @@ add_test(NAME runtime-contracts COMMAND runtime-tests)
 add_executable(gxm-tests tests/gxm_tests.cpp)
 target_link_libraries(gxm-tests PRIVATE psvn_runtime)
 add_test(NAME gxm-contracts COMMAND gxm-tests)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/shader_contract.cpp
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/make_shader_fixture.py ${CMAKE_BINARY_DIR}/shader_contract.cpp
+  DEPENDS tests/make_shader_fixture.py scripts/usse.py VERBATIM)
+add_executable(usse-tests tests/usse_tests.cpp ${CMAKE_BINARY_DIR}/shader_contract.cpp)
+target_link_libraries(usse-tests PRIVATE psvn_runtime)
+add_test(NAME native-usse-contracts COMMAND usse-tests)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/contract.cpp ${CMAKE_BINARY_DIR}/reachable.cpp
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/make_fixture.py ${CMAKE_BINARY_DIR}/contract.bin
   COMMAND psvn-aot ${CMAKE_BINARY_DIR}/contract.bin 4096 ${CMAKE_BINARY_DIR}/contract.cpp

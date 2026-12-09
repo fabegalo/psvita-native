@@ -114,6 +114,19 @@ static std::string emit_arm(const arm_insn& i) {
         std::string s;if(w&0x01000000)s="r[14]="+lit(i.addr+4)+";";
         return s+dst(15,lit(i.target|(i.switches_mode?1:0)));
     }
+    if((w&0x0e0000f0)==0x000000b0){
+        bool load=w&(1u<<20),pre=w&(1u<<24),up=w&(1u<<23),immediate=w&(1u<<22),write=w&(1u<<21);
+        if(!pre&&write)throw std::runtime_error("unprivileged ARM halfword transfer unsupported");
+        bool writeback=!pre||write;
+        if(rd==15||(writeback&&(rn==15||rn==rd))||(!immediate&&((w&0xf00)||rm==15))||
+           (rn==15&&(!load||!immediate)))throw std::runtime_error("unsupported ARM halfword register combination");
+        auto offset=immediate?lit(((w>>4)&0xf0)|(w&15)):R(rm);
+        auto updated=R(rn)+(up?"+":"-")+offset;
+        std::string s="{uint32_t updated="+updated+",address="+(pre?"updated":R(rn))+";";
+        s+=load?dst(rd,"m.read(address,2)"):"m.write(address,"+R(rd)+",2);";
+        if(writeback)s+=dst(rn,"updated");
+        return s+"}";
+    }
     if((w&0x0c000000)==0x04000000){
         bool load=w&(1<<20),pre=w&(1<<24),up=w&(1<<23),wb=w&(1<<21);
         auto offset=lit(w&4095);

@@ -1,0 +1,88 @@
+#include <psvn/runtime.hpp>
+#include <algorithm>
+#include <cstring>
+#include <string_view>
+
+namespace psvn {
+uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
+    const std::string_view name=im.name;
+    const uint32_t p=c.r[0],arg=c.r[1];
+    auto fail=[&](const char* reason){m.fault(c.r[15],im.nid,reason);};
+    if(name=="sceGxmProgramCheck") {
+        if(!p)return 0x805b0004;
+        if(p%4)return 0x805b0005;
+        m.ptr(p,6);
+        return m.read(p,4)==0x00505847 && m.read(p+4,1)==1 &&
+               (m.read(p+5,1)==4||m.read(p+5,1)==5)?0:0x805b0003;
+    }
+    if(name=="sceGxmSetUniformDataF") {
+        m.ptr(arg,16);
+        const uint32_t format=m.read(arg+4,4),elements=m.read(arg+8,4),index=m.read(arg+12,4);
+        const uint32_t offset=c.r[2],count=c.r[3],source=m.read(c.r[13],4);
+        if(!p||!source)return 0x805b0004;
+        const unsigned components=(format>>8)&15u;
+        if((format&15)!=1||uint64_t(offset)+count>uint64_t(elements)*components)return 0x805b0003;
+        if(((format>>4)&15)!=0||components<1||components>4||components==3)
+            fail("unsupported GXM uniform scalar type or vector packing");
+        if(!count)return 0;
+        const uint64_t dest=p+4*(uint64_t(index)+offset),bytes=uint64_t(count)*4;
+        if(dest+bytes>0x100000000ull||uint64_t(source)+bytes>0x100000000ull||bytes>UINT32_MAX)
+            fail("GXM uniform address overflow");
+        if(source!=dest&&uint64_t(source)<dest+bytes&&dest<uint64_t(source)+bytes)
+            fail("overlapping GXM uniform source and destination");
+        auto input=m.ptr(source,uint32_t(bytes));
+        auto output=m.ptr(uint32_t(dest),uint32_t(bytes),true);
+        if(source!=dest)std::memcpy(output,input,size_t(bytes));
+        return 0;
+    }
+    if(name.starts_with("sceGxmProgramParameterGet")) {
+        m.ptr(p,16);
+        const uint32_t shape=m.read(p+4,4);
+        const auto field=name.substr(std::string_view("sceGxmProgramParameterGet").size());
+        if(field=="Category")return shape&15u;
+        if(field=="Type")return (shape>>4)&15u;
+        if(field=="ComponentCount")return (shape>>8)&15u;
+        if(field=="ArraySize")return m.read(p+8,4);
+        if(field=="ResourceIndex")return m.read(p+12,4);
+        if(field=="Semantic")return (shape&15u)?0:(shape>>16)&255u;
+        if(field=="SemanticIndex")return (shape>>24)&15u;
+        if(field=="ContainerIndex")return (shape>>12)&15u;
+    }
+    if(name=="sceGxmProgramGetSize"){m.ptr(p,12);return m.read(p+8,4);}
+    if(name=="sceGxmProgramGetType"){m.ptr(p,24);return m.read(p+20,4)&1u;}
+    if(name=="sceGxmProgramGetDefaultUniformBufferSize"){m.ptr(p,104);return m.read(p+100,4)*4u;}
+    if(name=="sceGxmProgramGetParameterCount"){m.ptr(p,40);return m.read(p+36,4);}
+    if(name!="sceGxmProgramGetParameter"&&name!="sceGxmProgramFindParameterByName"&&
+       name!="sceGxmProgramFindParameterBySemantic")
+        fail(("unimplemented GXM program operation: "+im.name).c_str());
+    if(!arg&&name!="sceGxmProgramGetParameter")return 0;
+    m.ptr(p,0x2c);
+    const uint32_t size=m.read(p+8,4),count=m.read(p+0x24,4),relative=m.read(p+0x28,4);
+    const uint64_t first=0x28ull+relative;
+    if(size<0x2c||size>1024*1024||uint64_t(p)+size>0x100000000ull)
+        fail("GXP parameter image outside supported range");
+    const auto image=m.ptr(p,size);
+    if(!count)return 0;
+    if(!relative||first<0x2c||first+16ull*count>size)fail("GXP parameter table outside image");
+    if(name=="sceGxmProgramGetParameter")return arg<count?p+uint32_t(first)+arg*16u:0;
+    const bool by_name=name=="sceGxmProgramFindParameterByName";
+    const auto key=by_name?m.string(arg):std::string{};
+    for(uint32_t i=0;i<count;i++) {
+        uint32_t offset=uint32_t(first)+16*i,descriptor=p+offset;
+        if(by_name) {
+            int32_t delta=std::bit_cast<int32_t>(m.read(descriptor,4));
+            if(!delta)continue;
+            int64_t pos=int64_t(offset)+delta;
+            if(pos<0||uint64_t(pos)>=size)fail("GXP parameter name outside image");
+            auto end=std::find(image+pos,image+size,0);
+            if(end==image+size)fail("unterminated GXP parameter name");
+            if(key==std::string_view(reinterpret_cast<const char*>(image+pos),size_t(end-image-pos)))
+                return descriptor;
+        } else {
+            auto shape=m.read(descriptor+4,4);
+            if(!(shape&15)&&((shape>>16)&255u)==arg&&((shape>>24)&15u)==c.r[2])return descriptor;
+        }
+    }
+    return 0;
+}
+}

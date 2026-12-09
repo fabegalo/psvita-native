@@ -189,6 +189,15 @@ Cache checks reject corrupted objects and changed inputs, and stop if a source
 changes during compilation. Cache reuse does not change guest discovery or
 permit a missing entry to execute.
 
+For a commercial PKG, `python scripts/psvn.py inspect <package>` reads the public
+metadata directory and the PARAM.SFO referenced by record 14. The reader checks
+the declared file and payload bounds, the nested key/value tables, the SFO digest
+and agreement of content IDs when both are present. Repository fixtures also
+exercise mismatched IDs, a changed digest, and invalid ranges with a valid digest.
+Item counts describe the package header. Executable inventory requires authorized
+module bytes. See the [PKG metadata layout](https://www.psdevwiki.com/ps3/PKG_files)
+and [PARAM.SFO format](https://www.psdevwiki.com/vita/PARAM.SFO).
+
 ## Original PUP preparation
 
 The provided PUP can supply the original system files. A separate console dump
@@ -305,8 +314,15 @@ vita-headers reference. Own C++ regressions check strided rectangles, offsets,
 signed pitch, padding, read/write permissions, full preflight before pixel writes,
 unmap/free lifetimes, shared CDRAM reuse, unsupported formats/sync and overlap stops.
 
+Shader patcher regressions follow the original 3.74 code. They check parameter
+validation and host allocation failure. They check guest allocator callbacks,
+returning to the caller, heap nodes and buffer splits. Literal copies, accounting,
+foreign or still-referenced IDs, unregistration with coalescing and destroy order
+are also checked. Sync-object handles are not guest memory. Vertex/fragment
+program creation, scenes and draws still stop.
+
 Supported transfers complete synchronously in this initial software reference;
-TransferFinish fences completed memory writes. GPU synchronization objects/flags,
+TransferFinish fences completed memory writes. Transfer synchronization objects/flags,
 notifications, display queue callbacks, conversion, tiled/swizzled layouts,
 overlapping copies, contexts/scenes and shader APIs stop explicitly. This is not
 a shader-rendering pass and does not close the first milestone or certify hardware

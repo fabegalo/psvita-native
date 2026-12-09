@@ -87,7 +87,7 @@ int main(){
     try{m.map(0x1008,8,6);throw std::runtime_error("overlap accepted");}catch(const Fault&){}
     m.map(0x2000,16,5);blocked=false;
     try{m.write(0x2000,1,4);}catch(const Fault&){blocked=true;}check(blocked,"executable write must stop");
-    m.imports.emplace(0x3000,Import{0x3000,1,2,"sceGxmCreateContext"});c.r[15]=0x3001;blocked=false;
+    m.imports.emplace(0x3000,Import{0x3000,1,2,"sceGxmBeginCommandList"});c.r[15]=0x3001;blocked=false;
     try{m.service(c);}catch(const Fault&){blocked=true;}check(blocked,"missing device import must stop");
     m.imports.emplace(0x3010,Import{0x3010,1,3,"sceKernelAllocMemBlock"});
     c.r[15]=0x3011;c.r[14]=0x4001;c.r[1]=0x09408060;c.r[2]=262144;c.r[3]=0;m.service(c);
@@ -187,6 +187,17 @@ int main(){
     char no_replay[]="",other_budget[]="other";char* configured[]={arg0,arg1,no_replay,other_budget};
     check(run_app(4,configured,[](Machine& machine){check(machine.process_budget==ProcessBudget::other,"budget class is configured before module load");machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
         [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=0;machine.service(cpu);},0x9990)==0,"explicit budget class supports a session without a replay file");
+    char direct[]="direct-entry",resume[]="resume";char* startup_args[]={arg0,arg1,no_replay,other_budget,direct};
+    check(run_app(5,startup_args,[](Machine& machine){
+        check(machine.threads.empty()&&machine.kernel_objects->startup_context==StartupContext::direct_entry&&machine.kernel_objects->wakeup_factor==0,"fresh direct-entry state is available before any module loads");
+        initialize_process_auth(machine,0x2800000000008005ull);std::array<uint8_t,32> capability{};capability[0]=0x40;initialize_process_capability(machine,capability);
+        machine.imports.emplace(0x9980,Import{0x9980,1,1,"vshPowerGetWakeupFactor"});machine.imports.emplace(0x9990,Import{0x9990,1,2,"sceKernelExitProcess"});
+    },[](Machine& machine,Cpu& cpu,unsigned){
+        cpu.r[15]=0x9980;cpu.r[0]=0xdeadbeefu;machine.service(cpu);check(cpu.r[0]==0,"authorized wakeup query reads the direct-entry console word");
+        cpu.r[15]=0x9990;machine.service(cpu);
+    },0x9980)==0,"direct-entry descriptor survives process and thread creation");
+    startup_args[4]=resume;
+    check(run_app(5,startup_args,[](Machine&){check(false,"invalid startup context reached the loader");},nullptr,0)==3,"unimplemented resume context stops before loading a module");
     Machine blank;blank.framebuffer=0x5000;blank.pitch=1024;blank.width=960;blank.height=544;blank.imports.emplace(0x8000,Import{0x8000,1,1,"sceDisplaySetFrameBuf"});
     Cpu disable;disable.r[15]=0x8000;blank.service(disable);
     check(!blank.framebuffer&&!blank.pitch&&!blank.width&&!blank.height&&disable.r[0]==0,"null framebuffer disables scanout without reading null guest memory");
@@ -311,6 +322,21 @@ int main(){
     initialize_process_auth(model_query,0x2800000000008005ull);std::array<uint8_t,32> capability{};initialize_process_capability(model_query,capability);
     model_cpu.r[15]=0x3000;model_query.service(model_cpu);check(model_cpu.r[0]==0x80010058u,"system AuthID alone cannot grant VSH permission");
     model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    model_query.imports.emplace(0x3040,Import{0x3040,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
+    model_query.map(0x4000,512,6);std::memset(model_query.ptr(0x4000,512,true),'x',512);
+    auto named_key=[&](uint32_t category,uint32_t name,uint32_t output){
+        model_cpu.r[15]=0x3040;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=output;
+        model_query.service(model_cpu);return model_cpu.r[0];
+    };
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(named_key(1,1,1)==0x80010058u,"named registry read checks permission before accessing user arguments");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    check(named_key(0,1,1)==0x800d0004u&&named_key(1,0,1)==0x800d0004u&&named_key(1,1,0)==0x800d0004u,"named registry read rejects each null pointer");
+    check(named_key(0x4100,1,1)==0x800d000au,"category copy stops at 256 bytes before reading the key");
+    model_query.write(0x41ff,0,1);check(named_key(0x4100,0x4000,1)==0x800d0014u,"maximum category length is accepted before checking the 26-byte key field");
+    model_query.write(0x4019,0,1);
+    blocked=false;try{named_key(0x4100,0x4000,0x4090);}catch(const Fault&){blocked=true;}
+    check(blocked&&model_query.read(0x4090,4)==0x78787878u,"a named registry read with no backing store preserves its output");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

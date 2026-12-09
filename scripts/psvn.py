@@ -13,6 +13,7 @@ import sys
 import zlib
 import relocation
 import aot_cache
+import usse
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
@@ -220,13 +221,17 @@ def main():
     parser.add_argument('--seconds',type=int,default=10)
     parser.add_argument('--input-replay',type=Path)
     parser.add_argument('--process-budget',choices=['unspecified','full-game','other'],default='unspecified',help='run context: current process budget descriptor class; memory reservations are not yet implemented')
+    parser.add_argument('--startup-context',choices=['unspecified','direct-entry'],default='unspecified',help='fresh direct entry supplies a zero wakeup factor before module startup')
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
     parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
     parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
+    parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
     args=parser.parse_args()
+    if args.shader and args.command not in ('prepare','run'):raise ContentError('--shader requires prepare or run')
     if args.command!='run' and args.process_budget!='unspecified':raise ContentError('process budget class is a run context option')
+    if args.command!='run' and args.startup_context!='unspecified':raise ContentError('startup context is a run option')
     if not args.source.is_file():
         raise ContentError('input file missing')
     with args.source.open('rb') as f:
@@ -254,6 +259,13 @@ def inspect_container(args):
     initial=args.source.stat()
     with args.source.open('rb') as f:
         head=f.read(4096)
+        package=None
+        if head[:4]==b'\x7fPKG':
+            import pkg_metadata
+            try:
+                package=pkg_metadata.inspect_package(f,head,initial.st_size)
+            except (pkg_metadata.PackageError,UnicodeError) as exc:
+                raise ContentError(str(exc)) from exc
         f.seek(0)
         digest=hashlib.file_digest(f,'sha256').hexdigest()
     final=args.source.stat()
@@ -261,10 +273,8 @@ def inspect_container(args):
         raise ContentError('input changed while hashing')
     info=dict(source=str(args.source.resolve()),sha256=digest,size=initial.st_size,
               status='identified container; signature and executable payload not verified')
-    if head[:4]==b'\x7fPKG':
-        cid=span(head,0x30,48).split(b'\0',1)[0].decode('ascii','strict')
-        if not re.fullmatch(r'[A-Z0-9_-]+',cid):raise ContentError('invalid PKG content ID')
-        info.update(format='PKG',content_id=cid)
+    if package is not None:
+        info.update(package)
     else:
         count=u64(head,0x18)
         if not 0<count<=128:raise ContentError('unsupported PUP entry count')
@@ -514,6 +524,7 @@ def prepare(args,elf,info):
     elf,info=modules[0]
     process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
     extra=sorted(set(args.entry))
+    shaders=[usse.module_program(modules,address) for address in sorted(set(args.shader))]
     if any(not 0<=entry<=0xffffffff or (not entry&1 and entry&3) or not any(s['flags']&1 and s['address']<=(entry&~1)<s['address']+s['filesz'] for _,m in modules for s in m['segments']) for entry in extra):
         raise ContentError('additional AOT entry is outside the prepared executable modules')
     db=LOCAL/'audit/vita-headers/db/360'
@@ -530,6 +541,9 @@ def prepare(args,elf,info):
     identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()).hexdigest()
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256'),**({'system_id':m['system_id']} if 'system_id' in m else {})) for _,m in modules[1:]]
     identity.update(discovery='offline-reachability-v1',extra_entries=extra)
+    if shaders:
+        identity['shaders']=[record for _,record in shaders]
+        identity['shader_preparer_sha256']=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest()
     if registry:identity['registry_defaults']=registry['sha256']
     if process:identity['process_metadata']=process
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
@@ -537,6 +551,7 @@ def prepare(args,elf,info):
     folder=LOCAL/'prepared'/info['sha256']
     if len(modules)>1:folder/=hashlib.sha256(json.dumps(identity['dependencies'],sort_keys=True).encode()).hexdigest()
     if extra:folder/='entries-'+hashlib.sha256(json.dumps(extra).encode()).hexdigest()[:16]
+    if shaders:folder/='shaders-'+hashlib.sha256(json.dumps(identity['shaders'],sort_keys=True).encode()).hexdigest()[:16]
     artifact=folder/'psvita-native.exe'
     receipt=folder/'receipt.json'
     if args.command=='run':
@@ -547,10 +562,17 @@ def prepare(args,elf,info):
             raise ContentError('artifact was prepared with different tools/runtime/settings')
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
-        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget]
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)
+    shader_sources={}
+    for data,record in shaders:
+        try:symbol,source=usse.generate(data)
+        except usse.ShaderError as exc:raise ContentError(f'GXP {record["sha256"]} at {record["address"]:#x} in module {record["module"]}: {exc}') from exc
+        if symbol not in shader_sources:
+            shader_sources[symbol]=f'gxp{len(shader_sources)}'
+            (folder/(shader_sources[symbol]+'.cpp')).write_text(source,encoding='utf-8')
     discover_entries(modules,bindings,extra,folder,ROOT/'build/psvn-aot.exe')
     names={}
     if db.is_dir():
@@ -562,19 +584,21 @@ def prepare(args,elf,info):
                 match=re.fullmatch(r'          ([A-Za-z_][A-Za-z_0-9]*): (0x[0-9A-Fa-f]+)',line)
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
+    lines.extend(f'void {symbol}(Gxm&);' for symbol in shader_sources)
     if registry:lines.append('namespace psvn {void initialize_registry_int(Machine&,uint32_t,uint32_t);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
     if process and 'capability' in process:lines.append('namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
     lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
+    lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
     if registry:lines.extend(f'initialize_registry_int(m,{row["id"]}u,{row["value"]}u);' for row in registry['values'])
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
     if process and 'capability' in process:lines.append('initialize_process_capability(m,{'+','.join(map(str,process['capability']))+'});')
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
-    sources=[]
+    sources=list(shader_sources.values())
     for index,(image,metadata) in enumerate(modules):
         if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
         code=next(s for s in metadata['segments'] if s['flags']&1)
@@ -637,6 +661,6 @@ def prepare(args,elf,info):
 if __name__=='__main__':
     try:
         main()
-    except (ContentError,OSError,subprocess.CalledProcessError) as exc:
+    except (ContentError,usse.ShaderError,OSError,subprocess.CalledProcessError) as exc:
         print(f'PSVN_BLOCKED: {exc}',file=sys.stderr)
         sys.exit(3)

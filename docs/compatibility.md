@@ -1,6 +1,6 @@
 # Compatibility and current blockers
 
-Updated 2026-12-08. Original Vita homebrew instructions execute through offline
+Updated 2026-12-09. Original Vita homebrew instructions execute through offline
 native AOT on Windows x64. This is partial compatibility, not model certification.
 The first milestone remains open because GXM/shader rendering has not passed.
 
@@ -10,10 +10,11 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
 | Project-owned GXM initialization probe | Original guest probe prepared and executed | Initialization/termination and original LibKernel process exit complete with status zero | No scene or shader pass |
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
+| GXM triangle sample velf (provenance/license review not yet recorded) | Same offline AOT; four GXP primary programs prepared offline | Render target, surfaces, sync objects, shader patcher creation and four program registrations pass; 2,255 app and 263,069 SceLibKernel instructions | `sceGxmShaderPatcherCreateVertexProgram`, then scenes, draws and USSE rasterization |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | 213,137 SceShell instructions and 793,786 Paf instructions observed; no UI pixels | Explicit startup descriptor awaiting D9 validation, then further kernel/GXM/resource services |
-| User's commercial PKG | Container cataloged; content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Not executed | Package extraction/entitlement inputs, module preparation and service coverage |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With the D9 direct-entry context: 213,147 SceShell instructions and 793,791 Paf instructions observed; no UI pixels | Registry key `/CONFIG/SYSTEM/initialize` needs the console registry store proposed in D10 (awaiting validation) |
+| LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
 physical reset, original shell launch, gameplay, saves and suspend/resume have not
@@ -43,6 +44,13 @@ Host: Windows x64, clang-cl 22.1.8, MSVC 14.44.35207 libraries and Windows SDK
 the runtime uses the incremental CMake Release build. Compiler binary, flags,
 headers, preparer, NID database, AOT tool, runtime and native artifact hashes are
 checked in local preparation receipts. See [testing](testing.md).
+
+The commercial package declares 322 items. The bounded public metadata reader
+checked the embedded PARAM.SFO against its declared SHA-256
+`1a14e1453a83112e9b2d4c9da12765b98c0a27cb91790fea81c29afcc0a97551`.
+The package signature and entitlement remain unverified. Direct preparation of
+the encrypted payload stops before module discovery. Its imports and dependencies
+cannot be inferred from this metadata.
 
 ## Observed sessions
 
@@ -112,9 +120,21 @@ shader execution or timing fidelity. Final PPM SHA-256 values:
 
 The unchanged initialization probe now passes initialization/termination and
 process exit through original SceLibKernel: 54,037 instructions, including 53,714
-in the original library, with guest exit status zero. Software contexts/scenes
-and offline USSE preparation are still missing. Unsupported GXM calls retain
+in the original library, with guest exit status zero. Software scenes and draws are still missing. Unsupported GXM calls retain
 explicit stops with module/GPU evidence.
+
+A GXM triangle sample (velf SHA-256
+`04a84b6c13b228411b882a3e9df054097e523142c6e24a0ff79934d7a7afda35`) was run with
+original SceLibKernel and its four GXP programs prepared offline. Its provenance
+and license review are not recorded yet, so it does not satisfy D6's reviewed
+shader homebrew. Context, render target, color/depth surfaces, two sync objects,
+shader patcher creation and four program registrations passed. The patcher made
+its host allocations through the sample's own guest allocator callbacks: the
+0xb8-byte object, one 12-byte node per memory region and a 36-byte record per
+program. Literal tables were copied into patcher buffer memory. Execution stopped
+at `sceGxmShaderPatcherCreateVertexProgram` after 2,255 sample and 263,069
+SceLibKernel instructions. No triangle pixels have been produced. The four-second
+Right GXM transfer session still produced the PPM hash recorded above.
 
 ## Original shutdown execution
 
@@ -275,10 +295,17 @@ The cancellation passed in original execution. SceShell next requested
 `vshPowerGetWakeupFactor` after 213,137 instructions. The getter retains the
 original permission check and raw shared word, but no hardware/startup source is
 selected. It stops on unspecified state. The explicit direct-entry startup
-proposal is [D9, awaiting validation](architecture.md#d9--explicit-console-startup-context-pending-validation).
+proposal was subsequently approved under [D9](architecture.md#d9--explicit-console-startup-context).
 The original native session reproduced that precise missing-descriptor stop at
 `0x81457828`, NID `0x718b98bb`, after RTC cancellation. The checked startup value
 has not been fabricated to advance past it.
+After D9 approval the session was prepared again and run with
+`--startup-context direct-entry`. The receipt records `startup_context=direct-entry
+wakeup_factor=0x0`. The original wakeup query passed. At 213,147 SceShell
+instructions, SceShell called `sceRegMgrGetKeyInt` for `/CONFIG/SYSTEM/initialize`
+at `0x81457928`. The firmware default is 0 (initial setup not done). A configured
+console stores another value. The named read stops; no value was supplied. The
+registry store proposal is [D10](architecture.md#d10--persistent-console-registry-store-pending-validation).
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

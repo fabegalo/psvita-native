@@ -174,6 +174,17 @@ int main(){try{
     if(reached.read(0x3100,4)!=0xdeadbeef)throw Fault("conditional ARM VFP list ignored condition");
     offset.r[15]=0x1188;offset.cpsr=1u<<30;reachable_code(reached,offset,1);
     if(reached.read(0x3100,4)!=0x12345678)throw Fault("conditional ARM VFP list failed when condition passed");
+    Cpu half;half.r[15]=0x12a0;half.r[0]=0x3100;half.r[2]=2;half.r[4]=0xabcdef01;
+    reached.write(0x31a8,0xfeed,2);reached.write(0x30fc,0x12345678,4);
+    reachable_code(reached,half,3);
+    if(half.r[3]!=0xfeed||half.r[0]!=0x30fe||half.r[5]||reached.read(0x30fc,4)!=0xef015678)
+        throw Fault("ARM halfword offset, width, condition or pre-indexed writeback mismatch");
+    half.cpsr=1u<<30;half.r[15]=0x12a8;reachable_code(reached,half,1);
+    if(half.r[0]!=0x3100||half.r[5]!=0xef01||half.cpsr!=1u<<30)throw Fault("ARM halfword post-indexed load mismatch");
+    for(auto pc:{0x12b0u,0x12b4u}){
+        half.r[15]=pc;stopped=false;try{reachable_code(reached,half,1);}catch(const Fault&){stopped=true;}
+        if(!stopped||half.r[0]!=0x3100)throw Fault("unsupported ARM halfword writeback must stop before access");
+    }
     Machine split;split.map(0x3000,4096,6);Cpu partitioned;
     partitioned.r[15]=0x1001;partitioned.r[14]=0x5001;partitioned.r[5]=0x12345678;
     split_code(split,partitioned,2);

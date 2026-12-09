@@ -9,7 +9,10 @@
 
 namespace psvn {
 struct Cpu;
+enum class StartupContext;
 struct KernelObjects {
+    explicit KernelObjects(StartupContext context);
+    const StartupContext startup_context;
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
     struct Process {std::optional<std::string> app_name;int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability;uint32_t power_locks=0,power_suspend_locks=0;std::optional<uint64_t> pending_power_activity;};

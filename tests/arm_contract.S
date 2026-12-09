@@ -262,3 +262,11 @@ reciprocal_thumb:
 .arm
     .word 0xf3bb1540
     .word 0xf2010f52
+.arm
+halfword_arm:
+    ldrh r3, [r0, #0xa8]
+    strh r4, [r0, -r2]!
+    ldrheq r5, [r0], #2
+    bx lr
+    .word 0xe1f000b2 // Unpredictable writeback aliases destination.
+    .word 0xe0f010b2 // Unprivileged LDRHT is a separate contract.

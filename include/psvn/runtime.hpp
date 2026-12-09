@@ -41,6 +41,7 @@ struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
 struct KernelObjects;
 enum class ProcessBudget {unspecified,full_game,other};
+enum class StartupContext {unspecified,direct_entry};
 enum class ModuleState {mapped,starting,started,failed};
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
@@ -79,7 +80,7 @@ struct Machine {
     void* host=nullptr;
     std::function<void(Machine&,Cpu&,unsigned)> native;
     std::unique_ptr<KernelObjects> kernel_objects;
-    explicit Machine();
+    explicit Machine(StartupContext startup=StartupContext::unspecified);
     ~Machine();
     void map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data=nullptr,uint32_t count=0);
     uint8_t* ptr(uint32_t address,uint32_t size,bool write=false);
@@ -93,6 +94,16 @@ struct Machine {
     uint32_t allocate_cdram(uint32_t size,uint32_t flags=6);
     [[noreturn]] void fault(uint32_t pc,uint32_t raw,const char* reason);
     bool service(Cpu& c);
+    // A service may call a guest function on the calling thread; `next` runs when it
+    // returns and must either call_guest again or finish_service. Both mark the
+    // service as already returned, so its own result is ignored.
+    using GuestReturn=std::function<void(Machine&,Cpu&,uint32_t)>;
+    static constexpr uint32_t guest_return_address=0xfffffffbu;
+    struct GuestFrame {std::array<uint32_t,16> registers;GuestReturn next;};
+    std::map<int,GuestFrame> guest_frames;
+    bool service_redirected=false;
+    void call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> arguments,GuestReturn next);
+    void finish_service(Cpu& c,uint32_t result);
     void dispatch(Cpu& c,unsigned budget);
     int create_thread(uint32_t entry,uint32_t stack_size,int priority,int id=0);
     void run(uint32_t entry,unsigned seconds);

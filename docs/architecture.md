@@ -1,7 +1,7 @@
 # Architecture and decisions
 
-Status: D1–D8 authorized by the maintainer on 2026-12-07 with the conditions in
-the approval record below. Partial native homebrew execution is implemented; evidence is
+Status: the maintainer authorized D1–D8 on 2026-12-07 and D9 on 2026-12-08.
+Partial native homebrew execution is implemented; evidence is
 tracked separately in compatibility.md.
 
 ## Shared architecture
@@ -232,15 +232,15 @@ completed its original initializer with status zero and the waiting caller resum
 Subsequent original execution reached power/RTC startup services and printed the
 original SceShell build identification. No LiveArea pixels have been produced.
 
-### D9 — explicit console startup context (pending validation)
+### D9 — explicit console startup context
 
-Current behavior: the original 3.74 SceShell requests the privileged wakeup-factor
+The original 3.74 SceShell requests the privileged wakeup-factor
 getter after power policy and RTC alarm cancellation. ScePower returns a raw word
 captured through a Syscon command during initialization. The PUP does not contain
 the running controller's response. The shared runtime therefore leaves this word
 unspecified and stops explicitly; it does not select zero to pass the call.
 
-Proposal: add a generic, explicit `direct-entry` startup context selected before
+On 2026-12-08 the maintainer explicitly approved a generic `direct-entry` startup context selected before
 any guest module/thread starts. It declares a fresh virtual console with no resume
 event and supplies raw wakeup factor zero as a simulation input. This value is not
 a measured PCH-1000 reset response or proof of physical boot. Original SceShell and
@@ -254,10 +254,36 @@ initial condition; it does not certify physical reset or suspend/resume.
 
 Impact: one immutable startup descriptor belongs to the console's shared kernel/
 power/session state. Starting another guest process cannot reset it. Future reset
-and resume paths must derive and update their actual device state; unsupported
-contexts, devices and services still stop. No new runtime, UI, JIT, interpreter or
-per-title return override is proposed. Maintainer validation is pending; the
-descriptor initializer and its default value have not been implemented.
+and resume paths must derive and update their actual device state. Sessions
+without a selected startup context still stop on the unspecified word.
+
+### D10 — persistent console registry store (pending validation)
+
+Current behavior: with D9 direct entry, the original 3.74 SceShell passes the
+wakeup-factor query and calls `sceRegMgrGetKeyInt("/CONFIG/SYSTEM", "initialize")`
+after 213,147 instructions. Only system-parameter IDs with invariant firmware
+defaults are readable. Named reads check permission, null pointers and string
+bounds, then stop. The firmware default for this key is 0 (initial setup not done).
+A console that completed setup stores a different value. Defaults alone do not
+describe the console's current registry.
+
+Proposal: one persistent virtual registry per console profile in ignored local
+storage. On first creation it is initialized from the verified firmware defaults
+for the selected model/region overlay. Named and ID reads use the same store.
+Original RegMgr setters update the store, and writes persist across sessions. With
+`initialize=0`, SceShell follows its original initial-setup path; no setup result
+is fabricated. Values requiring other region/model context still stop.
+
+Alternatives: (a) import the user's own console registry files (authentic current
+state, but needs a supplied dump and a parser for its stored format); (b) per-run
+read-only factory defaults without persistence (smaller, but setup progress is
+lost and setters must stop); (c) an explicit command-line value for selected keys
+(rejected: invites per-title configuration and fabricated state).
+
+Impact: the registry becomes shared persistent console state owned by the
+kernel/RegMgr boundary. All processes, direct launch and LiveArea launch read and
+write the same store. Bootstrap cannot overwrite an existing store. Deleting it is
+a factory reset and stays a user action. Awaiting maintainer validation; not implemented.
 
 ### Shared runtime execution
 
@@ -381,5 +407,10 @@ shaders or separate GPU memory copies. Termination releases GPU mappings/reserva
 kernel free refuses still-mapped buffers. The observed transfer path completes
 synchronously, and TransferFinish fences completed work. Asynchronous synchronization,
 notifications, display queue execution, scenes and USSE remain explicit blockers.
+An HLE service may call a guest function on the calling thread, such as the shader
+patcher's allocator callbacks. The service resumes when the function returns to a
+reserved return address. Nested callbacks stop. Patcher objects, records and heap
+nodes are guest memory obtained through those callbacks, in the original order and
+sizes. Internal SceGxm code-pointer fields are left zero.
 This timing is not hardware conformance. Full software GXM/USSE and original
 LiveArea remain mandatory; the first milestone stays open until scene/shader validation.

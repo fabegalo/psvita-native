@@ -37,6 +37,12 @@ static uint32_t process_id(Machine& m,Cpu& c){
     return uint32_t(owner->second);
 }
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
+static void record_startup(std::ostream& out,const KernelObjects& kernel){
+    out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
+    if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
+    else out<<"unspecified";
+    out<<"\n";
+}
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
     switch(c&15){case 0:return z;case 1:return !z;case 2:return carry;case 3:return !carry;
@@ -78,7 +84,14 @@ static void wait_audio(Machine& m,Host& h){
     }
 }
 #endif
-Machine::Machine():kernel_objects(std::make_unique<KernelObjects>()){host=new Host;}
+KernelObjects::KernelObjects(StartupContext context):startup_context(context){
+    switch(context){
+    case StartupContext::direct_entry: wakeup_factor=0;break;
+    case StartupContext::unspecified: break;
+    default: throw Fault("unsupported console startup context");
+    }
+}
+Machine::Machine(StartupContext startup):kernel_objects(std::make_unique<KernelObjects>(startup)){host=new Host;}
 Machine::~Machine(){auto h=static_cast<Host*>(host);
 #ifdef _WIN32
     if(h->wave){waveOutReset(h->wave);waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header));waveOutClose(h->wave);}
@@ -115,7 +128,22 @@ uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint6
 }
 void Machine::memory_barrier(){std::atomic_thread_fence(std::memory_order_seq_cst);barriers++;}
 std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i++){auto c=read(a+i,1);if(!c)return s;s+=char(c);}throw Fault("guest string exceeds bound");}
-uint32_t Machine::allocate(uint32_t size,uint32_t flags){if(!size||size>128*1024*1024||uint64_t(next_memory)+size>0xa0000000ull)throw Fault("allocation exceeds PCH-1000 main memory budget");auto a=next_memory;next_memory=(a+size+4095)&~4095u;map(a,size,flags);return a;}
+uint32_t Machine::allocate(uint32_t size,uint32_t flags){
+    if(!size||size>128*1024*1024)throw Fault("invalid main memory allocation size");
+    uint64_t candidate=next_memory;
+    while(candidate+size<=0xa0000000ull){
+        auto overlap=std::find_if(memory.begin(),memory.end(),[&](const auto& region){
+            return candidate<uint64_t(region.base)+region.size&&uint64_t(region.base)<candidate+size;
+        });
+        if(overlap==memory.end()){
+            map(uint32_t(candidate),size,flags);
+            if(candidate==next_memory)next_memory=uint32_t((candidate+size+4095)&~uint64_t(4095));
+            return uint32_t(candidate);
+        }
+        candidate=(uint64_t(overlap->base)+overlap->size+4095)&~uint64_t(4095);
+    }
+    throw Fault("allocation exceeds PCH-1000 main memory budget");
+}
 uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     if(!size||size%0x40000||size>128*1024*1024)throw Fault("invalid CDRAM allocation size/alignment");
     uint64_t candidate=0xa0000000;
@@ -133,6 +161,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     }
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
+    record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     evidence<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
@@ -227,7 +256,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
-        if((!cdram&&r[1]!=0x0c20d060u)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
+        bool main_rw=r[1]==0x0c20d060u||r[1]==0x0c208060u;
+        if((!cdram&&!main_rw)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
         uint32_t a;
         if(cdram)a=allocate_cdram(r[2]);
         else a=allocate(r[2]);
@@ -235,8 +265,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelGetMemBlockBase"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");write(r[1],b->second.first,4);}
     else if(n=="sceKernelFreeMemBlock"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;
-        for(auto&[base,mapping]:gxm.mappings)if(uint64_t(a)<uint64_t(base)+mapping.size&&uint64_t(base)<uint64_t(a)+b->second.second)fault(r[15],im.nid,"memory block is still mapped by GXM");
-        memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);}
+        if(gxm.pins(a,b->second.second))fault(r[15],im.nid,"memory block is still used by GXM");
+        memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);
+        if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);}
     else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
     else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
     else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
@@ -381,12 +412,25 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"){
         uint64_t alarm_tick=0;
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
         if(!((*capability)[0]&0x40))result=0x80010058u;
+        else if(n=="sceRegMgrGetKeyInt"){
+            auto terminated=[&](uint32_t address,unsigned capacity){
+                for(unsigned i=0;i<capacity;i++){
+                    if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
+                    if(!read(address+i,1))return true;
+                }
+                return false;
+            };
+            if(!r[0]||!r[1]||!r[2])result=0x800d0004u;
+            else if(!terminated(r[0],256))result=0x800d000au;
+            else if(!terminated(r[1],26))result=0x800d0014u;
+            else fault(r[15],im.nid,("named registry read "+string(r[0])+"/"+string(r[1])+" requires the active registry store; firmware defaults alone do not establish the stored value").c_str());
+        }
         else if(n=="vshPowerSetPowerSwMode"){
             if(r[0]&~7u)result=0x802b0000u;
             // Fresh idle slots cannot be expired; callback registration/expiry remains unsupported.
@@ -555,12 +599,31 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
 #endif
     }
     else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
-    c.exclusive=false;r[0]=result;r[15]=r[14];return true;
+    c.exclusive=false;
+    if(service_redirected){service_redirected=false;return true;}
+    r[0]=result;r[15]=r[14];return true;
 }
+void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> arguments,GuestReturn next){
+    if(!function)fault(c.r[15],0,"HLE service guest callback is null");
+    if(!guest_frames.emplace(current,GuestFrame{c.r,std::move(next)}).second)fault(c.r[15],function,"nested HLE guest callbacks are not implemented");
+    std::copy(arguments.begin(),arguments.end(),c.r.begin());
+    c.r[14]=guest_return_address;c.r[15]=function;service_redirected=true;
+}
+void Machine::finish_service(Cpu& c,uint32_t result){c.exclusive=false;c.r[0]=result;c.r[15]=c.r[14];service_redirected=true;}
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
         threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(c.r[0]);return;
+    }
+    if(c.r[15]==guest_return_address){
+        auto frame=guest_frames.find(current);
+        if(frame==guest_frames.end())fault(c.r[15],0,"guest returned to the HLE callback address without a pending service");
+        auto result=c.r[0];auto next=std::move(frame->second.next);
+        c.r=frame->second.registers;guest_frames.erase(frame);
+        next(*this,c,result);
+        if(!service_redirected)fault(c.r[15],0,"HLE service continuation neither returned nor called the guest");
+        service_redirected=false;
+        budget--;continue;
     }
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
@@ -638,6 +701,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
+    record_startup(receipt,*kernel_objects);
     receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     receipt<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
@@ -647,8 +711,11 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
         auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
 }
-int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");stages<<"runtime created\n"<<std::flush;Machine m;
-    if(argc>4)throw Fault("unexpected runtime arguments");
+int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
+    if(argc>5)throw Fault("unexpected runtime arguments");
+    auto startup=StartupContext::unspecified;
+    if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
+    Machine m(startup);stages<<"runtime created\n"<<std::flush;
     if(argc>3){std::string budget=argv[3];if(budget=="full-game")m.process_budget=ProcessBudget::full_game;else if(budget=="other")m.process_budget=ProcessBudget::other;else if(budget!="unspecified")throw Fault("unknown process budget descriptor class");}
     load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
     if(argc>2&&argv[2][0]){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;while(input>>milliseconds>>mask){if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");m.input_replay.emplace_back(milliseconds*1000,uint32_t(std::stoul(mask,nullptr,0)));}if(!input.eof())throw Fault("invalid input replay");}

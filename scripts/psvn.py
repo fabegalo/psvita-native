@@ -225,6 +225,7 @@ def main():
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
     parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
     parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
+    parser.add_argument('--product-code',type=lambda value:int(value,0),default=0x104,help='retail SBL product code of the console profile; selects the RegMgr region overlay when the store is created (maintainer choice: 0x104, UC2)')
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
@@ -493,7 +494,7 @@ def system_modules(modules,assignments):
         matches[0]['system_id']=identifier;used.add(identifier)
 
 
-def registry_manifest(path):
+def registry_manifest(path,product_code=None):
     if path is None:return None
     if not path.is_file() or path.stat().st_size>2*1024*1024:raise ContentError('registry manifest outside budget')
     raw=path.read_bytes()
@@ -515,7 +516,7 @@ def registry_manifest(path):
         settings=registry_defaults.defaults(source,key)
         checked,unresolved=registry_defaults.integer_parameters(elf,info,settings,**tables)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],keys=registry_defaults.invariant_keys(settings))
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=registry_defaults.invariant_keys(settings,product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -523,10 +524,10 @@ def registry_store(path,registry):
     """D10: create the console store once from verified defaults; never overwrite it."""
     path=path.resolve()
     if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console registry store must remain in ignored local storage')
-    header=f'psvn-registry 1 {registry["source_sha256"]}'
+    header=f'psvn-registry 2 {registry["source_sha256"]} {registry["product_code"]:#x}'
     if path.exists():
         with path.open('rb') as f:first=f.readline(128).decode('ascii','replace').rstrip('\r\n')
-        if first!=header:raise ContentError('console registry store was created from other firmware defaults; migration is not implemented')
+        if first!=header:raise ContentError('console registry store was created from other firmware defaults or product code; migration is not implemented')
         return path
     path.parent.mkdir(parents=True,exist_ok=True)
     temporary=path.with_suffix('.tmp')
@@ -538,7 +539,7 @@ def registry_store(path,registry):
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,args.module)
     system_modules(modules,args.system_module)
-    registry=registry_manifest(args.registry_defaults)
+    registry=registry_manifest(args.registry_defaults,args.product_code)
     elf,info=modules[0]
     process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
     extra=sorted(set(args.entry))

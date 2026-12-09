@@ -248,6 +248,13 @@ int main(){
     ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
     check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
     check(flag_call(4,0)==0&&flag_call(1,1)==0xc00280e1,"deleted event flag cannot be signaled");
+    ipc.map(0x8000,4096,5);ipc.imports.emplace(0x3180,Import{0x3180,0x859a24b1,0xb19cf7e9,"sceKernelCreateCallback"});
+    auto create_callback=[&](uint32_t name,uint32_t attributes,uint32_t function){endpoint.r[15]=0x3180;endpoint.r[0]=name;endpoint.r[1]=attributes;endpoint.r[2]=function;endpoint.r[3]=0x55;ipc.service(endpoint);return endpoint.r[0];};
+    next_uid=ipc.next_id;
+    check(create_callback(0,1,0x1000)==0x80020006u&&create_callback(0x1000,1,0x8001)==0x8002000eu,"callback rejects a null name before nonzero attributes");
+    check(create_callback(0x1000,0,0)==0x80020006u&&create_callback(0x1000,0,0x1001)==0x80020006u&&ipc.next_id==next_uid,"callback function must be executable and failures consume no UID");
+    auto callback_uid=create_callback(0x1000,0,0x8001);auto& callback=ipc.kernel_objects->callbacks.at(int(callback_uid));
+    check(callback.name=="pipe"&&callback.function==0x8001&&callback.argument==0x55&&callback.thread==ipc.current&&!callback.notify_count,"callback binds the creating thread, function and argument");
     ipc.imports.emplace(0x3200,Import{0x3200,1,1,"_sceAppMgrGetStatusByName"});
     auto app_status=[&](){endpoint.r[15]=0x3200;endpoint.r[0]=0;endpoint.r[1]=0x1500;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
     std::memset(ipc.ptr(0x1500,128,true),0xaa,128);
@@ -299,8 +306,9 @@ int main(){
     demand.run(0x1001,1);check(argument_copy&&starts==1,"shared scheduler carries demand initialization to original return");
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
-    const std::string header="psvn-registry 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
-    for(std::string bad:{std::string("psvn-registry 2 x\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
+    const std::string header="psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";
+    for(std::string bad:{std::string("psvn-registry 2 x\n"),std::string("psvn-registry 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"),
+        std::string("psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x102\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
         header+std::string("int /A/b 4294967296\n"),header+std::string("int A/b 1\n"),header+std::string("str /A/b x\n")}){
         Machine invalid;blocked=false;
         try{load_registry_store(invalid,store(bad.c_str()));}catch(const Fault&){blocked=true;}
@@ -373,7 +381,29 @@ int main(){
     model_query.kernel_objects->idu_mode=true;check(idu()==1,"IDU query reads the shared hardware-info bit");
     model_query.kernel_objects->idu_mode=false;model_query.kernel_objects->processes.at(1).capability->at(0)=0;
     check(idu()==0x80010058u,"IDU query requires a system program");
+    model_query.imports.emplace(0x3080,Import{0x3080,0xc436f916,0x82a4464d,"sceRegMgrRegisterCallback"});
+    auto register_callback=[&](uint32_t uid){model_cpu.r[15]=0x3080;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
+    for(int uid=100;uid<117;uid++)model_query.kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{"cb",0x8001,0,1});
+    check(register_callback(100)==0x80010058u&&!model_query.kernel_objects->registry_callbacks[0],"registry callback requires a system program");
     model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    check(register_callback(100)==0&&register_callback(101)==1&&register_callback(100)==0x800d0025u,"registry callbacks take the next slot and reject duplicates");
+    for(int uid=102;uid<116;uid++)register_callback(uint32_t(uid));
+    check(register_callback(116)==0x800d0026u,"seventeenth registry callback is rejected");
+    blocked=false;try{register_callback(99);}catch(const Fault&){blocked=true;}check(blocked,"unknown registry callback UID stops");
+    model_query.imports.emplace(0x3090,Import{0x3090,0xc436f916,0xa86f0a71,"sceRegMgrAddRegistryCallback"});
+    auto add_category=[&](uint32_t uid,uint32_t category){model_cpu.r[15]=0x3090;model_cpu.r[0]=uid;model_cpu.r[1]=category;model_query.service(model_cpu);return model_cpu.r[0];};
+    model_query.map(0x6000,1024,6);std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);std::memset(model_query.ptr(0x6100,256,true),'A',256);
+    check(add_category(100,0)==0x800d0004u&&add_category(100,0x6100)==0x800d000au&&add_category(116,0x6000)==0x800d0027u,"registry category rejects null, overlong and unregistered callbacks");
+    for(int i=0;i<5;i++)check(add_category(100,0x6000)==0,"registry callback watches a store category");
+    std::memcpy(model_query.ptr(0x6000,26,true),"/CONFIG/SYSTEM/initialize",26);check(add_category(101,0x6000)==0,"registry callback can watch one store key");
+    std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);
+    check(add_category(100,0x6000)==0x800d0026u&&model_query.kernel_objects->registry_callbacks[0]->categories.size()==5,"registry callback holds at most five categories");
+    std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/NOPE\0",13);blocked=false;try{add_category(101,0x6000);}catch(const Fault&){blocked=true;}
+    check(blocked&&model_query.kernel_objects->registry_callbacks[1]->categories.size()==1,"category without store keys stops");
+    model_query.imports.emplace(0x30a0,Import{0x30a0,0xc436f916,0xce84fe2f,"sceRegMgrStartCallback"});
+    auto start_callback=[&](uint32_t uid){model_cpu.r[15]=0x30a0;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
+    check(start_callback(116)==0x800d0027u&&start_callback(101)==1&&model_query.kernel_objects->registry_callbacks[1]->started&&model_query.kernel_objects->registry_callbacks[1]->categories.size()==1,"started registry callback keeps its categories and returns its slot");
+    check(start_callback(102)==2&&model_query.kernel_objects->registry_callbacks[2]->categories==std::vector<std::string>{""},"starting without categories watches every key");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

@@ -57,13 +57,14 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with self.assertRaises(psvn.ContentError):registry.invariant_keys(settings,0x102)
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
-            store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,keys=keys)
+            store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,product_code=0x104,keys=keys)
             self.assertEqual(psvn.registry_store(store,record),store.resolve())
-            self.assertEqual(store.read_text(),f'psvn-registry 1 {"ab"*32}\nint /CONFIG/ACCESSIBILITY/large_text 4294967295\n')
-            store.write_text(f'psvn-registry 1 {"ab"*32}\nint /CONFIG/ACCESSIBILITY/large_text 1\n')
+            self.assertEqual(store.read_text(),f'psvn-registry 2 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 4294967295\n')
+            store.write_text(f'psvn-registry 2 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 1\n')
             psvn.registry_store(store,record)
             self.assertIn('large_text 1\n',store.read_text())
             with self.assertRaisesRegex(ValueError,'other firmware'):psvn.registry_store(store,dict(record,source_sha256='cd'*32))
+            with self.assertRaisesRegex(ValueError,'product code'):psvn.registry_store(store,dict(record,product_code=0x108))
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.registry_store(Path(directory).parents[2]/'registry.txt',record)
 
     def test_invalid_paths_layout_and_table_ranges(self):

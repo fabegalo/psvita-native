@@ -24,14 +24,15 @@ static bool registry_path(const std::string& path){
 void initialize_registry_parameter(Machine& machine,uint32_t identifier,const char* path){
     if(!identifier||!registry_path(path)||!machine.threads.empty()||!machine.kernel_objects->registry_parameters.emplace(identifier,path).second)throw Fault("invalid or late registry parameter bootstrap entry");
 }
-// Store format: "psvn-registry 1 <firmware defaults SHA-256>", then "int <path> <u32>" lines.
+// Store format: "psvn-registry 2 <firmware defaults SHA-256> <retail product code>", then "int <path> <u32>" lines.
 void load_registry_store(Machine& machine,const std::string& file){
     auto& kernel=*machine.kernel_objects;
     if(kernel.registry_store||!machine.threads.empty())throw Fault("registry store must be loaded once before guest threads exist");
     std::ifstream input(file,std::ios::binary);
     if(!input)throw Fault("registry store is missing");
-    std::string magic,digest,type,path,value;unsigned version=0;
-    if(!(input>>magic>>version>>digest)||magic!="psvn-registry"||version!=1||digest.size()!=64)throw Fault("unsupported registry store header");
+    std::string magic,digest,type,path,value;unsigned version=0,product=0;
+    // Retail product codes 0x103-0x10d are the RegMgr 3.74 CEX regions; the store values were created for one of them.
+    if(!(input>>magic>>version>>digest>>std::hex>>product>>std::dec)||magic!="psvn-registry"||version!=2||digest.size()!=64||product<0x103||product>0x10d)throw Fault("unsupported registry store header");
     while(input>>type){
         if(type!="int"||!(input>>path>>value)||!registry_path(path)||value.empty()||value.size()>10||
            !std::all_of(value.begin(),value.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid registry store record");
@@ -403,6 +404,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
         int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
     }
+    else if(n=="sceKernelCreateCallback"){
+        // ThreadMgr 3.74: null name, then nonzero attributes, then a non-executable function are rejected.
+        bool executable=std::any_of(memory.begin(),memory.end(),[&](auto& m){return (m.flags&5)==5&&(r[2]&~1u)>=m.base&&(r[2]&~1u)<m.base+m.size;});
+        if(!r[0])result=0x80020006u;
+        else if(r[1])result=0x8002000eu;
+        else if(!r[2]||!executable)result=0x80020006u;
+        else{auto name=string(r[0]);name.resize(std::min<std::size_t>(name.size(),31));
+            int uid=next_id++;kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{name,r[2],r[3],current});result=uint32_t(uid);}
+    }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
         auto found=kernel_objects->event_flags.find(int(r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
@@ -436,7 +446,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"){
         uint64_t alarm_tick=0;
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
@@ -444,6 +454,39 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(!((*capability)[0]&0x40))result=0x80010058u;
         // VshBridge 3.74 returns bit 7 of the Syscon hardware info word.
         else if(n=="vshSysconIsIduMode")result=kernel_objects->idu_mode;
+        else if(n=="sceRegMgrRegisterCallback"){
+            if(!kernel_objects->callbacks.count(int(r[0])))fault(r[15],im.nid,"registry callback UID is not a callback object; PUID translation of other objects is not audited");
+            auto& slots=kernel_objects->registry_callbacks;
+            if(std::any_of(slots.begin(),slots.end(),[&](auto& s){return s&&s->callback==int(r[0]);}))result=0x800d0025u;
+            else{auto slot=std::find(slots.begin(),slots.end(),std::nullopt);
+                if(slot==slots.end())result=0x800d0026u;else{*slot=KernelObjects::RegistryCallback{int(r[0]),{}};result=uint32_t(slot-slots.begin());}}
+        }
+        else if(n=="sceRegMgrStartCallback"){
+            if(!kernel_objects->callbacks.count(int(r[0])))fault(r[15],im.nid,"registry callback UID is not a callback object; PUID translation of other objects is not audited");
+            auto& slots=kernel_objects->registry_callbacks;
+            auto slot=std::find_if(slots.begin(),slots.end(),[&](auto& s){return s&&s->callback==int(r[0]);});
+            if(slot==slots.end())result=0x800d0027u;
+            else{if((*slot)->categories.empty())(*slot)->categories.push_back("");(*slot)->started=true;result=uint32_t(slot-slots.begin());}
+        }
+        else if(n=="sceRegMgrAddRegistryCallback"){
+            if(!kernel_objects->callbacks.count(int(r[0])))fault(r[15],im.nid,"registry callback UID is not a callback object; PUID translation of other objects is not audited");
+            auto& slots=kernel_objects->registry_callbacks;
+            auto slot=std::find_if(slots.begin(),slots.end(),[&](auto& s){return s&&s->callback==int(r[0]);});
+            if(!r[1])result=0x800d0004u;
+            else{
+                std::string category;
+                for(uint32_t i=0;i<256;i++){char ch=char(read(r[1]+i,1));if(!ch)break;category+=ch;}
+                if(category.size()>255)result=0x800d000au;
+                else if(slot==slots.end())result=0x800d0027u;
+                else if((*slot)->categories.size()==5)result=0x800d0026u;
+                else{
+                    // RegMgr matches one key or a category's key range in its full key tree; only store keys are known here.
+                    auto prefix=category+"/";auto key=kernel_objects->registry.lower_bound(prefix);
+                    if(!kernel_objects->registry.count(category)&&(key==kernel_objects->registry.end()||key->first.compare(0,prefix.size(),prefix)))fault(r[15],im.nid,("registry callback category has no key in the console store: "+category).c_str());
+                    (*slot)->categories.push_back(category);result=0;
+                }
+            }
+        }
         else if(n=="sceSblPmMgrGetCurrentMode"){
             // SblPostSsMgr 3.74 caches KBL DIP switch 98 at initialization and copies that byte out.
             if(!r[0])result=0x800f0a16u;

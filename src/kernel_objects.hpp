@@ -52,5 +52,12 @@ struct KernelObjects {
     uint32_t pipe_bytes=0;
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern;};
     std::map<int,EventFlag> event_flags;
+    // ThreadMgr 3.74 binds a callback to its creating thread; notification and delivery are not implemented.
+    struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0;};
+    std::map<int,Callback> callbacks;
+    // RegMgr 3.74 keeps 16 notification slots holding a callback GUID and up to five watched categories.
+    // An empty category is RegMgr's watch-everything marker (0xfffe) set when a slot starts with no category.
+    struct RegistryCallback {int callback;std::vector<std::string> categories;bool started=false;};
+    std::array<std::optional<RegistryCallback>,16> registry_callbacks;
 };
 }

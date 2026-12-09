@@ -13,7 +13,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | GXM triangle sample velf (provenance/license review not yet recorded) | Same offline AOT; four GXP primary programs prepared offline | Render target, surfaces, sync objects, shader patcher creation and four program registrations pass; 2,255 app and 263,069 SceLibKernel instructions | `sceGxmShaderPatcherCreateVertexProgram`, then scenes, draws and USSE rasterization |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry and the D10 UC2 store: 213,341 SceShell instructions and 793,795 Paf instructions observed; no UI pixels | `_sceRtcGetCurrentClockLocalTime`: there is no console wall clock yet ([D11](architecture.md#d11--console-wall-clock)) |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: 213,800 SceShell instructions and 793,795 Paf instructions observed; no UI pixels | `sceRegMgrSetKeyInt` (`/CONFIG/DATE/summer_time`) needs audited per-key RegMgr attributes |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -317,8 +317,17 @@ keys. SceShell then read `date_format=2` and more DATE settings. It created a
 thread callback and registered it with RegMgr, watching
 `/CONFIG/DATE/date_format` and other keys, and started it. At 213,341 SceShell
 instructions it called `_sceRtcGetCurrentClockLocalTime`. That call needs a
-console wall clock, which is proposed as D11. GXM is still not initialized and
-there are no LiveArea pixels.
+console wall clock. After D11 approval the session RTC base tick was
+2026-12-09 UTC, and the read returned the local date. Libkernel's division
+helpers branch with Thumb `MOV PC, Rm` into an unrolled table. The AOT treated
+that write as interworking (an ARM-state miss) and lacked SMMUL. Both are fixed
+in the shared translator, and the two 32-entry divide tables are explicit
+offline entries. At 213,800 SceShell instructions SceShell called
+`sceRegMgrSetKeyInt("/CONFIG/DATE", "summer_time", 0)`. The original setter
+checks per-key write permission, read-only state, type and size before comparing
+and writing. Those key attributes are not audited, so the write stops; no
+success is fabricated. GXM is still not initialized and there are no LiveArea
+pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

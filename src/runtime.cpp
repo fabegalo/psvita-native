@@ -461,7 +461,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"){
         uint64_t alarm_tick=0;
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
@@ -507,7 +507,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(!r[0])result=0x800f0a16u;
             else write(r[0],(kernel_objects->dip_switches[98/32]>>(98%32))&1u,1);
         }
-        else if(n=="sceRegMgrGetKeyInt"){
+        else if(n=="sceRegMgrGetKeyInt"||n=="sceRegMgrSetKeyInt"){
+            bool set=n=="sceRegMgrSetKeyInt";
             auto terminated=[&](uint32_t address,unsigned capacity){
                 for(unsigned i=0;i<capacity;i++){
                     if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
@@ -515,11 +516,13 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 }
                 return false;
             };
-            if(!r[0]||!r[1]||!r[2])result=0x800d0004u;
+            if(!r[0]||!r[1]||(!set&&!r[2]))result=0x800d0004u;
             else if(!terminated(r[0],256))result=0x800d000au;
             else if(!terminated(r[1],26))result=0x800d0014u;
             else{
                 auto path=string(r[0])+"/"+string(r[1]);
+                // RegMgr 3.74 checks per-key write permission, read-only state, type/size and watchers before writing.
+                if(set)fault(r[15],im.nid,("registry setter needs audited per-key attributes and notification: "+path+"="+std::to_string(r[2])).c_str());
                 auto value=kernel_objects->registry.find(path);
                 if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+path+"; its default depends on region/model context or it is not an integer").c_str());
                 write(r[2],value->second,4);

@@ -413,6 +413,12 @@ int main(){
     check(local_time(0x6200)==0&&date(0)==2026&&date(1)==12&&date(2)==9&&date(3)==12&&date(4)==34&&date(5)==56&&model_query.read(0x620c,4)==789012,"local time converts the console tick to a date");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
+    model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});
+    auto set_key=[&](uint32_t category,uint32_t name){model_cpu.r[15]=0x30c0;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=0;model_query.service(model_cpu);return model_cpu.r[0];};
+    std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);std::memcpy(model_query.ptr(0x6020,11,true),"initialize",11);
+    check(set_key(0,0x6020)==0x800d0004u&&set_key(0x6000,0)==0x800d0004u,"registry setter rejects null category and name");
+    blocked=false;try{set_key(0x6000,0x6020);}catch(const Fault&){blocked=true;}
+    check(blocked&&model_query.kernel_objects->registry.at("/CONFIG/SYSTEM/initialize")==7,"registry setter stops before writing without audited key attributes");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

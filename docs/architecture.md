@@ -339,6 +339,16 @@ directly (rejected: it bypasses the guest time zone and DST).
 Impact: one console clock shared by every process, by direct launch and by
 LiveArea launch. Alarms, save timestamps and time-gated behavior use it.
 
+Implementation: `psvn.py run` keeps `.local/consoles/pch-1000/clock.txt`
+(`psvn-clock 1 <offset microseconds>`). It is created at 0 and never overwritten.
+The session receives host UTC plus that offset, or the `--clock-start` tick, as
+its RTC base tick. `_sceRtcGetCurrentClockLocalTime` returns the base tick plus
+session microseconds plus the time-zone and DST minutes as a SceDateTime. The
+audit corrects the proposal: RTC 3.74 does not read the registry itself. Only
+VshBridge imports `ksceRtcSetConf`, so the original VSH applies the time zone and
+DST through `vshRtcSetConf`, and until then both offsets are zero. RTC setters,
+`vshRtcSetConf` and the other RTC getters are not implemented yet and stop.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

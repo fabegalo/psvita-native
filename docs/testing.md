@@ -328,7 +328,16 @@ are returned in that order and consume no UID. RegMgr callback checks cover the
 system-program error, the slot index returned, duplicate and full slots, null,
 overlong and unregistered categories, the five-category limit, and starting with
 no category, which watches every key. Unknown UIDs and categories with no store
-keys stop.
+keys stop. The registry setter rejects null names and stops before writing.
+
+Clock checks cover the null-output error, stopping without D11 state, exact date
+conversion with microseconds, and time-zone/DST minutes across a leap day. Python
+checks cover creating the clock store once at 0, the persisted offset, a pinned
+start tick, and rejecting a malformed store or a path outside `.local`. AOT
+contracts cover SMMUL, SMMULR and SMMLA{R} in ARM and Thumb: exact values,
+rounding, preserved registers and flags, and stops for PC and SP operands. They
+also cover Thumb `MOV PC` and `ADD PC` staying in Thumb state, `ADD PC` adding
+the PC, and Thumb `BX` still interworking to ARM.
 
 Shader patcher regressions follow the original 3.74 code. They check parameter
 validation and host allocation failure. They check guest allocator callbacks,

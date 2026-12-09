@@ -321,6 +321,14 @@ and that bootstrap after guest threads exists stops. Python checks cover creatin
 the store once, keeping later edits, and stopping on other firmware defaults or a
 path outside `.local`. PM-mode and IDU checks cover the system-program error, the
 null output and one-byte copy-out, and the shared DIP/hardware-info state.
+Region checks select REG-BAS followed by the retail product code's section, and
+reject development codes. The store must match its product code. Thread-callback
+checks follow ThreadMgr 3.74: null-name, attribute and executable-function errors
+are returned in that order and consume no UID. RegMgr callback checks cover the
+system-program error, the slot index returned, duplicate and full slots, null,
+overlong and unregistered categories, the five-category limit, and starting with
+no category, which watches every key. Unknown UIDs and categories with no store
+keys stop.
 
 Shader patcher regressions follow the original 3.74 code. They check parameter
 validation and host allocation failure. They check guest allocator callbacks,

@@ -302,7 +302,42 @@ The firmware defaults contain no `[REG-BR2` section. On a non-Dolce unit RegMgr
 applies `[BASE`, `[REG-BAS` and the region section, in file order, and the region
 section overrides BAS. On Dolce units (`ksceSblAimgrIsDolce`) it uses the `_D`
 sections. `registry_defaults.invariant_keys` can select the overlay for a
-retail product code. The virtual console's product code is not chosen yet.
+retail product code. On 2026-12-09 the maintainer chose retail product code 0x104
+(UC2) for the PCH-1000 profile. `psvn.py run --product-code` defaults to it. The
+store header records the code, and the store holds the 307 REG-BAS + REG-UC2
+integer defaults. A store created for another code stops.
+
+RegMgr notification follows 3.74. `sceKernelCreateCallback` binds a callback to
+its creating thread. RegMgr has 16 slots: RegisterCallback fills the next slot
+and returns its index. AddRegistryCallback watches up to five keys or categories,
+and StartCallback marks the slot started. With no category, starting watches
+every key. Notification and delivery are not implemented. A watched category
+with no key in the store stops, because only store keys are known.
+
+### D11 — console wall clock (awaiting validation)
+
+Current behavior: after its registry callback setup, original SceShell calls
+`_sceRtcGetCurrentClockLocalTime` after 213,341 instructions. No console wall
+clock exists, so it stops. In original RTC 3.74 the local time is the base tick
+plus the monotonic system time (`ksceKernelGetSystemTimeWide`), plus the
+time-zone and DST offsets in minutes. Before the RTC is initialized it returns
+a fixed firmware tick with error 0x80251002. The UC2 store holds
+`/CONFIG/DATE/time_zone=12`, `summer_time=0` and `auto_summer_time=1`.
+
+Proposal: give each console profile one persistent battery-backed RTC. At
+session start its UTC base tick is the host UTC clock plus a per-console offset
+kept in ignored local storage, initially 0. Original setters change only that
+offset. The guest system time keeps advancing from the shared machine clock.
+RTC initialization reads the time zone and DST from the D10 store. Input-replay
+sessions may pin the start tick explicitly for reproducible runs.
+
+Alternatives: (a) a fixed start tick on every boot (deterministic, but the date
+never advances between sessions); (b) leave the RTC uninitialized (the original
+error path; SceShell would see an invalid clock); (c) use host local time
+directly (rejected: it bypasses the guest time zone and DST).
+
+Impact: one console clock shared by every process, by direct launch and by
+LiveArea launch. Alarms, save timestamps and time-gated behavior use it.
 
 ### Shared runtime execution
 

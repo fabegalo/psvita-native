@@ -64,6 +64,10 @@ struct KernelObjects {
     uint32_t pipe_bytes=0;
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern;};
     std::map<int,EventFlag> event_flags;
+    // ThreadMgr 3.74 timer: accumulated microseconds plus the running span; the event is armed, not delivered.
+    struct TimerEvent {uint32_t type,repeat;uint64_t interval;};
+    struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;};
+    std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; notification and delivery are not implemented.
     struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0;};
     std::map<int,Callback> callbacks;

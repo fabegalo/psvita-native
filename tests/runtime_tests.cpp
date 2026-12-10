@@ -484,6 +484,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::memset(model_query.ptr(0x6390,0x50,true),0xaa,0x50);
         check(random(0,4,4)==0x80010016u&&random(0x6390,4,0x41)==0x8002710bu&&model_query.read(0x6390,4)==0xaaaaaaaa,"random output and option length are checked first");
         check(random(0x6390,0x41,8)==0x80010016u&&model_query.read(0x6390,4)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"refused fill still copies the zeroed buffer");
+        for(auto [address,name]:{std::pair<uint32_t,const char*>{0x3120,"_sceKernelCreateTimer"},{0x3130,"sceKernelStartTimer"},{0x3140,"sceKernelStopTimer"},{0x3150,"_sceKernelSetTimerEvent"},{0x3160,"sceKernelDeleteTimer"}})
+            model_query.imports.emplace(address,Import{address,0x859a24b1,0,name});
+        auto timer_call=[&](uint32_t address,uint32_t a,uint32_t b=0,uint32_t c2=0,uint32_t d=0){
+            model_cpu.r[15]=address;model_cpu.r[0]=a;model_cpu.r[1]=b;model_cpu.r[2]=c2;model_cpu.r[3]=d;model_query.service(model_cpu);return model_cpu.r[0];};
+        std::memcpy(model_query.ptr(0x63f0,6,true),"Timer",6);model_query.write(0x63e8,5,4);
+        check(timer_call(0x3120,0x63f0,0x4000)==0x8002000eu&&timer_call(0x3120,0x63f0,0x100,0x63e8)==0x8002000bu,"timer attributes and option size are checked");
+        const uint32_t timer=timer_call(0x3120,0x63f0,0x100);
+        check(int32_t(timer)>0&&!k.timers.at(int(timer)).running,"timer is created stopped");
+        model_query.write(0x63e0,500000,4);model_query.write(0x63e4,0,4);
+        check(timer_call(0x3150,timer,2,0x63e0,1)==0x8002000cu&&timer_call(0x3150,timer,1,0,1)==0x80020006u,"timer event type and interval are checked");
+        check(timer_call(0x3150,timer,1,0x63e0,1)==0&&k.timers.at(int(timer)).event->interval==500000,"timer event is armed");
+        check(timer_call(0x3130,timer)==0&&timer_call(0x3130,timer)==1&&timer_call(0x3140,timer)==1&&timer_call(0x3140,timer)==0,"start and stop return the previous running state");
+        check(timer_call(0x3160,timer)==0&&timer_call(0x3130,timer)==0xc0028241u,"deleted timer UID is invalid");
         check(random(0x6390,4,8)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"only `size` bytes are random and `length` bytes are copied");
     }
     model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});

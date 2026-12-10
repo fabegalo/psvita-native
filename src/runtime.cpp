@@ -482,6 +482,31 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{auto name=string(r[0]);name.resize(std::min<std::size_t>(name.size(),31));
             int uid=next_id++;kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{name,r[2],r[3],current});result=uint32_t(uid);}
     }
+    else if(n=="_sceKernelCreateTimer"){
+        // ThreadMgr 3.74 user path: attributes beyond 0x2980, then option sizes above 4, are rejected.
+        if(r[1]&~0x2980u)result=0x8002000eu;
+        else if(r[2]&&read(r[2],4)>4)result=0x8002000bu;
+        else{
+            auto name=string(r[0]);
+            if(name.empty()||name.size()>31||(r[1]&~0x100u))fault(r[15],im.nid,"timer name/public or limit attributes are not audited");
+            int uid=next_id++;kernel_objects->timers.emplace(uid,KernelObjects::Timer{name,r[1]});result=uint32_t(uid);
+        }
+    }
+    else if(n=="sceKernelStartTimer"||n=="sceKernelStopTimer"||n=="sceKernelDeleteTimer"||n=="_sceKernelSetTimerEvent"){
+        auto found=kernel_objects->timers.find(int(r[0]));
+        if(found==kernel_objects->timers.end())result=0xc0028241u;
+        else{
+            auto& timer=found->second;
+            // Start and stop return whether the timer was already running.
+            if(n=="sceKernelStartTimer"){result=timer.running;if(!timer.running){timer.running=true;timer.started=microseconds;}}
+            else if(n=="sceKernelStopTimer"){result=timer.running;if(timer.running){timer.running=false;timer.accumulated+=microseconds-timer.started;}}
+            else if(n=="sceKernelDeleteTimer")kernel_objects->timers.erase(found);
+            else if(r[1]>1)result=0x8002000cu;
+            else if(!r[2])result=0x80020006u;
+            // The armed event is only observable through timer waits, which are not implemented and stop.
+            else timer.event=KernelObjects::TimerEvent{r[1],r[3],uint64_t(read(r[2],4))|(uint64_t(read(r[2]+4,4))<<32)};
+        }
+    }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
         auto found=kernel_objects->event_flags.find(int(r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;

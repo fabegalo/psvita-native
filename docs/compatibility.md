@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; D13 `sdstor0:` external-media activation with empty card slots; D14 `userext` absent; ux0/gro0 mount and error events; 227,237 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceAppMgrDeclareShellProcess2`: AppMgr shell declaration not implemented |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; D13 `sdstor0:` external-media activation with empty card slots; D14 `userext` absent; ux0/gro0 mount and error events; 227,237 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceAppMgrDeclareShellProcess2`: the AppMgr application table is not modelled; D15 proposed |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -464,8 +464,9 @@ detection setup:
   unmounted.
 - `vshIoCreateErrorEvent(0x200, 1, info)`.
 
-The main thread then calls `_sceAppMgrDeclareShellProcess2`, which is not
-implemented, so the run stops there with the import named. GXM is still not
+The main thread then calls `_sceAppMgrDeclareShellProcess2`. That call needs the
+AppMgr application table, running-application list and shell watchdog, which are
+not modelled, so the run stops there and D15 is proposed in docs/architecture.md. GXM is still not
 initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,

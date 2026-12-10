@@ -507,6 +507,53 @@ further line is `<partition> absent` for one of the 14 SdStor 3.74 partition
 names. Opening `sdstor0:int-lp-ign-<partition>` returns 0x80010013 for a declared
 partition. Any other partition, or a console with no map, stops.
 
+### D15 — AppMgr application table (proposed)
+
+Current behavior: after media detection, SceShell's main thread calls
+`_sceAppMgrDeclareShellProcess2("NPXS19999", block)`. The runtime has no AppMgr
+state, so the call stops. The AppMgr 3.74 audit (export 0x8103566d, core
+0x810094dc) shows these steps:
+- It copies an 8-byte block from the second argument and does not use it again.
+  It copies the name with a limit of 0x20 bytes; an unterminated name returns
+  0x8002710b.
+- A caller that `ksceSblACMgrIsSceShell` rejects gets 0x8080201f. So does a second
+  declaration, once the shell PID is recorded (0x8104f028).
+- It fills the shell slot of a 20-entry application table (0x2400 bytes each,
+  0x8100320c): app ID 0x1002, type 0x12, PID and name.
+- It enters the shell into a 20-entry running-application list (0x74 bytes each,
+  0x81008628). Then it runs the foreground update (0x81008198), which calls
+  `ksceDisplaySetOwner` and `ksceAudioOutSetAdoptMode`. Which of those calls run
+  for the first declaration is not yet audited.
+- It starts a kernel thread, `SceAppMgrShellWatchDog`, at priority 0x11 with a
+  4 KiB stack. The thread wakes every 15 s. If the shell has not refreshed its
+  timestamp (0x81009b18) for more than 30 s, outside development mode, it
+  terminates the shell (0x810014f4).
+
+Proposal:
+- Shared state: one AppMgr application table and one running-application list in
+  the shared kernel state. Both use the audited 3.74 field meanings, are created
+  empty when the console starts, are not persistent, and are shared by direct and
+  LiveArea launch.
+- Shell declaration fills the shell entries. Each later AppMgr service is audited
+  and implemented against this state. Any path that reaches an unmodelled entry,
+  field or other application stops.
+- Display owner and audio adopt mode become console state, only as far as the
+  foreground update is audited.
+- The watchdog becomes a deadline on the shared guest clock, refreshed by the
+  audited refresh path. If it expires, the run stops and names the watchdog,
+  because the termination path is not implemented.
+
+Alternatives: (a) run the original `appmgr.skprx` as kernel guest code (faithful
+by construction, but every kernel dependency would also run as guest code, which
+departs from the approved faithful-HLE kernel); (b) record only a "shell
+declared" flag (drops the display, audio and watchdog effects; rejected);
+(c) keep the stop (SceShell cannot continue).
+
+Effect on shared state: one per-session application model that every later
+launch, suspend, notification and LiveArea operation reads and changes. Display
+and audio ownership become shared console state. The watchdog reads the shared
+guest clock but adds no guest thread.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

@@ -50,6 +50,8 @@ struct KernelObjects {
     std::array<uint8_t,20> appmgr_date_time_conf{};
     // D12 read-only console IdStorage: imported 512-byte leaves, or nullopt for leaves declared absent.
     std::optional<std::map<uint16_t,std::optional<std::array<uint8_t,512>>>> idstorage;
+    // D13 SdStor 3.74 slot activation flags (byte +0x26 bit 0 per slot), as bits 1 (game card), 2 (memory card) and 4 (usd).
+    uint8_t sdstor_active=0;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

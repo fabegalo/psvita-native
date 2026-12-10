@@ -408,7 +408,7 @@ leaf limit and duplicates are checked before the session starts. Without
 `leaves.txt` every lookup stops. The maintainer declared leaf 0x116 absent for the
 PCH-1000 profile on 2026-12-09.
 
-### D13 — console removable-media slots (proposed)
+### D13 — console removable-media slots
 
 Current behavior: after the RTC callback, SceShellMediaDetectMgr calls
 `sceIoDevctl("sdstor0:", 3, "xmc-lp-act-entire", 18, NULL, 0)` at 227,166
@@ -442,6 +442,50 @@ Effect on shared state: one slot/media state per console, shared by every
 process and by direct and LiveArea launch. With empty slots there is no `ux0:`
 or game card for any process; homebrew sessions that never touch `sdstor0:` are
 unaffected. The declaration is never changed by the runtime.
+
+On 2026-12-10 the maintainer approved this proposal with an empty memory card slot
+and an empty game card slot for the PCH-1000 profile. The audit adds two
+findings. ACMgr class 8 (0x810018c0) picks a mask nibble by auth-ID class. Every
+nibble of mask ff 0f holds the required bit, so the listed system classes pass,
+SceShell (0x2800000000000001) included. Auth IDs 0x2800000000008003, 0x8005 and
+0x0025 are refused unless the thread access level is 0x80, which is not modelled,
+so they stop. IoFileMgr 0x810021d9 limits the device name to 0x400 bytes
+(0x8002710b) and copies an argument of at most 0x400 bytes; SdStor returns
+0x80010013 for an argument over 0x14 bytes and 0x80010030 for a command outside
+1–8.
+
+Implementation: `_sceIoDevctl` implements only `sdstor0:` command 3 on
+`xmc-lp-act-entire`, and the activation flags are shared kernel state. Activation
+reads no medium, so the slot declaration file is created with the first operation
+that depends on a medium. Until then such operations stop.
+
+### D14 — console internal-storage partition map (proposed)
+
+Current behavior: after D13 activation, SceShell calls
+`sceIoOpen("sdstor0:int-lp-ign-userext", SCE_O_RDONLY, 0)` (0x811c8e60) to open
+the internal `userext` partition as a raw block device. On any negative result it
+skips the internal-card path. Whether that partition exists depends on the
+partition table SdStor reads from the console's eMMC at boot. The SdStor open vop
+(0x81003465) only acts on a device node found at lookup. The runtime holds no
+partition map, and the AGENTS rules forbid inferring one from model
+specifications, so the call stops.
+
+Proposal: one read-only internal-storage partition map per console profile, in
+ignored local storage (`.local/consoles/pch-1000/emmc/`). It holds either the
+maintainer's own eMMC master boot record, imported by SHA-256, or partitions the
+maintainer explicitly declares absent. Opening an absent partition returns the
+error that the SdStor lookup audit establishes. Raw block reads and writes of a
+present partition stay stopped until a separate decision. Any partition that is
+neither imported nor declared stops with its name.
+
+Alternatives: (a) declare the PCH-1000 `userext` partition absent with no dump
+(simple, but it states a hardware layout without evidence unless the maintainer
+confirms it); (b) ship a generic partition table (invents hardware data;
+rejected); (c) keep the stop (SceShell cannot continue).
+
+Effect on shared state: one partition map per console, shared by every process
+and by direct and LiveArea launch, and never written by the runtime. An imported
+master boot record is unit data and stays local.
 
 ### Shared runtime execution
 

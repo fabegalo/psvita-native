@@ -194,7 +194,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
     else out<<"none";
-    out<<"\n";
+    out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
     out<<"\n";
@@ -953,6 +953,36 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
+    }
+    else if(n=="_sceIoDevctl"){
+        // IoFileMgr 3.74 0x810021d9: 0x18-byte {arglen,buf,buflen} block, device name up to 0x400 bytes, arg copied when <= 0x400.
+        ptr(r[3],0x18);const uint32_t arglen=read(r[3],4),buf=read(r[3]+4,4),cmd=r[1];
+        std::string device;bool long_name=r[0]!=0;
+        if(r[0])for(unsigned i=0;i<0x400;i++){auto c=read(r[0]+i,1);if(!c){long_name=false;break;}device+=char(c);}
+        if(!r[0])fault(r[15],cmd,"devctl without a device name is not audited");
+        // Sysmem 0x81006c2d is nonzero only for thread state 0x30, which no guest thread here carries.
+        if(long_name)result=0x8002710bu;
+        else if(cmd&0xe00)fault(r[15],cmd,"access-checked devctl commands are not audited");
+        else if(device!="sdstor0:")fault(r[15],cmd,("devctl device is not audited: "+device).c_str());
+        else if(!r[2]||arglen>0x400||buf)fault(r[15],cmd,"SdStor devctl argument shape is not audited");
+        // SdStor 3.74 vfs_devctl 0x810035d1.
+        else if(cmd!=6&&arglen>0x14)result=0x80010013u;
+        else if(cmd-1>7)result=0x80010030u;
+        else if(cmd!=3)fault(r[15],cmd,"SdStor devctl command is not audited");
+        else{
+            auto bytes=ptr(r[2],arglen);std::string name(reinterpret_cast<const char*>(bytes),std::find(bytes,bytes+arglen,0)-bytes);
+            if(name!="xmc-lp-act-entire")fault(r[15],cmd,("SdStor devctl name is not audited: "+name).c_str());
+            // ACMgr 0xBE5667C5 class 8 (0x810018c0) picks a mask nibble by auth-ID class; every nibble of mask ff 0f holds required bit 4.
+            // Other IDs are refused unless the thread access level is 0x80, which is not modelled, so they stop.
+            auto auth=kernel_objects->processes.at(int(process_id(*this,c))).auth_id;
+            const uint64_t id=auth.value_or(0);
+            const bool granted=auth&&((id>>51)==(0x2808000000000000ull>>51)||(id&~0xfull)==0x2800800000000000ull||id==0x2800000000000015ull||id==0x2800000000007001ull
+                ||(id>>48)==0x2801||id==0x2800800000000018ull||id==0x2800800000000022ull
+                ||((id>>16)==(0x2800000000000000ull>>16)&&id!=0x2800000000008003ull&&id!=0x2800000000008005ull&&id!=0x2800000000000025ull));
+            if(!granted)fault(r[15],uint32_t(id),"SdStor ACMgr check refuses this program unless its access level is 0x80");
+            // Command 3 on xmc marks the memory card (2) and usd (4) slots; Sysroot 0xF804F761 is 0 on 3.74, so never the game card.
+            kernel_objects->sdstor_active|=(1u<<2)|(1u<<4);
+        }
     }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32

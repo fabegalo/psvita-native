@@ -505,6 +505,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto owner=k.callbacks.at(116).thread;model_query.threads[owner].state=Thread::waiting;k.sema_waiters[owner]={1,1,true,false,0};
             check(rtc_callback(116)==0&&k.sema_waiters.empty()&&model_query.threads.at(owner).state==Thread::ready,"a notification wakes its owner from a CB wait");
             k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;}
+        {   // IoFileMgr 0x810021d9 and SdStor vfs_devctl 0x810035d1 command 3 (D13 slot activation).
+            model_query.map(0x9000,4096,6);model_query.imports.emplace(0x3ff0,Import{0x3ff0,0xf2ff276e,0x515ac017,"_sceIoDevctl"});
+            for(unsigned i=0;i<9;i++)model_query.write(0x9000+i,"sdstor0:"[i],1);
+            for(unsigned i=0;i<18;i++)model_query.write(0x9020+i,"xmc-lp-act-entire"[i],1);
+            for(unsigned i=0;i<0x400;i++)model_query.write(0x9200+i,'a',1);
+            auto devctl=[&](uint32_t cmd,uint32_t arglen,uint32_t device=0x9000){model_query.write(0x9100,arglen,4);model_query.write(0x9104,0,4);model_query.write(0x9108,0,4);
+                model_cpu.r[15]=0x3ff0;model_cpu.r[0]=device;model_cpu.r[1]=cmd;model_cpu.r[2]=0x9020;model_cpu.r[3]=0x9100;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(devctl(3,0x15)==0x80010013u&&devctl(9,18)==0x80010030u&&devctl(3,18,0x9200)==0x8002710bu&&!k.sdstor_active,"devctl bounds the device name, the argument and the command before acting");
+            blocked=false;try{devctl(3,18);}catch(const Fault&){blocked=true;}check(blocked&&!k.sdstor_active,"an ACMgr-refused program stops without activating slots");
+            auto& auth=*k.processes.at(1).auth_id;auth=0x2800000000000001ull;
+            check(devctl(3,18)==0&&k.sdstor_active==0x14,"xmc activation marks the memory card and usd slots, never the game card");
+            auth=0x2800000000008005ull;
+        }
         model_query.imports.emplace(0x30f0,Import{0x30f0,0x35c5acd4,0x58ba5a8d,"vshIdStorageLookup"});
         auto lookup=[&](uint32_t leaf,uint32_t offset,uint32_t size){
             model_cpu.r[15]=0x30f0;model_cpu.r[0]=leaf;model_cpu.r[1]=offset;model_cpu.r[2]=0x63e0;model_cpu.r[3]=size;model_query.service(model_cpu);return model_cpu.r[0];};

@@ -42,8 +42,11 @@ struct KernelObjects {
     std::optional<RtcAlarm> rtc_alarm;
     // D11 console RTC: UTC tick (microseconds since 0001-01-01) at session microsecond 0.
     std::optional<uint64_t> rtc_base_tick;
-    // Set only by the original VSH through vshRtcSetConf; RTC 3.74 starts with both at zero.
+    // Set only by the original VSH through vshRtcSetConf; RTC 3.74 starts with all four at zero.
     int32_t rtc_time_zone_minutes=0,rtc_dst_minutes=0;
+    uint32_t rtc_date_format=0,rtc_time_format=0;
+    // AppMgr 3.74 global copied by ksceAppMgrSystemParamDateTimeSetConf (zero-initialized BSS).
+    std::array<uint8_t,20> appmgr_date_time_conf{};
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

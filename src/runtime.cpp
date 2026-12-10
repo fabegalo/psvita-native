@@ -93,7 +93,9 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
     out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<"\n";
-    out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<"\n";
+    out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
+    for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
+    out<<"\n";
 }
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
@@ -491,8 +493,11 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"){
         uint64_t alarm_tick=0;
+        // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
+        std::array<uint8_t,20> date_time_conf{};
+        if(n=="_vshAppMgrSystemParamDateTimeSetConf"&&r[0])std::memcpy(date_time_conf.data(),ptr(r[0],20),20);
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
@@ -587,6 +592,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(alarm_tick||r[1]!=1)fault(r[15],im.nid,"RTC alarm arming/alternate modes require clock, Syscon and callback support");
             // RTC 3.74 disarms with a zero software tick and Syscon counter -1 in both wire formats.
             kernel_objects->rtc_alarm=KernelObjects::RtcAlarm{0,r[1],0xffffffffu};
+        }
+        else if(n=="_vshAppMgrSystemParamDateTimeSetConf"){
+            // A null pointer reaches AppMgr, which dereferences it in kernel mode.
+            if(!r[0])fault(r[15],im.nid,"null date/time configuration faults in AppMgr 3.74");
+            // AppMgr stores the copy under its mutex and returns the lock result; RTC is not changed here.
+            kernel_objects->appmgr_date_time_conf=date_time_conf;
+        }
+        else if(n=="vshRtcSetConf"){
+            // RTC 3.74 ksceRtcSetConf: date format 0-2, time format 0-1, time zone -1439..1439 and DST 0..1440 minutes.
+            if(r[0]>2||r[1]>1||r[2]+0x59fu>0xb3eu||r[3]>0x5a0u)result=0x80251000u;
+            else{
+                auto& k=*kernel_objects;
+                k.rtc_date_format=r[0];k.rtc_time_format=r[1];k.rtc_time_zone_minutes=int32_t(r[2]);k.rtc_dst_minutes=int32_t(r[3]);
+            }
         }
         else if(n=="vshPowerGetWakeupFactor"){
             if(!kernel_objects->wakeup_factor)fault(r[15],im.nid,"console wakeup factor is unspecified; an explicit startup descriptor is required");

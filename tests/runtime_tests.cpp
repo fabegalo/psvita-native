@@ -432,6 +432,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(local_time(0x6200)==0&&date(0)==2026&&date(1)==12&&date(2)==9&&date(3)==12&&date(4)==34&&date(5)==56&&model_query.read(0x620c,4)==789012,"local time converts the console tick to a date");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
+    {
+        model_query.imports.emplace(0x30d0,Import{0x30d0,0x35c5acd4,0xba0385a2,"_vshAppMgrSystemParamDateTimeSetConf"});
+        auto set_conf=[&](uint32_t conf){model_cpu.r[15]=0x30d0;model_cpu.r[0]=conf;model_query.service(model_cpu);return model_cpu.r[0];};
+        for(uint32_t i=0;i<20;i++)model_query.write(0x6300+i,i+1,1);
+        auto& conf=model_query.kernel_objects->appmgr_date_time_conf;
+        model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+        check(set_conf(0x6300)==0x80010058u&&conf[0]==0,"date/time configuration requires a system program");
+        model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        const auto tz=model_query.kernel_objects->rtc_time_zone_minutes,dst=model_query.kernel_objects->rtc_dst_minutes;
+        check(set_conf(0x6300)==0&&conf[0]==1&&conf[19]==20&&model_query.kernel_objects->rtc_time_zone_minutes==tz&&model_query.kernel_objects->rtc_dst_minutes==dst,"AppMgr keeps the 20-byte copy without changing RTC");
+        blocked=false;try{set_conf(0);}catch(const Fault&){blocked=true;}check(blocked&&conf[0]==1,"null date/time configuration stops");
+        model_query.imports.emplace(0x30e0,Import{0x30e0,0x35c5acd4,0xe35889ff,"vshRtcSetConf"});
+        auto rtc_conf=[&](uint32_t date,uint32_t time,uint32_t zone,uint32_t dst){
+            model_cpu.r[15]=0x30e0;model_cpu.r[0]=date;model_cpu.r[1]=time;model_cpu.r[2]=zone;model_cpu.r[3]=dst;model_query.service(model_cpu);return model_cpu.r[0];};
+        auto& k=*model_query.kernel_objects;
+        for(auto [d,t,z,s]:{std::array<uint32_t,4>{3,0,0,0},{0,2,0,0},{0,0,uint32_t(-1440),0},{0,0,1440,0},{0,0,0,1441}})
+            check(rtc_conf(d,t,z,s)==0x80251000u&&k.rtc_time_zone_minutes==tz&&k.rtc_dst_minutes==dst,"RTC configuration ranges are checked before any store");
+        k.processes.at(1).capability->at(0)=0;
+        check(rtc_conf(2,0,uint32_t(-300),0)==0x80010058u&&k.rtc_time_zone_minutes==tz,"RTC configuration requires a system program");
+        k.processes.at(1).capability->at(0)=0x40;
+        check(rtc_conf(2,1,uint32_t(-1439),1440)==0&&k.rtc_date_format==2&&k.rtc_time_format==1&&k.rtc_time_zone_minutes==-1439&&k.rtc_dst_minutes==1440,"RTC configuration boundaries are stored");
+        k.rtc_base_tick=63087465599000000ull-model_query.microseconds;
+        check(rtc_conf(2,0,uint32_t(-300),60)==0&&local_time(0x6200)==0&&date(2)==29&&date(3)==19&&date(4)==59,"configured zone and DST shift local time");
+        k.rtc_time_zone_minutes=tz;k.rtc_dst_minutes=dst;
+    }
     model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});
     auto set_key=[&](uint32_t category,uint32_t name,uint32_t value){model_cpu.r[15]=0x30c0;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=value;model_query.service(model_cpu);return model_cpu.r[0];};
     auto store_text=[]{std::ifstream input("registry-test.txt",std::ios::binary);return std::string((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());};

@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: 213,823 SceShell instructions and 793,795 Paf instructions observed; no UI pixels | `_vshAppMgrSystemParamDateTimeSetConf` (time zone/DST into AppMgr) is not audited |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; 213,864 SceShell and 793,795 Paf instructions; no UI pixels | `vshIdStorageLookup` leaf 0x116 needs console IdStorage ([D12](architecture.md#d12--console-idstorage-proposal-awaiting-decision)) |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -356,10 +356,17 @@ offline entries. At 213,800 SceShell instructions SceShell called
 attribute audit, the setter follows the original access, mode-mask and
 unchanged-value rules. Writing the current value returned 0 without touching the
 store. At 213,823 instructions SceShell called
-`_vshAppMgrSystemParamDateTimeSetConf`, which hands the time zone and DST to
-AppMgr. That is the path that would feed RTC configuration, and it is not
-audited, so the call stops. GXM is still not initialized and there are no
-LiveArea pixels.
+`_vshAppMgrSystemParamDateTimeSetConf`. The audit shows VshBridge copying 20
+bytes from user memory and checking for a system program. AppMgr then stores them
+under its mutex; it does not touch RTC. SceShell passed date format 2, time format
+0, time zone 12, offset −300 minutes and summer time 0. It then called
+`vshRtcSetConf(1, 1, −300, 0)`. That call validates its ranges and sets RTC's
+formats and offsets, so local time is now UTC−5 for the stored UC2 zone. The
+registry (307 keys) and the clock offset file were unchanged. At 213,864
+instructions SceShell calls `vshIdStorageLookup(0x116, 0, buffer, 4)`. That needs
+per-unit IdStorage data, so it stops pending
+[D12](architecture.md#d12--console-idstorage-proposal-awaiting-decision). GXM is
+still not initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

@@ -370,8 +370,35 @@ its RTC base tick. `_sceRtcGetCurrentClockLocalTime` returns the base tick plus
 session microseconds plus the time-zone and DST minutes as a SceDateTime. The
 audit corrects the proposal: RTC 3.74 does not read the registry itself. Only
 VshBridge imports `ksceRtcSetConf`, so the original VSH applies the time zone and
-DST through `vshRtcSetConf`, and until then both offsets are zero. RTC setters,
-`vshRtcSetConf` and the other RTC getters are not implemented yet and stop.
+DST through `vshRtcSetConf`, and until then both offsets are zero. `vshRtcSetConf`
+now follows `ksceRtcSetConf`: date format 0–2, time format 0–1, time zone
+−1439..1439 and DST 0..1440 minutes, else 0x80251000; all four are stored together.
+The other RTC setters and getters still stop.
+
+### D12 — console IdStorage (proposal, awaiting decision)
+
+Current behavior: after `vshRtcSetConf`, original SceShell calls
+`vshIdStorageLookup(0x116, 0, buffer, 4)` after 213,864 instructions. VshBridge
+3.74 checks for a system program and limits size and offset to 0x200 (else
+0x80010016). `ksceIdStorageLookup` then reads that leaf from the console's eMMC
+IdStorage. A missing leaf returns 0x80230005. SceShell ignores errors and a zero
+first byte. Otherwise bit 0 stores a value of at most 31 from bytes 1–2, and
+bits 1 and 2 set two shell flags. IdStorage holds per-unit factory data and no
+console store exists, so the call stops.
+
+Proposal: one read-only IdStorage per console profile in ignored local storage
+(`.local/consoles/pch-1000/idstorage/`). It holds only leaves imported from the
+maintainer's own console dump, each with its SHA-256, plus leaves the maintainer
+explicitly declares absent. A declared-absent leaf returns 0x80230005 as the
+original does. Any other leaf, and every write, stops with the leaf number.
+
+Alternatives: (a) treat every unknown leaf as absent (simple, but it invents a
+console layout); (b) ship generic factory leaves (invents hardware data;
+rejected); (c) leave the stop (SceShell cannot continue).
+
+Effect on shared state: one IdStorage per console, shared by every process and
+by direct and LiveArea launch, never written by the runtime. Real leaves
+contain unit-unique data and must stay local.
 
 ### Shared runtime execution
 

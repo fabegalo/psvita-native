@@ -406,10 +406,23 @@ it. Paf then unlocks an LwMutex that has a kernel waiter. LibKernel's
 `sceKernelUnlockLwMutex` fast path tail-calls through a Thumb
 `movw/movt r12, #0; bx r12` veneer at 0x81000482. Seven such veneers
 (0x810002ac, 0x81000312, 0x81000482, 0x810004fc, 0x8100078e, 0x810007c4,
-0x81000816) have zero immediates. No SCE relocation, import entry or libkernel code
-patches them, and the loader mechanism that fills them is not identified. The run
-stops with an AOT miss at pc 0. No target is assumed. GXM is still not initialized
-and there are no LiveArea pixels.
+0x81000816) have zero immediates. They are real slow paths, not dead code: unlock
+with kernel waiters (+4 nonzero) or invalid arguments, a foreign-thread TLS lookup,
+and the process-time paths taken when the `_sceKernelGetTimer5Reg` pointer is null.
+The audit found no writer for them:
+- The parsed relocation stream (1084 rows, the whole 0x4a4-byte segment, which ends
+  the file) does not cover them. None of the 11 import entries points at them.
+- `module_start` only registers addresses and reads the timer and process parameters.
+- ModuleMgr's import writer emits ARM `movw/movt/bx r12`, syscall or `bkpt` stubs into
+  import slots only, and rejects other existing words with 0x8002d00a.
+- No kernel module builds Thumb `movw/movt r12` encodings. Other user modules have
+  no such veneers.
+
+The converted ELF has only its two LOAD segments and the relocation segment, and the
+original SELF is not kept locally to recheck the conversion. Pairing each veneer with
+an uncalled import stub would be an address-specific guess, so no target is assumed.
+The run stops with an AOT miss at pc 0. GXM is still not initialized and there are no
+LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

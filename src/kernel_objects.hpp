@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,13 @@ struct KernelObjects {
     std::optional<std::map<uint16_t,std::optional<std::array<uint8_t,512>>>> idstorage;
     // D13 SdStor 3.74 slot activation flags (byte +0x26 bit 0 per slot), as bits 1 (game card), 2 (memory card) and 4 (usd).
     uint8_t sdstor_active=0;
+    // D13 removable-media slots the maintainer declared empty (gcd, mcd, usd).
+    std::optional<std::set<std::string>> media_empty;
+    // D14 read-only internal partition map: SdStor partitions the maintainer declared absent.
+    std::optional<std::set<std::string>> emmc_absent;
+    // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
+    struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};
+    std::map<int,MountEvent> mount_events;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

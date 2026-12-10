@@ -73,6 +73,32 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,reason):psvn.console_idstorage(store,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_idstorage(Path(directory).parents[2]/'idstorage',output)
 
+    def test_console_emmc_declares_only_absent_sdstor_partitions(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store,output=Path(directory)/'emmc',Path(directory)/'emmc.txt'
+            self.assertEqual(psvn.console_emmc(store,output),'')
+            store.mkdir();(store/'partitions.txt').write_text('psvn-emmc-partitions 1\nuserext absent\n')
+            self.assertEqual(psvn.console_emmc(store,output),str(output))
+            self.assertEqual(output.read_text(),'psvn-emmc 1\nuserext absent\n')
+            for bad in ('entire absent','userext present','userext absent\nuserext absent','userext'):
+                (store/'partitions.txt').write_text(f'psvn-emmc-partitions 1\n{bad}\n')
+                with self.assertRaisesRegex(ValueError,'invalid partition map'):psvn.console_emmc(store,output)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_emmc(Path(directory).parents[2]/'emmc',output)
+
+    def test_console_media_declares_only_empty_sdstor_slots(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store,output=Path(directory)/'media',Path(directory)/'media.txt'
+            self.assertEqual(psvn.console_media(store,output),'')
+            store.mkdir();(store/'slots.txt').write_text('psvn-media-slots 1\nmcd empty\ngcd empty\n')
+            self.assertEqual(psvn.console_media(store,output),str(output))
+            self.assertEqual(output.read_text(),'psvn-media 1\ngcd empty\nmcd empty\n')
+            for bad in ('xmc empty','mcd card.img','mcd empty\nmcd empty','mcd'):
+                (store/'slots.txt').write_text(f'psvn-media-slots 1\n{bad}\n')
+                with self.assertRaisesRegex(ValueError,'invalid media slot'):psvn.console_media(store,output)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_media(Path(directory).parents[2]/'media',output)
+
     def test_console_store_is_created_once_from_invariant_keys(self):
         keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))
         self.assertEqual(keys,[('/CONFIG/ACCESSIBILITY/large_text',0xffffffff)])

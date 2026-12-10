@@ -70,6 +70,17 @@ static void load_idstorage(Machine& machine,const std::string& file){
     }
     if(!input.eof())throw Fault("console IdStorage read failed");
 }
+// Runtime forms written by psvn.py after validation: "psvn-emmc 1" with "<partition> absent" lines (D14),
+// and "psvn-media 1" with "<slot> empty" lines (D13).
+static void load_declarations(std::optional<std::set<std::string>>& names,const std::string& file,const char* magic_name,const char* state){
+    std::ifstream input(file,std::ios::binary);std::string magic,name,value;unsigned version=0;
+    if(!(input>>magic>>version)||magic!=magic_name||version!=1)throw Fault("unsupported console declaration store");
+    names.emplace();
+    while(input>>name){
+        if(!(input>>value)||value!=state||name.size()>16||names->size()>=16||!names->insert(name).second)throw Fault("invalid console declaration record");
+    }
+    if(!input.eof())throw Fault("console declaration store read failed");
+}
 // Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
 static void persist_registry_value(const std::string& file,const std::string& path,uint32_t value){
     std::ifstream input(file,std::ios::binary);std::string data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
@@ -194,7 +205,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
     else out<<"none";
-    out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<"\n";
+    out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
     out<<"\n";
@@ -682,10 +693,11 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelRegisterCallbackToEvent"){
         // ThreadMgr 3.74 checks the callback, then the event object, and inserts a node sorted by callback UID (duplicates allowed).
-        auto timer=kernel_objects->timers.find(int(r[0]));
+        // IoFileMgr makes each mount event an event object (0x25AB8F6B, type 0x100), so it takes the same sorted list.
+        auto timer=kernel_objects->timers.find(int(r[0]));auto mount=kernel_objects->mount_events.find(int(r[0]));
         if(!kernel_objects->callbacks.contains(int(r[1])))result=0xc00280a1u;
-        else if(timer==kernel_objects->timers.end())fault(r[15],r[0],"callback events other than timers are not implemented");
-        else{auto& list=timer->second.callbacks;list.insert(std::upper_bound(list.begin(),list.end(),int(r[1])),int(r[1]));}
+        else if(timer==kernel_objects->timers.end()&&mount==kernel_objects->mount_events.end())fault(r[15],r[0],"callback events other than timers and mount events are not implemented");
+        else{auto& list=timer!=kernel_objects->timers.end()?timer->second.callbacks:mount->second.callbacks;list.insert(std::upper_bound(list.begin(),list.end(),int(r[1])),int(r[1]));}
     }
     else if(n=="sceKernelStartTimer"||n=="sceKernelStopTimer"||n=="sceKernelDeleteTimer"||n=="_sceKernelSetTimerEvent"){
         auto found=kernel_objects->timers.find(int(r[0]));
@@ -735,7 +747,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -849,6 +861,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(!r[0])fault(r[15],im.nid,"null date/time configuration faults in AppMgr 3.74");
             // AppMgr stores the copy under its mutex and returns the lock result; RTC is not changed here.
             kernel_objects->appmgr_date_time_conf=date_time_conf;
+        }
+        else if(n=="vshIoCreateMountEvent"){
+            // ksceIoCreateMountEvent 3.74 (0x810192e9): ID 0, an unregistered mount point, or no event bit in 0x333 is 0x80010016.
+            // IoFileMgr init (0x81018a20..0x81018f0e) registers mount points 0x100..0xe00 unconditionally; only their descriptors
+            // depend on the model. Other IDs (0xf00 and later) are not audited.
+            const uint32_t mount=r[0],mask=r[1]&0x333;
+            if(!mount||!mask)result=0x80010016u;
+            else if(mount>0xe00||(mount&0xff))fault(r[15],mount,"mount point registration for this ID is not audited");
+            else{int uid=next_id++;kernel_objects->mount_events.emplace(uid,KernelObjects::MountEvent{mount,mask});result=uint32_t(uid);}
+        }
+        else if(n=="vshIoCreateErrorEvent"){
+            // ksceIoCreateErrorEvent 3.74 (0x81015671): mount 0 or type other than 1 is 0x80010016; it copies 0x1c info bytes
+            // whose words +8, +0xc, +0x14 and +0x18 must be 0, then needs a registered mount point.
+            const uint32_t mount=r[0],info=r[2];
+            if(!mount||r[1]!=1)result=0x80010016u;
+            else{
+                if(!info)fault(r[15],mount,"error event without an info block is not audited");
+                ptr(info,0x1c);
+                if(read(info+8,4)||read(info+12,4)||read(info+20,4)||read(info+24,4))result=0x80010016u;
+                else if(mount>0xe00||(mount&0xff))fault(r[15],mount,"mount point registration for this ID is not audited");
+                else{int uid=next_id++;kernel_objects->mount_events.emplace(uid,KernelObjects::MountEvent{mount,0,{},info});result=uint32_t(uid);}
+            }
         }
         else if(n=="vshIdStorageLookup"){
             // VshBridge 3.74 bounds its kernel bounce buffer, then ksceIdStorageLookup checks the leaf and range.
@@ -983,6 +1017,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             // Command 3 on xmc marks the memory card (2) and usd (4) slots; Sysroot 0xF804F761 is 0 on 3.74, so never the game card.
             kernel_objects->sdstor_active|=(1u<<2)|(1u<<4);
         }
+    }
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&string(r[0]).rfind("sdstor0:",0)==0){
+        // D14: the SdStor 3.74 lookup vop (0x810032e1) returns 0x80010013 when the eMMC partition table has no such partition;
+        // IoFileMgr open (0x81001b29, 0x81016274, 0x81002cc0) passes it through. The generic VFS walk 0x81008b35 is not audited.
+        const auto path=string(r[0]);const std::string prefix="sdstor0:int-lp-ign-";
+        if(path.rfind(prefix,0))fault(r[15],im.nid,("SdStor device name is not audited: "+path).c_str());
+        const auto partition=path.substr(prefix.size());
+        if(!kernel_objects->emmc_absent)fault(r[15],im.nid,"console has no internal partition map (D14)");
+        if(!kernel_objects->emmc_absent->contains(partition))fault(r[15],im.nid,("internal partition is not declared absent (D14): "+partition).c_str());
+        result=0x80010013u;
+    }
+    else if(n=="_sceIoGetstat"){
+        // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
+        // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
+        // sdstor0:gcd-lp-ign-gamero (0x8101de1c); an empty slot leaves them unmounted.
+        const auto path=string(r[0]);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
+        if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
+        if(!kernel_objects->media_empty||!kernel_objects->media_empty->contains(slot))fault(r[15],im.nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
+        if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
+        result=0x80010013u;
     }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32
@@ -1211,12 +1265,14 @@ void Machine::run(uint32_t entry,unsigned seconds){
         frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>9)throw Fault("unexpected runtime arguments");
+    if(argc>11)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
     if(argc>5&&argv[5][0])load_registry_store(m,argv[5],argc>7?argv[7]:"");
     if(argc>8&&argv[8][0])load_idstorage(m,argv[8]);
+    if(argc>9&&argv[9][0])load_declarations(m.kernel_objects->emmc_absent,argv[9],"psvn-emmc","absent");
+    if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

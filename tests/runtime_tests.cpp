@@ -516,6 +516,42 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             blocked=false;try{devctl(3,18);}catch(const Fault&){blocked=true;}check(blocked&&!k.sdstor_active,"an ACMgr-refused program stops without activating slots");
             auto& auth=*k.processes.at(1).auth_id;auth=0x2800000000000001ull;
             check(devctl(3,18)==0&&k.sdstor_active==0x14,"xmc activation marks the memory card and usd slots, never the game card");
+            // D14: SdStor lookup 0x810032e1 reports a partition missing from the eMMC table as 0x80010013.
+            model_query.imports.emplace(0x3fe0,Import{0x3fe0,0xf2ff276e,0xcc67b6fd,"_sceIoOpen"});
+            for(unsigned i=0;i<27;i++)model_query.write(0x9040+i,"sdstor0:int-lp-ign-userext"[i],1);
+            for(unsigned i=0;i<24;i++)model_query.write(0x9060+i,"sdstor0:int-lp-ign-user"[i],1);
+            auto open=[&](uint32_t path){model_cpu.r[15]=0x3fe0;model_cpu.r[0]=path;model_cpu.r[1]=1;model_cpu.r[2]=0;model_cpu.r[3]=0x9100;model_query.service(model_cpu);return model_cpu.r[0];};
+            blocked=false;try{open(0x9040);}catch(const Fault&){blocked=true;}check(blocked,"a console without a partition map cannot report a missing partition");
+            k.emmc_absent.emplace(std::set<std::string>{"userext"});
+            check(open(0x9040)==0x80010013u,"a partition declared absent fails like a missing eMMC partition");
+            blocked=false;try{open(0x9060);}catch(const Fault&){blocked=true;}check(blocked,"an undeclared partition stops instead of opening");
+            k.emmc_absent.reset();
+            // ksceIoCreateMountEvent 0x810192e9 through VshBridge 0x81001fd9.
+            model_query.imports.emplace(0x3fd0,Import{0x3fd0,0x35c5acd4,0x025ad398,"vshIoCreateMountEvent"});
+            auto mount_event=[&](uint32_t mount,uint32_t flags){model_cpu.r[15]=0x3fd0;model_cpu.r[0]=mount;model_cpu.r[1]=flags;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(mount_event(0,0x300)==0x80010016u&&mount_event(0x800,0x400)==0x80010016u&&k.mount_events.empty(),"mount events need a mount point and an event bit");
+            auto event=mount_event(0x800,0x700);
+            check(k.mount_events.at(int(event)).mount==0x800&&k.mount_events.at(int(event)).mask==0x300,"a ux0 mount event keeps the masked event bits");
+            blocked=false;try{mount_event(0xf00,0x300);}catch(const Fault&){blocked=true;}check(blocked&&k.mount_events.size()==1,"unaudited mount point registrations stop");
+            model_query.imports.emplace(0x3fc0,Import{0x3fc0,1,0x10,"sceKernelRegisterCallbackToEvent"});
+            model_cpu.r[15]=0x3fc0;model_cpu.r[0]=event;model_cpu.r[1]=116;model_query.service(model_cpu);
+            check(!model_cpu.r[0]&&k.mount_events.at(int(event)).callbacks==std::vector<int>{116},"a callback registers on a mount event like on a timer");
+            model_query.imports.emplace(0x3fa0,Import{0x3fa0,0x35c5acd4,0x0d2a63dd,"vshIoCreateErrorEvent"});
+            for(unsigned i=0;i<0x1c;i+=4)model_query.write(0x9400+i,0,4);
+            auto error_event=[&](uint32_t mount,uint32_t type){model_cpu.r[15]=0x3fa0;model_cpu.r[0]=mount;model_cpu.r[1]=type;model_cpu.r[2]=0x9400;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(error_event(0,1)==0x80010016u&&error_event(0x200,2)==0x80010016u,"error events need a mount point and type 1");
+            model_query.write(0x9414,1,4);check(error_event(0x200,1)==0x80010016u,"reserved error-event info words must be zero");model_query.write(0x9414,0,4);
+            auto failure=error_event(0x200,1);check(k.mount_events.at(int(failure)).mount==0x200&&k.mount_events.at(int(failure)).error_info==0x9400,"an error event keeps its mount point and info block");
+            k.mount_events.clear();
+            // D13: with the memory card slot empty, ux0 has no mount; getstat still copies out a zeroed stat.
+            model_query.imports.emplace(0x3fb0,Import{0x3fb0,0xf2ff276e,0x8e7e11f2,"_sceIoGetstat"});
+            for(unsigned i=0;i<5;i++)model_query.write(0x9080+i,"ux0:"[i],1);
+            for(unsigned i=0;i<0x58;i++)model_query.write(0x9300+i,0xaa,1);
+            auto getstat=[&](){model_cpu.r[15]=0x3fb0;model_cpu.r[0]=0x9080;model_cpu.r[1]=0x9300;model_query.service(model_cpu);return model_cpu.r[0];};
+            blocked=false;try{getstat();}catch(const Fault&){blocked=true;}check(blocked&&model_query.read(0x9300,4)==0xaaaaaaaau,"an undeclared memory card slot stops before any copy-out");
+            k.media_empty.emplace(std::set<std::string>{"mcd","gcd"});
+            check(getstat()==0x80010013u&&!model_query.read(0x9300,4)&&!model_query.read(0x9354,4),"getstat on unmounted ux0 fails and zeroes the stat");
+            k.media_empty.reset();
             auth=0x2800000000008005ull;
         }
         model_query.imports.emplace(0x30f0,Import{0x30f0,0x35c5acd4,0x58ba5a8d,"vshIdStorageLookup"});

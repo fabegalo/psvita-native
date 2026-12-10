@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; D13 `sdstor0:` external-media activation; 227,166 SceShell and 794,418 Paf instructions; no UI pixels | Main thread opens `sdstor0:int-lp-ign-userext`: the internal partition map is not modelled; D14 proposed |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; D13 `sdstor0:` external-media activation with empty card slots; D14 `userext` absent; ux0/gro0 mount and error events; 227,237 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceAppMgrDeclareShellProcess2`: AppMgr shell declaration not implemented |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -452,10 +452,21 @@ is never marked. The call itself returns 0; detection and mounting then follow
 whatever media is physically present. With D13 the runtime keeps those
 activation flags as console kernel state, and the call returns 0. SceShell then
 opens `sdstor0:int-lp-ign-userext`, the internal memory card partition, as a raw
-block device. Whether it exists depends on the console's eMMC partition table,
-which is not modelled, so the run stops there and D14 is proposed in
-docs/architecture.md. GXM is still not initialized and there are no LiveArea
-pixels.
+block device. With D14 that partition is declared absent, so the open returns
+0x80010013 and SceShell skips the internal-card path. It then completes its media
+detection setup:
+- `vshIoCreateMountEvent` for ux0 (0x800) and mount point 0x900. IoFileMgr init
+  registers 0x100–0xe00 unconditionally.
+- `sceKernelRegisterCallbackToEvent` on those events. They are event objects
+  like timers, and with empty slots no mount fires them.
+- `sceIoGetstat` on `ux0:` and `gro0:`. Both return 0x80010013 with a zeroed
+  stat, because the declared-empty memory card and game card slots leave them
+  unmounted.
+- `vshIoCreateErrorEvent(0x200, 1, info)`.
+
+The main thread then calls `_sceAppMgrDeclareShellProcess2`, which is not
+implemented, so the run stops there with the import named. GXM is still not
+initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

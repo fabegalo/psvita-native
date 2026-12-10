@@ -455,11 +455,17 @@ so they stop. IoFileMgr 0x810021d9 limits the device name to 0x400 bytes
 1–8.
 
 Implementation: `_sceIoDevctl` implements only `sdstor0:` command 3 on
-`xmc-lp-act-entire`, and the activation flags are shared kernel state. Activation
-reads no medium, so the slot declaration file is created with the first operation
-that depends on a medium. Until then such operations stop.
+`xmc-lp-act-entire`, and the activation flags are shared kernel state.
+`psvn.py run --media` (default `.local/consoles/pch-1000/media/`) reads
+`slots.txt`. Its first line is `psvn-media-slots 1`, and each further line is
+`<gcd|mcd|usd> empty`. The PCH-1000 declaration holds `mcd empty` and `gcd empty`.
+On a handheld, IoFileMgr backs `ux0:` with `sdstor0:xmc-lp-ign-userext`
+(0x81018da8, chosen by `ksceSysrootUseExternalStorage`) and `gro0:` with
+`sdstor0:gcd-lp-ign-gamero` (0x8101de1c). With the slot declared empty neither is
+mounted, so `sceIoGetstat` copies out a zeroed 0x58-byte stat and returns the
+mount walk's 0x80010013 (0x81004a30). A slot not declared empty stops.
 
-### D14 — console internal-storage partition map (proposed)
+### D14 — console internal-storage partition map
 
 Current behavior: after D13 activation, SceShell calls
 `sceIoOpen("sdstor0:int-lp-ign-userext", SCE_O_RDONLY, 0)` (0x811c8e60) to open
@@ -486,6 +492,20 @@ rejected); (c) keep the stop (SceShell cannot continue).
 Effect on shared state: one partition map per console, shared by every process
 and by direct and LiveArea launch, and never written by the runtime. An imported
 master boot record is unit data and stays local.
+
+On 2026-12-10 the maintainer approved this proposal with alternative (a):
+`userext` is declared absent for the PCH-1000 profile, with no master boot record
+imported. The audit fixes the error. When SdStor 3.74 finds no partition for the
+name, its partition lookup (0x8100142c) returns nothing and the lookup vop
+(0x810032e1) returns 0x80010013. IoFileMgr's `_sceIoOpen` (0x81001b29),
+0x81016274 and 0x81002cc0 pass negative results through. The generic VFS walk
+(0x81008b35) between `ksceIoOpen` and the vop is not audited.
+
+Implementation: `psvn.py run --emmc` (default `.local/consoles/pch-1000/emmc/`)
+reads `partitions.txt`. Its first line is `psvn-emmc-partitions 1`, and each
+further line is `<partition> absent` for one of the 14 SdStor 3.74 partition
+names. Opening `sdstor0:int-lp-ign-<partition>` returns 0x80010013 for a declared
+partition. Any other partition, or a console with no map, stops.
 
 ### Shared runtime execution
 

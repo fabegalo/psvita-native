@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; 227,166 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceIoDevctl`: device control not implemented |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; 227,166 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceIoDevctl("sdstor0:", 3, "xmc-lp-act-entire")`: removable-media slot state is not modelled; D13 proposed |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -443,8 +443,14 @@ ThreadMgr 0x81011bc0 handles `WaitSema` and `WaitSemaCB` alike:
 The runtime keeps a blocked thread's PC on the import stub, so a grant or a
 callback wake re-enters the same service. Timeouts, deleting a semaphore with
 waiters, and polling with waiters stop explicitly. The worker now delivers the
-pending RTC callback and continues. The main thread then calls `_sceIoDevctl`,
-which is not implemented, so the run stops there with the import named. GXM is
+pending RTC callback and continues. The main thread's SceShellMediaDetectMgr then
+calls `sceIoDevctl("sdstor0:", 3, "xmc-lp-act-entire", 18, NULL, 0)`. SdStor 3.74
+`vfs_devctl` (0x810035d1) maps the `xmc` prefix to all external media. Command 3
+runs an ACMgr check, then marks the memory card and `usd` slots active. The
+Sysroot query that would add the game card slot returns 0 on 3.74, so that slot
+is never marked. The call itself returns 0; detection and mounting then follow
+whatever media is physically present. No console model holds slot or media state
+yet, so the run stops here and D13 is proposed in docs/architecture.md. GXM is
 still not initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,

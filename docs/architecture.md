@@ -408,6 +408,41 @@ leaf limit and duplicates are checked before the session starts. Without
 `leaves.txt` every lookup stops. The maintainer declared leaf 0x116 absent for the
 PCH-1000 profile on 2026-12-09.
 
+### D13 — console removable-media slots (proposed)
+
+Current behavior: after the RTC callback, SceShellMediaDetectMgr calls
+`sceIoDevctl("sdstor0:", 3, "xmc-lp-act-entire", 18, NULL, 0)` at 227,166
+instructions. SdStor 3.74 `vfs_devctl` (0x810035d1, command 3 at 0x8100382e)
+parses the name and maps `xmc` to type 0xff (all external media). It then calls
+SceSblACMgrForDriver 0xBE5667C5 (class 8, 6-byte mask ff 0f 00 00 00 00). It sets
+the active flag of the memory card slot (2) and the `usd` slot (4) with
+`ksceKernelAtomicGetAndOr8`, and returns 0. The game card slot (1) is added only
+when Sysroot 0xF804F761 is nonzero, and on 3.74 that query always returns 0.
+Detection and mounting then depend on the media that is physically inserted. The
+runtime models no slot or media state, so the call stops.
+
+Proposal: one persistent media-slot state per console profile, in ignored local
+storage (`.local/consoles/pch-1000/media/`). The maintainer declares each slot's
+media; the initial PCH-1000 declaration has an empty memory card slot and an
+empty game card slot. The runtime keeps the SdStor activation flags that
+`sdstor0:` commands set, as shared kernel state, and implements only audited
+command/device/partition combinations, including the ACMgr check. With a slot
+declared empty, activation finds no medium, as on a console with no card.
+Inserting a medium (an image of the maintainer's own card) would be a later,
+separate decision. Unknown commands, devices or partitions, and any slot not
+declared, stop with the name and command.
+
+Alternatives: (a) return 0 and keep no state (hides the activation the driver
+records, and any later query would contradict it); (b) back the memory card with
+a host directory as `ux0:` now (invents a card, its partition map and its
+identity; that belongs to a separate media decision); (c) keep the stop
+(SceShell cannot continue).
+
+Effect on shared state: one slot/media state per console, shared by every
+process and by direct and LiveArea launch. With empty slots there is no `ux0:`
+or game card for any process; homebrew sessions that never touch `sdstor0:` are
+unaffected. The declaration is never changed by the runtime.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

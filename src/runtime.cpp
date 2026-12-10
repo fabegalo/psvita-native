@@ -316,7 +316,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
         evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<instructions<<std::hex<<"\n";
     }
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
-    if(auto thread=threads.find(current);thread!=threads.end())evidence<<"thread="<<current<<" priority=0x"<<std::hex<<thread->second.priority<<" lr=0x"<<thread->second.cpu.r[14]<<std::dec<<" threads="<<threads.size()<<"\n";
+    if(auto thread=threads.find(current);thread!=threads.end())evidence<<"thread="<<current<<" priority=0x"<<std::hex<<thread->second.priority<<" lr=0x"<<thread->second.cpu.r[14]<<" r0=0x"<<thread->second.cpu.r[0]<<" r1=0x"<<thread->second.cpu.r[1]<<" r2=0x"<<thread->second.cpu.r[2]<<" r3=0x"<<thread->second.cpu.r[3]<<" sp=0x"<<thread->second.cpu.r[13]<<std::dec<<" threads="<<threads.size()<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";

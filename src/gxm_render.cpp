@@ -1,0 +1,268 @@
+#include <psvn/runtime.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string_view>
+
+// SceGxm 3.74 immediate-context scenes, draws and the display queue over the software
+// reference GPU. Context fields use the original offsets: +28/+48 vertex/fragment ring
+// cursors, +68 fragment program, +156/+636 fragment/vertex default uniform buffers,
+// +496 viewport, +532 cull/viewport flags, +548 vertex program, +640 streams, +984 scene.
+namespace psvn {
+namespace {
+constexpr uint32_t in_scene=984,vertex_program=548,fragment_program=68,streams=640;
+
+struct Program {const Gxm::ShaderPrimary* code;uint32_t address,varyings,uniform_words;};
+Program program(Machine& m,Cpu& c,uint32_t object){
+    const uint32_t gxp=m.read(object,4);
+    m.ptr(gxp,0x98);
+    const uint32_t size=m.read(gxp+8,4);
+    if(size<0x98||size>1024*1024)m.fault(c.r[15],gxp,"GXP image extent outside supported range");
+    return {&m.gxm.prepared({m.ptr(gxp,size),size}),gxp,gxp+44+m.read(gxp+44,4),m.read(gxp+100,4)};
+}
+// Default uniform buffer words are the program's secondary attributes from SA0.
+std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffer){
+    std::vector<uint32_t> sa(p.code->secondary);
+    if(p.code->secondary!=p.uniform_words)m.fault(c.r[15],p.address,"GXP secondary attributes beyond the default uniform buffer are not implemented");
+    if(sa.empty())return sa;
+    if(!buffer)m.fault(c.r[15],p.address,"GXM draw has no reserved default uniform buffer");
+    for(uint32_t i=0;i<sa.size();i++)sa[i]=m.read(buffer+4*i,4);
+    return sa;
+}
+
+struct Vertex {double x,y,z,inverse_w;std::vector<float> varyings;};
+
+void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count){
+    auto& gxm=m.gxm;auto& context=gxm.contexts.at(ctx);
+    auto stop=[&](const char* reason){m.fault(c.r[15],ctx,reason);};
+    if(primitive!=0&&primitive!=0x0c000000)stop("GXM primitive type is not implemented");
+    if(index_format!=0&&index_format!=0x01000000)stop("GXM index format is invalid");
+    if(m.read(ctx+532,4)&0x10003)stop("GXM culling or disabled viewport is not implemented");
+    const uint32_t depth=m.read(ctx+452,4)&0x1c00000;
+    // As in SceGxm 3.74 0x810070b8, a zero or ALWAYS function needs no depth read.
+    if(depth&&depth!=0x1c00000)stop("GXM depth testing is not implemented");
+    const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
+    const auto vp=program(m,c,vobject),fp=program(m,c,fobject);
+    const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
+    // Fragment inputs: the audited descriptor iterates the four F32 components of vertex
+    // output o4-o7 into PA0-PA3. Every other input descriptor stops.
+    const uint32_t inputs=m.read(fp.varyings+12,2),outputs=m.read(vp.varyings+19,1);
+    if(outputs<4||outputs>vp.code->output)stop("GXP vertex output count is inconsistent");
+    if(inputs>1)stop("GXP fragment programs with several inputs are not implemented");
+    if(inputs){
+        const uint32_t entry=fp.varyings+16+m.read(fp.varyings+16,4);
+        if(m.read(entry,4)!=0x0ed0a00fu||m.read(entry+4,4)||m.read(entry+8,4)!=0x30||m.read(entry+12,4)||outputs<8||fp.code->primary<4)
+            stop("GXP fragment input descriptor is not audited");
+    }
+    const uint32_t format=m.read(fobject+100,4);
+    if(format!=1||m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4)stop("GXM fragment output conversion other than F16x4 to UCHAR4 is not implemented");
+    if(m.read(fobject+104,4))stop("GXM fragment blending is not implemented");
+    // Attributes: F32 components land in PA[regIndex...]; registers the program reads beyond
+    // componentCount need patcher fill code that is not implemented.
+    const uint32_t attributes=m.read(vobject+88,4),attribute_count=m.read(vobject+92,4),stream_info=m.read(vobject+96,4);
+    const uint32_t bitmap=vp.varyings;
+    auto used=[&](uint32_t reg){return (m.read(bitmap+4*(reg>>5),4)>>(reg&31))&1;};
+    for(uint32_t i=0;i<attribute_count;i++){
+        const uint32_t a=attributes+8*i,components=m.read(a+5,1),reg=m.read(a+6,2);
+        if(m.read(a+4,1)!=9)stop("GXM vertex attribute format other than F32 is not implemented");
+        for(uint32_t k=components;k<4;k++)if(used(reg+k))stop("GXM vertex attribute component fill is not implemented");
+        if(m.read(stream_info+4*m.read(a,2)+2,2)>1)stop("GXM instanced vertex streams are not implemented");
+    }
+    const bool wide=index_format!=0;
+    if(!gxm.mapped(indices,count*(wide?4:2),1))stop("GXM index buffer is not GPU-readable mapped memory");
+    const double x_offset=std::bit_cast<float>(m.read(ctx+496,4)),x_scale=std::bit_cast<float>(m.read(ctx+500,4));
+    const double y_offset=std::bit_cast<float>(m.read(ctx+504,4)),y_scale=std::bit_cast<float>(m.read(ctx+508,4));
+    const double z_offset=std::bit_cast<float>(m.read(ctx+512,4)),z_scale=std::bit_cast<float>(m.read(ctx+516,4));
+    std::vector<uint32_t> pa(vp.code->primary),out(vp.code->output);
+    auto shade_vertex=[&](uint32_t index){
+        std::fill(pa.begin(),pa.end(),0u);std::fill(out.begin(),out.end(),0u);
+        for(uint32_t i=0;i<attribute_count;i++){
+            const uint32_t a=attributes+8*i,stream=m.read(a,2),components=m.read(a+5,1),reg=m.read(a+6,2);
+            const uint32_t stride=m.read(stream_info+4*stream,2);
+            const uint64_t address=uint64_t(m.read(ctx+streams+4*stream,4))+uint64_t(index)*stride+m.read(a+2,2);
+            if(address+4*components>0x100000000ull||!gxm.mapped(uint32_t(address),4*components,1))stop("GXM vertex stream is not GPU-readable mapped memory");
+            if(reg+components>pa.size())stop("GXM vertex attribute exceeds the program's primary registers");
+            for(uint32_t k=0;k<components;k++)pa[reg+k]=m.read(uint32_t(address)+4*k,4);
+        }
+        vp.code->execute(pa,vsa,out);gxm.vertices++;
+        const float w=std::bit_cast<float>(out[3]);
+        Vertex v{};
+        for(unsigned k=0;k<3;k++){
+            const float coordinate=std::bit_cast<float>(out[k]);
+            if(!(w>0)||!(std::fabs(coordinate)<=w))stop("GXM primitive clipping is not implemented");
+        }
+        v.inverse_w=1.0/w;
+        v.x=x_offset+x_scale*std::bit_cast<float>(out[0])*v.inverse_w;
+        v.y=y_offset+y_scale*std::bit_cast<float>(out[1])*v.inverse_w;
+        v.z=z_offset+z_scale*std::bit_cast<float>(out[2])*v.inverse_w;
+        for(uint32_t k=4;k<outputs;k++)v.varyings.push_back(std::bit_cast<float>(out[k]));
+        return v;
+    };
+    std::vector<Vertex> vertices;
+    for(uint32_t i=0;i<count;i++)vertices.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
+    std::vector<uint32_t> fpa(fp.code->primary);
+    uint8_t* const surface=m.ptr(context.color,context.stride*4*(context.height-1)+context.width*4,true);
+    const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
+    const auto height=std::min(context.height,gxm.render_targets.at(context.target).height);
+    auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
+        // shortcut: 8 subpixel bits and a top-left fill rule; SGX rasterization rules are not hardware-verified.
+        auto fixed=[](double v){return int64_t(std::llround(v*256.0));};
+        const int64_t ax=fixed(a.x),ay=fixed(a.y),bx=fixed(b.x),by=fixed(b.y),dx=fixed(d.x),dy=fixed(d.y);
+        int64_t area=(bx-ax)*(dy-ay)-(by-ay)*(dx-ax);
+        if(!area)return;
+        const bool flip=area<0;
+        auto edge=[&](int64_t x0,int64_t y0,int64_t x1,int64_t y1,int64_t px,int64_t py){
+            int64_t e=(x1-x0)*(py-y0)-(y1-y0)*(px-x0);
+            return flip?-e:e;
+        };
+        auto top_left=[&](int64_t x0,int64_t y0,int64_t x1,int64_t y1){
+            if(flip){std::swap(x0,x1);std::swap(y0,y1);}
+            return (y0==y1&&x1<x0)||(y1<y0);
+        };
+        const bool t0=top_left(bx,by,dx,dy),t1=top_left(dx,dy,ax,ay),t2=top_left(ax,ay,bx,by);
+        const int x0=int(std::max<int64_t>(0,std::min({ax,bx,dx})>>8)),x1=int(std::min<int64_t>(width-1,std::max({ax,bx,dx})>>8));
+        const int y0=int(std::max<int64_t>(0,std::min({ay,by,dy})>>8)),y1=int(std::min<int64_t>(height-1,std::max({ay,by,dy})>>8));
+        const double total=double(flip?-area:area);
+        for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
+            const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
+            const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
+            if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
+            const double l0=w0/total,l1=w1/total,l2=w2/total;
+            const double q=l0*a.inverse_w+l1*b.inverse_w+l2*d.inverse_w;
+            std::fill(fpa.begin(),fpa.end(),0u);
+            if(inputs)for(unsigned k=0;k<4;k++)
+                fpa[k]=std::bit_cast<uint32_t>(float((l0*a.varyings[k]*a.inverse_w+l1*b.varyings[k]*b.inverse_w+l2*d.varyings[k]*d.inverse_w)/q));
+            fp.code->execute(fpa,fsa,{});
+            const uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);
+            std::memcpy(surface+4*(size_t(y)*context.stride+size_t(x)),&rgba,4);
+            gxm.fragments++;
+        }
+    };
+    if(primitive==0)for(uint32_t i=0;i+2<count;i+=3)rasterize(vertices[i],vertices[i+1],vertices[i+2]);
+    else for(uint32_t i=0;i+2<count;i++)i%2?rasterize(vertices[i+1],vertices[i],vertices[i+2]):rasterize(vertices[i],vertices[i+1],vertices[i+2]);
+    m.memory_barrier();gxm.draws++;
+}
+
+// The guest display thread: deliver the oldest entry to the callback, then retire it.
+void display_step(Machine& m,Cpu& c){
+    auto& gxm=m.gxm;auto& thread=m.threads.at(m.current);
+    if(gxm.display_busy){
+        gxm.display_busy=false;gxm.display_queue.pop_front();gxm.displayed++;
+        for(int waiter:gxm.display_waiters)if(m.threads.contains(waiter))m.threads.at(waiter).state=Thread::ready;
+        gxm.display_waiters.clear();
+    }
+    if(gxm.display_queue.empty()){thread.state=Thread::waiting;return;}
+    gxm.display_busy=true;
+    c.r[0]=gxm.display_queue.front().slot;c.r[14]=Machine::host_thread_address;c.r[15]=gxm.parameters[2];
+}
+}
+
+void gxm_display_step(Machine& m,Cpu& c){display_step(m,c);}
+
+void gxm_start_display_queue(Machine& m){
+    auto& gxm=m.gxm;
+    if(!gxm.parameters[2])return;
+    gxm.display_slots=m.allocate(std::max(4u,(gxm.parameters[1]+1)*gxm.parameters[3]));
+    // SceGxm 3.74 creates "SceGxmDisplayQueue" with priority 64 and a 4 KiB stack.
+    gxm.display_thread=m.create_thread(Machine::host_thread_address,4096,64);
+    m.threads.at(gxm.display_thread).state=Thread::waiting;
+}
+
+uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
+    const std::string_view name=im.name;
+    auto& gxm=m.gxm;
+    auto stop=[&](const char* reason){m.fault(c.r[15],im.nid,reason);};
+    auto stack=[&](unsigned i){return m.read(c.r[13]+4*i,4);};
+    const uint32_t ctx=c.r[0];
+    auto block=[&]{m.threads.at(m.current).state=Thread::waiting;gxm.display_waiters.push_back(m.current);m.service_redirected=true;return 0u;};
+    if(name=="sceGxmDisplayQueueAddEntry"){
+        if(!gxm.initialized)return 0x805b0000;
+        if(!c.r[0]||!c.r[1]||(gxm.parameters[3]&&!c.r[2]))return 0x805b0004;
+        if(!gxm.sync_objects.contains(c.r[0])||!gxm.sync_objects.contains(c.r[1]))stop("GXM display queue sync object does not exist");
+        if(!gxm.display_thread)stop("GXM display queue has no callback");
+        // A full queue blocks the caller, which repeats the call when an entry retires.
+        if(gxm.display_queue.size()>=std::max(1u,gxm.parameters[1]))return block();
+        const uint32_t slot=gxm.display_slots+gxm.display_next*gxm.parameters[3];
+        gxm.display_next=(gxm.display_next+1)%(gxm.parameters[1]+1);
+        if(gxm.parameters[3])std::memcpy(m.ptr(slot,gxm.parameters[3],true),m.ptr(c.r[2],gxm.parameters[3]),gxm.parameters[3]);
+        gxm.display_queue.push_back({slot,c.r[0],c.r[1]});
+        auto& thread=m.threads.at(gxm.display_thread);
+        if(thread.state==Thread::waiting&&!gxm.display_busy)thread.state=Thread::ready;
+        return 0;
+    }
+    if(name=="sceGxmDisplayQueueFinish"){
+        if(!gxm.initialized)return 0x805b0000;
+        return gxm.display_queue.empty()?0u:block();
+    }
+    if(!ctx)return 0x805b0004;
+    if(!gxm.contexts.contains(ctx))stop("GXM operation has no live immediate context");
+    auto& context=gxm.contexts.at(ctx);
+    const bool scene=m.read(ctx+in_scene,1);
+    if(name=="sceGxmSetVertexProgram"||name=="sceGxmSetFragmentProgram"){
+        m.write(ctx+(name=="sceGxmSetVertexProgram"?vertex_program:fragment_program),c.r[1],4);
+        return 0;
+    }
+    if(name=="sceGxmReserveVertexDefaultUniformBuffer"||name=="sceGxmReserveFragmentDefaultUniformBuffer"){
+        const bool vertex=name=="sceGxmReserveVertexDefaultUniformBuffer";
+        if(!c.r[1])return 0x805b0004;
+        if(!scene)return 0x805b0006;
+        const uint32_t object=m.read(ctx+(vertex?vertex_program:fragment_program),4);
+        if(!object)return 0x805b0008;
+        const uint32_t size=4*m.read(m.read(object,4)+100,4),ring=ctx+(vertex?28:48),bound=vertex?636:156;
+        m.ptr(c.r[1],4,true);
+        if(!size){m.write(c.r[1],0,4);return 0;}
+        // The work rings are consumed when each draw executes, so a wrap restarts at the ring base.
+        const auto range=context.buffers[vertex?2:3];
+        uint32_t at=(m.read(ring,4)+3)&~3u;
+        if(at<range.base||uint64_t(at)+size>uint64_t(range.base)+range.size)at=range.base;
+        if(size>range.size)return 0x805b000b;
+        m.write(ring,at+size,4);m.write(ctx+bound,at,4);m.write(ctx+bound-24,at,4);m.write(c.r[1],at,4);
+        return 0;
+    }
+    if(name=="sceGxmBeginScene"){
+        if(scene)return 0x805b0007;
+        const uint32_t target=c.r[2],color=stack(2),depth=stack(3);
+        if(!target||!color)return 0x805b0004;
+        if(c.r[1]||c.r[3]||stack(0))stop("GXM scene flags, valid region or vertex sync are not implemented");
+        if(!gxm.render_targets.contains(target))stop("GXM scene render target does not exist");
+        for(unsigned i=1;i<4;i++)if(!gxm.mapped(context.buffers[i].base,context.buffers[i].size,1))stop("GXM context ring lacks a GPU-readable mapping");
+        const auto ring=context.buffers[4];
+        if(std::none_of(gxm.mappings.begin(),gxm.mappings.end(),[&](const auto& item){return item.second.kind==Gxm::MemoryKind::fragment_usse&&
+            item.first<=ring.base&&uint64_t(ring.base)+ring.size<=uint64_t(item.first)+item.second.size;}))
+            stop("GXM context fragment USSE ring lacks a fragment USSE mapping");
+        if(stack(1)&&!gxm.sync_objects.contains(stack(1)))stop("GXM fragment sync object does not exist");
+        (void)depth;
+        m.ptr(color,48);
+        if(m.read(color,4)!=4||m.read(color+4,4)!=0x10000)stop("GXM color surface format/layout is not implemented");
+        const uint32_t size=m.read(color+24,4);
+        context.color=m.read(color+8,4);context.stride=(m.read(color+12,4)+1)*2;
+        context.width=(size&0xfff)+1;context.height=((size>>12)&0xfff)+1;
+        if(!gxm.mapped(context.color,context.stride*4*(context.height-1)+context.width*4,2))stop("GXM color surface is not GPU-writable mapped memory");
+        context.target=target;
+        // SceGxm 3.74 0x8100ad50: full region clip and a viewport covering the render target.
+        const auto& rt=gxm.render_targets.at(target);
+        const float half_width=0.5f*float(rt.width),half_height=0.5f*float(rt.height);
+        m.write(ctx+488,0x80000000u|(((rt.width-1)>>5)&255),4);m.write(ctx+492,((rt.height-1)>>5)&255,4);
+        for(auto [at,value]:{std::pair{496u,half_width},{500u,half_width},{504u,half_height},{508u,-half_height},{512u,0.5f},{516u,0.5f}})
+            m.write(ctx+at,std::bit_cast<uint32_t>(value),4);
+        m.write(ctx+in_scene,1,1);gxm.scenes++;
+        return 0;
+    }
+    if(name=="sceGxmEndScene"){
+        if(!scene)return 0x805b0006;
+        if(c.r[1]||c.r[2])stop("GXM scene notifications are not implemented");
+        m.write(ctx+in_scene,0,1);context.target=0;
+        return 0;
+    }
+    if(name=="sceGxmDraw"){
+        if(!scene)return 0x805b0006;
+        if(!c.r[3])return 0x805b0004;
+        if(!m.read(ctx+vertex_program,4)||!m.read(ctx+fragment_program,4))return 0x805b0008;
+        draw(m,c,ctx,c.r[1],c.r[2],c.r[3],stack(0));
+        return 0;
+    }
+    if(name=="sceGxmFinish")return 0;
+    stop(("unimplemented GXM operation: "+im.name).c_str());
+    return 0;
+}
+}

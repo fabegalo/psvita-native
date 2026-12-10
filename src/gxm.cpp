@@ -5,6 +5,8 @@
 namespace psvn {
 uint32_t gxm_program_service(Machine&,Cpu&,const Import&);
 uint32_t gxm_patcher_service(Machine&,Cpu&,const Import&);
+uint32_t gxm_scene_service(Machine&,Cpu&,const Import&);
+void gxm_start_display_queue(Machine&);
 namespace {
 bool overlaps(Gxm::Range a,Gxm::Range b) {
     return uint64_t(a.base)<uint64_t(b.base)+b.size && uint64_t(b.base)<uint64_t(a.base)+a.size;
@@ -64,6 +66,10 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     const auto& name=im.name;
     if(name.starts_with("sceGxmProgram")||name=="sceGxmSetUniformDataF")return gxm_program_service(m,c,im);
     if(name.starts_with("sceGxmShaderPatcher"))return gxm_patcher_service(m,c,im);
+    for(const char* scene:{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
+        "sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
+        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish"})if(name==scene)return gxm_scene_service(m,c,im);
+    if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};
     auto argument=[&](unsigned i){return i<4?c.r[i]:m.read(c.r[13]+(i-4)*4,4);};
     if(name=="sceGxmInitialize") {
@@ -76,12 +82,15 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(params[4]<0x40000||params[4]>128*1024*1024)stop("GXM parameter buffer size outside supported CDRAM budget");
         if(params[2]&&!std::any_of(m.modules.begin(),m.modules.end(),[&](auto& module){auto pc=params[2]&~1u;
             return module.execute&&pc>=module.code_base&&uint64_t(pc)<uint64_t(module.code_base)+module.code_size;}))stop("GXM display callback outside prepared module");
-        parameter_buffer=m.allocate_cdram(params[4],0);parameters=params;initialized=true;return 0;
+        parameter_buffer=m.allocate_cdram(params[4],0);parameters=params;initialized=true;
+        gxm_start_display_queue(m);return 0;
     }
     if(name=="sceGxmTerminate") {
         if(!initialized)return 0x805b0000;
         if(!contexts.empty())stop("GXM termination with live immediate contexts");
         if(!render_targets.empty())stop("GXM termination with live render targets");
+        if(!display_queue.empty()||display_busy)stop("GXM termination with pending display queue entries");
+        if(display_thread){m.threads.at(display_thread).state=Thread::exited;display_thread=0;}
         mappings.clear();
         m.memory.erase(std::remove_if(m.memory.begin(),m.memory.end(),[&](auto& region){return region.base==parameter_buffer;}),m.memory.end());
         parameter_buffer=0;parameters={};initialized=false;return 0;
@@ -122,8 +131,9 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(name=="sceGxmUnmapMemory")kind=MemoryKind::data;
         auto found=mappings.find(c.r[0]);
         if(found==mappings.end()||found->second.kind!=kind)stop("GXM unmap has no matching mapping for this stage");
+        // An idle context may lose its ring mappings before destruction; BeginScene checks them again.
         for(const auto& [base,context]:contexts)for(auto range:context.buffers)
-            if(overlaps(range,{found->first,found->second.size}))stop("GXM mapping is in use by an immediate context");
+            if(context.target&&overlaps(range,{found->first,found->second.size}))stop("GXM mapping is in use by an active scene");
         mappings.erase(found);
         return 0;
     }

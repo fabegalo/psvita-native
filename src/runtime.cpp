@@ -235,6 +235,8 @@ void Machine::present(){auto h=static_cast<Host*>(host);
 #endif
         return;
     }
+    {auto source=ptr(framebuffer,pitch*height*4);scanout.resize(size_t(width)*height*3);scanout_width=width;scanout_height=height;
+        for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)std::memcpy(&scanout[(size_t(y)*width+x)*3],source+(size_t(y)*pitch+x)*4,3);}
 #ifdef _WIN32
     if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
         h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
@@ -704,6 +706,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
         else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}}
+    else if(n=="sceDisplayWaitVblankStart"){
+        // shortcut: vblanks are the 60 Hz session grid, not a modeled display controller.
+        poll();auto& thread=threads.at(current);thread.wake=(microseconds/16667+1)*16667;thread.state=Thread::waiting;
+    }
     else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
     else if(n=="sceCtrlPeekBufferPositive"){poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
@@ -755,6 +761,7 @@ void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> argumen
     c.r[14]=guest_return_address;c.r[15]=function;service_redirected=true;
 }
 void Machine::finish_service(Cpu& c,uint32_t result){c.exclusive=false;c.r[0]=result;c.r[15]=c.r[14];service_redirected=true;}
+void gxm_display_step(Machine&,Cpu&);
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
@@ -770,6 +777,7 @@ void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
         service_redirected=false;
         budget--;continue;
     }
+    if(c.r[15]==host_thread_address){gxm_display_step(*this,c);budget--;continue;}
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
     if(module->state==ModuleState::mapped||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
@@ -852,9 +860,10 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
+    receipt<<"gxm_scenes="<<gxm.scenes<<" gxm_draws="<<gxm.draws<<" gxm_vertices="<<gxm.vertices<<" gxm_fragments="<<gxm.fragments<<" gxm_displayed="<<gxm.displayed<<"\n";
     receipt<<"module_list_queries="<<module_list_queries<<" module_list_type="<<module_list_type<<" module_list_matches="<<module_list_matches<<" module_list_returned="<<module_list_returned<<"\n";
-    if(framebuffer&&width&&height){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<width<<" "<<height<<"\n255\n";
-        auto pixels=ptr(framebuffer,pitch*height*4);for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)frame.write(reinterpret_cast<char*>(pixels+(y*pitch+x)*4),3);}
+    if(!scanout.empty()){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<scanout_width<<" "<<scanout_height<<"\n255\n";
+        frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
     if(argc>8)throw Fault("unexpected runtime arguments");

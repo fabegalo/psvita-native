@@ -216,6 +216,212 @@ uint32_t create(Machine& m,Cpu& c,uint32_t params,uint32_t output){
     return 0;
 }
 
+// SceGxm 3.74 0x8100f550: bytes of the PDS vertex fetch program for this attribute/stream layout.
+uint32_t pds_vertex_size(Machine& m,uint32_t attributes,uint32_t streams,uint32_t stream_count,bool f17,bool f18){
+    uint32_t words=attributes+2;
+    for(uint32_t i=0;i<stream_count;i++)words+=(m.read(streams+4*i+2,2)&1)?4:1;
+    uint32_t a=2*(attributes+1),b=stream_count+(f17?2:1);
+    if(f18){words+=3;b++;}else if(f17)words+=2;
+    a=((a-2)<<1)|1;
+    if(b){b--;b=((b&~1u)<<1)|(b&1)|2;}
+    b=(std::max(a,b)+4)&~3u;
+    return 4*(b+words);
+}
+// SceGxm 3.74 0x8101f9e8: USSE instructions the patcher emits to convert/fill attributes (+9 fixed).
+uint32_t attribute_conversions(Machine& m,uint32_t program,uint32_t attributes,uint32_t count){
+    const uint32_t relative=m.read(program+44,4);
+    if(count&&!relative)m.fault(m.read(program,4),program,"GXP vertex input bitmap is absent");
+    auto used=[&](uint32_t reg){return (m.read(program+44+relative+4*(reg>>5),4)>>(reg&31))&1;};
+    uint32_t n=0;
+    for(uint32_t i=0;i<count;i++){
+        const uint32_t a=attributes+8*i,format=m.read(a+4,1),components=m.read(a+5,1),reg=m.read(a+6,2);
+        if(format==10)continue;
+        uint32_t mask=used(reg)|(used(reg+1)<<1)|(used(reg+2)<<2)|(used(reg+3)<<3);
+        if((1u<<format)&0xefu){for(uint32_t k=reg;k<reg+components;k++)n+=used(k);}
+        else if((1u<<format)&0x110u){if(components>2&&(mask&12))n++;if(mask&3)n++;}
+        const uint32_t missing=mask&(15u<<components);
+        n+=(missing>>2)!=0;n+=(missing&3)!=0;
+    }
+    return std::max(n,1u)+9;
+}
+// SceGxm 3.74 0x81013968 for programs without a secondary USSE phase.
+uint32_t usse_tail_size(Machine& m,Cpu& c,uint32_t program){
+    if(m.read(program+68,4))m.fault(c.r[15],program,"GXP secondary USSE program sizing is not audited");
+    if(sdk_compatibility(m)&16)m.fault(c.r[15],program,"legacy 8-byte USSE patcher layout is not implemented");
+    return 80;
+}
+uint32_t align16(uint32_t value){return (value+15)&~15u;}
+// The patcher-owned USSE heaps return the block and its USSE offset in the stage bank.
+void usse_alloc(Machine& m,Cpu& c,uint32_t patcher,bool vertex,uint32_t size,std::function<void(Machine&,Cpu&,uint32_t,uint32_t)> done){
+    if(m.read(patcher+(vertex?28:40),4))m.fault(c.r[15],patcher,"guest USSE allocation callbacks are not implemented");
+    heap_alloc(m,c,patcher+(vertex?vertex_heap:fragment_heap),size,16,[=](Machine& m,Cpu& c,uint32_t block){
+        const uint32_t offset=block?block-m.read(patcher+(vertex?vertex_mem:fragment_mem),4)+m.read(patcher+(vertex?vertex_offset:fragment_offset),4):0;
+        done(m,c,block,offset);
+    });
+}
+void usse_free(Machine& m,Cpu& c,uint32_t patcher,bool vertex,uint32_t block,Done done){
+    heap_free(m,c,patcher+(vertex?vertex_heap:fragment_heap),block,std::move(done));
+}
+// Error unwind used by both program kinds: optional USSE block, then the host object.
+Done fail_program(uint32_t patcher,bool vertex,uint32_t object,uint32_t block,uint32_t status){
+    return [=](Machine& m,Cpu& c,uint32_t){
+        Done host=[=](Machine& m,Cpu& c,uint32_t){host_free(m,c,patcher,object,[=](Machine& m,Cpu& c,uint32_t){m.finish_service(c,status);});};
+        if(block)return usse_free(m,c,patcher,vertex,block,host);
+        host(m,c,0);
+    };
+}
+
+uint32_t create_vertex_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t record,uint32_t attributes,uint32_t count,uint32_t streams,uint32_t stream_count,uint32_t output){
+    if(!patcher||!record||!output)return 0x805b0004;
+    if(m.read(record+24,4)!=patcher)return 0x805b0003;
+    const uint32_t program=m.read(record,4),flags=m.read(program+20,4);
+    if(flags&1)return 0x805b0003;
+    if(!count){if(stream_count)return 0x805b0003;}
+    else{
+        if(!attributes)return 0x805b0004;
+        if(!stream_count)return 0x805b0003;
+        if(!streams)return 0x805b0004;
+    }
+    const bool checked=!(sdk_compatibility(m)&32);
+    if(checked&&count){
+        if(stream_count>16||count>16)return 0x805b0003;
+        for(uint32_t i=0;i<stream_count;i++)if(m.read(streams+4*i+2,2)>3)return 0x805b0003;
+        for(uint32_t i=0;i<count;i++){
+            const uint32_t a=attributes+8*i,format=m.read(a+4,1),components=m.read(a+5,1),reg=m.read(a+6,2);
+            if(m.read(a,2)>=stream_count||format>10||components-1u>(format==10?63u:3u)||reg>63||reg+components>64)return 0x805b0003;
+        }
+    }
+    // Zero-length layouts may pass null arrays.
+    auto same=[&](uint32_t a,uint32_t b,uint32_t n){return !n||std::equal(m.ptr(a,n),m.ptr(a,n)+n,m.ptr(b,n));};
+    for(uint32_t object=m.read(record+16,4);object;object=m.read(object+116,4)){
+        if(m.read(object+92,4)!=count||m.read(object+100,4)!=stream_count)continue;
+        if(!same(attributes,m.read(object+88,4),8*count)||!same(streams,m.read(object+96,4),4*stream_count))continue;
+        m.write(object+104,m.read(object+104,4)+1,4);m.write(output,object,4);
+        return 0;
+    }
+    const uint32_t host_size=pds_vertex_size(m,count,streams,stream_count,(flags>>17)&1,(flags>>18)&1)+15+4*(stream_count+30)+16*count;
+    const uint32_t usse_size=align16(8*attribute_conversions(m,program,attributes,count))+8*(m.read(program+60,4)+2)+usse_tail_size(m,c,program);
+    const bool unaligned_ok=sdk_compatibility(m)&8;
+    m.ptr(output,4,true);
+    host_alloc(m,c,patcher,host_size,[=](Machine& m,Cpu& c,uint32_t object){
+        if(!object)return m.finish_service(c,0x805b0021);
+        if(!unaligned_ok&&object%4)return fail_program(patcher,true,object,0,0x805b0005)(m,c,0);
+        usse_alloc(m,c,patcher,true,usse_size,[=](Machine& m,Cpu& c,uint32_t block,uint32_t offset){
+            if(!block)return fail_program(patcher,true,object,0,0x805b0023)(m,c,0);
+            if(!unaligned_ok&&block%16)return fail_program(patcher,true,object,block,0x805b0005)(m,c,0);
+            if((offset>>24)>3&&(offset>>24)!=8)return fail_program(patcher,true,object,block,0x805b0004)(m,c,0);
+            // Generated PDS fetch and patched USSE code are not reproduced; the GPU runs the prepared GXP.
+            std::memset(m.ptr(object,120,true),0,120);
+            const uint32_t copies=object+120;
+            if(count)std::memcpy(m.ptr(copies,8*count,true),m.ptr(attributes,8*count),8*count);
+            if(stream_count)std::memcpy(m.ptr(copies+8*count,4*stream_count,true),m.ptr(streams,4*stream_count),4*stream_count);
+            uint32_t stream_mask=0;for(uint32_t i=0;i<count;i++)stream_mask|=1u<<m.read(attributes+8*i,2);
+            const uint32_t control=m.read(program+96,4)?(m.read(program+92,4)?0x7c0:0x740):(m.read(program+92,4)?0x780:0x700);
+            const std::pair<uint32_t,uint32_t> fields[]={{0,program},{28,control},{44,stream_mask},{48,copies+8*count+4*stream_count},
+                {52,count},{56,m.read(record+4,4)},{60,m.read(record+8,4)},{64,m.read(record+12,4)},{76,host_size},{80,block},
+                {84,usse_size},{88,copies},{92,count},{96,copies+8*count},{100,stream_count},{104,1},{108,patcher},{112,record},
+                {116,m.read(record+16,4)}};
+            for(auto [at,value]:fields)m.write(object+at,value,4);
+            m.write(record+16,object,4);
+            m.write(patcher+host_allocated,m.read(patcher+host_allocated,4)+host_size,4);
+            m.write(patcher+0x8c,m.read(patcher+0x8c,4)+usse_size,4);
+            m.write(output,object,4);m.finish_service(c,0);
+        });
+    });
+    return 0;
+}
+
+// SceGxm 3.74 0x81010120: PDS bytes iterating the fragment inputs.
+uint32_t pds_fragment_size(Machine& m,uint32_t table,uint32_t count){
+    if(!count)return 24;
+    uint32_t a=3,b=2;
+    for(uint32_t i=0;i<count;i++){bool none=(m.read(table+16*i,4)&15)==15;b+=none?1:2;a+=none?1:5;}
+    return 4*(((a+3)&~3u)+b);
+}
+
+uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t record,uint32_t format,uint32_t msaa,uint32_t blend,uint32_t vertex,uint32_t output){
+    if(!patcher||!record||!output)return 0x805b0004;
+    if(m.read(record+24,4)!=patcher)return 0x805b0003;
+    const uint32_t program=m.read(record,4),flags=m.read(program+20,4);
+    if(!(flags&1))return 0x805b0003;
+    if(!(sdk_compatibility(m)&0x2000)&&(format>8||msaa>2))return 0x805b0003;
+    if(flags&0x10040)m.fault(c.r[15],flags,"GXP fragment program variants with flags 0x10040 are not audited");
+    if(blend)m.fault(c.r[15],blend,"GXM fragment blending is not implemented");
+    if(sdk_compatibility(m)&0x40)m.fault(c.r[15],0,"GXM legacy varying routing is not audited");
+    // Varying routing (10 bytes) from the supplied program's word at varyings+20.
+    std::array<uint8_t,10> routing{0,1,2,3,4,5,6,7,8,9};
+    if(vertex){
+        const uint32_t word=m.read(vertex+44+m.read(vertex+44,4)+20,4);uint8_t next=0;
+        for(unsigned i=0;i<10;i++)routing[i]=((word>>(3*i))&7)?next++:9;
+    }
+    const uint32_t varyings=program+44+m.read(program+44,4);
+    // SceGxm 3.74 0x8100f27c: output register (type,count) per SceGxmOutputRegisterFormat.
+    static constexpr uint8_t output_types[9][2]={{9,0},{7,4},{8,4},{5,2},{6,2},{1,4},{1,2},{0,2},{0,1}};
+    uint32_t conversion=1;
+    if(format){
+        const uint32_t type=m.read(varyings+10,1),components=m.read(varyings+11,1);
+        const auto [new_type,new_components]=output_types[format];
+        if(!(new_components<=components&&new_type==type)){
+            if(components!=4||type!=1)return 0x805b0003;
+            conversion=2;
+        }
+    }
+    const uint32_t generated=m.read(program+60,4)+conversion+6;
+    const uint32_t inputs=m.read(varyings+12,2),relative=m.read(varyings+16,4);
+    const uint32_t host_size=pds_fragment_size(m,relative?varyings+16+relative:0,inputs)+15+4*(m.read(varyings+14,2)+32);
+    for(uint32_t object=m.read(record+20,4);object;object=m.read(object+124,4)){
+        if(!std::equal(routing.begin(),routing.end(),m.ptr(object+88,10))||m.read(object+100,4)!=format||m.read(object+104,4))continue;
+        m.write(object+112,m.read(object+112,4)+1,4);m.write(output,object,4);
+        return 0;
+    }
+    const uint32_t usse_size=align16(8*generated)+usse_tail_size(m,c,program);
+    const bool unaligned_ok=sdk_compatibility(m)&8;
+    m.ptr(output,4,true);
+    host_alloc(m,c,patcher,host_size,[=](Machine& m,Cpu& c,uint32_t object){
+        if(!object)return m.finish_service(c,0x805b0021);
+        if(!unaligned_ok&&object%4)return fail_program(patcher,false,object,0,0x805b0005)(m,c,0);
+        usse_alloc(m,c,patcher,false,usse_size,[=](Machine& m,Cpu& c,uint32_t block,uint32_t offset){
+            if(!block)return fail_program(patcher,false,object,0,0x805b0023)(m,c,0);
+            if(!unaligned_ok&&block%16)return fail_program(patcher,false,object,block,0x805b0005)(m,c,0);
+            if((offset>>24)!=9&&(offset>>24)-4>3)return fail_program(patcher,false,object,block,0x805b0004)(m,c,0);
+            std::memset(m.ptr(object,128,true),0,128);
+            std::memcpy(m.ptr(object+88,10,true),routing.data(),10);
+            const std::pair<uint32_t,uint32_t> fields[]={{0,program},{76,host_size},{80,block},{84,usse_size},{100,format},
+                {104,0},{108,0},{112,1},{116,patcher},{120,record},{124,m.read(record+20,4)}};
+            for(auto [at,value]:fields)m.write(object+at,value,4);
+            m.write(record+20,object,4);
+            m.write(patcher+host_allocated,m.read(patcher+host_allocated,4)+host_size,4);
+            m.write(patcher+0x90,m.read(patcher+0x90,4)+usse_size,4);
+            m.write(output,object,4);m.finish_service(c,0);
+        });
+    });
+    return 0;
+}
+
+// SceGxm 3.74 0x810186f0/0x810187f4: drop one reference; the last one unlinks and frees.
+uint32_t release_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t object,bool vertex){
+    if(!patcher||!object)return 0x805b0004;
+    const uint32_t base=vertex?104:112,head=vertex?16:20,next=vertex?116:124;
+    if(m.read(object+base+4,4)!=patcher)return 0x805b0003;
+    const uint32_t references=m.read(object+base,4)-1;
+    m.write(object+base,references,4);
+    if(references)return 0;
+    const uint32_t record=m.read(object+base+8,4);
+    uint32_t link=record+head;
+    while(m.read(link,4)&&m.read(link,4)!=object)link=m.read(link,4)+next;
+    if(!m.read(link,4))return 0x805b0003;
+    m.write(link,m.read(object+next,4),4);
+    m.write(patcher+host_allocated,m.read(patcher+host_allocated,4)-m.read(object+76,4),4);
+    const uint32_t usse=vertex?0x8c:0x90;
+    m.write(patcher+usse,m.read(patcher+usse,4)-m.read(object+84,4),4);
+    Done host=[=](Machine& m,Cpu& c,uint32_t){host_free(m,c,patcher,object,[](Machine& m,Cpu& c,uint32_t){m.finish_service(c,0);});};
+    if(const uint32_t block=m.read(object+80,4)){
+        if(m.read(patcher+(vertex?28:40),4))m.fault(c.r[15],patcher,"guest USSE free callbacks are not implemented");
+        usse_free(m,c,patcher,vertex,block,host);
+    }else host(m,c,0);
+    return 0;
+}
+
 uint32_t register_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t program,uint32_t output){
     if(!patcher||!program||!output)return 0x805b0004;
     Import check{0,0,0,"sceGxmProgramCheck"};
@@ -285,6 +491,11 @@ uint32_t gxm_patcher_service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmShaderPatcherCreate")return create(m,c,a,b);
     if(name=="sceGxmShaderPatcherRegisterProgram")return register_program(m,c,a,b,d);
     if(name=="sceGxmShaderPatcherGetProgramFromId")return a?m.read(a,4):0;
+    auto stack=[&](unsigned i){return m.read(c.r[13]+4*i,4);};
+    if(name=="sceGxmShaderPatcherCreateVertexProgram")return create_vertex_program(m,c,a,b,d,c.r[3],stack(0),stack(1),stack(2));
+    if(name=="sceGxmShaderPatcherCreateFragmentProgram")return create_fragment_program(m,c,a,b,d,c.r[3],stack(0),stack(1),stack(2));
+    if(name=="sceGxmShaderPatcherReleaseVertexProgram")return release_program(m,c,a,b,true);
+    if(name=="sceGxmShaderPatcherReleaseFragmentProgram")return release_program(m,c,a,b,false);
     if(name=="sceGxmShaderPatcherUnregisterProgram") {
         if(!a||!b)return 0x805b0004;
         if(m.read(b+24,4)!=a)return 0x805b0003;

@@ -26,10 +26,16 @@ int main() {
             check(pa[0]==(0x34003800u|((x>>16)&0x8000u))&&pa[1]==0x3c00u,"varying fragment color");
         }
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
-        std::array<uint32_t,4> pa{0x3f800000u,0,0,0x3f800001u};
-        const auto original=pa;
         auto gxp=gxm.shaders.at(3).gxp;
-        check(stopped([&]{gxm.run_shader_primary(gxp,pa,{},{});})&&pa==original,"atomic rejection of unverified rounding");
+        // Halfway cases round to even: 1+2^-11 -> 0x3c00, 1+3*2^-11 -> 0x3c02; 2^-25 halfway to the smallest denormal.
+        std::array<uint32_t,4> pa{0x3f801000u,0x3f803000u,0x33000001u,0x3f800001u};
+        gxm.run_shader_primary(gxp,pa,{},{});
+        check(pa[0]==0x3c023c00u&&pa[1]==0x3c000001u,"F32 to F16 rounds to nearest even");
+        pa={0x3f800000u,0,0,0x47800000u};
+        const auto original=pa;
+        check(stopped([&]{gxm.run_shader_primary(gxp,pa,{},{});})&&pa==original,"atomic rejection of unverified overflow");
+        check(psvn::usse_pack_u8n_f16(0x3c003800u,0xbc004000u)==0x00ffff80u,"F16 to U8N clamps and rounds");
+        check(stopped([]{psvn::usse_f16(0x7c00u);}),"F16 infinity input stops");
         check(stopped([&]{gxm.run_shader_primary(gxp,{}, {}, {});}),"short register file");
         std::vector<uint8_t> changed(gxp.begin(),gxp.end());
         changed[12]^=1;

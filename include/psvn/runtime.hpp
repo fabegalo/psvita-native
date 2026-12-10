@@ -72,6 +72,8 @@ struct Machine {
     uint32_t seen_buttons=0;
     uint64_t exclusive_loads=0,exclusive_successes=0,exclusive_failures=0,barriers=0;
     uint32_t framebuffer=0,pitch=0,width=0,height=0,buttons=0;
+    // RGB copy of the last presented frame; the guest may free its buffer before the session ends.
+    std::vector<uint8_t> scanout;uint32_t scanout_width=0,scanout_height=0;
     int sampling_mode=0;
     bool running=true;
     bool process_exited=false;int process_exit_status=0;
@@ -99,6 +101,8 @@ struct Machine {
     // service as already returned, so its own result is ignored.
     using GuestReturn=std::function<void(Machine&,Cpu&,uint32_t)>;
     static constexpr uint32_t guest_return_address=0xfffffffbu;
+    // PC of a guest thread whose body is an HLE routine (the GXM display queue).
+    static constexpr uint32_t host_thread_address=0xfffffff7u;
     struct GuestFrame {std::array<uint32_t,16> registers;GuestReturn next;};
     std::map<int,GuestFrame> guest_frames;
     bool service_redirected=false;

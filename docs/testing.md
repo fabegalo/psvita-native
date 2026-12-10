@@ -355,15 +355,20 @@ Shader patcher regressions follow the original 3.74 code. They check parameter
 validation and host allocation failure. They check guest allocator callbacks,
 returning to the caller, heap nodes and buffer splits. Literal copies, accounting,
 foreign or still-referenced IDs, unregistration with coalescing and destroy order
-are also checked. Sync-object handles are not guest memory. Vertex/fragment
-program creation, scenes and draws still stop.
+are also checked. Sync-object handles are not guest memory. Vertex program creation
+is checked for its 3.74 host and USSE sizes, its 16-byte USSE block, shared objects
+for identical layouts, and last-release unlinking and freeing. The USSE test checks
+F32→F16 nearest-even rounding, F16→U8 clamping and explicit overflow stops.
+
+The local CC0 triangle sample is run as in
+[compatibility](compatibility.md#first-gxm-sceneshader-pass). Its frame hash must
+stay the same across runs.
 
 Supported transfers complete synchronously in this initial software reference;
 TransferFinish fences completed memory writes. Transfer synchronization objects/flags,
 notifications, display queue callbacks, conversion, tiled/swizzled layouts,
-overlapping copies, contexts/scenes and shader APIs stop explicitly. This is not
-a shader-rendering pass and does not close the first milestone or certify hardware
-timing. Original SceGxm preparation still rejects its unsupported ELF attributes
+overlapping copies and scene features outside the triangle pass stop explicitly.
+This does not certify hardware timing. Original SceGxm preparation still rejects its unsupported ELF attributes
 and variable provider imports; those attributes are never stripped.
 
 ## Original shutdown and enumeration
@@ -434,7 +439,8 @@ Vita toolchain and linked-library identities, resulting SELF/ELF hashes, host
 compiler/flags, project revision and model/firmware profile. VitaSDK audio/control
 sources have been built unchanged and executed. The GXM device probe now completes
 initialization/termination, and the transfer test exercises mapped software fills
-and copies. Neither is shader/scene acceptance.
+and copies. Neither is shader/scene acceptance; the CC0 triangle sample is the
+first scene/shader pass.
 
 Run import → identify modules/dependencies → offline AOT → native compilation →
 runtime initialization → original module execution. Require the original code to

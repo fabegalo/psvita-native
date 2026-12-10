@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <set>
 #include <span>
@@ -17,12 +18,14 @@ struct Gxm {
         void (*execute)(std::span<uint32_t>,std::span<const uint32_t>,std::span<uint32_t>);
     };
     std::vector<ShaderPrimary> shaders;
+    const ShaderPrimary& prepared(std::span<const uint8_t> gxp) const;
     void run_shader_primary(std::span<const uint8_t> gxp,std::span<uint32_t> primary,
                             std::span<const uint32_t> secondary,std::span<uint32_t> output) const;
     enum class MemoryKind {data,vertex_usse,fragment_usse};
     struct Range {uint32_t base,size;};
     struct Mapping {uint32_t size,attributes;MemoryKind kind=MemoryKind::data;uint32_t offset=0;};
-    struct Context {std::array<Range,5> buffers;uint32_t target=0;};
+    // A scene's color surface: A8B8G8R8 linear words at data, stride in pixels.
+    struct Context {std::array<Range,5> buffers;uint32_t target=0;uint32_t color=0,stride=0,width=0,height=0;};
     struct RenderTarget {uint32_t width,height,scenes,driver_size;int driver_block;};
     bool initialized=false;
     std::array<uint32_t,5> parameters{};
@@ -33,10 +36,18 @@ struct Gxm {
     std::set<uint32_t> sync_objects;
     uint32_t next_sync_object=0;
     uint64_t fills=0,copies=0,pixels=0,finishes=0;
+    uint64_t scenes=0,draws=0,vertices=0,fragments=0,displayed=0;
+    // Display queue: one guest thread runs the application's callback for each entry in order.
+    struct DisplayEntry {uint32_t slot,old_sync,new_sync;};
+    std::deque<DisplayEntry> display_queue;
+    std::vector<int> display_waiters;
+    int display_thread=0;uint32_t display_slots=0;unsigned display_next=0;bool display_busy=false;
     uint32_t service(Machine&,Cpu&,const Import&);
     bool mapped(uint32_t address,uint32_t size,uint32_t attributes) const;
     bool pins(uint32_t address,uint32_t size) const;
 };
 uint16_t usse_pack_f16(uint32_t bits);
 uint32_t usse_mul_one(uint32_t bits);
+double usse_f16(uint16_t half);
+uint32_t usse_pack_u8n_f16(uint32_t low,uint32_t high);
 }

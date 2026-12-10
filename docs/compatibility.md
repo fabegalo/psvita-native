@@ -2,7 +2,8 @@
 
 Updated 2026-12-09. Original Vita homebrew instructions execute through offline
 native AOT on Windows x64. This is partial compatibility, not model certification.
-The first milestone remains open because GXM/shader rendering has not passed.
+One CC0 GXM sample now renders through its original USSE shaders; the first
+milestone stays open until original LiveArea pixels exist.
 
 | Corpus | Import / preparation / execution | Observed output | First remaining boundary |
 | --- | --- | --- | --- |
@@ -10,7 +11,7 @@ The first milestone remains open because GXM/shader rendering has not passed.
 | Unchanged VitaSDK audio | Same generic loader, emitter and sole runtime | Original pixels; silence-to-square-wave via replayed Square; nonzero PCM through WinMM; maintainer answered “Ouvi o tom” | Other waveforms/configurations, NGS/codecs and timing fidelity |
 | Project-owned GXM initialization probe | Original guest probe prepared and executed | Initialization/termination and original LibKernel process exit complete with status zero | No scene or shader pass |
 | Project-owned module enumeration probe | Original guest instructions prepared with original LibKernel | Nonempty normal enumeration, unique UIDs and capacity truncation verified; guest exit status zero | Module info, dynamic load/unload and broader load flags |
-| GXM triangle sample velf (provenance/license review not yet recorded) | Same offline AOT; four GXP primary programs prepared offline | Render target, surfaces, sync objects, shader patcher creation and four program registrations pass; 2,255 app and 263,069 SceLibKernel instructions | `sceGxmShaderPatcherCreateVertexProgram`, then scenes, draws and USSE rasterization |
+| VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
 | Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: 213,823 SceShell instructions and 793,795 Paf instructions observed; no UI pixels | `_vshAppMgrSystemParamDateTimeSetConf` (time zone/DST into AppMgr) is not audited |
@@ -123,18 +124,46 @@ process exit through original SceLibKernel: 54,037 instructions, including 53,71
 in the original library, with guest exit status zero. Software scenes and draws are still missing. Unsupported GXM calls retain
 explicit stops with module/GPU evidence.
 
-A GXM triangle sample (velf SHA-256
-`04a84b6c13b228411b882a3e9df054097e523142c6e24a0ff79934d7a7afda35`) was run with
-original SceLibKernel and its four GXP programs prepared offline. Its provenance
-and license review are not recorded yet, so it does not satisfy D6's reviewed
-shader homebrew. Context, render target, color/depth surfaces, two sync objects,
-shader patcher creation and four program registrations passed. The patcher made
-its host allocations through the sample's own guest allocator callbacks: the
-0xb8-byte object, one 12-byte node per memory region and a 36-byte record per
-program. Literal tables were copied into patcher buffer memory. Execution stopped
-at `sceGxmShaderPatcherCreateVertexProgram` after 2,255 sample and 263,069
-SceLibKernel instructions. No triangle pixels have been produced. The four-second
-Right GXM transfer session still produced the PPM hash recorded above.
+## First GXM scene/shader pass
+
+The GXM triangle sample velf has SHA-256
+`04a84b6c13b228411b882a3e9df054097e523142c6e24a0ff79934d7a7afda35`. Its symbols
+and strings match `gxm/triangle` by Sergi Granell in vitasdk/samples (commits
+41f1fa5 and dff5dc1, removed in 6b1daa9), which that repository licenses as CC0.
+The exact build of this binary cannot be verified; its GXP shaders come from the
+proprietary compiler, so the velf and GXPs stay local. It now serves as D6's
+reviewed shader homebrew.
+
+It runs with original SceLibKernel and the four GXP primary programs prepared
+offline (`--shader 0x81020014 0x81020110 0x81020228 0x81020314`). The shader
+patcher creates vertex and fragment programs with the original 3.74 host/USSE
+sizes, references and lists. Each frame runs BeginScene, a clear draw, a triangle
+draw, EndScene and a display-queue flip. Every vertex and fragment executes the
+prepared original USSE code; nothing is substituted.
+
+- Four-second run: 63 scenes, 126 draws, 441 vertices, 42,154,560 fragments and 61
+  displayed entries.
+- The 960×544 `frame.ppm` has SHA-256
+  `2acc2f019f7a2b1bdd0bc2956f77d9366228b8b357a17701c6c5e59fe9ce38d5` on every run.
+  It matches an independent Python rasterization of the same vertices exactly:
+  white clear, 146,856 non-white triangle pixels, maximum channel difference 0.
+- With replayed Start at 2000 ms (`.local/start-exit.input`), the sample leaves its
+  loop, frees its resources and exits with guest status 0 after 30 scenes.
+
+Fidelity limits:
+
+- Patched PDS/USSE bytes are not generated in USSE memory; only sizes and accounting.
+- F32→F16 rounds to nearest even and F16→U8 clamps and rounds; hardware rounding
+  is unverified.
+- Rasterization assumes 8 subpixel bits, the top-left rule and pixel centres.
+- Draws write pixels immediately rather than at scene end; the vblank is a 60 Hz grid.
+- Only F32 attributes, triangle lists/strips, U16/U32 indices, one audited fragment
+  input layout and F16x4→UCHAR4 output are implemented. Depth, stencil, blending,
+  clipping, culling, textures, secondary programs and guest USSE callbacks stop
+  explicitly.
+
+The ctrl, audio and transfer regressions still exit with status 0, and the
+Right/neutral transfer hashes above are unchanged.
 
 ## Original shutdown execution
 

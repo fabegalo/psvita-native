@@ -496,12 +496,17 @@ permissions and linear ABGR8888 fills/copies (plus identical-format RAW32 copies
 Transfers affect the same guest memory used by the display; there are no replacement
 shaders or separate GPU memory copies. Termination releases GPU mappings/reservation;
 kernel free refuses still-mapped buffers. The observed transfer path completes
-synchronously, and TransferFinish fences completed work. Asynchronous synchronization,
-notifications, display queue execution, scenes and USSE remain explicit blockers.
+synchronously, and TransferFinish fences completed work. Scenes are also synchronous:
+each Draw runs the offline-prepared original USSE programs and writes the guest color
+surface before returning, so sync objects never wait. The display queue runs as a
+guest-scheduled driver thread (priority 64, 4096-byte stack) that calls the guest
+callback and holds the caller when all slots are busy. Asynchronous transfer sync,
+notifications, depth/stencil, blending, clipping, culling and other formats stop.
 An HLE service may call a guest function on the calling thread, such as the shader
 patcher's allocator callbacks. The service resumes when the function returns to a
 reserved return address. Nested callbacks stop. Patcher objects, records and heap
 nodes are guest memory obtained through those callbacks, in the original order and
 sizes. Internal SceGxm code-pointer fields are left zero.
 This timing is not hardware conformance. Full software GXM/USSE and original
-LiveArea remain mandatory; the first milestone stays open until scene/shader validation.
+LiveArea remain mandatory. One reviewed homebrew scene/shader pass exists (see
+compatibility); the first milestone also needs original LiveArea pixels.

@@ -53,8 +53,8 @@ int main(){try{
     check(m.read(0x1210,4)==0xcafe0001&&m.gxm.contexts.empty(),"failed context leaves output and ownership intact");
     m.write(0x1128,0x04000000,4);
     check(call("sceGxmCreateContext",{0x1100,0x1210})==0&&m.read(0x1210,4)==0x44000,"caller-owned immediate context");
-    blocked([&]{call("sceGxmUnmapFragmentUsseMemory",{0x41000});});
-    blocked([&]{call("sceGxmUnmapMemory",{0x30000});});
+    check(call("sceGxmUnmapMemory",{0x30000})==0&&call("sceGxmMapMemory",{0x30000,0x11000,1})==0,"idle context rings may be unmapped before destruction");
+    check(call("sceGxmUnmapFragmentUsseMemory",{0x41000})==0&&call("sceGxmMapFragmentUsseMemory",{0x41000,4096,0x1214})==0&&m.read(0x1214,4)==0x04000000,"idle fragment ring may be unmapped and remapped");
     check(call("sceGxmSetVertexStream",{0x44000,15,0x10040})==0&&m.read(0x442bc,4)==0x10040,"vertex stream retains guest address");
     check(call("sceGxmSetVertexStream",{0x44000,16,0x10040})==0x805b0003,"stream index limit");
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
@@ -130,6 +130,26 @@ int main(){try{
         check(p.read(record+8,4)==0x60008&&p.read(record+12,4)==0&&p.read(patcher+0x88,4)==12&&p.read(patcher+0x84,4)==0xb8+36,"buffer tables and accounting");
         check(guest("sceGxmShaderPatcherGetProgramFromId",{record})==0x1600&&guest("sceGxmShaderPatcherGetProgramFromId",{0})==0,"program from ID");
         check(guest("sceGxmShaderPatcherUnregisterProgram",{patcher+4,record})==0x805b0003,"foreign patcher ID");
+        {
+            // No attributes: 24-byte PDS + 15 + 4*30 host bytes; USSE 16*ceil(8*10/16) + 8*(0+2) + 80-byte tail.
+            // A 3.57 SDK process uses the 16-byte USSE layout.
+            p.process_param=0x1700;p.write(0x1704,0x32505350,4);p.write(0x1708,1,4);p.write(0x170c,0x03570011,4);
+            p.write(0x1800,0,4);p.write(0x1804,0,4);p.write(0x1808,0x1508,4);allocs.clear();
+            check(guest("sceGxmShaderPatcherCreateVertexProgram",{patcher,record,0,0})==0&&!allocs.empty()&&allocs.front()==159,"vertex program host object");
+            const uint32_t object=p.read(0x1508,4);
+            check(p.read(object,4)==0x1600&&p.read(object+28,4)==0x700&&p.read(object+76,4)==159&&p.read(object+80,4)==0x61000&&p.read(object+84,4)==176,"vertex program fields and 16-byte USSE block");
+            check(p.read(object+104,4)==1&&p.read(object+108,4)==patcher&&p.read(object+112,4)==record&&p.read(record+16,4)==object,"vertex program linked to its record");
+            check(p.read(patcher+0x8c,4)==176,"vertex USSE accounting");
+            allocs.clear();p.write(0x1508,0,4);
+            check(guest("sceGxmShaderPatcherCreateVertexProgram",{patcher,record,0,0})==0&&allocs.empty()&&p.read(0x1508,4)==object&&p.read(object+104,4)==2,"identical layout shares the object");
+            check(guest("sceGxmShaderPatcherUnregisterProgram",{patcher,record})==0x805b000c,"live vertex program keeps the registration");
+            check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher,object})==0&&p.read(record+16,4)==object,"first release drops a reference");
+            frees.clear();
+            check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher,object})==0&&p.read(record+16,4)==0&&p.read(patcher+0x8c,4)==0,"last release unlinks and restores accounting");
+            check(std::find(frees.begin(),frees.end(),object)!=frees.end(),"last release frees the host object");
+            check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher+4,object})==0x805b0003,"foreign patcher release");
+            p.process_param=0;
+        }
         p.write(record+16,1,4);
         check(guest("sceGxmShaderPatcherUnregisterProgram",{patcher,record})==0x805b000c,"live derived programs keep the registration");
         check(guest("sceGxmShaderPatcherDestroy",{patcher})==0x805b000c,"patcher with live programs is retained");

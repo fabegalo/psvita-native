@@ -1,16 +1,43 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
+#include <cmath>
 
 namespace psvn {
+// VPCK F32 to F16 rounds to nearest even, including F16 denormals.
+// shortcut: SGX rounding is not hardware-verified; overflow, infinities and NaNs still stop.
 uint16_t usse_pack_f16(uint32_t bits) {
-    const uint32_t magnitude=bits&0x7fffffffu;
     const uint16_t sign=uint16_t((bits>>16)&0x8000u);
-    if(!magnitude)return sign;
-    const unsigned exponent=magnitude>>23;
-    // Exact normal conversions are independent of the SGX rounding and denormal modes.
-    if(exponent<113||exponent>142||(magnitude&0x1fffu))
-        throw Fault("USSE VPCK F32 to F16 requires unverified rounding or special-value handling");
-    return uint16_t(sign|((exponent-112)<<10)|((magnitude>>13)&0x3ffu));
+    const uint32_t magnitude=bits&0x7fffffffu,exponent=magnitude>>23;
+    if(magnitude>=0x7f800000u)throw Fault("USSE VPCK F32 to F16 of infinity or NaN is unverified");
+    if(!exponent)return sign;
+    const int half_exponent=int(exponent)-112;
+    const uint32_t mantissa=(magnitude&0x7fffffu)|0x800000u;
+    const uint32_t shift=half_exponent>=1?13u:uint32_t(14-half_exponent);
+    if(shift>24)return sign;
+    uint32_t q=mantissa>>shift;
+    const uint32_t rest=mantissa&((1u<<shift)-1),halfway=1u<<(shift-1);
+    if(rest>halfway||(rest==halfway&&(q&1)))q++;
+    const uint32_t value=half_exponent>=1?(uint32_t(half_exponent)<<10)+q-0x400u:q;
+    if(value>=0x7c00u)throw Fault("USSE VPCK F32 to F16 overflow handling is unverified");
+    return uint16_t(sign|value);
+}
+
+double usse_f16(uint16_t half) {
+    const unsigned exponent=(half>>10)&31,mantissa=half&0x3ffu;
+    if(exponent==31)throw Fault("USSE F16 infinity or NaN conversion is unverified");
+    const double value=exponent?std::ldexp(1024.0+mantissa,int(exponent)-25):std::ldexp(double(mantissa),-24);
+    return half&0x8000u?-value:value;
+}
+
+// Patcher-generated VPCK F16x4 to U8x4 normalized (UCHAR4 output register).
+// shortcut: clamps and rounds to nearest even; SGX rounding is not hardware-verified.
+uint32_t usse_pack_u8n_f16(uint32_t low,uint32_t high) {
+    uint32_t packed=0;
+    for(unsigned lane=0;lane<4;lane++) {
+        const double value=std::clamp(usse_f16(uint16_t((lane<2?low:high)>>(16*(lane&1)))),0.0,1.0);
+        packed|=uint32_t(std::nearbyint(value*255.0))<<(8*lane);
+    }
+    return packed;
 }
 
 uint32_t usse_mul_one(uint32_t bits) {
@@ -20,15 +47,16 @@ uint32_t usse_mul_one(uint32_t bits) {
     return bits;
 }
 
+const Gxm::ShaderPrimary& Gxm::prepared(std::span<const uint8_t> gxp) const {
+    for(const auto& program:shaders)
+        if(std::equal(gxp.begin(),gxp.end(),program.gxp.begin(),program.gxp.end()))return program;
+    throw Fault("unprepared GXP primary program identity");
+}
 void Gxm::run_shader_primary(std::span<const uint8_t> gxp,std::span<uint32_t> primary,
                              std::span<const uint32_t> secondary,std::span<uint32_t> output) const {
-    for(const auto& program:shaders) {
-        if(!std::equal(gxp.begin(),gxp.end(),program.gxp.begin(),program.gxp.end()))continue;
-        if(primary.size()<program.primary||secondary.size()<program.secondary||output.size()<program.output)
-            throw Fault("USSE shader register file is too small");
-        program.execute(primary.first(program.primary),secondary.first(program.secondary),output.first(program.output));
-        return;
-    }
-    throw Fault("unprepared GXP primary program identity");
+    const auto& program=prepared(gxp);
+    if(primary.size()<program.primary||secondary.size()<program.secondary||output.size()<program.output)
+        throw Fault("USSE shader register file is too small");
+    program.execute(primary.first(program.primary),secondary.first(program.secondary),output.first(program.output));
 }
 }

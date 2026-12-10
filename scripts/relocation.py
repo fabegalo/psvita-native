@@ -44,6 +44,27 @@ def variable_records(elf, info, entry):
     return rows
 
 
+def bind_function_references(elf, info):
+    """Apply function-stub reference tables (stub word 3) like 3.74 ModuleMgr 0x81009514.
+
+    RBASE rows are no-ops; every other row receives the stub address plus its addend.
+    """
+    segments={s['program_header']:s for s in info['segments']}
+    out=bytearray(elf);entries=[]
+    for stub in sorted({i['address'] for i in info['imports']}):
+        table=word(elf,backed_offset(segments,stub+12,4))
+        if not table:continue
+        for target,offset,code,addend in variable_records(elf,info,table):
+            if code==255:continue
+            segment=segments[target]
+            if offset+4>segment['filesz']:raise RelocationError('function reference outside file-backed memory')
+            at=segment['offset']+offset;place=segment['address']+offset;value=(stub+addend)&0xffffffff
+            struct.pack_into('<I',out,at,patch_instruction(word(out,at),code,value,place))
+            if code in (2,38,43,44,47,48):
+                entries.append((place|(code in (47,48)),value,'data' if code in (2,38) else 'code'))
+    return bytes(out),entries
+
+
 def materialize(elf, info, targets):
     """Create file backing only where a real relocation needs zero-fill memory."""
     out=bytearray(elf);segments={s['program_header']:dict(s) for s in info['segments']};phoff=word(elf,28)

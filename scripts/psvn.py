@@ -334,6 +334,9 @@ def bundle(elf,info,paths):
         elf,count=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
     elf,checked=inspect(elf,inventory=True)
+    try:elf,references=relocation.bind_function_references(elf,checked)
+    except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
+    entries=entries+references
     checked.update({k:info[k] for k in ('sha256','source','profile','auth_id') if k in info})
     checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at linked LOAD addresses')
     checked['relocation_entries']=entries
@@ -351,10 +354,12 @@ def bundle(elf,info,paths):
             data,count=relocation.relocate(data,metadata,base)
         except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
         data,metadata=inspect(data,inventory=True)
+        try:data,references=relocation.bind_function_references(data,metadata)
+        except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
         metadata.update(sha256=hashlib.sha256(original).hexdigest(),source=str(path.resolve()),
                         profile=info['profile'],relocated_sha256=hashlib.sha256(data).hexdigest(),relocation_count=count,
                         relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
-        metadata['relocation_entries']=[(source+slide,target+slide,kind) for source,target,kind in entries]
+        metadata['relocation_entries']=[(source+slide,target+slide,kind) for source,target,kind in entries]+references
         if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
         modules.append((data,metadata))
         base=(max(s['address']+s['size'] for s in metadata['segments'])+65535)&~65535

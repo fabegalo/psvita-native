@@ -522,7 +522,8 @@ originals and derivatives remain ignored. This preparation tool does not partici
 in guest execution. The original SceShell inventory exposes function and variable
 providers. Ordinary variable imports now bind offline to exact original library/NID
 exports, including checked signed addends and zero-fill targets; static TLS imports
-remain unsupported. Both observed SCE relocation section classes (0 and 0x10000)
+remain unsupported. Function-stub reference tables (stub word 3) are applied the same
+way, with the stub address as the symbol, as audited in 3.74 ModuleMgr. Both observed SCE relocation section classes (0 and 0x10000)
 are validated without stripping flags. Required services and CPU/GPU coverage remain
 execution blockers. SceLibKernel execution does not establish SceShell startup.
 The shared Machine now owns software GXM initialization, parameter-buffer

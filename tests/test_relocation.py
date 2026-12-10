@@ -88,6 +88,21 @@ class RelocationChecks(unittest.TestCase):
             data,info=self.variable_image();data[128:128+len(table)]=table
             with self.subTest(table=table),self.assertRaises(rel.RelocationError):rel.bind_variable(data,info,0x1000,0x82000000)
 
+    def test_function_stub_reference_table(self):
+        data,info=self.variable_image()
+        data[144:152]=words(0x0c00f240,0x0c00f2c0)
+        data[192:208]=words(0xe3e00000,0xe12fff1e,0xe1a00000,0x1060)
+        data[208:224]=words(0xe3e00000,0xe12fff1e,0xe1a00000,0)
+        data[224:252]=words(28<<4,1|(255<<8),0x40,1|(47<<8),0x10,1|(48<<8),0x14)
+        info['imports']=[dict(address=0x1040),dict(address=0x1050)]
+        changed,entries=rel.bind_function_references(bytes(data),info)
+        def immediate(w):return ((w&15)<<12)|(((w>>10)&1)<<11)|(((w>>28)&7)<<8)|((w>>16)&255)
+        self.assertEqual((immediate(rel.word(changed,144)),immediate(rel.word(changed,148))),(0x1040,0))
+        self.assertEqual(entries,[(0x1011,0x1040,'code'),(0x1015,0x1040,'code')])
+        self.assertEqual(changed[192:],bytes(data[192:]))
+        data[244:252]=words(1|(47<<8),0x7e)
+        with self.assertRaises(rel.RelocationError):rel.bind_function_references(bytes(data),info)
+
     def test_static_data_relocation_preserves_flags_and_bss(self):
         data=bytearray(288);struct.pack_into('<I',data,28,52)
         struct.pack_into('<8I',data,52,1,128,0x1000,0,64,64,5,16)

@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; 226,831 SceShell and 793,835 Paf instructions; no UI pixels | LibKernel 3.74 slow-path veneer at 0x81000482 (`sceKernelUnlockLwMutex` with kernel waiters) jumps to 0: its loader binding is unidentified |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; 226,972 SceShell and 793,838 Paf instructions; no UI pixels | `_sceKernelWaitSemaCB` (worker thread 104, callbacks registered): blocking callback wait not implemented |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -406,22 +406,30 @@ it. Paf then unlocks an LwMutex that has a kernel waiter. LibKernel's
 `sceKernelUnlockLwMutex` fast path tail-calls through a Thumb
 `movw/movt r12, #0; bx r12` veneer at 0x81000482. Seven such veneers
 (0x810002ac, 0x81000312, 0x81000482, 0x810004fc, 0x8100078e, 0x810007c4,
-0x81000816) have zero immediates. They are real slow paths, not dead code: unlock
-with kernel waiters (+4 nonzero) or invalid arguments, a foreign-thread TLS lookup,
-and the process-time paths taken when the `_sceKernelGetTimer5Reg` pointer is null.
-The audit found no writer for them:
-- The parsed relocation stream (1084 rows, the whole 0x4a4-byte segment, which ends
-  the file) does not cover them. None of the 11 import entries points at them.
-- `module_start` only registers addresses and reads the timer and process parameters.
-- ModuleMgr's import writer emits ARM `movw/movt/bx r12`, syscall or `bkpt` stubs into
-  import slots only, and rejects other existing words with 0x8002d00a.
-- No kernel module builds Thumb `movw/movt r12` encodings. Other user modules have
-  no such veneers.
+0x81000816) are zero in the original SELF too. Its three segments decrypt and
+decompress to exactly the converted ELF: complete zlib streams, nothing lost.
+They are not dead code. They are the slow paths for unlock with kernel waiters
+(+4 nonzero) or invalid arguments, for a foreign-thread TLS lookup, and for the
+process-time paths taken when the `_sceKernelGetTimer5Reg` pointer is null.
 
-The converted ELF has only its two LOAD segments and the relocation segment, and the
-original SELF is not kept locally to recheck the conversion. Pairing each veneer with
-an uncalled import stub would be an address-specific guess, so no target is assumed.
-The run stops with an AOT miss at pc 0. GXM is still not initialized and there are no
+Three independent decodings of the compressed relocation stream agree on all 1084
+rows: ours, psp2rela's layout and Vita3K's. None covers the veneers. The binding
+comes from the function import stubs instead. Each 16-byte stub's fourth word
+points to a reference table. ModuleMgr's import writer (0x81009c94) reads the
+16-byte stub and, for nonzero word 3, calls 0x81009514 with the stub address.
+That function treats code 0xff (RBASE) as a no-op. Every other row, such as
+THM_MOVW/MOVT, receives the stub address plus its addend; target segment 0xf or
+out-of-range offsets are rejected. Preparation now applies these tables offline
+with the existing checked variable-reference reader. Six LibKernel stubs carry
+tables, and they bind the seven veneers to `sceKernelGetThreadTLSAddr`,
+`_sceKernelGetThreadCpuAffinityMask`, `_sceKernelUnlockLwMutex` (twice) and the
+process-time `*Core` imports. Stubs without a table, and the homebrew corpus, are
+unchanged.
+
+The contended unlock now reaches `_sceKernelUnlockLwMutex`. The worker thread
+then calls `sceKernelWaitSemaCB`, which goes straight to `_sceKernelWaitSemaCB`.
+A blocking wait that dispatches notified callbacks is not implemented, so the run
+stops there with the import named. GXM is still not initialized and there are no
 LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,

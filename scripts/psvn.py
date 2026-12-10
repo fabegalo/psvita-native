@@ -230,6 +230,7 @@ def main():
     parser.add_argument('--clock-store',type=Path,default=LOCAL/'consoles/pch-1000/clock.txt',help='persistent console RTC offset (D11), created at 0 on first run')
     parser.add_argument('--clock-start',type=int,help='pin the console RTC UTC tick (microseconds since 0001-01-01) at session start, for reproducible replays')
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
+    parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
@@ -550,6 +551,32 @@ def registry_attributes(path,registry):
 UNIX_EPOCH_TICK=62135596800000000
 
 
+def console_idstorage(directory,output):
+    """D12: leaves imported from the maintainer's console (by SHA-256) or declared absent; nothing else exists."""
+    directory=directory.resolve()
+    if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('console IdStorage must remain in ignored local storage')
+    manifest=directory/'leaves.txt'
+    if not manifest.is_file():return ''
+    if manifest.stat().st_size>128*1024:raise ContentError('IdStorage manifest outside budget')
+    lines=manifest.read_bytes().decode('ascii').splitlines()
+    if not lines or lines[0].split()!=['psvn-idstorage-leaves','1']:raise ContentError('unsupported IdStorage manifest')
+    leaves={}
+    for line in lines[1:]:
+        fields=line.split()
+        if not fields:continue
+        if len(fields)!=2 or not re.fullmatch(r'0x[0-9a-fA-F]{1,4}',fields[0]):raise ContentError(f'invalid IdStorage manifest line: {line}')
+        leaf=int(fields[0],16)
+        # ksceIdStorageLookup 3.74 accepts leaves up to 0xffef.
+        if leaf>0xffef or leaf in leaves or len(leaves)>=1024:raise ContentError(f'IdStorage leaf {leaf:#x} out of range, duplicate or over budget')
+        if fields[1]=='absent':leaves[leaf]='absent';continue
+        if not re.fullmatch(r'[0-9a-f]{64}',fields[1]):raise ContentError(f'IdStorage leaf {leaf:#x} needs "absent" or a SHA-256')
+        data=(directory/f'{leaf:04x}.bin').read_bytes() if (directory/f'{leaf:04x}.bin').is_file() else b''
+        if len(data)!=512 or hashlib.sha256(data).hexdigest()!=fields[1]:raise ContentError(f'IdStorage leaf {leaf:#x} file is missing, not 512 bytes or does not match its SHA-256')
+        leaves[leaf]=data.hex()
+    output.write_bytes(('psvn-idstorage 1\n'+''.join(f'{leaf:#x} {value}\n' for leaf,value in sorted(leaves.items()))).encode('ascii'))
+    return str(output)
+
+
 def console_clock(path,pinned=None):
     """D11: UTC RTC tick at session start = host UTC + persistent per-console offset, unless pinned."""
     path=path.resolve()
@@ -611,7 +638,7 @@ def prepare(args,elf,info):
             raise ContentError('native artifact integrity mismatch')
         store=str(registry_store(args.registry_store,registry)) if registry else ''
         attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
-        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes]
+        command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt')]
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

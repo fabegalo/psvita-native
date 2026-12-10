@@ -47,6 +47,8 @@ struct KernelObjects {
     uint32_t rtc_date_format=0,rtc_time_format=0;
     // AppMgr 3.74 global copied by ksceAppMgrSystemParamDateTimeSetConf (zero-initialized BSS).
     std::array<uint8_t,20> appmgr_date_time_conf{};
+    // D12 read-only console IdStorage: imported 512-byte leaves, or nullopt for leaves declared absent.
+    std::optional<std::map<uint16_t,std::optional<std::array<uint8_t,512>>>> idstorage;
     uint32_t motion_state=0;
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;

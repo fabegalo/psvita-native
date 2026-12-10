@@ -52,6 +52,24 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
     }
     kernel.registry_store=file;
 }
+// Runtime form written by psvn.py after hash checks: "psvn-idstorage 1", then "<leaf> absent|<1024 hex>" lines.
+static void load_idstorage(Machine& machine,const std::string& file){
+    auto& kernel=*machine.kernel_objects;
+    std::ifstream input(file,std::ios::binary);std::string magic,leaf,value;unsigned version=0;
+    if(!(input>>magic>>version)||magic!="psvn-idstorage"||version!=1)throw Fault("unsupported console IdStorage");
+    auto hex=[](char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};
+    kernel.idstorage.emplace();
+    while(input>>leaf){
+        if(!(input>>value)||leaf.size()<3||leaf.size()>6||leaf.compare(0,2,"0x")||!std::all_of(leaf.begin()+2,leaf.end(),[&](char c){return hex(c)>=0;}))throw Fault("invalid console IdStorage record");
+        auto number=std::stoul(leaf,nullptr,16);std::optional<std::array<uint8_t,512>> data;
+        if(value!="absent"){
+            if(value.size()!=1024||!std::all_of(value.begin(),value.end(),[&](char c){return hex(c)>=0;}))throw Fault("invalid console IdStorage leaf data");
+            data.emplace();for(unsigned i=0;i<512;i++)(*data)[i]=uint8_t(hex(value[2*i])*16+hex(value[2*i+1]));
+        }
+        if(number>0xffef||kernel.idstorage->size()>=1024||!kernel.idstorage->emplace(uint16_t(number),data).second)throw Fault("console IdStorage leaf out of range, duplicate or over budget");
+    }
+    if(!input.eof())throw Fault("console IdStorage read failed");
+}
 // Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
 static void persist_registry_value(const std::string& file,const std::string& path,uint32_t value){
     std::ifstream input(file,std::ios::binary);std::string data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
@@ -92,7 +110,11 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
-    out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<"\n";
+    out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<" idstorage_leaves=";
+    if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
+        <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
+    else out<<"none";
+    out<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
     out<<"\n";
@@ -493,7 +515,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -599,6 +621,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             // AppMgr stores the copy under its mutex and returns the lock result; RTC is not changed here.
             kernel_objects->appmgr_date_time_conf=date_time_conf;
         }
+        else if(n=="vshIdStorageLookup"){
+            // VshBridge 3.74 bounds its kernel bounce buffer, then ksceIdStorageLookup checks the leaf and range.
+            const uint32_t leaf=r[0],offset=r[1],size=r[3];
+            if(size>0x200||offset>=0x200)result=0x80010016u;
+            else if(leaf>0xffef)result=0x80230001u;
+            else if(offset+size>0x200)result=0x80230000u;
+            else{
+                if(!kernel_objects->idstorage)fault(r[15],leaf,"console has no IdStorage store (D12)");
+                auto found=kernel_objects->idstorage->find(uint16_t(leaf));
+                if(found==kernel_objects->idstorage->end())fault(r[15],leaf,"IdStorage leaf is neither imported nor declared absent in the console store (D12)");
+                if(!found->second)result=0x80230005u;
+                else if(size)std::memcpy(ptr(r[2],size,true),found->second->data()+offset,size);
+            }
+        }
         else if(n=="vshRtcSetConf"){
             // RTC 3.74 ksceRtcSetConf: date format 0-2, time format 0-1, time zone -1439..1439 and DST 0..1440 minutes.
             if(r[0]>2||r[1]>1||r[2]+0x59fu>0xb3eu||r[3]>0x5a0u)result=0x80251000u;
@@ -624,6 +660,27 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             result=index<32?((mask>>index)&1u):0u;
             }
         }
+    }
+    else if(n=="_sceKernelGetRandomNumber"){
+        // SblSsMgr 3.74: copy the 8-byte option, fill a zeroed 64-byte buffer with `size` hardware random
+        // bytes (host CSPRNG here), then copy option[0] bytes out even when the fill was refused.
+        const uint32_t length=read(r[2],4);ptr(r[2],8);
+        if(!r[0])result=0x80010016u;
+        else if(length>0x40)result=0x8002710bu;
+        else{
+            std::array<uint8_t,64> buffer{};
+            if(r[1]>0x40)result=0x80010016u;
+            else{std::random_device device;for(uint32_t i=0;i<r[1];i++)buffer[i]=uint8_t(device());}
+            if(length)std::memcpy(ptr(r[0],length,true),buffer.data(),length);
+        }
+    }
+    else if(n=="sceKernelCheckDipsw"){
+        // Sysmem 3.74: bits 0x40-0xff need capability bit 1 (the system-program bit); every refusal is 0x80021001.
+        const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
+        const bool privileged=r[0]>0x3f&&r[0]<=0xff;
+        if(privileged&&!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
+        if(r[0]>0xff||(privileged&&!((*capability)[0]&0x40)))result=0x80021001u;
+        else result=(kernel_objects->dip_switches[r[0]/32]>>(r[0]%32))&1u;
     }
     else if(n=="_sceAppMgrGetStatusByName"){
         // The original DriverUser wrapper supplies the ignored 3.74 option words.
@@ -885,11 +942,12 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
         frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>8)throw Fault("unexpected runtime arguments");
+    if(argc>9)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
     if(argc>5&&argv[5][0])load_registry_store(m,argv[5],argc>7?argv[7]:"");
+    if(argc>8&&argv[8][0])load_idstorage(m,argv[8]);
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

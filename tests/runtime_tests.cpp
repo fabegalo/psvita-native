@@ -456,6 +456,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.rtc_base_tick=63087465599000000ull-model_query.microseconds;
         check(rtc_conf(2,0,uint32_t(-300),60)==0&&local_time(0x6200)==0&&date(2)==29&&date(3)==19&&date(4)==59,"configured zone and DST shift local time");
         k.rtc_time_zone_minutes=tz;k.rtc_dst_minutes=dst;
+        model_query.imports.emplace(0x30f0,Import{0x30f0,0x35c5acd4,0x58ba5a8d,"vshIdStorageLookup"});
+        auto lookup=[&](uint32_t leaf,uint32_t offset,uint32_t size){
+            model_cpu.r[15]=0x30f0;model_cpu.r[0]=leaf;model_cpu.r[1]=offset;model_cpu.r[2]=0x63e0;model_cpu.r[3]=size;model_query.service(model_cpu);return model_cpu.r[0];};
+        model_query.write(0x63e0,0xaaaaaaaa,4);
+        check(lookup(0x116,0,0x201)==0x80010016u&&lookup(0x116,0x200,0)==0x80010016u,"bridge bounds the bounce buffer first");
+        check(lookup(0xfff0,0,4)==0x80230001u&&lookup(0x116,0x1fe,4)==0x80230000u,"IdStorage leaf and range checks");
+        blocked=false;try{lookup(0x116,0,4);}catch(const Fault&){blocked=true;}check(blocked,"lookup without a D12 store stops");
+        k.idstorage.emplace();std::array<uint8_t,512> leaf{};for(unsigned i=0;i<512;i++)leaf[i]=uint8_t(i);
+        k.idstorage->emplace(0x100,leaf);k.idstorage->emplace(0x116,std::nullopt);
+        blocked=false;try{lookup(0x117,0,4);}catch(const Fault&){blocked=true;}check(blocked,"undeclared leaf stops");
+        check(lookup(0x116,0,4)==0x80230005u&&model_query.read(0x63e0,4)==0xaaaaaaaa,"declared-absent leaf returns the original missing-leaf error");
+        check(lookup(0x100,0x1fc,4)==0&&model_query.read(0x63e0,4)==0xfffefdfc,"imported leaf bytes are copied from the offset");
+        k.processes.at(1).capability->at(0)=0;
+        check(lookup(0x100,0,4)==0x80010058u,"IdStorage lookup requires a system program");
+        k.processes.at(1).capability->at(0)=0x40;k.idstorage.reset();
+        model_query.imports.emplace(0x3100,Import{0x3100,0xb36d5922,0x1c783fb2,"sceKernelCheckDipsw"});
+        auto dipsw=[&](uint32_t bit){model_cpu.r[15]=0x3100;model_cpu.r[0]=bit;model_query.service(model_cpu);return model_cpu.r[0];};
+        k.dip_switches[5]=1u<<25;k.dip_switches[1]=1;
+        check(dipsw(0xb9)==1&&dipsw(0xba)==0&&dipsw(0x20)==1&&dipsw(0x100)==0x80021001u,"DIP switches read the shared console bits");
+        k.processes.at(1).capability->at(0)=0;
+        check(dipsw(0xb9)==0x80021001u&&dipsw(0x20)==1,"bits from 0x40 need the system-program capability");
+        k.processes.at(1).capability->at(0)=0x40;k.dip_switches={};
+        model_query.imports.emplace(0x3110,Import{0x3110,0x1843f124,0xc37e818c,"_sceKernelGetRandomNumber"});
+        auto random=[&](uint32_t out,uint32_t size,uint32_t length){model_query.write(0x6380,length,4);
+            model_cpu.r[15]=0x3110;model_cpu.r[0]=out;model_cpu.r[1]=size;model_cpu.r[2]=0x6380;model_query.service(model_cpu);return model_cpu.r[0];};
+        std::memset(model_query.ptr(0x6390,0x50,true),0xaa,0x50);
+        check(random(0,4,4)==0x80010016u&&random(0x6390,4,0x41)==0x8002710bu&&model_query.read(0x6390,4)==0xaaaaaaaa,"random output and option length are checked first");
+        check(random(0x6390,0x41,8)==0x80010016u&&model_query.read(0x6390,4)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"refused fill still copies the zeroed buffer");
+        check(random(0x6390,4,8)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"only `size` bytes are random and `length` bytes are copied");
     }
     model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});
     auto set_key=[&](uint32_t category,uint32_t name,uint32_t value){model_cpu.r[15]=0x30c0;model_cpu.r[0]=category;model_cpu.r[1]=name;model_cpu.r[2]=value;model_query.service(model_cpu);return model_cpu.r[0];};

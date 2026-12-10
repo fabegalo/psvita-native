@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; 213,864 SceShell and 793,795 Paf instructions; no UI pixels | `vshIdStorageLookup` leaf 0x116 needs console IdStorage ([D12](architecture.md#d12--console-idstorage-proposal-awaiting-decision)) |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches and RNG; 214,520 SceShell and 793,799 Paf instructions; no UI pixels | `_sceKernelCreateTimer` (kernel timer objects) |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -364,9 +364,17 @@ under its mutex; it does not touch RTC. SceShell passed date format 2, time form
 formats and offsets, so local time is now UTC−5 for the stored UC2 zone. The
 registry (307 keys) and the clock offset file were unchanged. At 213,864
 instructions SceShell calls `vshIdStorageLookup(0x116, 0, buffer, 4)`. That needs
-per-unit IdStorage data, so it stops pending
-[D12](architecture.md#d12--console-idstorage-proposal-awaiting-decision). GXM is
-still not initialized and there are no LiveArea pixels.
+per-unit IdStorage data. Under
+[D12](architecture.md#d12--console-idstorage) the maintainer declared that leaf
+absent, so the lookup returns the original 0x80230005 and SceShell continues.
+`sceKernelCheckDipsw(0xb9)` follows Sysmem: bits 0x40–0xff need the
+system-program capability, and the retail profile's DIP bits are clear.
+`_sceKernelGetRandomNumber` follows SblSsMgr's checks and copy rules. The host
+CSPRNG stands in for the hardware RNG. SceShell's own unrolled division tables
+(at 0x8137cff8 and 0x8137d280) were AOT misses; their 64 Thumb entries are now
+explicit offline entries. At 214,520 SceShell instructions it calls
+`_sceKernelCreateTimer`, and kernel timer objects are not implemented. GXM is still
+not initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

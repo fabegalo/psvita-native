@@ -375,7 +375,7 @@ now follows `ksceRtcSetConf`: date format 0–2, time format 0–1, time zone
 −1439..1439 and DST 0..1440 minutes, else 0x80251000; all four are stored together.
 The other RTC setters and getters still stop.
 
-### D12 — console IdStorage (proposal, awaiting decision)
+### D12 — console IdStorage
 
 Current behavior: after `vshRtcSetConf`, original SceShell calls
 `vshIdStorageLookup(0x116, 0, buffer, 4)` after 213,864 instructions. VshBridge
@@ -386,7 +386,7 @@ first byte. Otherwise bit 0 stores a value of at most 31 from bytes 1–2, and
 bits 1 and 2 set two shell flags. IdStorage holds per-unit factory data and no
 console store exists, so the call stops.
 
-Proposal: one read-only IdStorage per console profile in ignored local storage
+On 2026-12-09 the maintainer approved this proposal: one read-only IdStorage per console profile in ignored local storage
 (`.local/consoles/pch-1000/idstorage/`). It holds only leaves imported from the
 maintainer's own console dump, each with its SHA-256, plus leaves the maintainer
 explicitly declares absent. A declared-absent leaf returns 0x80230005 as the
@@ -399,6 +399,14 @@ rejected); (c) leave the stop (SceShell cannot continue).
 Effect on shared state: one IdStorage per console, shared by every process and
 by direct and LiveArea launch, never written by the runtime. Real leaves
 contain unit-unique data and must stay local.
+
+Implementation: `psvn.py run --idstorage` (default
+`.local/consoles/pch-1000/idstorage/`) reads `leaves.txt`. Its first line is
+`psvn-idstorage-leaves 1`; each further line is `<leaf> absent` or `<leaf> <SHA-256>`,
+with the 512-byte leaf in `<leaf as 4 hex digits>.bin`. Hashes, sizes, the 0xffef
+leaf limit and duplicates are checked before the session starts. Without
+`leaves.txt` every lookup stops. The maintainer declared leaf 0x116 absent for the
+PCH-1000 profile on 2026-12-09.
 
 ### Shared runtime execution
 

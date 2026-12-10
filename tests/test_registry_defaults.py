@@ -58,6 +58,21 @@ class RegistryDefaultsChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'unsupported'):psvn.console_clock(clock)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_clock(Path(directory).parents[2]/'clock.txt')
 
+    def test_console_idstorage_accepts_only_hashed_or_absent_leaves(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store,output=Path(directory)/'idstorage',Path(directory)/'idstorage.txt'
+            self.assertEqual(psvn.console_idstorage(store,output),'')
+            store.mkdir();leaf=bytes(range(256))*2;(store/'0100.bin').write_bytes(leaf)
+            digest=psvn.hashlib.sha256(leaf).hexdigest()
+            (store/'leaves.txt').write_text(f'psvn-idstorage-leaves 1\n0x116 absent\n0x100 {digest}\n')
+            self.assertEqual(psvn.console_idstorage(store,output),str(output))
+            self.assertEqual(output.read_text(),f'psvn-idstorage 1\n0x100 {leaf.hex()}\n0x116 absent\n')
+            for bad,reason in ((f'0x100 {"0"*64}','SHA-256'),('0xfff0 absent','out of range'),('0x116 absent\n0x116 absent','duplicate'),('0x116 zero','absent')):
+                (store/'leaves.txt').write_text(f'psvn-idstorage-leaves 1\n{bad}\n')
+                with self.assertRaisesRegex(ValueError,reason):psvn.console_idstorage(store,output)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_idstorage(Path(directory).parents[2]/'idstorage',output)
+
     def test_console_store_is_created_once_from_invariant_keys(self):
         keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))
         self.assertEqual(keys,[('/CONFIG/ACCESSIBILITY/large_text',0xffffffff)])

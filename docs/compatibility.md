@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG and kernel timers; 226,882 SceShell and 793,799 Paf instructions; no UI pixels | `sceKernelCreateThreadForUser` (guest thread creation) |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; 226,831 SceShell and 793,835 Paf instructions; no UI pixels | LibKernel 3.74 slow-path veneer at 0x81000482 (`sceKernelUnlockLwMutex` with kernel waiters) jumps to 0: its loader binding is unidentified |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -375,10 +375,41 @@ CSPRNG stands in for the hardware RNG. SceShell's own unrolled division tables
 explicit offline entries. Kernel timers follow ThreadMgr 3.74. Create checks
 attributes (0x8002000e) and option size (0x8002000b). Start and stop return whether
 the timer was running. SetTimerEvent checks type ≤ 1 (0x8002000c) and a non-null
-interval (0x80020006). SceShell arms a 500 ms periodic event. Event delivery is
-visible only through timer waits, which still stop. At 226,882 SceShell instructions
-libkernel calls `sceKernelCreateThreadForUser`. Guest thread creation is not
-implemented. GXM is still not initialized and there are no LiveArea pixels.
+interval (0x80020006). SceShell arms a 500 ms periodic event.
+
+Guest threads follow ThreadMgr 3.74. `sceKernelCreateThreadForUser` copies the
+0x18-byte LibKernel parameters. It checks option size (0x8002000b), affinity
+(0x80028025), attributes (0x8002000e), priority (0x80028023) and stack size
+(0x80028024, rounded to 4 KiB). The thread is created dormant. Relative priorities
+0x100000e0–0x1000011f are based on 160 for the built-in full-game budget (ProcessMgr
+creates it with type 0x1000000) and on 96 for others. Valid ranges are 64–191 and
+64–251. `_sceKernelStartThread` copies the argument block to the new stack. The
+main thread now takes its priority and stack size from the process parameter:
+SceShellMain gets 0x100000ec (76) and 0x6000 bytes. Inherited priorities, options,
+SDK-dependent stacks above 32 MiB and non-system callers stop.
+
+The scheduler is still cooperative: the lowest priority value runs until it blocks.
+`_sceKernelWaitLwCond` releases the whole LwMutex count and blocks.
+`_sceKernelSignalLwCond` succeeds without waiters. Otherwise the woken thread
+queues on the LwMutex (kernel waiter count at +4) and takes it back with its saved
+count when unlocked through `_sceKernelUnlockLwMutex`. Wait timeouts and
+contended-lock timeouts stop. `vshRtcRegisterCallback` follows RTC 3.74: one
+callback (0x80251003 for a second one), notified at once with argument 0 when no
+alarm tick is armed. `sceKernelRegisterCallbackToEvent` keeps timer callbacks in UID
+order (invalid callback 0xc00280a1). A timer's first expiry with registered
+callbacks stops, because the expiry notification is not audited.
+`_sceRtcGetCurrentTick` returns the D11 UTC tick.
+
+SceShell's main thread starts a worker (priority 106), then waits on an LwCond.
+The worker registers the RTC callback and a callback on the 500 ms timer, and starts
+it. Paf then unlocks an LwMutex that has a kernel waiter. LibKernel's
+`sceKernelUnlockLwMutex` fast path tail-calls through a Thumb
+`movw/movt r12, #0; bx r12` veneer at 0x81000482. Seven such veneers
+(0x810002ac, 0x81000312, 0x81000482, 0x810004fc, 0x8100078e, 0x810007c4,
+0x81000816) have zero immediates. No SCE relocation, import entry or libkernel code
+patches them, and the loader mechanism that fills them is not identified. The run
+stops with an AOT miss at pc 0. No target is assumed. GXM is still not initialized
+and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

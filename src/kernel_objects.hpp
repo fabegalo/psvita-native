@@ -40,6 +40,7 @@ struct KernelObjects {
     uint64_t power_ticks=0;
     struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;};
     std::optional<RtcAlarm> rtc_alarm;
+    std::optional<uint32_t> rtc_callback;
     // D11 console RTC: UTC tick (microseconds since 0001-01-01) at session microsecond 0.
     std::optional<uint64_t> rtc_base_tick;
     // Set only by the original VSH through vshRtcSetConf; RTC 3.74 starts with all four at zero.
@@ -53,6 +54,9 @@ struct KernelObjects {
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;
     struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
+    // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
+    struct LwWaiter {uint32_t cond_uid,mutex_work,count;uint64_t sequence;};
+    std::map<int,LwWaiter> lw_waiters;uint64_t lw_sequence=0;
     std::map<uint32_t,LwCond> lwconds;
     struct MessagePipe {
         std::string name;
@@ -66,7 +70,7 @@ struct KernelObjects {
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span; the event is armed, not delivered.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval;};
-    struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;};
+    struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;std::vector<int> callbacks;};
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; notification and delivery are not implemented.
     struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0;};

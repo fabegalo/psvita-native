@@ -105,6 +105,37 @@ static uint32_t process_id(Machine& m,Cpu& c){
     if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
     return uint32_t(owner->second);
 }
+// ThreadMgr 3.74 user priorities: relative 0x100000e0-0x1000011f are based on 160 for the full-game budget (type 0x1000000)
+// and 96 otherwise; the result must lie in 64-191 (game) or 64-251. Returns 0 for an invalid priority.
+static uint32_t user_priority(ProcessBudget budget,uint32_t raw){
+    const bool game=budget==ProcessBudget::full_game;
+    if(raw&0x10000000u)raw=raw-0x10000000u-0xe0u<=0x3fu?raw-0x10000000u-(game?0x60u:0xa0u):0u;
+    else if(raw>0xfe)raw=0;
+    return raw<64||raw>(game?191u:251u)?0u:raw;
+}
+// Module-start and main threads keep the raw default when the budget class is unspecified.
+static int initial_priority(Machine& m,uint32_t raw){
+    if(m.process_budget==ProcessBudget::unspecified)return int(raw);
+    auto priority=user_priority(m.process_budget,raw);if(!priority)m.fault(0,raw,"initial thread priority outside the ThreadMgr user range");
+    return int(priority);
+}
+static Thread* lw_waiter(Machine& m,uint32_t cond_uid,uint32_t mutex_work,bool priority_order){
+    Thread* selected=nullptr;const KernelObjects::LwWaiter* best=nullptr;
+    for(auto& [id,waiter]:m.kernel_objects->lw_waiters){
+        if(waiter.cond_uid!=cond_uid||(!cond_uid&&waiter.mutex_work!=mutex_work))continue;
+        auto& thread=m.threads.at(id);
+        if(!best||(priority_order&&thread.priority<selected->priority)||((!priority_order||thread.priority==selected->priority)&&waiter.sequence<best->sequence)){selected=&thread;best=&waiter;}
+    }
+    return selected;
+}
+// A free lwmutex with kernel waiters passes ownership and the saved count to the next waiter.
+static void lw_mutex_handoff(Machine& m,uint32_t work){
+    if(m.read(work,4)||!m.read(work+4,4))return;
+    auto thread=lw_waiter(m,0,work,m.read(work+12,4)&0x2000);
+    if(!thread)m.fault(0,work,"lwmutex waiter count has no kernel waiter");
+    m.write(work+4,m.read(work+4,4)-1,4);m.write(work,uint32_t(thread->id),4);m.write(work+8,m.kernel_objects->lw_waiters.at(thread->id).count,4);
+    m.kernel_objects->lw_waiters.erase(thread->id);thread->state=Thread::ready;
+}
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
 static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
@@ -236,6 +267,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
         evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<instructions<<std::hex<<"\n";
     }
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
+    if(auto thread=threads.find(current);thread!=threads.end())evidence<<"thread="<<current<<" priority=0x"<<std::hex<<thread->second.priority<<" lr=0x"<<thread->second.cpu.r[14]<<std::dec<<" threads="<<threads.size()<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
@@ -459,6 +491,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
         int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
     }
+    else if(n=="_sceRtcGetCurrentTick"){
+        // RTC 3.74: UTC base tick + system time, copied out as 8 bytes; a null output reaches the kernel check.
+        if(!r[0])result=0x80251001u;
+        else{
+            if(!kernel_objects->rtc_base_tick)fault(r[15],im.nid,"console RTC has no base tick; D11 clock state is required");
+            uint64_t tick=*kernel_objects->rtc_base_tick+microseconds;ptr(r[0],8,true);write(r[0],uint32_t(tick),4);write(r[0]+4,uint32_t(tick>>32),4);
+        }
+    }
     else if(n=="_sceRtcGetCurrentClockLocalTime"){
         // RTC 3.74: base tick + system time + (time zone + DST) minutes, copied out as a 16-byte SceDateTime.
         if(!r[0])result=0x80251001u;
@@ -482,6 +522,84 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{auto name=string(r[0]);name.resize(std::min<std::size_t>(name.size(),31));
             int uid=next_id++;kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{name,r[2],r[3],current});result=uint32_t(uid);}
     }
+    else if(n=="sceKernelCreateThreadForUser"){
+        // ThreadMgr 3.74: copy the 0x18-byte LibKernel parameters {size, stack, attributes, affinity, option, caller}; names truncate to 31 bytes and are not retained.
+        ptr(r[3],0x18);
+        const uint32_t stack=read(r[3]+4,4),attributes=read(r[3]+8,4)|0x80000000u,affinity=read(r[3]+12,4),option=read(r[3]+16,4);
+        uint32_t priority=r[2];
+        const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
+        if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
+        if(option&&read(option,4)>0x1c)result=0x8002000bu;
+        else if(option)fault(r[15],option,"thread creation options are not audited");
+        else if(affinity&~0xf0000u)result=0x80028025u;
+        else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
+        else if(attributes&0x05785fffu)result=0x8002000eu;
+        else if(attributes&0x7a87a000u)fault(r[15],attributes,"thread attributes beyond the user marker are not audited");
+        else if(!priority)fault(r[15],im.nid,"inherited thread priority is not implemented");
+        else if(process_budget==ProcessBudget::unspecified&&(priority&0x10000000u||priority>191))fault(r[15],im.nid,"current process budget descriptor is unspecified");
+        else{
+            // Only the built-in full-game budget has type 0x1000000 in ProcessMgr 3.74.
+            priority=user_priority(process_budget,priority);
+            if(!priority)result=0x80028023u;
+            else if(stack>0x2000000u)fault(r[15],stack,"thread stacks above 32 MiB depend on the process SDK version");
+            else if(!((stack+0xfffu)&~0xfffu))result=0x80028024u;
+            else{
+                int id=create_thread(r[1],(stack+0xfffu)&~0xfffu,int(priority));
+                threads.at(id).state=Thread::dormant;
+                result=uint32_t(id);
+            }
+        }
+    }
+    else if(n=="_sceKernelStartThread"){
+        auto thread=threads.find(int(r[0]));
+        if(!r[0])result=0x80028022u;
+        else if(thread==threads.end()||!kernel_objects->thread_process.count(int(r[0])))result=0xc0028021u;
+        else if(thread->second.state!=Thread::dormant)fault(r[15],r[0],"starting a thread that is not dormant is not audited");
+        else{
+            // The argument block is copied to the top of the new thread's stack; r0/r1 carry its size and address.
+            auto& cpu=thread->second.cpu;
+            if(r[1]){std::vector<uint8_t> arguments(ptr(r[2],r[1]),ptr(r[2],r[1])+r[1]);
+                cpu.r[13]=(cpu.r[13]-r[1])&~7u;std::memcpy(ptr(cpu.r[13],r[1],true),arguments.data(),r[1]);}
+            cpu.r[0]=r[1];cpu.r[1]=r[1]?cpu.r[13]:0;thread->second.state=Thread::ready;
+        }
+    }
+    else if(n=="_sceKernelLockLwMutex"||n=="_sceKernelUnlockLwMutex"){
+        // LibKernel 3.74 enters these only after its atomic fast path sees contention or kernel waiters (+4).
+        auto work=r[0];auto found=lwmutexes.find(work);
+        if(found==lwmutexes.end()||read(work+16,4)!=uint32_t(found->second)||!r[1]||r[1]>0x7fffffffu)fault(r[15],im.nid,"invalid lwmutex work area or count");
+        auto owner=read(work,4),count=read(work+8,4);
+        if(n=="_sceKernelLockLwMutex"){
+            if(r[2])fault(r[15],im.nid,"lwmutex lock timeout is not implemented");
+            if(owner==uint32_t(current))fault(r[15],im.nid,"recursive kernel lwmutex lock is not audited");
+            if(!owner){write(work,uint32_t(current),4);write(work+8,r[1],4);}
+            else{write(work+4,read(work+4,4)+1,4);kernel_objects->lw_waiters[current]={0,work,r[1],kernel_objects->lw_sequence++};threads.at(current).state=Thread::waiting;}
+        }
+        else{
+            if(owner!=uint32_t(current)||r[1]>count)fault(r[15],im.nid,"lwmutex ownership/count mismatch");
+            write(work+8,count-r[1],4);if(count==r[1]){write(work,0,4);lw_mutex_handoff(*this,work);}
+        }
+    }
+    else if(n=="_sceKernelWaitLwCond"||n=="_sceKernelSignalLwCond"){
+        // ThreadMgr 3.74 copies the 16-byte work area and finds the condition by the UID in its first word.
+        if(!r[0])result=0x80020006u;
+        else{
+            ptr(r[0],16);auto uid=read(r[0],4);
+            auto condition=std::find_if(kernel_objects->lwconds.begin(),kernel_objects->lwconds.end(),[&](const auto& item){return item.second.uid==uid;});
+            if(condition==kernel_objects->lwconds.end())result=0xc00281c1u;
+            else if(n=="_sceKernelWaitLwCond"){
+                auto work=condition->second.mutex_work;
+                if(r[1])fault(r[15],im.nid,"lwcond wait timeout is not implemented");
+                if(read(work,4)!=uint32_t(current))fault(r[15],im.nid,"lwcond wait without owning its lwmutex is not audited");
+                kernel_objects->lw_waiters[current]={uid,work,read(work+8,4),kernel_objects->lw_sequence++};
+                write(work,0,4);write(work+8,0,4);threads.at(current).state=Thread::waiting;lw_mutex_handoff(*this,work);
+            }
+            // A signal without waiters succeeds; the woken thread then reacquires the lwmutex with its saved count.
+            else if(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000)){
+                auto& waiter=kernel_objects->lw_waiters.at(thread->id);waiter.cond_uid=0;
+                write(waiter.mutex_work+4,read(waiter.mutex_work+4,4)+1,4);lw_mutex_handoff(*this,waiter.mutex_work);
+            }
+        }
+    }
     else if(n=="_sceKernelCreateTimer"){
         // ThreadMgr 3.74 user path: attributes beyond 0x2980, then option sizes above 4, are rejected.
         if(r[1]&~0x2980u)result=0x8002000eu;
@@ -491,6 +609,13 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(name.empty()||name.size()>31||(r[1]&~0x100u))fault(r[15],im.nid,"timer name/public or limit attributes are not audited");
             int uid=next_id++;kernel_objects->timers.emplace(uid,KernelObjects::Timer{name,r[1]});result=uint32_t(uid);
         }
+    }
+    else if(n=="sceKernelRegisterCallbackToEvent"){
+        // ThreadMgr 3.74 checks the callback, then the event object, and inserts a node sorted by callback UID (duplicates allowed).
+        auto timer=kernel_objects->timers.find(int(r[0]));
+        if(!kernel_objects->callbacks.contains(int(r[1])))result=0xc00280a1u;
+        else if(timer==kernel_objects->timers.end())fault(r[15],r[0],"callback events other than timers are not implemented");
+        else{auto& list=timer->second.callbacks;list.insert(std::upper_bound(list.begin(),list.end(),int(r[1])),int(r[1]));}
     }
     else if(n=="sceKernelStartTimer"||n=="sceKernelStopTimer"||n=="sceKernelDeleteTimer"||n=="_sceKernelSetTimerEvent"){
         auto found=kernel_objects->timers.find(int(r[0]));
@@ -540,7 +665,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -639,6 +764,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(alarm_tick||r[1]!=1)fault(r[15],im.nid,"RTC alarm arming/alternate modes require clock, Syscon and callback support");
             // RTC 3.74 disarms with a zero software tick and Syscon counter -1 in both wire formats.
             kernel_objects->rtc_alarm=KernelObjects::RtcAlarm{0,r[1],0xffffffffu};
+        }
+        else if(n=="vshRtcRegisterCallback"){
+            // VshBridge converts the process UID; RTC 3.74 accepts one callback and notifies it at once with
+            // whether the armed alarm tick has passed (0 without an alarm tick).
+            auto callback=kernel_objects->callbacks.find(int(r[0]));
+            if(callback==kernel_objects->callbacks.end())fault(r[15],r[0],"RTC callback UID conversion failure is not audited");
+            if(kernel_objects->rtc_callback)result=0x80251003u;
+            else if(kernel_objects->rtc_alarm&&kernel_objects->rtc_alarm->tick)fault(r[15],im.nid,"RTC alarm-tick callback notification is not implemented");
+            else{callback->second.notify_count++;callback->second.notify_argument=0;kernel_objects->rtc_callback=r[0];}
         }
         else if(n=="_vshAppMgrSystemParamDateTimeSetConf"){
             // A null pointer reaches AppMgr, which dereferences it in kernel mode.
@@ -901,7 +1035,7 @@ static void begin_module_start(Machine& machine,Cpu& caller,size_t index,uint32_
     if(!machine.threads.contains(machine.current)||machine.kernel_objects->module_starts.size()>=16)machine.fault(caller.r[15],module.uid,"module start caller/nesting outside supported contract");
     if(!module.entry){module.state=ModuleState::started;module.references=1;if(output)machine.write(output,0,4);return;}
     std::vector<uint8_t> arguments;if(size){auto bytes=machine.ptr(address,size);arguments.assign(bytes,bytes+size);}
-    int owner=machine.current,id=machine.create_thread(module.entry,1024*1024,0x10000100);
+    int owner=machine.current,id=machine.create_thread(module.entry,1024*1024,initial_priority(machine,0x10000100));
     auto& thread=machine.threads.at(id);auto& cpu=thread.cpu;
     if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),arguments.data(),size);}
     cpu.r[0]=size;cpu.r[1]=size?cpu.r[13]:0;
@@ -923,6 +1057,9 @@ static void finish_module_starts(Machine& machine){
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
+    for(const auto& [uid,timer]:machine.kernel_objects->timers)
+        if(timer.running&&timer.event&&!timer.callbacks.empty()&&timer.accumulated+machine.microseconds-timer.started>=timer.event->interval)
+            machine.fault(0,uint32_t(uid),"timer event expiry callback notification is not audited");
     finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){
@@ -935,11 +1072,18 @@ static void run_ready(Machine& machine,unsigned budget){
     if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
 }
-void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024,0x10000100,1);
+void Machine::run(uint32_t entry,unsigned seconds){
+    // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
+    uint32_t main_priority=0x10000100,main_stack=1024*1024;
+    if(process_param&&read(process_param+4,4)==0x32505350u&&read(process_param,4)>=0x1c){
+        if(auto value=read(process_param+0x14,4))main_priority=read(value,4);
+        if(auto value=read(process_param+0x18,4))main_stack=read(value,4);
+    }
+    create_thread(entry,main_stack,initial_priority(*this,main_priority),1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
     for(auto& module:modules)if(module.dependency&&!module.system_id){
         module.state=ModuleState::starting;
-        if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,0x10000100);auto& thread=threads.at(current);auto& cpu=thread.cpu;
+        if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,initial_priority(*this,0x10000100));auto& thread=threads.at(current);auto& cpu=thread.cpu;
             while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
             if(thread.state==Thread::ready){thread.state=Thread::exited;thread.exit_status=int(cpu.r[0]);}
             if(!running||thread.exit_status){module.state=ModuleState::failed;fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");}
@@ -949,7 +1093,7 @@ void Machine::run(uint32_t entry,unsigned seconds){create_thread(entry,1024*1024
     for(auto& module:modules)if(!module.dependency){module.state=ModuleState::started;module.references=1;}
     auto& cpu=threads.at(1).cpu;
     cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
-    while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
+    while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited||pair.second.state==Thread::dormant;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
     auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;
         if(process_exited)out<<"guest_process_exit status="<<process_exit_status;else out<<"bounded_session_end";
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};

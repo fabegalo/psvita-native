@@ -148,6 +148,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto condition_uid=kernel.read(0x12a0,4);
     check(!call.r[0]&&condition_uid!=kernel.read(0x1290,4)&&kernel.read(0x12a4,4)==kernel.read(0x1290,4)&&!kernel.read(0x12a8,4)&&!kernel.read(0x12ac,4)&&kernel.read(0x12b0,4)==0xdeadbeef,"raw lwcond creation stores a real unique UID and original mutex UID layout without overrunning work");
     check(kernel.kernel_objects->lwconds.at(0x12a0).mutex_work==0x1280,"condition owns an actual shared mutex association");
+    {
+        auto third=kernel.create_thread(0x2001,4096,0x10000100);
+        for(auto [address,name]:{std::pair<uint32_t,const char*>{0x3090,"_sceKernelWaitLwCond"},{0x30a0,"_sceKernelSignalLwCond"},{0x30b0,"_sceKernelUnlockLwMutex"}})
+            kernel.imports.emplace(address,Import{address,1,address,name});
+        auto lw=[&](uint32_t address,uint32_t a,uint32_t b=0){call.r[15]=address;call.r[0]=a;call.r[1]=b;call.r[2]=0;kernel.service(call);return call.r[0];};
+        kernel.current=second;kernel.write(0x1280,uint32_t(second),4);kernel.write(0x1288,2,4);
+        check(lw(0x3090,0)==0x80020006u&&lw(0x3090,0x1300)==0xc00281c1u,"lwcond wait checks its work area and UID");
+        check(lw(0x3090,0x12a0)==0&&kernel.threads.at(second).state==Thread::waiting&&!kernel.read(0x1280,4)&&!kernel.read(0x1288,4),"lwcond wait releases the whole lwmutex count and blocks");
+        kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);
+        check(lw(0x30a0,0x12a0)==0&&kernel.threads.at(second).state==Thread::waiting&&kernel.read(0x1284,4)==1,"a signalled waiter queues on the lwmutex its signaller holds");
+        check(lw(0x30a0,0x12a0)==0,"a signal without waiters succeeds");
+        check(lw(0x30b0,0x1280,1)==0&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&!kernel.read(0x1284,4)&&kernel.kernel_objects->lw_waiters.empty(),
+            "unlock hands the lwmutex and the saved count to the woken waiter");
+        kernel.write(0x1280,0,4);kernel.write(0x1288,0,4);kernel.current=second;
+    }
     auto next_condition=kernel.next_id;call.r[15]=0x3070;call.r[0]=0x12c0;call.r[2]=1;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}
     check(blocked&&kernel.next_id==next_condition&&!kernel.kernel_objects->lwconds.contains(0x12c0),"unsupported condition attributes cannot create phantom objects");
     kernel.imports.emplace(0x3060,Import{0x3060,1,7,"_sceKernelDeleteLwMutex"});call.r[15]=0x3060;call.r[0]=0x1280;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}
@@ -430,6 +445,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto date=[&](unsigned i){return model_query.read(0x6200+2*i,2);};
     model_query.kernel_objects->rtc_base_tick=63932416496789012ull-model_query.microseconds;
     check(local_time(0x6200)==0&&date(0)==2026&&date(1)==12&&date(2)==9&&date(3)==12&&date(4)==34&&date(5)==56&&model_query.read(0x620c,4)==789012,"local time converts the console tick to a date");
+    model_query.imports.emplace(0x30b8,Import{0x30b8,0x3503487e,0x247ee33b,"_sceRtcGetCurrentTick"});
+    model_cpu.r[15]=0x30b8;model_cpu.r[0]=0;model_query.service(model_cpu);check(model_cpu.r[0]==0x80251001u,"current tick rejects a null output");
+    model_cpu.r[15]=0x30b8;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(!model_cpu.r[0]&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==63932416496789012ull,"current tick is the UTC console tick");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
     {
@@ -456,6 +475,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.rtc_base_tick=63087465599000000ull-model_query.microseconds;
         check(rtc_conf(2,0,uint32_t(-300),60)==0&&local_time(0x6200)==0&&date(2)==29&&date(3)==19&&date(4)==59,"configured zone and DST shift local time");
         k.rtc_time_zone_minutes=tz;k.rtc_dst_minutes=dst;
+        model_query.imports.emplace(0x30e8,Import{0x30e8,0x35c5acd4,0xc9970eda,"vshRtcRegisterCallback"});
+        auto rtc_callback=[&](uint32_t uid){model_cpu.r[15]=0x30e8;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
+        {auto notified=k.callbacks.at(116).notify_count;k.callbacks.at(116).notify_argument=5;
+            check(rtc_callback(116)==0&&k.rtc_callback==116u&&k.callbacks.at(116).notify_count==notified+1&&!k.callbacks.at(116).notify_argument,"RTC callback registration notifies at once without an alarm");
+            check(rtc_callback(116)==0x80251003u&&k.callbacks.at(116).notify_count==notified+1,"RTC accepts a single callback");
+            k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;}
         model_query.imports.emplace(0x30f0,Import{0x30f0,0x35c5acd4,0x58ba5a8d,"vshIdStorageLookup"});
         auto lookup=[&](uint32_t leaf,uint32_t offset,uint32_t size){
             model_cpu.r[15]=0x30f0;model_cpu.r[0]=leaf;model_cpu.r[1]=offset;model_cpu.r[2]=0x63e0;model_cpu.r[3]=size;model_query.service(model_cpu);return model_cpu.r[0];};
@@ -496,7 +521,32 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(timer_call(0x3150,timer,2,0x63e0,1)==0x8002000cu&&timer_call(0x3150,timer,1,0,1)==0x80020006u,"timer event type and interval are checked");
         check(timer_call(0x3150,timer,1,0x63e0,1)==0&&k.timers.at(int(timer)).event->interval==500000,"timer event is armed");
         check(timer_call(0x3130,timer)==0&&timer_call(0x3130,timer)==1&&timer_call(0x3140,timer)==1&&timer_call(0x3140,timer)==0,"start and stop return the previous running state");
+        model_query.imports.emplace(0x3168,Import{0x3168,0x859a24b1,0x76fb37e9,"sceKernelRegisterCallbackToEvent"});
+        check(timer_call(0x3168,timer,0x7fff)==0xc00280a1u&&timer_call(0x3168,timer,116)==0&&timer_call(0x3168,timer,101)==0&&
+            k.timers.at(int(timer)).callbacks==std::vector<int>{101,116},"event callbacks are checked and kept in callback UID order");
+        blocked=false;try{timer_call(0x3168,0x7fff,116);}catch(const Fault&){blocked=true;}check(blocked,"non-timer callback events stop");
         check(timer_call(0x3160,timer)==0&&timer_call(0x3130,timer)==0xc0028241u,"deleted timer UID is invalid");
+        model_query.imports.emplace(0x3170,Import{0x3170,0x859a24b1,0,"sceKernelCreateThreadForUser"});
+        model_query.imports.emplace(0x3180,Import{0x3180,0x859a24b1,0,"_sceKernelStartThread"});
+        auto thread_params=[&](uint32_t stack,uint32_t attributes,uint32_t affinity=0){
+            model_query.write(0x63a0,0x18,4);model_query.write(0x63a4,stack,4);model_query.write(0x63a8,attributes,4);
+            model_query.write(0x63ac,affinity,4);model_query.write(0x63b0,0,4);model_query.write(0x63b4,0,4);return 0x63a0u;};
+        auto budget=model_query.process_budget;model_query.process_budget=ProcessBudget::other;
+        check(timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x2000,0,1))==0x80028025u&&
+            timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x2000,0x4000))==0x8002000eu,"thread affinity and attributes are checked");
+        check(timer_call(0x3170,0x63f0,0x1001,0x10000200,thread_params(0x2000,0))==0x80028023u&&timer_call(0x3170,0x63f0,0x1001,40,thread_params(0x2000,0))==0x80028023u&&
+            timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0,0))==0x80028024u,"thread priority and stack size are checked");
+        const uint32_t worker=timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x1800,0));
+        check(int32_t(worker)>0&&model_query.threads.at(int(worker)).priority==0x6a&&model_query.threads.at(int(worker)).stack_size==0x2000&&
+            model_query.threads.at(int(worker)).state==Thread::dormant,"a non-game relative priority is based on 96 and the thread is created dormant");
+        model_query.write(0x6380,0x11223344,4);
+        check(timer_call(0x3180,0)==0x80028022u&&timer_call(0x3180,0x7fff)==0xc0028021u&&timer_call(0x3180,worker,4,0x6380)==0,"start checks the thread UID");
+        {auto& cpu=model_query.threads.at(int(worker)).cpu;
+            check(model_query.threads.at(int(worker)).state==Thread::ready&&cpu.r[0]==4&&model_query.read(cpu.r[1],4)==0x11223344&&cpu.r[15]==0x1001,"start copies the arguments to the new stack");}
+        model_query.process_budget=ProcessBudget::full_game;
+        const uint32_t game_worker=timer_call(0x3170,0x63f0,0x1001,0x10000100,thread_params(0x1000,0));
+        check(model_query.threads.at(int(game_worker)).priority==0xa0,"the full-game budget bases relative priorities on 160");
+        model_query.threads.erase(int(worker));model_query.threads.erase(int(game_worker));model_query.process_budget=budget;
         check(random(0x6390,4,8)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"only `size` bytes are random and `length` bytes are copied");
     }
     model_query.imports.emplace(0x30c0,Import{0x30c0,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});

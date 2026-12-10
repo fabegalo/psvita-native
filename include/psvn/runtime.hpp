@@ -35,7 +35,7 @@ struct Cpu {
     void fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned vm);
 };
 struct Region {uint32_t base,size,flags;std::vector<uint8_t> data;};
-struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited} state=ready;uint64_t wake=0;
+struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant} state=ready;uint64_t wake=0;
     uint32_t stack_base=0,stack_size=0;int exit_status=0;};
 struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;

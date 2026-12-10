@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; 226,972 SceShell and 793,838 Paf instructions; no UI pixels | `_sceKernelWaitSemaCB` (worker thread 104, callbacks registered): blocking callback wait not implemented |
+| Original 3.74 SceShell/LiveArea | Original Paf initialized; SceShell resumed and printed its original 3.74 build identification | With D9 direct entry, the D10 UC2 store and the D11 clock: AppMgr date/time and RTC time zone/DST configured; D12 IdStorage, DIP switches, RNG, kernel timers, guest threads, LwCond wait/signal and the RTC callback; LibKernel stub reference tables bound offline; contended LwMutex unlock reaches the kernel slow path; semaphore CB wait delivers the RTC callback; 227,166 SceShell and 794,418 Paf instructions; no UI pixels | Main thread calls `_sceIoDevctl`: device control not implemented |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -428,9 +428,24 @@ unchanged.
 
 The contended unlock now reaches `_sceKernelUnlockLwMutex`. The worker thread
 then calls `sceKernelWaitSemaCB`, which goes straight to `_sceKernelWaitSemaCB`.
-A blocking wait that dispatches notified callbacks is not implemented, so the run
-stops there with the import named. GXM is still not initialized and there are no
-LiveArea pixels.
+ThreadMgr 0x81011bc0 handles `WaitSema` and `WaitSemaCB` alike:
+- Need ≤ 0 or above the maximum returns 0x8002000f.
+- A CB wait first runs the thread's notified callbacks (0x8100c110) with
+  (notifyId 0xffffffff, count, argument, common). Count and argument are cleared
+  before the call, and a nonzero return deletes the callback.
+- Tokens are taken unless a queued waiter goes first (0x81011b88): any waiter in
+  FIFO order, or one of equal or higher priority with attribute 0x2000.
+- Otherwise the thread blocks. `SignalSema` (0x810125a8) hands tokens to waiters in
+  queue order until one does not fit.
+- `ksceKernelNotifyCallback` wakes an owner blocked in a CB wait with 0x800280a2,
+  and the wait then reruns its callbacks.
+
+The runtime keeps a blocked thread's PC on the import stub, so a grant or a
+callback wake re-enters the same service. Timeouts, deleting a semaphore with
+waiters, and polling with waiters stop explicitly. The worker now delivers the
+pending RTC callback and continues. The main thread then calls `_sceIoDevctl`,
+which is not implemented, so the run stops there with the import named. GXM is
+still not initialized and there are no LiveArea pixels.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

@@ -136,6 +136,55 @@ static void lw_mutex_handoff(Machine& m,uint32_t work){
     m.write(work+4,m.read(work+4,4)-1,4);m.write(work,uint32_t(thread->id),4);m.write(work+8,m.kernel_objects->lw_waiters.at(thread->id).count,4);
     m.kernel_objects->lw_waiters.erase(thread->id);thread->state=Thread::ready;
 }
+// ThreadMgr 3.74 semaphore queues are FIFO, or by priority then arrival with attribute 0x2000.
+static Thread* sema_waiter(Machine& m,int sema){
+    Thread* selected=nullptr;uint64_t best=0;bool priority=m.semaphores.at(sema).attributes&0x2000;
+    for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
+        if(waiter.sema!=sema||waiter.granted)continue;auto& thread=m.threads.at(id);
+        if(!selected||(priority&&thread.priority<selected->priority)||((!priority||thread.priority==selected->priority)&&waiter.sequence<best)){selected=&thread;best=waiter.sequence;}
+    }
+    return selected;
+}
+// ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
+// in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
+static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument){
+    callback.notify_count++;callback.notify_argument=argument;
+    auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
+    if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted){
+        m.kernel_objects->sema_waiters.erase(waiter);m.threads.at(callback.thread).state=Thread::ready;
+    }
+}
+// ThreadMgr 3.74 0x8100c110 runs the calling thread's notified callbacks as
+// (notifyId, count, argument, common), clearing count/argument first; a nonzero return deletes it.
+static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&)> then){
+    for(auto& [uid,callback]:m.kernel_objects->callbacks){
+        if(callback.thread!=m.current||!callback.notify_count)continue;
+        auto count=callback.notify_count,argument=callback.notify_argument;callback.notify_count=callback.notify_argument=0;
+        m.call_guest(c,callback.function,{0xffffffffu,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
+            if(result)m.kernel_objects->callbacks.erase(uid);
+            then(m,c);
+        });
+        return true;
+    }
+    return false;
+}
+static void finish_after_callbacks(Machine& m,Cpu& c,uint32_t result){
+    if(!run_callback(m,c,[=](Machine& m,Cpu& c){finish_after_callbacks(m,c,result);}))m.finish_service(c,result);
+}
+// ThreadMgr 3.74 0x81011bc0 after argument checks: a CB wait runs pending callbacks, then takes
+// tokens unless a queued waiter goes first (0x81011b88); otherwise the thread blocks with its PC
+// on the import stub, so a wake re-enters this service.
+static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout){
+    if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c){wait_semaphore(m,c,uid,need,callbacks,timeout);}))return;
+    auto& object=m.semaphores.at(uid);auto first=sema_waiter(m,uid);
+    if(first&&!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
+    bool ahead=first&&(!(object.attributes&0x2000)||first->priority<=m.threads.at(m.current).priority);
+    if(!ahead&&need<=uint32_t(object.count)){object.count-=int(need);m.finish_service(c,0);return;}
+    if(!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
+    if(timeout)m.fault(c.r[15],timeout,"semaphore wait timeout is not implemented");
+    m.kernel_objects->sema_waiters[m.current]={uid,need,callbacks,false,m.kernel_objects->lw_sequence++};
+    m.threads.at(m.current).state=Thread::waiting;c.exclusive=false;m.service_redirected=true;
+}
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
 static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
@@ -443,20 +492,41 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(object!=semaphores.end())fault(r[15],im.nid,"named semaphore handle lifetime is not implemented");
         result=0x8002450au;
     }
-    else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"||n=="sceKernelWaitSema"){
+    else if(n=="sceKernelWaitSema"||n=="_sceKernelWaitSema"||n=="_sceKernelWaitSemaCB"){
+        // ThreadMgr 3.74 checks need > 0, the UID, then need <= maximum before waiting.
+        auto waiter=kernel_objects->sema_waiters.find(current);
+        if(waiter!=kernel_objects->sema_waiters.end()){
+            if(!waiter->second.granted)fault(r[15],im.nid,"semaphore waiter resumed without a grant or callback wake");
+            bool callbacks=waiter->second.callbacks;kernel_objects->sema_waiters.erase(waiter);
+            if(callbacks)finish_after_callbacks(*this,c,0);else finish_service(c,0);
+        }
+        else if(int32_t(r[1])<=0)result=0x8002000fu;
+        else if(!semaphores.contains(int(r[0])))result=0xc0028101u;
+        else if(r[1]>uint32_t(semaphores.at(int(r[0])).maximum))result=0x8002000fu;
+        else wait_semaphore(*this,c,int(r[0]),r[1],n=="_sceKernelWaitSemaCB",r[2]);
+    }
+    else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"){
         auto found=semaphores.find(int(r[0]));
+        bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==int(r[0]);});
         if(found==semaphores.end())result=0xc0028101u;
-        else if(n=="sceKernelDeleteSema")semaphores.erase(found);
+        else if(n=="sceKernelDeleteSema"){if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");semaphores.erase(found);}
         else{
             auto& object=found->second;
             if(!r[1]||r[1]>0x7fffffffu)fault(r[15],im.nid,"semaphore token request outside supported range");
             if(n=="sceKernelSignalSema"){
                 if(uint64_t(object.count)+r[1]>uint32_t(object.maximum))result=0x80028103u;
-                else object.count+=int(r[1]);
-            }else if(r[1]>uint32_t(object.count)){
-                if(n=="sceKernelPollSema")result=0x80028102u;
-                else fault(r[15],im.nid,"semaphore wait requires scheduler wakeup/timeout support");
-            }else{if(n=="sceKernelWaitSema"&&r[2])fault(r[15],im.nid,"semaphore timeout accounting is not implemented");object.count-=int(r[1]);}
+                else{
+                    // ThreadMgr 3.74 0x810125a8 hands tokens to queued waiters in order until one does not fit.
+                    object.count+=int(r[1]);
+                    while(auto thread=sema_waiter(*this,found->first)){
+                        auto& next=kernel_objects->sema_waiters.at(thread->id);
+                        if(next.need>uint32_t(object.count))break;
+                        object.count-=int(next.need);next.granted=true;thread->state=Thread::ready;
+                    }
+                }
+            }else if(waiters)fault(r[15],im.nid,"semaphore poll with queued waiters is not audited");
+            else if(r[1]>uint32_t(object.count))result=0x80028102u;
+            else object.count-=int(r[1]);
         }
     }
     else if(n=="sceKernelCreateMsgPipe"||n=="_sceKernelCreateMsgPipeWithLR"){
@@ -748,7 +818,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                             auto callback=kernel_objects->callbacks.find(slot->callback);
                             // RegMgr frees slots whose callback no longer exists while scanning them.
                             if(callback==kernel_objects->callbacks.end()){if(!slot->started||watched)slot.reset();}
-                            else if(watched){callback->second.notify_count++;callback->second.notify_argument=0;}
+                            else if(watched)notify_callback(*this,callback->second,0);
                         }
                     }
                 }
@@ -772,7 +842,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(callback==kernel_objects->callbacks.end())fault(r[15],r[0],"RTC callback UID conversion failure is not audited");
             if(kernel_objects->rtc_callback)result=0x80251003u;
             else if(kernel_objects->rtc_alarm&&kernel_objects->rtc_alarm->tick)fault(r[15],im.nid,"RTC alarm-tick callback notification is not implemented");
-            else{callback->second.notify_count++;callback->second.notify_argument=0;kernel_objects->rtc_callback=r[0];}
+            else{notify_callback(*this,callback->second,0);kernel_objects->rtc_callback=r[0];}
         }
         else if(n=="_vshAppMgrSystemParamDateTimeSetConf"){
             // A null pointer reaches AppMgr, which dereferences it in kernel mode.

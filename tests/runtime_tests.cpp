@@ -238,6 +238,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     token.r[15]=0x3080;token.r[0]=0x1000;token.r[1]=0x2080;token.r[2]=0;token.r[3]=0x1100;sema.service(token);auto shared_uid=token.r[0];
     check(sema.semaphores.at(int(shared_uid)).attributes==0x2080&&sema.semaphores.at(int(shared_uid)).count==0&&sema.semaphores.at(int(shared_uid)).maximum==3,"raw semaphore creation preserves actual count and priority/openable attributes");
     blocked=false;try{invoke(1,0x1000);}catch(const Fault&){blocked=true;}check(blocked,"opening an existing shared semaphore stops until handle lifetime is implemented");
+    {
+        // ThreadMgr 3.74 0x81011bc0 / 0x810125a8 / 0x8100c110 semaphore waits, grants and callback delivery.
+        auto first=sema.create_thread(0x2001,4096,100),second=sema.create_thread(0x2001,4096,100);
+        sema.imports.emplace(0x3200,Import{0x3200,1,0x10,"_sceKernelWaitSemaCB"});
+        auto& objects=*sema.kernel_objects;auto& waiters=objects.sema_waiters;
+        auto wait=[&](int thread,uint32_t id,uint32_t need){sema.current=thread;token.r[15]=0x3200;token.r[14]=0x4000;token.r[0]=id;token.r[1]=need;token.r[2]=0;sema.service(token);return token.r[0];};
+        check(wait(first,shared_uid,0)==0x8002000fu&&wait(first,shared_uid,4)==0x8002000fu&&wait(first,0x7777,1)==0xc0028101u,"wait checks need, UID and maximum");
+        wait(first,shared_uid,2);
+        check(sema.threads.at(first).state==Thread::waiting&&token.r[15]==0x3200&&waiters.at(first).need==2,"an empty semaphore blocks with the PC on the import stub");
+        Cpu other=sema.threads.at(second).cpu;
+        auto signal=[&](uint32_t count){sema.current=second;other.r[15]=0x3030;other.r[0]=shared_uid;other.r[1]=count;sema.service(other);return other.r[0];};
+        check(signal(1)==0&&sema.threads.at(first).state==Thread::waiting&&sema.semaphores.at(int(shared_uid)).count==1,"a signal that does not fit the first waiter keeps it queued");
+        check(signal(1)==0&&sema.threads.at(first).state==Thread::ready&&waiters.at(first).granted&&!sema.semaphores.at(int(shared_uid)).count,"a fitting signal hands the tokens over");
+        check(wait(first,shared_uid,2)==0&&token.r[15]==0x4000&&waiters.empty(),"the woken waiter re-enters and returns success");
+        objects.callbacks.emplace(900,KernelObjects::Callback{"cb",0x5001,0x77,first,2,9});
+        sema.semaphores.at(int(shared_uid)).count=1;wait(first,shared_uid,1);
+        check(token.r[15]==0x5001&&token.r[0]==0xffffffffu&&token.r[1]==2&&token.r[2]==9&&token.r[3]==0x77&&token.r[14]==Machine::guest_return_address&&!objects.callbacks.at(900).notify_count,
+            "a CB wait first runs the notified callback with notifyId, count, argument and common");
+        token.r[0]=1;token.r[15]=Machine::guest_return_address;sema.dispatch(token,1);
+        check(!objects.callbacks.contains(900)&&token.r[15]==0x4000&&token.r[0]==0&&!sema.semaphores.at(int(shared_uid)).count,"a nonzero callback return deletes it and the wait then takes the tokens");
+    }
     Machine ipc;ipc.map(0x1000,4096,6);Cpu endpoint;
     std::vector<std::string> pipe_calls={"_sceKernelCreateMsgPipeWithLR","_sceKernelGetMsgPipeInfo","sceKernelDeleteMsgPipe"};
     for(unsigned i=0;i<pipe_calls.size();i++)ipc.imports.emplace(0x3000+i*16,Import{0x3000+i*16,1,i,pipe_calls[i]});
@@ -480,6 +501,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         {auto notified=k.callbacks.at(116).notify_count;k.callbacks.at(116).notify_argument=5;
             check(rtc_callback(116)==0&&k.rtc_callback==116u&&k.callbacks.at(116).notify_count==notified+1&&!k.callbacks.at(116).notify_argument,"RTC callback registration notifies at once without an alarm");
             check(rtc_callback(116)==0x80251003u&&k.callbacks.at(116).notify_count==notified+1,"RTC accepts a single callback");
+            k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;
+            auto owner=k.callbacks.at(116).thread;model_query.threads[owner].state=Thread::waiting;k.sema_waiters[owner]={1,1,true,false,0};
+            check(rtc_callback(116)==0&&k.sema_waiters.empty()&&model_query.threads.at(owner).state==Thread::ready,"a notification wakes its owner from a CB wait");
             k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;}
         model_query.imports.emplace(0x30f0,Import{0x30f0,0x35c5acd4,0x58ba5a8d,"vshIdStorageLookup"});
         auto lookup=[&](uint32_t leaf,uint32_t offset,uint32_t size){

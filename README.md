@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/psvita-native-banner.webp" alt="psvita-native concept art: PS Vita, ARM processor and offline AOT recompilation" width="100%" />
+<img src="docs/assets/psvita-native-banner.png" alt="psvita-native concept art: PS Vita, ARM processor and offline AOT recompilation" width="100%" />
 
 </div>
 

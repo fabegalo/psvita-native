@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/psvita-native-banner.webp" alt="Arte conceitual do psvita-native: PlayStation Vita, processador ARM e recompilação AOT" width="100%" />
+<img src="docs/assets/psvita-native-banner.png" alt="Arte conceitual do psvita-native: PlayStation Vita, processador ARM e recompilação AOT" width="100%" />
 
 </div>
 

@@ -16,7 +16,8 @@ struct KernelObjects {
     const StartupContext startup_context;
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
-    struct Process {std::optional<std::string> app_name;int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability;uint32_t power_locks=0,power_suspend_locks=0;std::optional<uint64_t> pending_power_activity;};
+    struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<uint64_t> pending_power_activity;
+        std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;};
     std::map<int,Process> processes{{1,{}}};
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
@@ -33,6 +34,8 @@ struct KernelObjects {
     std::map<std::string,RegistryAttributes> registry_attributes;
     std::map<uint32_t,std::string> registry_parameters;
     std::map<int,int> thread_process{{1,1}};
+    // IoFileMgr's thread-local I/O priority; independent of the CPU scheduler priority.
+    std::map<int,uint32_t> io_thread_priorities;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
     std::optional<uint32_t> wakeup_factor;
@@ -49,6 +52,33 @@ struct KernelObjects {
     uint32_t rtc_date_format=0,rtc_time_format=0;
     // AppMgr 3.74 global copied by ksceAppMgrSystemParamDateTimeSetConf (zero-initialized BSS).
     std::array<uint8_t,20> appmgr_date_time_conf{};
+    // D15 AppMgr 3.74: semantic fields of the 20 application slots and 20 running-list entries.
+    struct Application {uint32_t id,type;int pid;std::string name;std::map<uint32_t,std::string> user_drive_mounts;};
+    struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
+    std::array<std::optional<Application>,20> applications;
+    std::array<std::optional<RunningApplication>,20> running_applications;
+    std::optional<int> shell_pid;
+    // Per display head, base-plane and overlay-plane owner PIDs.
+    std::array<std::array<int,2>,2> display_owner{{{-1,-1},{-1,-1}}};
+    // AppMgr 3.74 initializes (merge setting, alpha) to (2, 256); Display has two destinations.
+    std::array<uint32_t,2> appmgr_merge_conf{{2,256}};
+    std::array<std::array<uint32_t,2>,2> display_merge_conf{{{2,256},{2,256}}};
+    bool display_merge_configured=false;
+    std::array<uint32_t,2> display_invert{};
+    bool display_color_configured=false;
+    // Ctrl 3.74 remapping-enable byte at 0x81009c70; the retained 16-byte map is not yet modelled.
+    bool ctrl_remapping_enabled=false;
+    // D17: AVConfig after the original boot callback phase 0x200, before any display-on request.
+    struct AvConfig {uint32_t mode,volume_limit;bool display_on=false;};
+    std::optional<AvConfig> avconfig;
+    // One console-owned shared GXM parameter allocation; opening it from another process is not yet supported.
+    struct GxmParameterBuffer {uint32_t base,size;int block,owner;uint32_t references=1;};
+    std::optional<GxmParameterBuffer> shared_gxm_parameter_buffer;
+    uint32_t audio_adopt_mode=0;
+    // Foreground snapshot from AppMgr 3.74 0x81005bbc, initialized before shell declaration.
+    std::array<int32_t,7> foreground{{-1,-1,-1,-1,0,-1,0}};
+    struct ShellWatchdog {uint64_t refreshed,next_check;};
+    std::optional<ShellWatchdog> shell_watchdog;
     // D12 read-only console IdStorage: imported 512-byte leaves, or nullopt for leaves declared absent.
     std::optional<std::map<uint16_t,std::optional<std::array<uint8_t,512>>>> idstorage;
     // D13 SdStor 3.74 slot activation flags (byte +0x26 bit 0 per slot), as bits 1 (game card), 2 (memory card) and 4 (usd).

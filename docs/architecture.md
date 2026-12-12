@@ -293,7 +293,11 @@ such as `/CONFIG/NET/01-30/...` are left out, because how they expand into
 instances is not verified. The header records the SHA-256 of the firmware
 defaults. A store created from other defaults stops, since migration is not
 implemented. The runtime loads the store before any guest thread exists. System-
-parameter IDs map to key paths, and named reads look up the same values. Original
+parameter IDs map to key paths, and named reads look up the same values.
+With an explicit retail region, bindings also include region-dependent integer
+parameters such as system language; the invariant source manifest is still
+verified first. Utility reads use that same store and attribute checks, and
+prepared receipts bind the selected product code. Original
 RegMgr 3.74 derives `region_no` from
 `ksceSblAimgrGetProductCode`. Retail codes 0x103-0x10d map to J1, UC2, CEL, KR2, CEK, MX2, AU3,
 E12, TW1, RU3 and CN9. TEST/TOOL/DEX codes 0x100-0x102 choose a region from
@@ -407,6 +411,9 @@ with the 512-byte leaf in `<leaf as 4 hex digits>.bin`. Hashes, sizes, the 0xffe
 leaf limit and duplicates are checked before the session starts. Without
 `leaves.txt` every lookup stops. The maintainer declared leaf 0x116 absent for the
 PCH-1000 profile on 2026-12-09.
+On 2026-12-12 the maintainer also explicitly declared optional leaves 0x118 and
+0x11b absent for the virtual PCH-1000 profile, allowing the original AVConfig
+missing-leaf branches without physical dumps or manufactured calibration data.
 
 ### D13 — console removable-media slots
 
@@ -507,29 +514,33 @@ further line is `<partition> absent` for one of the 14 SdStor 3.74 partition
 names. Opening `sdstor0:int-lp-ign-<partition>` returns 0x80010013 for a declared
 partition. Any other partition, or a console with no map, stops.
 
-### D15 — AppMgr application table (proposed)
+### D15 — AppMgr application table (approved 2026-12-12)
 
-Current behavior: after media detection, SceShell's main thread calls
-`_sceAppMgrDeclareShellProcess2("NPXS19999", block)`. The runtime has no AppMgr
-state, so the call stops. The AppMgr 3.74 audit (export 0x8103566d, core
+The maintainer approved the shared faithful-HLE application table, running list,
+audited display/audio ownership and guest-clock watchdog in chat on 2026-12-12.
+
+After media detection, SceShell's main thread calls
+`_sceAppMgrDeclareShellProcess2("NPXS19999", block)`. This now registers the
+shell in the shared runtime. The AppMgr 3.74 audit (export 0x8103566d, core
 0x810094dc) shows these steps:
 - It copies an 8-byte block from the second argument and does not use it again.
   It copies the name with a limit of 0x20 bytes; an unterminated name returns
   0x8002710b.
 - A caller that `ksceSblACMgrIsSceShell` rejects gets 0x8080201f. So does a second
   declaration, once the shell PID is recorded (0x8104f028).
-- It fills the shell slot of a 20-entry application table (0x2400 bytes each,
+- It fills the shell slot of a 20-entry application table (0x2410-byte stride,
   0x8100320c): app ID 0x1002, type 0x12, PID and name.
 - It enters the shell into a 20-entry running-application list (0x74 bytes each,
   0x81008628). Then it runs the foreground update (0x81008198), which calls
-  `ksceDisplaySetOwner` and `ksceAudioOutSetAdoptMode`. Which of those calls run
-  for the first declaration is not yet audited.
+  `ksceDisplaySetOwner` and `ksceAudioOutSetAdoptMode`. With the sole shell,
+  both display destinations adopt the shell PID; audio adopt mode becomes 1.
+  The foreground snapshot is `[shell PID, -1, -1, -1, 0, -1, 0]`.
 - It starts a kernel thread, `SceAppMgrShellWatchDog`, at priority 0x11 with a
   4 KiB stack. The thread wakes every 15 s. If the shell has not refreshed its
   timestamp (0x81009b18) for more than 30 s, outside development mode, it
   terminates the shell (0x810014f4).
 
-Proposal:
+Approved implementation boundary:
 - Shared state: one AppMgr application table and one running-application list in
   the shared kernel state. Both use the audited 3.74 field meanings, are created
   empty when the console starts, are not persistent, and are shared by direct and
@@ -543,6 +554,17 @@ Proposal:
   audited refresh path. If it expires, the run stops and names the watchdog,
   because the termination path is not implemented.
 
+The implementation checks the complete SceShell authority ID, bounded names and
+the option copy, and refuses duplicate declarations. Status queries consult this
+same application table; registered status layouts and other application types
+still stop. Retail watchdog checks run every 15 guest seconds and expire only
+when the last refresh is more than 30 seconds old. Development-mode expiry stops
+on its unaudited registry policy. The original 3.74 session passes declaration with one shell entry in each list.
+The per-application user-drive mount list starts empty, matching the reserved
+shell slot; audited path conversion preserves external paths when no matching
+mount is registered. ACMgr permission checks use the original attribute bit and
+authority/path allowlist; registered mount substitution still stops. Current integration evidence is in compatibility.
+
 Alternatives: (a) run the original `appmgr.skprx` as kernel guest code (faithful
 by construction, but every kernel dependency would also run as guest code, which
 departs from the approved faithful-HLE kernel); (b) record only a "shell
@@ -553,6 +575,65 @@ Effect on shared state: one per-session application model that every later
 launch, suspend, notification and LiveArea operation reads and changes. Display
 and audio ownership become shared console state. The watchdog reads the shared
 guest clock but adds no guest thread.
+
+### D16 — Display/IFTU merge configuration (approved 2026-12-12)
+
+The maintainer approved extending the existing shared display device with
+original destination/plane ownership, merge/alpha settings and software scanout
+composition. Both GXM paths feed that device; no second renderer or omitted
+layer/effect is allowed. The alternatives were original Display/Lowio kernel
+execution (requires guest kernel/register support) or keeping the stop. Software
+composition adds CPU cost; acceleration must preserve the same pixel/timing
+contract. The GXM/USSE shader boundary is unchanged.
+
+Implemented: AppMgr's merge cache and both destinations follow 3.74, including
+caching rejected alpha values before returning Display's error and identical
+retry behavior. VSH inversion retains each head's raw setting after its original
+permission check. Configured merge or CSC scanout still stops before pixels:
+composition and color conversion are not yet implemented. Ctrl's original null
+remapping reset clears its enable state; non-null maps still stop.
+
+### D17 — AVConfig display lifecycle (approved 2026-12-12)
+
+The maintainer approved faithful-HLE AVConfig state and transitions in the
+existing scheduler/display device, rather than original AVConfig kernel execution
+and its kernel/device dependencies. D16's pixel processing stays distinct from
+actual display lifecycle; a display-on request is not proof of panel activation.
+
+The supported virtual D6 PCH-1000 / D9 direct-entry context represents completed
+boot phase 0x200. AVConfig 3.74 0x810001a2 reaches mode 0 at 0x810001c2 when the
+special factory path (IdStorage 0x118 byte 0 = 1) is absent. The maintainer
+explicitly declared 0x118 and 0x11b absent in the virtual profile. The original
+0x11b absence branch gives a volume limit of 30 (byte 0 = 1 selects 26).
+`sceAVConfigDisplayOn` checks the original system-program capability and retains
+the request in mode 0; no worker event is signalled in that mode. Original shell
+execution now passes it. Unknown leaves, special factory modes and other profiles
+stop. A first request in mode 1 needs worker event 0x10 processing and still stops;
+OLED/HDMI output, other boot phases and worker transitions remain implementation
+gaps, with no second scheduler or successful activation stub.
+
+### D18 — Direct-entry process display metadata (approved 2026-12-12)
+
+The maintainer approved this virtual direct-entry metadata in chat on 2026-12-12.
+
+Original Paf requests `_sceDisplayGetMaximumFrameBufResolution`.
+Display 3.74 reads per-process display flags copied from Processmgr's launch
+options (process offset 0x408), the Sysroot title ID and the Dolce profile.
+Display chooses 960×544 with no override, 1280×725 with flag 1 or an
+audited original title exception, and 1920×1088 with flag 2.
+
+Implemented in the existing per-process state. The virtual D9 direct-entry
+context explicitly declares no display override (flags 0) and no Sysroot launch
+title ID; AppMgr's declared shell name remains a
+separate original field. The original session passes the 960×544 query on D6's
+non-Dolce profile without per-unit dumps. Nullable outputs and original width-before-height alias ordering
+are retained. Later real launch paths must supply their actual metadata, and unsupported profiles/fields still stop. Reported
+hardware limits do not imply renderer support or certify a model/platform.
+
+Alternatives: import matching original process-launch metadata, execute original
+Processmgr/boot code and dependencies, or preserve the stop. The declared virtual
+context permits progress without inventing factory data, but is not a physical
+boot trace and must not be reused as metadata for a different launch path.
 
 ### Shared runtime execution
 
@@ -617,8 +698,9 @@ Process classification uses the original SELF AuthID, independently of its memor
 budget class. Game and non-game queries reproduce the separate ACMgr predicates;
 they are not complements. `--firmware-inventory` binds the converted root ELF to
 the original SELF by path and hashes. Its encrypted optional capability record is
-read offline using the same byte-verified external preparation tools. The runtime
-gets only the capability bytes, never keys or a decrypter. VSH model queries check
+read offline using the same byte-verified external preparation tools. Both
+capability and attribute bitsets are required and identity-bound in the receipt;
+the runtime gets those permission bytes, never keys or a decrypter. VSH model queries check
 the original system-program capability bit and retain the permission error.
 This is metadata preparation, not signature authentication or entitlement success.
 
@@ -672,12 +754,25 @@ remain unsupported. Function-stub reference tables (stub word 3) are applied the
 way, with the stub address as the symbol, as audited in 3.74 ModuleMgr. Both observed SCE relocation section classes (0 and 0x10000)
 are validated without stripping flags. Required services and CPU/GPU coverage remain
 execution blockers. SceLibKernel execution does not establish SceShell startup.
+The VELF loader preserves segment bit 27 in the inventory and original hashes.
+Modulemgr 3.74 0x8100082a..0x81000836 copies only the low byte and bits 20..26
+to its load record; this audited bit has no mapped permission effect. Host memory
+receives the low three R/W/X bits. Other unknown attributes still stop, and
+writable executable segments remain rejected. Original PVF now executes through
+this loader; its Ft2 provider still stops on 0x09d00005. The original allocator
+includes the nonzero bits-20..26 field as additional pages; supporting that
+reservation and its segment placement requires further audit before preparation.
+
 The shared Machine now owns software GXM initialization, parameter-buffer
 reservation in the same CDRAM allocator as kernel allocations, GPU mapping
 permissions and linear ABGR8888 fills/copies (plus identical-format RAW32 copies).
 Transfers affect the same guest memory used by the display; there are no replacement
 shaders or separate GPU memory copies. Termination releases GPU mappings/reservation;
-kernel free refuses still-mapped buffers. The observed transfer path completes
+kernel free refuses still-mapped buffers. VSH initialization uses the same GXM
+state, preserves its low-five-bit flag validation and supports shared parameter
+buffer creation in CDRAM with one registered kernel UID and owning reference.
+Shared-sync object lifecycle, parameter-buffer open, LPDDR and extended formats
+still stop; no private-handle fallback substitutes for shared resources. The observed transfer path completes
 synchronously, and TransferFinish fences completed work. Scenes are also synchronous:
 each Draw runs the offline-prepared original USSE programs and writes the guest color
 surface before returning, so sync objects never wait. The display queue runs as a

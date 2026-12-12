@@ -43,23 +43,23 @@ def verify_tools(folder):
     return packages
 
 
-def optional_capability(data):
-    """Read the capability record from decrypted SELF optional metadata."""
-    result=None;offset=0;types=set()
+def optional_auth_info(data):
+    """Read the two 256-bit permission records from decrypted SELF metadata."""
+    result={};offset=0;types=set()
     while offset<len(data):
         kind,size,more=struct.unpack('<IIQ',psvn.span(data,offset,16))
         if kind in types or size<16 or size%16 or more not in (0,1):
             raise psvn.ContentError('invalid SELF optional metadata record')
         types.add(kind);payload=psvn.span(data,offset+16,size-16);offset+=size
         if bool(more)!=(offset<len(data)):raise psvn.ContentError('SELF optional metadata chain mismatch')
-        if kind==1:
-            if len(payload)!=32:raise psvn.ContentError('unsupported SELF capability layout')
-            result=payload
-    if result is None:raise psvn.ContentError('SELF capability record missing')
+        if kind in (1,3):
+            if len(payload)!=32:raise psvn.ContentError('unsupported SELF permission layout')
+            result['capability' if kind==1 else 'attribute']=payload
+    if len(result)!=2:raise psvn.ContentError('SELF permission record missing')
     return result
 
 
-def process_capability(data,tools):
+def process_auth_info(data,tools):
     """Decrypt only offline, using the same immutable tools as module inventory."""
     packages=verify_tools(tools);sys.path.insert(0,str(packages))
     from sceutils import keys
@@ -78,7 +78,7 @@ def process_capability(data,tools):
     metadata=MetadataHeader.unpack(psvn.span(decoded,0,32))
     if metadata.section_count>32 or metadata.key_count>1024:raise psvn.ContentError('SELF metadata table exceeds budget')
     start=32+metadata.section_count*48+metadata.key_count*16
-    return optional_capability(psvn.span(decoded,start,metadata.opt_header_size))
+    return optional_auth_info(psvn.span(decoded,start,metadata.opt_header_size))
 
 
 def bootimage_entries(elf,info):

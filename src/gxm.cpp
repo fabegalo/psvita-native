@@ -1,8 +1,10 @@
 #include <psvn/runtime.hpp>
+#include "kernel_objects.hpp"
 #include <algorithm>
 #include <cstring>
 
 namespace psvn {
+bool is_system_program(Machine&,Cpu&,uint32_t);
 uint32_t gxm_program_service(Machine&,Cpu&,const Import&);
 uint32_t gxm_patcher_service(Machine&,Cpu&,const Import&);
 uint32_t gxm_scene_service(Machine&,Cpu&,const Import&);
@@ -57,6 +59,7 @@ bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
 }
 bool Gxm::pins(uint32_t address,uint32_t size) const {
     Range block{address,size};
+    if(initialized&&parameter_buffer&&overlaps(block,{parameter_buffer,parameters[4]}))return true;
     for(const auto& [base,mapping]:mappings)if(overlaps(block,{base,mapping.size}))return true;
     for(const auto& [base,context]:contexts)if(overlaps(block,context.buffers.front()))return true;
     for(const auto& [base,target]:render_targets)if(overlaps(block,{base,target.driver_size}))return true;
@@ -72,17 +75,29 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};
     auto argument=[&](unsigned i){return i<4?c.r[i]:m.read(c.r[13]+(i-4)*4,4);};
-    if(name=="sceGxmInitialize") {
+    if(name=="sceGxmInitialize"||name=="sceGxmVshInitialize") {
         if(initialized)return 0x805b0001;
         if(!c.r[0])return 0x805b0004;
         m.ptr(c.r[0],20);
         std::array<uint32_t,5> params;for(unsigned i=0;i<5;i++)params[i]=m.read(c.r[0]+i*4,4);
-        if((params[0]!=0&&params[0]!=0x10000&&params[0]!=0x20000)||params[4]%0x40000||uint64_t(params[1])*params[3]>512)return 0x805b0003;
-        if(params[0])stop("GXM display thread core affinity is not implemented");
+        const bool vsh=name=="sceGxmVshInitialize";
+        const bool invalid_flags=vsh?((params[0]&~0x1fu)||(params[0]&12u)==12u):(params[0]!=0&&params[0]!=0x10000&&params[0]!=0x20000);
+        if(invalid_flags||params[4]%0x40000||uint64_t(params[1])*params[3]>512)return 0x805b0003;
+        if(vsh){
+            if(params[0]&~6u)stop(("GXM VSH initialization flags="+std::to_string(params[0])+": LPDDR/shared parameter-buffer open and extended formats are not implemented").c_str());
+            if(!is_system_program(m,c,im.nid))stop("non-system GXM VSH initialization permissions are not audited");
+        }else if(params[0])stop("GXM display thread core affinity is not implemented");
         if(params[4]<0x40000||params[4]>128*1024*1024)stop("GXM parameter buffer size outside supported CDRAM budget");
         if(params[2]&&!std::any_of(m.modules.begin(),m.modules.end(),[&](auto& module){auto pc=params[2]&~1u;
             return module.execute&&pc>=module.code_base&&uint64_t(pc)<uint64_t(module.code_base)+module.code_size;}))stop("GXM display callback outside prepared module");
-        parameter_buffer=m.allocate_cdram(params[4],0);parameters=params;initialized=true;
+        if((params[0]&4)&&m.kernel_objects->shared_gxm_parameter_buffer)stop("GXM shared parameter-buffer creation with an existing console allocation is not audited");
+        parameter_buffer=m.allocate_cdram(params[4],0);
+        if(params[0]&4){
+            const auto owner=m.kernel_objects->thread_process.at(m.current);int uid=m.next_id++;
+            m.blocks.emplace(uid,std::pair{parameter_buffer,params[4]});
+            m.kernel_objects->shared_gxm_parameter_buffer=KernelObjects::GxmParameterBuffer{parameter_buffer,params[4],uid,owner};
+        }
+        parameters=params;initialized=true;
         gxm_start_display_queue(m);return 0;
     }
     if(name=="sceGxmTerminate") {
@@ -90,6 +105,13 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(!contexts.empty())stop("GXM termination with live immediate contexts");
         if(!render_targets.empty())stop("GXM termination with live render targets");
         if(!display_queue.empty()||display_busy)stop("GXM termination with pending display queue entries");
+        if(parameters[0]&4){
+            auto& shared=m.kernel_objects->shared_gxm_parameter_buffer;
+            auto owner=m.kernel_objects->thread_process.find(m.current);
+            if(!shared||shared->base!=parameter_buffer||shared->references!=1||owner==m.kernel_objects->thread_process.end()||shared->owner!=owner->second)
+                stop("GXM shared parameter-buffer termination requires its sole owning reference");
+            m.blocks.erase(shared->block);shared.reset();
+        }
         if(display_thread){m.threads.at(display_thread).state=Thread::exited;display_thread=0;}
         mappings.clear();
         m.memory.erase(std::remove_if(m.memory.begin(),m.memory.end(),[&](auto& region){return region.base==parameter_buffer;}),m.memory.end());
@@ -285,6 +307,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmSyncObjectCreate"||name=="sceGxmSyncObjectDestroy") {
         if(!initialized)return 0x805b0000;
         if(!c.r[0])return 0x805b0004;
+        if(parameters[0]&2)stop("GXM shared-sync object lifecycle is not implemented");
         if(name=="sceGxmSyncObjectDestroy"){
             if(!sync_objects.erase(c.r[0]))stop("GXM sync object does not exist");
             return 0;

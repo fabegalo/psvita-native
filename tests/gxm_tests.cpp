@@ -1,7 +1,9 @@
 #include <psvn/runtime.hpp>
+#include "../src/kernel_objects.hpp"
 #include <iostream>
 #include <vector>
 using namespace psvn;
+namespace psvn {void initialize_process_auth(Machine&,uint64_t);void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* why){if(!value)throw Fault(why);}
 int main(){try{
     Machine m;m.map(0x1000,4096,6);m.map(0x10000,8192,6);m.map(0x20000,4096,6);
@@ -20,6 +22,7 @@ int main(){try{
     auto parameter=m.gxm.parameter_buffer;
     check(parameter==0xa0000000&&m.allocate_cdram(0x40000)==parameter+0x40000,"GPU and kernel share CDRAM budget");
     check(call("sceGxmInitialize",{0})==0x805b0001,"duplicate init precedence");
+    check(call("sceGxmVshInitialize",{0})==0x805b0001,"retail and VSH initialization share the same duplicate-state check");
     check(call("sceGxmMapMemory",{0x10000,8192,3})==0,"source/destination GPU mapping");
     check(call("sceGxmMapMemory",{0x20000,4096,1})==0,"GPU read-only mapping");
     check(call("sceGxmTransferFill",{0xaabbccdd,0x60000,0x10000,1,2,3,2,32,0,0,0})==0,"strided rectangle fill");
@@ -80,6 +83,30 @@ int main(){try{
     check(m.allocate_cdram(0x40000)==parameter,"released parameter buffer is reusable by kernel");
     check(call("sceGxmCreateContext",{0,0})==0x805b0000,"context requires initialization");
     check(call("sceGxmSyncObjectCreate",{0x1100})==0x805b0000,"sync objects require initialization");
+    {
+        Machine vsh;vsh.map(0x1000,32,6);Cpu vsh_cpu;vsh_cpu.r[15]=0x8001;vsh_cpu.r[0]=0x1000;
+        auto initialize_vsh=[&](){vsh_cpu.r[0]=0x1000;return vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmVshInitialize"});};
+        vsh.write(0x1010,0x40000,4);vsh.write(0x1000,32,4);
+        check(initialize_vsh()==0x805b0003,"VSH init rejects flags outside its original low-five-bit mask");vsh.write(0x1000,12,4);
+        check(initialize_vsh()==0x805b0003,"VSH init rejects simultaneous shared-PB create/open flags");vsh.write(0x1000,2,4);
+        bool denied=false;try{initialize_vsh();}catch(const Fault&){denied=true;}check(denied&&!vsh.gxm.initialized,"unknown VSH caller metadata cannot fabricate GPU initialization");
+        initialize_process_auth(vsh,0x2800000000000001ull);std::array<uint8_t,32> system_capability{};system_capability[0]=0x40;initialize_process_capability(vsh,system_capability);
+        check(initialize_vsh()==0&&vsh.gxm.initialized&&vsh.gxm.parameters[0]==2&&vsh.gxm.parameter_buffer==0xa0000000u,"VSH shared-sync initialization retains its flag and uses the existing CDRAM GPU state");
+        vsh_cpu.r[0]=0;check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmInitialize"})==0x805b0001,"VSH initialization prevents a second retail GPU state");
+        vsh_cpu.r[0]=0x1000;denied=false;try{vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmSyncObjectCreate"});}catch(const Fault&){denied=true;}
+        check(denied&&vsh.gxm.sync_objects.empty(),"shared-sync requests cannot silently allocate private sync objects");
+        check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.gxm.initialized,"VSH termination releases the same GPU initialization");
+        vsh.write(0x1000,6,4);
+        check(initialize_vsh()==0&&vsh.kernel_objects->shared_gxm_parameter_buffer.has_value(),"VSH creates a real shared parameter allocation in the sole console GPU");
+        auto& shared=*vsh.kernel_objects->shared_gxm_parameter_buffer;auto shared_block=shared.block;auto shared_base=shared.base;
+        check(shared.owner==1&&shared.references==1&&shared.size==0x40000&&vsh.blocks.at(shared_block)==std::pair<uint32_t,uint32_t>{shared_base,0x40000}&&vsh.gxm.pins(shared_base,0x40000),"shared parameter allocation has a kernel UID, owner, size and GPU memory pin");
+        vsh.imports.emplace(0x8000,Import{0x8000,1,1,"sceKernelFreeMemBlock"});vsh_cpu.r[0]=uint32_t(shared_block);denied=false;
+        try{vsh.service(vsh_cpu);}catch(const Fault&){denied=true;}
+        check(denied&&vsh.blocks.contains(shared_block),"kernel free cannot invalidate the active shared GPU allocation");
+        shared.references=2;denied=false;try{vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"});}catch(const Fault&){denied=true;}
+        check(denied&&vsh.gxm.initialized&&vsh.blocks.contains(shared_block),"termination preserves a shared allocation with other references");shared.references=1;
+        check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.kernel_objects->shared_gxm_parameter_buffer&&!vsh.blocks.contains(shared_block),"last owning termination releases the shared UID and GPU allocation");
+    }
     {
         Machine p;Cpu c;c.r[13]=0x1800;p.map(0x1000,4096,6);p.map(0x40000,0x20000,6);p.map(0x60000,0x4000,6);
         p.write(0x1000,0,4);p.write(0x1004,2,4);p.write(0x100c,4,4);p.write(0x1010,0x40000,4);

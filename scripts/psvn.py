@@ -120,7 +120,9 @@ def inspect(data, inventory=False):
             raise ContentError('invalid LOAD alignment')
         if flags & 3 == 3:
             raise ContentError('unsupported executable permissions')
-        if flags & ~7:
+        # Modulemgr 3.74 0x8100082a..0x81000836 retains the low byte and bits 20..26;
+        # VELF bit 27 has no mapped permission/segment field. Preserve it in the inventory.
+        if flags & ~(0x08000007 if kind==0xfe04 else 7):
             if not inventory:raise ContentError(f'unsupported segment attributes {flags:#x}')
             blockers.append(f'unsupported segment attributes {flags:#x}')
         if any(va < s['address']+s['size'] and s['address'] < va+mem for s in segments):
@@ -322,8 +324,8 @@ def firmware_process(path,metadata):
         data=original.read_bytes();digest=hashlib.sha256(data).hexdigest()
         if digest!=matches[0]['original_sha256']:raise ContentError('original SELF identity mismatch')
         import firmware_inventory
-        capability=firmware_inventory.process_capability(data,LOCAL/'tools'/'sceutils')
-        return dict(auth_id=self_auth_id(data),capability=list(capability),self_sha256=digest,inventory_sha256=hashlib.sha256(raw).hexdigest())
+        permissions=firmware_inventory.process_auth_info(data,LOCAL/'tools'/'sceutils')
+        return dict(auth_id=self_auth_id(data),**{key:list(value) for key,value in permissions.items()},self_sha256=digest,inventory_sha256=hashlib.sha256(raw).hexdigest())
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware process metadata: {exc}') from exc
 
 
@@ -528,7 +530,8 @@ def registry_manifest(path,product_code=None):
         checked,unresolved=registry_defaults.integer_parameters(elf,info,settings,**tables)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
         keys=registry_defaults.invariant_keys(settings,product_code)
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=values,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,
+        resolved,_=registry_defaults.integer_parameters(elf,info,settings,**tables,product_code=product_code)
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,
                     attributes=registry_defaults.key_attributes(settings,keys,product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
@@ -673,7 +676,7 @@ def prepare(args,elf,info):
     if shaders:
         identity['shaders']=[record for _,record in shaders]
         identity['shader_preparer_sha256']=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest()
-    if registry:identity['registry_defaults']=registry['sha256']
+    if registry:identity.update(registry_defaults=registry['sha256'],registry_product_code=registry['product_code'])
     if process:identity['process_metadata']=process
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
         p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
@@ -718,14 +721,16 @@ def prepare(args,elf,info):
     lines.extend(f'void {symbol}(Gxm&);' for symbol in shader_sources)
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
-    if process and 'capability' in process:lines.append('namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}')
+    for field in ('capability','attribute'):
+        if process and field in process:lines.append('namespace psvn {void initialize_process_'+field+'(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
     lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
     if registry:lines.extend(f'initialize_registry_parameter(m,{row["id"]}u,"{row["category"]}/{row["name"]}");' for row in registry['values'])
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
-    if process and 'capability' in process:lines.append('initialize_process_capability(m,{'+','.join(map(str,process['capability']))+'});')
+    for field in ('capability','attribute'):
+        if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
@@ -752,7 +757,7 @@ def prepare(args,elf,info):
         for i,s in enumerate(metadata['segments']):
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
             lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
-            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]},{name},{len(data)}u);')
+            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{len(data)}u);')
         for im in metadata['imports']:
             name=names.get((im['library'],im['nid']),'unresolved')
             lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')

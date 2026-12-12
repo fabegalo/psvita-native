@@ -45,6 +45,15 @@ class RegistryDefaultsChecks(unittest.TestCase):
         values,unresolved=self.values(config()+'[REG-J1\n'+overlay)
         self.assertFalse(values);self.assertIn('context',unresolved[0]['reason'])
 
+    def test_parameter_bindings_follow_the_explicit_console_region(self):
+        overlay=config(1).split('[REG-BAS\n',1)[1]
+        settings=registry.defaults(encode(config()+'[REG-J1\n'+overlay+'[REG-UC2\n'+overlay.replace(':1:',':5:')),KEY)
+        data,info=psvn.inspect(module(),inventory=True)
+        for product,expected in ((0x103,1),(0x104,5),(0x105,0)):
+            values,unresolved=registry.integer_parameters(data,info,settings,**TABLES,product_code=product)
+            self.assertEqual(values,[dict(id=7,value=expected,category='/CONFIG/ACCESSIBILITY',name='large_text')]);self.assertFalse(unresolved)
+        with self.assertRaises(psvn.ContentError):registry.integer_parameters(data,info,settings,**TABLES,product_code=0x102)
+
     def test_console_clock_offset_persists_and_can_be_pinned(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

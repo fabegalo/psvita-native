@@ -48,6 +48,20 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_audited_velf_bit_27_preserves_original_flags_and_relocations(self):
+        data,info=self.root(imports=(0x123,3));dependency=bytearray(module(0x123,3))
+        struct.pack_into('<I',dependency,52+24,0x08000005)
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'provider.elf';path.write_bytes(dependency)
+            modules,bindings=psvn.bundle(data,info,[path])
+            self.assertEqual(modules[1][1]['segments'][0]['flags'],0x08000005)
+            self.assertEqual(bindings,{0x1000:0x82000001})
+            self.assertEqual(path.read_bytes(),dependency)
+            struct.pack_into('<I',dependency,52+24,0x10000005)
+            with self.assertRaisesRegex(psvn.ContentError,'segment attributes'):psvn.inspect(dependency)
+            struct.pack_into('<I',dependency,52+24,0x08000007)
+            with self.assertRaisesRegex(psvn.ContentError,'executable permissions'):psvn.inspect(dependency)
+
     def test_system_module_registration_requires_exact_prepared_dependency(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'library.elf';path.write_bytes(b'own')

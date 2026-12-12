@@ -82,8 +82,10 @@ def key_attributes(settings,keys,product_code=None):
     return attributes
 
 
-def integer_parameters(elf,info,settings,ids,records,categories,names,count):
+def integer_parameters(elf,info,settings,ids,records,categories,names,count,product_code=None):
     if not 0<count<=256:raise psvn.ContentError('registry parameter count outside budget')
+    if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
+    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
     def span(address,size):
         for segment in info['segments']:
             if segment['flags']&4 and segment['address']<=address and address+size<=segment['address']+segment['filesz']:
@@ -106,10 +108,11 @@ def integer_parameters(elf,info,settings,ids,records,categories,names,count):
         rows=settings.get(category+'/'+name,{})
         if 'REG-BAS' not in rows:
             unresolved.append(dict(id=identifier,reason='original base default missing'));continue
-        if any(fields[0]!='0' or fields[1]!='4' for fields in rows.values()):
+        applied=[rows.get(section,rows['REG-BAS'])] if section else rows.values()
+        if any(fields[0]!='0' or fields[1]!='4' for fields in applied):
             unresolved.append(dict(id=identifier,reason='original default is not an invariant 32-bit integer'));continue
         values=set()
-        for fields in rows.values():
+        for fields in applied:
             if not re.fullmatch(r'-?[0-9]+',fields[15]):raise psvn.ContentError('integer registry parameter has unsupported value syntax')
             value=int(fields[15])
             if not -0x80000000<=value<=0xffffffff:raise psvn.ContentError('registry integer outside 32-bit range')

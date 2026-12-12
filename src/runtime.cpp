@@ -109,12 +109,57 @@ void initialize_process_capability(Machine& machine,const std::array<uint8_t,32>
     if(!machine.threads.empty()||!process.auth_id||process.capability)throw Fault("invalid or late process capability bootstrap");
     process.capability=capability;
 }
+void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>& attribute){
+    auto& process=machine.kernel_objects->processes.at(1);
+    if(!machine.threads.empty()||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
+    process.attribute=attribute;
+}
 static void begin_module_start(Machine&,Cpu&,size_t,uint32_t,uint32_t,uint32_t);
 static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";default:return "failed";}}
 static uint32_t process_id(Machine& m,Cpu& c){
     auto owner=m.kernel_objects->thread_process.find(m.current);
     if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
     return uint32_t(owner->second);
+}
+bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
+    const auto& capability=machine.kernel_objects->processes.at(int(process_id(machine,cpu))).capability;
+    if(!capability)machine.fault(cpu.r[15],nid,"process has no prepared original SELF capabilities");
+    return ((*capability)[0]&0x40)!=0;
+}
+// AppMgr 3.74 0x81009360: check every 15 seconds; exactly 30 seconds is still alive.
+void check_shell_watchdog(Machine& machine,uint64_t now){
+    auto& watchdog=machine.kernel_objects->shell_watchdog;
+    if(!watchdog||now<watchdog->next_check)return;
+    if(now-watchdog->refreshed>30000000){
+        if(machine.development_mode)machine.fault(0,0,"AppMgr shell watchdog development registry policy is not audited");
+        machine.fault(0,0,"SceAppMgrShellWatchDog expired; shell termination is not implemented");
+    }
+    watchdog->next_check=now+15000000;
+}
+static const std::optional<std::array<uint8_t,512>>& idstorage_leaf(Machine& machine,Cpu& cpu,uint16_t leaf){
+    const auto& leaves=machine.kernel_objects->idstorage;
+    if(!leaves)machine.fault(cpu.r[15],leaf,"console has no IdStorage store (D12)");
+    auto found=leaves->find(leaf);
+    if(found==leaves->end())machine.fault(cpu.r[15],leaf,"IdStorage leaf is neither imported nor declared absent in the console store (D12)");
+    return found->second;
+}
+static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::string& path,uint32_t nid){
+    const auto& kernel=*machine.kernel_objects;auto found=kernel.registry_attributes.find(path);
+    if(found==kernel.registry_attributes.end())machine.fault(cpu.r[15],nid,("registry store has no RegMgr attributes for "+path).c_str());
+    unsigned access=found->second.access&~0x6000u,mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1,modes=found->second.modes;
+    return access<=15?0x800d0015u:modes&&(modes&mode)!=mode?0x800d000eu:0u;
+}
+static void initialize_avconfig(Machine& machine,Cpu& cpu){
+    auto& kernel=*machine.kernel_objects;
+    if(kernel.avconfig)return;
+    if(kernel.startup_context!=StartupContext::direct_entry||kernel.model_info!=0x10100||kernel.panel_hardware_flags||kernel.idu_mode||
+       (kernel.dip_switches[152/32]&(1u<<(152%32))))machine.fault(cpu.r[15],0,"AVConfig startup profile is not audited");
+    // AVConfig 3.74 0x81000300: optional factory modes; absence follows the original error branches.
+    const auto& panel=idstorage_leaf(machine,cpu,0x118);
+    if(panel&&(*panel)[0]==1)machine.fault(cpu.r[15],0x118,"AVConfig special factory mode initialization is not audited");
+    const auto& volume=idstorage_leaf(machine,cpu,0x11b);
+    // 0x810001a2: boot phase 0x200 reaches 0x810001c2 and sets mode 0 outside the special factory path.
+    kernel.avconfig=KernelObjects::AvConfig{0,volume&&(*volume)[0]==1?26u:30u};
 }
 // ThreadMgr 3.74 user priorities: relative 0x100000e0-0x1000011f are based on 160 for the full-game budget (type 0x1000000)
 // and 96 otherwise; the result must lie in 64-191 (game) or 64-251. Returns 0 for an invalid priority.
@@ -208,7 +253,23 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
-    out<<"\n";
+    out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
+       <<" appmgr_running="<<std::count_if(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();})
+       <<" shell_pid="<<(kernel.shell_pid?std::to_string(*kernel.shell_pid):"none")
+       <<" display_owner="<<kernel.display_owner[0][0]<<","<<kernel.display_owner[0][1]<<";"<<kernel.display_owner[1][0]<<","<<kernel.display_owner[1][1]<<" audio_adopt_mode="<<kernel.audio_adopt_mode
+       <<" shell_watchdog="<<(kernel.shell_watchdog?"armed":"none")<<"\n";
+    out<<"appmgr_merge_conf="<<kernel.appmgr_merge_conf[0]<<","<<kernel.appmgr_merge_conf[1]
+       <<" display_merge_configured="<<kernel.display_merge_configured
+       <<" display_invert="<<kernel.display_invert[0]<<","<<kernel.display_invert[1]
+       <<" display_color_configured="<<kernel.display_color_configured<<"\n";
+    out<<"avconfig_mode="<<(kernel.avconfig?std::to_string(kernel.avconfig->mode):"uninitialized")
+       <<" avconfig_display_on="<<(kernel.avconfig&&kernel.avconfig->display_on)
+       <<" avconfig_volume_limit="<<(kernel.avconfig?std::to_string(kernel.avconfig->volume_limit):"none")<<"\n";
+    const auto& initial_process=kernel.processes.at(1);
+    out<<"process_display_flags="<<(initial_process.display_flags?std::to_string(*initial_process.display_flags):"unspecified")
+       <<" sysroot_title_id="<<(initial_process.sysroot_title_id?"present":"absent")<<"\n";
+    out<<"shared_gxm_parameter_buffer="<<(kernel.shared_gxm_parameter_buffer?std::to_string(kernel.shared_gxm_parameter_buffer->block):"none")
+       <<" shared_gxm_parameter_references="<<(kernel.shared_gxm_parameter_buffer?kernel.shared_gxm_parameter_buffer->references:0)<<"\n";
 }
 bool Cpu::cond(unsigned c)const {
     bool n=cpsr>>31,z=cpsr&(1u<<30),carry=cpsr&(1u<<29),v=cpsr&(1u<<28);
@@ -253,7 +314,8 @@ static void wait_audio(Machine& m,Host& h){
 #endif
 KernelObjects::KernelObjects(StartupContext context):startup_context(context){
     switch(context){
-    case StartupContext::direct_entry: wakeup_factor=0;break;
+    // D9/D18 virtual startup: no wake event, display override or Sysroot launch title.
+    case StartupContext::direct_entry: wakeup_factor=0;processes.at(1).display_flags=0;break;
     case StartupContext::unspecified: break;
     default: throw Fault("unsupported console startup context");
     }
@@ -351,6 +413,8 @@ void Machine::present(){auto h=static_cast<Host*>(host);
 #endif
         return;
     }
+    if(kernel_objects->display_merge_configured)fault(0,0,"configured IFTU merge scanout composition is not audited");
+    if(kernel_objects->display_color_configured)fault(0,0,"configured display color-conversion scanout is not audited");
     {auto source=ptr(framebuffer,pitch*height*4);scanout.resize(size_t(width)*height*3);scanout_width=width;scanout_height=height;
         for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)std::memcpy(&scanout[(size_t(y)*width+x)*3],source+(size_t(y)*pitch+x)*4,3);}
 #ifdef _WIN32
@@ -366,12 +430,19 @@ void Machine::present(){auto h=static_cast<Host*>(host);
 bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
-    if(n=="sceRegMgrSystemParamGetInt"){
+    if(n=="sceRegMgrSystemParamGetInt"||n=="sceRegMgrUtilityGetInt"){
         auto parameter=kernel_objects->registry_parameters.find(r[0]);
-        if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified invariant firmware value; explicit setting context is required");
-        auto value=kernel_objects->registry.find(parameter->second);
-        if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+parameter->second).c_str());
-        write(r[1],value->second,4);
+        if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified firmware binding; explicit setting context is required");
+        if(n=="sceRegMgrUtilityGetInt"){
+            // RegMgr 3.74 0x8100de38 -> 0x8100c24c -> the same named integer lookup, with a user copy-out.
+            if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"non-system utility registry caller permissions are not audited");
+            result=!r[1]?0x800d0004u:registry_access_error(*this,c,parameter->second,im.nid);
+        }
+        if(!result){
+            auto value=kernel_objects->registry.find(parameter->second);
+            if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+parameter->second).c_str());
+            write(r[1],value->second,4);
+        }
     }
     else if(n=="sceSysmoduleLoadModuleInternalWithArg"){
         auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.system_id==r[0]&&m.system_id;});
@@ -740,6 +811,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
+    else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){
+        // IoFileMgr 3.74 0x8101819c / 0x81011a34: ordinary guest thread state, then ACMgr capability bits 2/3.
+        const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
+        if(!capability)fault(r[15],im.nid,"I/O priority requires prepared process capabilities");
+        if((*capability)[0]&0x30)fault(r[15],im.nid,"game/non-game program I/O priority translation and thread flag checks are not audited");
+        auto& priorities=kernel_objects->io_thread_priorities;
+        if(n=="sceIoSetThreadDefaultPriorityForSystem"){
+            if(r[0]>15)result=0x80010016u;else priorities[current]=r[0];
+        }else{
+            auto priority=priorities.find(current);
+            if(priority==priorities.end())fault(r[15],im.nid,"initial thread I/O priority derivation is not audited");
+            result=priority->second;
+        }
+    }
     else if(n=="sceAppMgrIsGameProgram"||n=="sceAppMgrIsNonGameProgram"){
         auto auth=kernel_objects->processes.at(int(process_id(*this,c))).auth_id;
         if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
@@ -747,17 +832,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
         if(n=="_vshAppMgrSystemParamDateTimeSetConf"&&r[0])std::memcpy(date_time_conf.data(),ptr(r[0],20),20);
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
-        const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
-        if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
-        if(!((*capability)[0]&0x40))result=0x80010058u;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         // VshBridge 3.74 returns bit 7 of the Syscon hardware info word.
         else if(n=="vshSysconIsIduMode")result=kernel_objects->idu_mode;
+        else if(n=="vshDisplaySetInvertColors"){
+            // VshBridge 3.74 0x81000568 -> Display 0x81002ff4: head check, raw enable stored, CSC reconfigured.
+            if(r[0]>1)result=0x80290000u;
+            else{kernel_objects->display_invert[r[0]]=r[1];kernel_objects->display_color_configured=true;}
+        }
         else if(n=="sceRegMgrRegisterCallback"){
             if(!kernel_objects->callbacks.count(int(r[0])))fault(r[15],im.nid,"registry callback UID is not a callback object; PUID translation of other objects is not audited");
             auto& slots=kernel_objects->registry_callbacks;
@@ -812,13 +900,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 auto path=string(r[0])+"/"+string(r[1]);
                 auto value=kernel_objects->registry.find(path);
                 if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+path+"; its default depends on region/model context or it is not an integer").c_str());
-                auto attributes=kernel_objects->registry_attributes.find(path);
-                if(attributes==kernel_objects->registry_attributes.end())fault(r[15],im.nid,("registry store has no RegMgr attributes for "+path).c_str());
                 // System programs pass RegMgr's caller check; retail consoles run in mode 1, Dolce in mode 4.
-                unsigned access=attributes->second.access&~0x6000u,mode=(kernel_objects->dip_switches[152/32]>>(152%32))&1u?4:1,modes=attributes->second.modes;
-                if(access<=15)result=0x800d0015u;
-                else if(modes&&(modes&mode)!=mode)result=0x800d000eu;
-                else if(set&&value->second!=r[2]){
+                result=registry_access_error(*this,c,path,im.nid);
+                unsigned access=kernel_objects->registry_attributes.at(path).access&~0x6000u;
+                if(!result&&set&&value->second!=r[2]){
                     value->second=r[2];
                     // Access class 0x1000 keeps the value in RegMgr memory only: no store write and no callback notification.
                     if(access!=0x1000){
@@ -891,11 +976,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else if(leaf>0xffef)result=0x80230001u;
             else if(offset+size>0x200)result=0x80230000u;
             else{
-                if(!kernel_objects->idstorage)fault(r[15],leaf,"console has no IdStorage store (D12)");
-                auto found=kernel_objects->idstorage->find(uint16_t(leaf));
-                if(found==kernel_objects->idstorage->end())fault(r[15],leaf,"IdStorage leaf is neither imported nor declared absent in the console store (D12)");
-                if(!found->second)result=0x80230005u;
-                else if(size)std::memcpy(ptr(r[2],size,true),found->second->data()+offset,size);
+                const auto& data=idstorage_leaf(*this,c,uint16_t(leaf));
+                if(!data)result=0x80230005u;
+                else if(size)std::memcpy(ptr(r[2],size,true),data->data()+offset,size);
             }
         }
         else if(n=="vshRtcSetConf"){
@@ -945,14 +1028,123 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[0]>0xff||(privileged&&!((*capability)[0]&0x40)))result=0x80021001u;
         else result=(kernel_objects->dip_switches[r[0]/32]>>(r[0]%32))&1u;
     }
+    else if(n=="_sceAppMgrConvertVs0UserDrivePath"){
+        // AppMgr 3.74 0x81034440 copies options and the bounded input before core 0x81018120.
+        ptr(r[3],16);std::string path;
+        if(r[0])for(unsigned i=0;i<0x124;i++){auto byte=read(r[0]+i,1);if(!byte)break;path+=char(byte);}
+        if(path.size()==0x124)result=0x8002710bu;
+        else{
+            std::array<uint8_t,0x124> output{};auto size=std::min(r[2],uint32_t(output.size()));
+            if(!r[0]||!r[1]||size<=0x3f)result=0x80800001u;
+            else{
+                const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));const auto& attribute=process.attribute;
+                if(!attribute)fault(r[15],im.nid,"process has no prepared original SELF attributes");
+                // ACMgr 0x810005f4: attribute 0x81 bypasses the nine-entry PAID/path table at 0x81002138.
+                bool permitted=((*attribute)[16]&0x40)!=0;
+                if(!permitted){
+                    if(!process.auth_id)fault(r[15],im.nid,"process has no prepared original SELF authority");
+                    auto suffix=path.starts_with("vs0:")?path.substr(4):std::string{};if(suffix.starts_with('/'))suffix.erase(0,1);
+                    switch(*process.auth_id){
+                    case 0x2800000000008003ull:case 0x2800000000008005ull:
+                        permitted=suffix.starts_with("data/external/cert/")||suffix.starts_with("data/external/webcore/");break;
+                    case 0x2800c0101cd2000bull:case 0x210000101cd20007ull:case 0x210000101cd20008ull:
+                    case 0x210000101cd2000aull:case 0x210000101cd20009ull:case 0x220000101cd2000cull:case 0x220000101cd2000dull:
+                        permitted=suffix.starts_with("data/external")||suffix.starts_with("sys/external");break;
+                    }
+                }
+                if(!permitted)result=0x80800009u;
+                else{
+                    const bool external=path.starts_with("vs0:sys/external")||path.starts_with("vs0:/sys/external")||
+                        path.starts_with("vs0:data/external")||path.starts_with("vs0:/data/external");
+                    if(external){
+                        const auto pid=int(process_id(*this,c));auto& apps=kernel_objects->applications;
+                        auto app=std::find_if(apps.begin(),apps.end(),[&](auto& app){return app&&app->pid==pid;});
+                        // 0x81015ba0 consults the calling application's mount list; missing mount copies the input.
+                        if(app==apps.end())result=0x80801002u;
+                        else{
+                            const uint32_t mount=path.starts_with("vs0:sys/")||path.starts_with("vs0:/sys/")?0x3ef:0x3f0;
+                            if((*app)->user_drive_mounts.contains(mount))fault(r[15],im.nid,"registered vs0 user-drive mount substitution is not implemented");
+                            std::memcpy(output.data(),path.data(),std::min(size_t(size),path.size()));output[size-1]=0;
+                        }
+                    }else{
+                        std::memcpy(output.data(),path.data(),std::min(size_t(size),path.size()));
+                        if(output[size-1])result=0x80800001u;
+                    }
+                }
+            }
+            if(r[1]){auto end=std::find(output.begin(),output.end(),uint8_t(0));auto count=std::min(size_t(end-output.begin())+1,output.size());std::memcpy(ptr(r[1],uint32_t(count),true),output.data(),count);}
+        }
+    }
+    else if(n=="sceAppMgrRestoreDisplaySettingForShell"){
+        const auto pid=int(process_id(*this,c));auto& kernel=*kernel_objects;
+        const auto& auth=kernel.processes.at(pid).auth_id;
+        if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
+        // AppMgr 3.74 0x810095f4 requires both shell authority and the registered calling shell process.
+        if(*auth!=0x2800000000000001ull||kernel.shell_pid!=pid||!kernel.applications[0]||kernel.applications[0]->pid!=pid)
+            result=0x8080201cu;
+        else{
+            if(!kernel.running_applications[0]||kernel.running_applications[0]->pid!=pid||
+               kernel.foreground!=std::array<int32_t,7>{pid,-1,-1,-1,0,-1,0}||
+               std::any_of(kernel.applications.begin()+1,kernel.applications.end(),[](auto& app){return app.has_value();})||
+               std::any_of(kernel.running_applications.begin()+1,kernel.running_applications.end(),[](auto& app){return app.has_value();}))
+                fault(r[15],im.nid,"display restoration with other foreground applications is not audited");
+            // 0x81008e2c reapplies cached owners; clearing override 0x140 leaves the sole-shell foreground unchanged.
+            kernel.display_owner.fill({-1,pid});
+        }
+    }
+    else if(n=="sceAVConfigDisplayOn"){
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            initialize_avconfig(*this,c);auto& config=*kernel_objects->avconfig;
+            // AVConfig 3.74 0x8100214c: only a first request in mode 1 signals worker event 0x10.
+            if(!config.display_on&&config.mode==1)fault(r[15],im.nid,"AVConfig mode-1 display worker event processing is not audited");
+            config.display_on=true;
+        }
+    }
+    else if(n=="sceAppMgrSetDisplayMergeConf"){
+        // AppMgr 3.74 0x810088c0 caches the pair before Display validates alpha; identical retries return 0.
+        const std::array<uint32_t,2> conf{{r[0],r[1]}};
+        if(kernel_objects->appmgr_merge_conf!=conf){
+            kernel_objects->appmgr_merge_conf=conf;
+            // Display 0x81002be8: validate alpha before Lowio updates either destination's merge state.
+            if(r[1]>256)result=0x80290001u;
+            else{kernel_objects->display_merge_conf.fill(conf);kernel_objects->display_merge_configured=true;}
+        }
+    }
+    else if(n=="_sceAppMgrDeclareShellProcess2"){
+        // AppMgr 3.74 0x8103566c copies the ignored option before the bounded name and permission check.
+        ptr(r[1],8);std::string name;bool terminated=!r[0];
+        if(r[0])for(unsigned i=0;i<0x20;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}name+=char(byte);}
+        if(!terminated)result=0x8002710bu;
+        else{
+            const auto pid=int(process_id(*this,c));auto& kernel=*kernel_objects;
+            const auto& auth=kernel.processes.at(pid).auth_id;
+            if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
+            // ACMgr 3.74 0x8100082c compares the complete original SELF authority ID.
+            if(*auth!=0x2800000000000001ull||kernel.shell_pid)result=0x8080201fu;
+            else{
+                if(std::any_of(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})||
+                   std::any_of(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();}))
+                    fault(r[15],im.nid,"shell declaration with existing applications is not audited");
+                // 0x8100320c / 0x81008628: reserved shell slot, then head of the running list.
+                kernel.applications[0]=KernelObjects::Application{0x1002,0x12,pid,name,{}};
+                kernel.running_applications[0]=KernelObjects::RunningApplication{0x1002,pid,name,1};
+                kernel.shell_pid=pid;
+                // 0x81008198: first foreground is the sole shell, no secondary/background application.
+                kernel.display_owner.fill({-1,pid});kernel.audio_adopt_mode=1;kernel.foreground[0]=pid;
+                poll();kernel.shell_watchdog=KernelObjects::ShellWatchdog{microseconds,microseconds+15000000};
+            }
+        }
+    }
     else if(n=="_sceAppMgrGetStatusByName"){
         // The original DriverUser wrapper supplies the ignored 3.74 option words.
         ptr(r[2],8);
         if(r[0])fault(r[15],im.nid,"named application status requires process permission checks");
         if(!r[1])result=0x80802016u;
         else{
-            auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
-            if(process.app_name)fault(r[15],im.nid,"registered application status layout/lifecycle is not implemented");
+            const auto pid=int(process_id(*this,c));
+            if(std::any_of(kernel_objects->applications.begin(),kernel_objects->applications.end(),[&](auto& app){return app&&app->pid==pid;}))
+                fault(r[15],im.nid,"registered application status layout/lifecycle is not implemented");
             // Direct entry has no AppMgr launch context; the original syscall copies a zero status on NOT_FOUND.
             std::memset(ptr(r[1],128,true),0,128);result=0x80802012u;
         }
@@ -1087,10 +1279,21 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){
         if(kernel_objects->power_locks)fault(r[15],im.nid,"process exit with power locks requires original power/process-storage cleanup");
-        for(auto&[id,t]:threads)t.state=Thread::exited;threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
+        for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }
     else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){
-        threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(r[0]);result=r[0];
+        threads.at(current).state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);threads.at(current).exit_status=int(r[0]);result=r[0];
+    }
+    else if(n=="_sceDisplayGetMaximumFrameBufResolution"){
+        const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
+        if(kernel_objects->model_info!=0x10100||(kernel_objects->dip_switches[152/32]&(1u<<(152%32)))||!process.display_flags)
+            fault(r[15],im.nid,"maximum framebuffer resolution requires an audited display profile and process launch flags");
+        if(process.sysroot_title_id)fault(r[15],im.nid,"Sysroot title-specific display resolution policy is not implemented");
+        // Display 3.74 0x81004074; D18 direct entry has flags 0 and no Sysroot title lookup/override.
+        const auto flags=*process.display_flags;
+        const uint32_t maximum_width=flags&2?1920u:flags&1?1280u:960u,maximum_height=flags&2?1088u:flags&1?725u:544u;
+        // The original user wrapper copies width before height, including when their destinations alias.
+        if(r[0])write(r[0],maximum_width,4);if(r[1])write(r[1],maximum_height,4);
     }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
@@ -1100,7 +1303,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         poll();auto& thread=threads.at(current);thread.wake=(microseconds/16667+1)*16667;thread.state=Thread::waiting;
     }
     else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
-    else if(n=="sceCtrlPeekBufferPositive"){poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
+    else if(n=="sceCtrlSetButtonRemappingInfo"){
+        // Ctrl 3.74 0x81006e54 / 0x810061a0: null disables remapping without reading r1 or erasing the map.
+        if(r[0])fault(r[15],im.nid,"non-null controller remapping table is not audited");
+        kernel_objects->ctrl_remapping_enabled=false;
+    }
+    else if(n=="sceCtrlPeekBufferPositive"){if(kernel_objects->ctrl_remapping_enabled)fault(r[15],im.nid,"enabled controller remapping is not implemented");poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
 #ifdef _WIN32
         auto h=static_cast<Host*>(host);if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");
@@ -1154,7 +1362,7 @@ void gxm_display_step(Machine&,Cpu&);
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
-        threads.at(current).state=Thread::exited;threads.at(current).exit_status=int(c.r[0]);return;
+        threads.at(current).state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);threads.at(current).exit_status=int(c.r[0]);return;
     }
     if(c.r[15]==guest_return_address){
         auto frame=guest_frames.find(current);
@@ -1211,12 +1419,14 @@ static void finish_module_starts(Machine& machine){
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
+    check_shell_watchdog(machine,machine.microseconds);
     for(const auto& [uid,timer]:machine.kernel_objects->timers)
         if(timer.running&&timer.event&&!timer.callbacks.empty()&&timer.accumulated+machine.microseconds-timer.started>=timer.event->interval)
             machine.fault(0,uint32_t(uid),"timer event expiry callback notification is not audited");
     finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){
+        if(thread.state==Thread::exited)machine.kernel_objects->io_thread_priorities.erase(id);
         if(thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake){thread.wake=0;thread.state=Thread::ready;}
         if(thread.state!=Thread::ready)continue;
         if(!selected||thread.priority<machine.threads.at(selected).priority||
@@ -1239,7 +1449,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         module.state=ModuleState::starting;
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,initial_priority(*this,0x10000100));auto& thread=threads.at(current);auto& cpu=thread.cpu;
             while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
-            if(thread.state==Thread::ready){thread.state=Thread::exited;thread.exit_status=int(cpu.r[0]);}
+            if(thread.state==Thread::ready){thread.state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);thread.exit_status=int(cpu.r[0]);}
             if(!running||thread.exit_status){module.state=ModuleState::failed;fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");}
             current=1;threads.at(1).state=Thread::ready;
         }module.state=ModuleState::started;module.references=1;

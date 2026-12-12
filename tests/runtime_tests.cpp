@@ -10,7 +10,9 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
+namespace psvn {void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
+namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
@@ -296,10 +298,56 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     std::memset(ipc.ptr(0x1500,128,true),0xaa,128);
     check(app_status()==0x80802012,"direct-entry process has no invented AppMgr launch context");
     check(std::all_of(ipc.ptr(0x1500,128),ipc.ptr(0x1500,128)+128,[](uint8_t v){return v==0;}),"original syscall copies its zero status block on context absence");
-    ipc.kernel_objects->processes.at(1).app_name="registered";blocked=false;
+    ipc.kernel_objects->applications[1]=KernelObjects::Application{0x1003,0x20,1,"registered"};blocked=false;
     try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"registered status cannot be replaced by fabricated success or absence");
-    ipc.kernel_objects->processes.at(1).app_name.reset();ipc.kernel_objects->thread_process[1]=99;blocked=false;
+    ipc.kernel_objects->applications[1].reset();ipc.kernel_objects->thread_process[1]=99;blocked=false;
     try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"status lookup requires an actual current process owner");
+    ipc.kernel_objects->thread_process[1]=1;
+    ipc.imports.emplace(0x3208,Import{0x3208,1,1,"_sceAppMgrDeclareShellProcess2"});
+    auto declare_shell=[&](uint32_t name=0x1600,uint32_t option=0x1200){endpoint.r[15]=0x3208;endpoint.r[0]=name;endpoint.r[1]=option;ipc.service(endpoint);return endpoint.r[0];};
+    auto& apps=*ipc.kernel_objects;
+    std::memset(ipc.ptr(0x1600,32,true),'x',32);
+    check(declare_shell()==0x8002710bu&&!apps.shell_pid,"unterminated shell name is rejected before checking authority");
+    std::memcpy(ipc.ptr(0x1600,10,true),"NPXS19999",10);
+    apps.processes.at(1).auth_id=0x2800000000000002ull;
+    check(declare_shell()==0x8080201fu&&!apps.shell_pid&&!apps.shell_watchdog,"shell permission checks the entire original authority ID without changing state");
+    apps.processes.at(1).auth_id=0x2800000000000001ull;
+    blocked=false;try{declare_shell(0x1600,0);}catch(const Fault&){blocked=true;}
+    check(blocked&&!apps.shell_pid,"shell option copy validates memory before mutating the application table");
+    check(declare_shell()==0&&apps.shell_pid==1,"original shell declaration succeeds once");
+    auto& shell=*apps.applications[0];auto& active=*apps.running_applications[0];
+    check(shell.id==0x1002&&shell.type==0x12&&shell.pid==1&&shell.name=="NPXS19999"&&active.id==shell.id&&active.pid==1&&active.name==shell.name&&active.flags==1,"declaration fills the actual reserved application and running-list slots");
+    check(apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==1&&apps.foreground==std::array<int32_t,7>{1,-1,-1,-1,0,-1,0},"first foreground adopts both overlay planes, clears base owners and adopts audio for the sole shell");
+    ipc.imports.emplace(0x3204,Import{0x3204,1,1,"sceAppMgrRestoreDisplaySettingForShell"});
+    auto restore_display=[&](){endpoint.r[15]=0x3204;ipc.service(endpoint);return endpoint.r[0];};
+    apps.display_owner.fill({99,99});apps.processes.at(1).auth_id=0x2800000000000002ull;
+    check(restore_display()==0x8080201cu&&apps.display_owner[0][0]==99,"display restoration checks complete shell authority before changing owners");
+    apps.processes.at(1).auth_id=0x2800000000000001ull;apps.shell_pid.reset();
+    check(restore_display()==0x8080201cu,"display restoration requires a registered shell even with its original authority");
+    apps.shell_pid=1;apps.audio_adopt_mode=77;
+    check(restore_display()==0&&apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==77,"restoration reapplies both heads' cached base/overlay owners without replaying an unchanged audio foreground transition");apps.audio_adopt_mode=1;
+    auto refreshed=apps.shell_watchdog->refreshed;
+    check(declare_shell()==0x8080201fu&&apps.shell_watchdog->refreshed==refreshed,"duplicate declaration preserves entries and watchdog timestamp");
+    blocked=false;try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"registered shell status reads the same application table and stops on unaudited layout");
+    check_shell_watchdog(ipc,refreshed+15000000);check_shell_watchdog(ipc,refreshed+30000000);
+    check(apps.shell_watchdog->next_check==refreshed+45000000,"watchdog checks the 15-second cadence and permits exactly 30 seconds");
+    blocked=false;try{check_shell_watchdog(ipc,refreshed+45000000);}catch(const Fault& e){blocked=std::string(e.what()).find("SceAppMgrShellWatchDog")!=std::string::npos;}
+    check(blocked,"unrefreshed retail shell stops explicitly on watchdog expiry");
+    apps.shell_watchdog.reset();
+    ipc.imports.emplace(0x320c,Import{0x320c,1,1,"sceAppMgrSetDisplayMergeConf"});
+    auto merge_conf=[&](uint32_t setting,uint32_t alpha){endpoint.r[15]=0x320c;endpoint.r[0]=setting;endpoint.r[1]=alpha;ipc.service(endpoint);return endpoint.r[0];};
+    check(merge_conf(128,257)==0x80290001u&&apps.appmgr_merge_conf==std::array<uint32_t,2>{128,257}&&!apps.display_merge_configured,"AppMgr caches even a configuration that Display rejects before updating IFTU state");
+    check(merge_conf(128,257)==0&&!apps.display_merge_configured,"identical retry preserves the original AppMgr cache behavior without inventing a display update");
+    check(merge_conf(128,256)==0&&apps.display_merge_conf[0]==std::array<uint32_t,2>{128,256}&&apps.display_merge_conf[1]==apps.display_merge_conf[0],"original shell merge configuration updates both destinations");
+    ipc.framebuffer=0x1000;ipc.pitch=ipc.width=ipc.height=1;blocked=false;
+    try{ipc.present();}catch(const Fault& e){blocked=std::string(e.what()).find("IFTU")!=std::string::npos;}
+    check(blocked&&ipc.scanout.empty(),"unaudited merge composition cannot silently display an unmerged layer");
+    ipc.framebuffer=ipc.pitch=ipc.width=ipc.height=0;
+    ipc.imports.emplace(0x320e,Import{0x320e,1,1,"sceCtrlSetButtonRemappingInfo"});
+    apps.ctrl_remapping_enabled=true;endpoint.r[15]=0x320e;endpoint.r[0]=0x1600;blocked=false;
+    try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");
+    endpoint.r[15]=0x320e;endpoint.r[0]=0;endpoint.r[1]=0xffffffffu;ipc.service(endpoint);
+    check(endpoint.r[0]==0&&!apps.ctrl_remapping_enabled,"null remapping resets the real enable state and ignores the unused second register");
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
     check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
     ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");
@@ -372,6 +420,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(query.r[0]==(uint32_t(auth>>32&0xfff00000u)==0x2f000000u),"non-game classification is not the inverse of game classification");
         blocked=false;try{initialize_process_auth(identity,0);}catch(const Fault&){blocked=true;}check(blocked,"process AuthID cannot be overwritten by another bootstrap");
     }
+    Machine paths;paths.map(0x1000,4096,6);Cpu path_cpu;
+    paths.imports.emplace(0x3000,Import{0x3000,1,1,"_sceAppMgrConvertVs0UserDrivePath"});
+    auto convert_path=[&](const std::string& path,uint32_t size=256){std::memcpy(paths.ptr(0x1100,uint32_t(path.size()+1),true),path.c_str(),path.size()+1);path_cpu.r[15]=0x3000;path_cpu.r[0]=0x1100;path_cpu.r[1]=0x1300;path_cpu.r[2]=size;path_cpu.r[3]=0x1500;paths.service(path_cpu);return path_cpu.r[0];};
+    check(convert_path("vs0:app",63)==0x80800001u&&paths.read(0x1300,1)==0,"short vs0 output returns original parameter error and copies the empty local result");
+    blocked=false;try{convert_path("vs0:app");}catch(const Fault&){blocked=true;}check(blocked,"vs0 path conversion cannot guess missing SELF attributes");
+    initialize_process_auth(paths,0x2800000000000001ull);std::array<uint8_t,32> path_attribute{};path_attribute[16]=0x40;initialize_process_attribute(paths,path_attribute);
+    check(convert_path("vs0:app/NPXS10000")==0&&paths.string(0x1300)=="vs0:app/NPXS10000","authorized ordinary vs0 paths are preserved");
+    check(convert_path(std::string(80,'x'),64)==0x80800001u&&paths.read(0x133f,1)=='x',"truncated vs0 output retains original nonterminated bytes and error");
+    check(convert_path("vs0:sys/external/a")==0x80801002u&&paths.read(0x1300,1)==0,"external path conversion requires an actual AppMgr application");
+    paths.kernel_objects->applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
+    for(const char* external:{"vs0:sys/external/a","vs0:/data/external/a"})check(convert_path(external)==0&&paths.string(0x1300)==external,"empty original application mount list preserves external paths");
+    check(convert_path("vs0:sys/external/"+std::string(70,'x'),64)==0&&paths.string(0x1300).size()==63,"missing user-drive mount follows original forced termination on truncation");
+    paths.kernel_objects->applications[0]->user_drive_mounts.emplace(0x3ef,"test:");blocked=false;try{convert_path("vs0:sys/external/a");}catch(const Fault&){blocked=true;}check(blocked,"registered mount substitution cannot be silently skipped");
+    blocked=false;try{initialize_process_attribute(paths,path_attribute);}catch(const Fault&){blocked=true;}check(blocked,"SELF attribute bootstrap cannot overwrite permissions");
+    paths.kernel_objects->processes.at(1).attribute->fill(0);check(convert_path("vs0:app")==0x80800009u&&paths.read(0x1300,1)==0,"shell authority without attribute 0x81 follows the original path permission refusal");
+    paths.kernel_objects->processes.at(1).auth_id=0x2800000000008005ull;
+    check(convert_path("vs0:/data/external/cert/a")==0&&paths.string(0x1300)=="vs0:/data/external/cert/a","ACMgr's matching authority and path prefix grant access without an attribute bypass");
+    check(convert_path("vs0:data/external/other")==0x80800009u,"ACMgr allowlist does not grant an adjacent directory");
     Machine unknown_identity;Cpu unknown_query;unknown_identity.imports.emplace(0x3000,Import{0x3000,1,1,"sceAppMgrIsGameProgram"});unknown_query.r[15]=0x3000;
     blocked=false;try{unknown_identity.service(unknown_query);}catch(const Fault&){blocked=true;}check(blocked,"missing SELF metadata cannot fabricate a program classification");
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
@@ -379,6 +445,74 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     initialize_process_auth(model_query,0x2800000000008005ull);std::array<uint8_t,32> capability{};initialize_process_capability(model_query,capability);
     model_cpu.r[15]=0x3000;model_query.service(model_cpu);check(model_cpu.r[0]==0x80010058u,"system AuthID alone cannot grant VSH permission");
     model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    model_query.imports.emplace(0x3008,Import{0x3008,1,1,"vshDisplaySetInvertColors"});
+    auto invert=[&](uint32_t head,uint32_t enabled){model_cpu.r[15]=0x3008;model_cpu.r[0]=head;model_cpu.r[1]=enabled;model_query.service(model_cpu);return model_cpu.r[0];};
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(invert(0,1)==0x80010058u&&!model_query.kernel_objects->display_color_configured,"display color changes require the original VSH system-program capability");
+    model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+    check(invert(2,1)==0x80290000u&&!model_query.kernel_objects->display_color_configured,"invalid display head does not change color-conversion state");
+    check(invert(1,2)==0&&model_query.kernel_objects->display_invert[1]==2&&invert(0,0)==0&&model_query.kernel_objects->display_invert[0]==0,"display inversion retains each head's original raw configuration, including disable");
+    model_query.framebuffer=1;blocked=false;try{model_query.present();}catch(const Fault& e){blocked=std::string(e.what()).find("color-conversion")!=std::string::npos;}
+    check(blocked&&model_query.scanout.empty(),"unimplemented display CSC cannot silently present unconverted pixels");model_query.framebuffer=0;
+    Machine av_query(StartupContext::direct_entry);Cpu av_cpu;
+    initialize_process_auth(av_query,0x2800000000000001ull);initialize_process_capability(av_query,capability);
+    av_query.imports.emplace(0x3000,Import{0x3000,1,1,"sceAVConfigDisplayOn"});
+    auto display_on=[&](){av_cpu.r[15]=0x3000;av_query.service(av_cpu);return av_cpu.r[0];};
+    check(display_on()==0x80010058u&&!av_query.kernel_objects->avconfig,"AVConfig rejects a caller without the system-program capability before reading console state");
+    av_query.kernel_objects->processes.at(1).capability->at(0)=0x40;blocked=false;
+    try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig,"AVConfig cannot fabricate an IdStorage store");
+    auto& av_leaves=av_query.kernel_objects->idstorage;av_leaves.emplace();av_leaves->emplace(0x118,std::nullopt);blocked=false;
+    try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig,"declaring one optional leaf absent cannot silently declare another absent");
+    av_leaves->emplace(0x11b,std::nullopt);
+    check(display_on()==0&&av_query.kernel_objects->avconfig->mode==0&&av_query.kernel_objects->avconfig->volume_limit==30&&av_query.kernel_objects->avconfig->display_on,"declared-absent leaves follow original post-0x200 initialization and mode-0 display request behavior");
+    check(display_on()==0,"repeated display-on request retains the original successful behavior");
+    av_query.kernel_objects->avconfig->mode=1;av_query.kernel_objects->avconfig->display_on=false;blocked=false;
+    try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig->display_on,"an unaudited mode-1 worker transition cannot be replaced by immediate success");
+    av_query.kernel_objects->avconfig.reset();av_leaves->at(0x118).emplace();av_leaves->at(0x118)->at(0)=1;blocked=false;
+    try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig,"factory-mode initialization remains distinct from ordinary missing-leaf fallback");
+    av_leaves->at(0x118).reset();av_leaves->at(0x11b).emplace();av_leaves->at(0x11b)->at(0)=1;
+    check(display_on()==0&&av_query.kernel_objects->avconfig->volume_limit==26,"present factory volume flag preserves the original 26-step limit");
+    Machine utility;Cpu utility_cpu;utility.map(0x1000,512,6);
+    initialize_process_auth(utility,0x2800000000000001ull);capability[0]=0x40;initialize_process_capability(utility,capability);
+    initialize_registry_parameter(utility,7,"/CONFIG/ACCESSIBILITY/large_text");
+    utility.kernel_objects->registry["/CONFIG/ACCESSIBILITY/large_text"]=5;
+    auto& utility_attributes=utility.kernel_objects->registry_attributes["/CONFIG/ACCESSIBILITY/large_text"];utility_attributes={32,1};
+    utility.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrUtilityGetInt"});
+    auto utility_get=[&](uint32_t output=0x1000){utility_cpu.r[15]=0x3000;utility_cpu.r[0]=7;utility_cpu.r[1]=output;utility.service(utility_cpu);return utility_cpu.r[0];};
+    check(utility_get()==0&&utility.read(0x1000,4)==5,"utility registry reads the selected console value through the verified firmware binding");
+    utility.kernel_objects->registry.at("/CONFIG/ACCESSIBILITY/large_text")=8;
+    check(utility_get()==0&&utility.read(0x1000,4)==8,"utility registry reads current shared state rather than a cached default");
+    utility.write(0x1000,0xdeadbeef,4);utility_attributes.modes=4;
+    check(utility_get()==0x800d000eu&&utility.read(0x1000,4)==0xdeadbeef,"utility mode refusal preserves output");utility_attributes={0,1};
+    check(utility_get()==0x800d0015u,"utility lookup retains named-key type/access validation");utility_attributes={32,1};
+    check(utility_get(0)==0x800d0004u,"utility copy-out rejects a null output with the original error");
+    utility.kernel_objects->processes.at(1).capability->at(0)=0;blocked=false;try{utility_get();}catch(const Fault&){blocked=true;}
+    check(blocked,"unaudited non-system utility access cannot bypass RegMgr permissions");
+    capability[0]=0;
+    Machine io_priority;initialize_process_auth(io_priority,0x2800000000000001ull);capability[0]=0x40;initialize_process_capability(io_priority,capability);capability[0]=0;
+    auto io_first=io_priority.create_thread(0x2001,4096,128,1),io_second=io_priority.create_thread(0x2001,4096,144);
+    io_priority.imports.emplace(0x3000,Import{0x3000,1,1,"sceIoSetThreadDefaultPriorityForSystem"});
+    io_priority.imports.emplace(0x3010,Import{0x3010,1,1,"sceIoGetThreadDefaultPriorityForSystem"});
+    io_priority.imports.emplace(0x3020,Import{0x3020,1,1,"sceKernelExitThread"});
+    auto io_call=[&](int thread,uint32_t pc,uint32_t value=0){io_priority.current=thread;auto& cpu=io_priority.threads.at(thread).cpu;cpu.r[15]=pc;cpu.r[0]=value;io_priority.service(cpu);return cpu.r[0];};
+    blocked=false;try{io_call(io_first,0x3010);}catch(const Fault&){blocked=true;}check(blocked,"uninitialized I/O priority is not a fabricated default");
+    check(io_call(io_first,0x3000,14)==0&&io_call(io_first,0x3010)==14&&io_priority.threads.at(io_first).priority==128,"system I/O priority retains the actual per-thread value without changing CPU scheduling");
+    check(io_call(io_first,0x3000,16)==0x80010016u&&io_call(io_first,0x3010)==14,"invalid I/O priority preserves the last valid value");
+    check(io_call(io_second,0x3000,7)==0&&io_call(io_first,0x3010)==14&&io_call(io_second,0x3010)==7,"threads have independent I/O priorities");
+    io_call(io_second,0x3020);check(!io_priority.kernel_objects->io_thread_priorities.contains(io_second),"thread exit releases its I/O configuration");
+    io_priority.kernel_objects->processes.at(1).capability->at(0)=0x20;blocked=false;
+    try{io_call(io_first,0x3000,14);}catch(const Fault&){blocked=true;}check(blocked,"program-category priority translation cannot bypass unaudited thread flags");
+    Machine maximum_query(StartupContext::direct_entry);Cpu maximum_cpu;maximum_query.map(0x1000,32,6);
+    maximum_query.imports.emplace(0x3000,Import{0x3000,1,1,"_sceDisplayGetMaximumFrameBufResolution"});
+    auto maximum=[&](uint32_t width=0x1000,uint32_t height=0x1004){maximum_cpu.r[15]=0x3000;maximum_cpu.r[0]=width;maximum_cpu.r[1]=height;maximum_query.service(maximum_cpu);return maximum_cpu.r[0];};
+    check(maximum()==0&&maximum_query.read(0x1000,4)==960&&maximum_query.read(0x1004,4)==544,"declared direct-entry launch metadata selects the original default maximum framebuffer size");
+    check(maximum(0,0)==0&&maximum(0x1000,0x1000)==0&&maximum_query.read(0x1000,4)==544,"maximum-resolution output pointers are optional and retain original alias order");
+    auto& display_process=maximum_query.kernel_objects->processes.at(1);display_process.display_flags=1;
+    check(maximum()==0&&maximum_query.read(0x1000,4)==1280&&maximum_query.read(0x1004,4)==725,"original resolution flag 1 preserves the 725-line buffer limit");display_process.display_flags=2;
+    check(maximum()==0&&maximum_query.read(0x1000,4)==1920&&maximum_query.read(0x1004,4)==1088,"original resolution flag 2 takes precedence and preserves the 1088-line limit");
+    display_process.sysroot_title_id="OWNED0001";blocked=false;try{maximum();}catch(const Fault&){blocked=true;}check(blocked,"unimplemented title resolution policy cannot be bypassed with the default limit");
+    display_process.sysroot_title_id.reset();display_process.display_flags.reset();blocked=false;
+    try{maximum();}catch(const Fault&){blocked=true;}check(blocked,"unknown process display flags are not silently initialized to zero");
     model_query.imports.emplace(0x3040,Import{0x3040,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
     model_query.map(0x4000,512,6);std::memset(model_query.ptr(0x4000,512,true),'x',512);
     auto named_key=[&](uint32_t category,uint32_t name,uint32_t output){

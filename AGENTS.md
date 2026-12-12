@@ -1,83 +1,83 @@
-# Maintainer instructions
+# Guide for AI maintainers
 
-Use Ponytail full. Read affected code and current status before editing.
-Use English identifiers and Conventional Commits; communicate in the user's language.
-Work on main unless instructed otherwise. Preserve concurrent changes and originals.
+Single policy for Claude, Codex and other agents. `CLAUDE.md` is only a pointer here. Read the current request, then only the relevant code and current status/next-action section. Historical reports describe evidence, not permanent architecture restrictions.
 
-## Authorization and architecture
+## 1. Shared architecture — mandatory
 
-The initial request approves C++20/CMake, Windows x64 first, Linux x64 and macOS
-Apple Silicon later, BSD-3-Clause own code, verified compatible dependencies,
-generic offline AOT, three Vita model families, authentic LiveArea and the seven
-logical boundaries in docs/architecture.md. It authorizes initial repository,
-reference audit, documentation, tests and dependency/compatibility records.
+**x360-native is the reference architecture for eight projects: x360-native, ps2-native, ps3-native, xone-native, psp-native, psvita-native, megadrive-native and snes-native. All eight share the same seven logical boundaries and contracts, not identical CPU, video, firmware or platform implementations.**
 
-The maintainer approved D1–D6 on 2026-12-07 with the conditions recorded in
-docs/architecture.md: audited MIT offline components, homebrew first and original
-LiveArea over faithful HLE, software GXM/USSE with offline shaders, one host console
-process and shared guest scheduler/state, explicit dynamic-code misses, PCH-1000
-first. D7 offline reachability preparation was also approved on 2026-12-07,
-with explicit offline entry additions and no runtime fallback. Do not request
-these approvals again. D8 module lifecycle work was authorized by the maintainer's
-instruction to continue after the recorded proposal on 2026-12-07. On 2026-12-08
-the maintainer approved D9 for an explicitly selected fresh direct-entry session.
-On 2026-12-09 the maintainer approved D10, the persistent console registry store,
-and D11, the persistent console wall clock, and later D12, the read-only
-console IdStorage.
-Before implementing another architectural choice,
-present current behavior, proposal, alternatives, tradeoffs
-and effect on shared state. Ask the maintainer to validate it and wait for that
-decision. Record approvals in docs/architecture.md; do not ask again for settled
-choices or routine fixes. Continue independent authorized work while waiting.
+| Module | Common responsibility |
+| --- | --- |
+| Management launcher | Import, configure, prepare and start content; never imitate the original console interface. |
+| Content/catalog | Identify originals, revisions, hashes, modules and dependencies without needless copies. |
+| Preparation and native execution | Generic AOT/native execution backend for the console's real CPUs; verified reusable outputs, module loading and explicit unsupported cases. |
+| Compatibility runtime + HLE | Explicit compatibility boundary: memory map, devices, timing, storage, audio and input, plus kernel/system services, users and APIs where the original has a system layer; shared ownership of memory, threads, timing and devices. |
+| Original GPU / Native GPU | Fidelity path and PC-enhanced path of the console's real video hardware (GPU, VDP or PPU), sharing guest contracts; neither may drop effects or change game logic. |
+| Original system and games | Authentic system software where the console has it (dashboard, Browser, XMB, LiveArea, boot ROM), local state and generic game support, not individual game ports or a mock shell. |
+| Session supervisor / host adapters | The console's real lifecycle (original system -> game -> original system where a system menu exists, power-on -> game -> reset on cartridge consoles), menu/return behavior, shutdown and recovery; OS-specific implementation behind shared interfaces. |
 
-## Seven boundaries, one runtime
+**Real differences stay real.** psvita-native keeps the Vita's ARM Cortex-A9 cores (ARM/Thumb, VFP/NEON), GXM/SGX543 with USSE shaders, its kernel, SceShell/LiveArea, game and memory cards, and three model families as separate profiles. Offline ARM/Thumb AOT and the software GXM/USSE renderer are psvita-native implementations; ReXGlue, Xenos, D3D12 and the Xbox dashboard are not requirements here, and another project's exceptions do not authorize a fake Vita UI, copyleft integration, JIT or interpreter fallback. Never add a firmware layer or service the original lacks. Share code across projects only where a contract is truly common.
 
-Launcher; content/catalog; offline preparation/native execution; compatibility
-runtime/kernel/HLE; Original and Native/Enhanced GPU; original system/games;
-supervisor/platform adapters. These are logical ownership boundaries, not seven
-mandatory executables or runtimes. One console owns coherent CPU, memory, kernel,
-GPU, audio, input, storage, clocks and session state. Direct launch and LiveArea
-launch share them. Another repository's exceptions do not authorize a fake Vita UI,
-copyleft integration, JIT or interpreter fallback here.
+**Universal compatibility rule:** A newly tested title is evidence about shared CPU/AOT, GPU, kernel/HLE, devices and session behavior, not a separate game port. Fix the demonstrated root cause in the shared component and add a reusable regression; use title/revision-specific metadata or behavior only where an original difference is verified. Never treat an imported or compiled title as playable without end-to-end evidence.
 
-No per-title ports, address-specific logic replacements, fabricated service success,
-missing effects, changed physics or silent fallback. Unknown code, shaders, imports,
-devices or firmware behavior stop explicitly with module/revision and cause.
-No compiler or guest CPU decoder inside an executing session. Preserve ARM/Thumb
-mode, VFP/NEON/FPSCR behavior, atomics, memory permissions, relocations, module
-generations, caches, callbacks, interrupts and guest-visible timing.
+Instruction sets, firmware and API implementations differ inside these boundaries; that is not permission to omit needed HLE, invent another architecture or duplicate runtimes within a project. One logical console state serves both GPU paths. Windows x64/ARM64, Linux x64/ARM64 and macOS Intel/Apple Silicon are targets; Steam Deck uses Linux x64. Track each platform as planned, compiled, tested, interactive, distribution-qualified or gameplay-proven: builds/packages are not runtime certification, only distribution-qualified platforms are published, and no platform, model, region or revision inherits certification from another. Missing modules remain explicit implementation gaps, not claims of existing functionality.
 
-## Implementation and evidence
+## 2. Architecture requires maintainer validation
 
-Fix shared components and add focused regressions. Carry functional tasks through
-related blockers to observable original-software behavior or a precise real blocker.
-Scaffolding, compilation, synthetic fixtures and reports do not establish execution
-or gameplay. Distinguish physical reset, original shell over HLE and direct app
-entry, plus pixels, PCM, audible playback, virtual/physical input, progression,
-save/reload and suspend/resume. No model or platform inherits certification.
+Before implementing or rejecting an architectural choice, present a short proposal in chat: current implementation, proposed boundary, alternatives, tradeoffs and effect on the common architecture. **Ask the maintainer to validate it and wait for that decision before the architectural change.** Record an approved decision briefly in an existing authoritative document, not a new report.
 
-Use focused incremental checks; broaden only for changed integration boundaries.
-Documentation changes need content/link/metadata checks, not game sessions.
-Implement real C++20/CMake targets for the approved original-software path; do not
-invent empty targets just to make CI green.
+This applies to HLE coverage, original firmware execution, AOT/direct execution/interpreter/JIT choices, runtime replacement, GPU boundaries, process models and VM/hypervisor requirements. Do not invent permanent bans or turn a reference project's choices into this maintainer's decisions. **Legitimate HLE is not forbidden in any of the eight projects, ps2-native included.** Preserving the original Browser/dashboard does not by itself require executing every original firmware service, nor does HLE authorize replacing the original UI. Compare selective HLE, original firmware and hybrid approaches and obtain validation; do not silently choose or rule them out.
 
-## Dependencies and content
+The common architecture above is already requested. Its unvalidated internal choices are not approved automatically. Existing code is the factual starting point, not proof that a different approach is prohibited. Preserve it until an approved migration replaces it. Do not request approval again for settled decisions, routine fixes or already-authorized focused checks. Continue independent authorized work while an architectural decision is pending.
 
-deps.lock.json separates reference-only snapshots from integrated dependencies.
-Verify immutable revisions, actual selected files, transitive sources and notices
-before integration. Keep upstream credits and licenses; patches need base/result
-and ordered patch hashes. No silent upstream edits or unpinned downloads.
-Vita3K/Nativ GPL code is reference-only under the current policy. Do not presume
-VitaRT is available or licensed. Do not run reference-provided scripts during audit.
+**Settled psvita-native decisions** (recorded in `docs/architecture.md`; do not ask again): the initial request's C++20/CMake, Windows x64 first, BSD-3-Clause own code, verified compatible dependencies, generic offline AOT, three model families, authentic LiveArea and these boundaries; D1â€“D7 (2026-12-07), including offline reachability preparation with explicit entry additions; D8 module lifecycle; D9 direct-entry startup context (2026-12-08); D10 persistent console registry, D11 console wall clock and D12 read-only IdStorage (2026-12-09); D13 removable-media slots and D14 internal-storage partition map (2026-12-10). **D15, the AppMgr application table, is a proposal awaiting validation: do not implement it before approval.** Direct application entry and LiveArea launch share one runtime, so graphics and compatibility work on authorized apps may advance without waiting for LiveArea. **No public release** until a demonstrable functional milestone (navigable original LiveArea or usable commercial gameplay) exists and the maintainer authorizes it.
 
-Keep original software read-only. Firmware, games, keys, saves, RAM, captures and
-proprietary generated translations stay local and ignored. Validate sizes, ranges,
-paths, hashes and module identities at trust boundaries. Preserve Unicode paths,
-user settings and persistent state. A process supervisor is not a security sandbox.
-No fake entitlement, account or network success.
+## 3. Repository implementation map (psvita-native)
 
-Use one incremental build and bounded diagnostics (1 GiB / 200 files by default).
-Inspect capacity before large downloads; no duplicate content/toolchains, blanket
-deletions, unsolicited installations, force-push, tags or releases. Update existing
-authoritative docs instead of adding per-task reports. Publish only project-owned
-sources and metadata authorized by the task.
+- Runtime: `src/runtime.cpp`, `src/kernel_objects.hpp` and `include/` (one host console process with guest processes/address spaces, scheduler, callbacks, timers, registry, RTC, IdStorage and storage); graphics in `src/gxm*.cpp` and `src/usse.cpp` (software GXM, USSE prepared offline); VFP/NEON semantics in `src/fp.cpp`. No compiler or guest CPU decoder inside an executing session; unknown code, shaders, imports, devices or firmware behavior stop with module/revision and cause.
+- Preserve ARM/Thumb mode, VFP/NEON/FPSCR, atomics, memory permissions, relocations, module generations, imports, caches, callbacks, interrupts and guest-visible timing. Another kernel, scheduler or renderer is never added beside the existing ones.
+- Preparation and tools: `scripts/psvn.py` (CLI), `aot_cache.py`, `relocation.py`, `usse.py`, `firmware_inventory.py`, `pkg_metadata.py`, `registry_defaults.py`, `tools/` and `deps.lock.json` (reference-only snapshots separated from integrated dependencies). There is no launcher or release workflow yet; `.github/workflows/checks.yml` must stay green. Consult only relevant sections of `README.md`, `docs/architecture.md`, `docs/compatibility.md`, `docs/reference-audit.md` and `docs/testing.md`.
+
+## 4. Implementation, correctness and validation
+
+**Ponytail `full` means the smallest complete outcome, not the smallest isolated diff.** Establish the requested functional acceptance path before editing. Fix the first proven shared blocker, inspect affected callers and tests, then continue through related blockers in that same authorized scope until the behavior works or a real limit stops progress (missing authorized inputs, permissions, architecture approval, environment or budget). Do not repeatedly replan, ask again about settled decisions or end a functional task with only a diagnosis, a successful build or a synthetic fixture. Do not expand into unrelated features. If blocked, commit only independently correct, tested progress and report the precise remaining boundary; never invent evidence.
+
+**Validation cadence:** During investigation use the cheapest focused compile, negative control or regression that can falsify the hypothesis, reusing incremental builds and existing artifacts. Validate the affected integration path after coherent fixes when real inputs and permissions are available; reserve broad test matrices and CI for affected integration or publication boundaries, not every small edit. Never rerun builds or game sessions for instructions-only changes. Keep guest-visible state, timing, output and renderer fidelity intact.
+
+Inspect the actual revision, working tree and affected callers before editing; with API-only edits, verify current file SHAs and reconcile conflicts. Preserve concurrent changes. Reuse existing helpers and build/test interfaces; no speculative frameworks, second launcher, profiler or runtime. Implement and validate the requested path instead of repeatedly producing plans; change the diagnostic method when a hypothesis fails.
+
+**Only skill: [Ponytail](https://github.com/DietrichGebert/ponytail/blob/main/skills/ponytail/SKILL.md), in `full` mode for coding tasks.** Read its installed copy when available; otherwise consult the upstream skill without cloning or adding files. Do not activate or add other project skills unless explicitly requested by the maintainer. If Ponytail is inaccessible, state the limitation and follow its essentials: inspect affected callers, reuse existing code, make the smallest complete change and run focused checks. Do not claim to have used an unavailable skill. Ponytail does not override architecture approval, correctness, permissions or the documentation/disk budgets below.
+
+Keep originals read-only and revision-isolated. Preserve saves, profiles/memory cards, settings, ownership, valid checkpoints, Unicode/long paths, error codes, ABI, synchronization and CPU/GPU coherence. One console has one coherent storage model, not separate incompatible save systems. Do not guess code boundaries, imports or hardware values, fabricate success stubs, hide a fallback, skip a draw or weaken an assertion. Distinguish fact, hypothesis and untested behavior. No fake online connection or content entitlement.
+
+Build only affected targets with the established toolchain, normally Release. Reuse incremental outputs; rebuild every dependency invalidated by codegen, headers, ABI, shaders, compiler or input changes. Verify the effective executable, modules/runtime, settings and renderer. Keep reproducible negative controls for fixes when feasible; run focused regressions and the affected integration path, not every suite/title/platform after every edit. Preserve useful regression source tests; reducing disk use is not permission to remove correctness coverage.
+
+For execution/graphics changes, compare relevant state, pixels, audio, input, events and timing at matched boundaries; exercise persistence/invalidation when affected. Report synthetic, headless, interactive, software-GPU and real-GPU evidence separately, with exact revision and untested targets. A successful build, PID, test fixture or AOT percentage does not establish original boot or gameplay. **Instructions-only edits need diff/content/reference checks, not builds, game sessions or manually rerun CI matrices.**
+
+Performance-first, correctness-preserving: measure the actual user path before/after under comparable conditions, preserve negative results in compact summaries, and optimize the measured bottleneck. Preserve physics, simulation/video timing, audio and effects. Keep optional traces/profiling off the normal path; never remove necessary checks for a benchmark. No unsupported global SIMD/fast-math requirements. Do not benchmark while building.
+
+Respect existing stop requests and permissions for Computer Use, interactive/long sessions, installations, deployment and privileges. Supervise bounded runs; clean up only task-owned processes. A process supervisor is not a security sandbox. State missing inputs/permissions honestly; do not fabricate execution.
+
+## 5. Disk and test-artifact budget
+
+**No unbounded test output, repeated full builds, cloned content trees or accumulating GB/TB of evidence.** Before disk-heavy work, inspect existing outputs/free space and estimate new bytes and file counts. Reuse verified content, toolchains, SDK generations, AOT objects and one incremental build directory per necessary toolchain/configuration. Additional build roots or full baseline/candidate copies need a concrete reason and a cleanup plan, not a directory per attempt.
+
+Use one owned scratch area per active task. Prefer streaming summaries, small synthetic fixtures and bounded buffers to full dumps or per-frame files. Default diagnostic budget: **1 GiB total / 200 generated evidence files per task**, with explicit duration/iteration and log-size limits before running. This budget covers logs, traces, captures and disposable test output, not source tests or required build products; those still require capacity planning and reuse. A larger diagnostic budget needs maintainer approval with the estimated cost. Stop or rotate safely at limits and label incomplete evidence; never silently discard required comparison data or turn truncation into a pass.
+
+Clean task-created disposable files on success, failure and interruption; retain only the minimal useful failure reproducer/current comparison and explicitly needed recovery state. Keep compact measurements, not every raw trace. Do not continually create ZIPs, snapshots, backup trees, copied SDKs, duplicate originals or new worktrees. Respect leases, live receipts and concurrency; preserve the last valid output during transactional publication. Share immutable verified data only when write isolation is safe; never hardlink writable output to originals.
+
+**No blanket deletion of `out/`, `build/`, `.local/`, archives or another agent's files.** Delete only proven disposable task-owned artifacts. User originals, saves, valid checkpoints, active outputs and unrelated work are not garbage; destructive cleanup of existing data needs an explicit scoped decision. At completion, report large generated/retained amounts and cleanup, not thousands of filenames. Do not implement a new cleanup framework just to enforce this policy.
+
+## 6. Documentation and token budget
+
+**Default: create no new Markdown files.** No per-task reports, audit/final-summary files, parallel roadmaps or duplicated policies. A new document needs an explicit request or maintainer-approved need that an existing file cannot serve. Update the shortest relevant section in an existing authoritative document only when a durable fact or active next step changes; do not update STATUS, NEXT-TASK, README and multiple reports for the same result. Small fixes can be explained by the commit and final reply.
+
+Keep this guide concise; no daily logs, machine inventories or test-count histories here. Keep `CLAUDE.md` a short pointer. README translations remain stable public introductions; update both only for public-use changes. Do not delete existing documentation/history just to reduce tokens. Search first and read relevant ranges; avoid whole-tree/doc dumps, repeated inventories, unchanged-file reads and huge tool output. Final replies give the outcome, commits, actual checks and material limitations, not an essay or another document.
+
+## 7. Publication and provenance
+
+Work directly on `main` for authorized changes unless instructed otherwise. Use English Conventional Commits and code identifiers; reply in the user's language. No assistant co-author/generated-by footers. Preserve human/upstream credits and existing BSD-3-Clause/third-party terms; review reuse licenses and seek a compatible maintainer-approved integration when needed. Never assume an external reference grants copying rights. Vita3K and Nativ GPL code are reference-only under the current policy; VitaRT is not presumed available or licensed, and reference-provided scripts are never run during audits.
+
+**Releases and versions are one family contract.** Only an authorized `v<version>` tag on `main` publishes, through the CI release path: exact commit, tag and `main` checks; Release build, tests and packaging; content, executable-architecture, dependency/license, SHA-256, clean-install and provenance verification of every required platform in the same run; then a draft whose uploaded bytes are checked before it becomes public. Main, PR and manual runs never publish; no `continue-on-error`, skipped test or empty target makes a gate pass. Public assets are only the `<project>-<version>-{windows-x64,windows-arm64,macos-x64,macos-arm64}.zip` and `<project>-<version>-{linux-x64,linux-arm64}.tar.gz` archives of distribution-qualified platforms; checksums, manifests and provenance stay inside packages or CI artifacts. The title is the first line of `docs/releases/<version>.md` — `<project> v<version> — Stable Release`, `Alpha Release`, `Beta Release`, `Release Candidate` or `Technical Preview` — with an equivalent `docs/releases/<version>.pt-BR.md`; every channel except Stable is a GitHub pre-release. Versions follow SemVer from Conventional Commits (`feat` minor, `fix`/`perf` patch, `BREAKING CHANGE` major — minor while 0.x — and a higher `Release-As` override) or the `VERSION` file where that is the source of truth, and match across launcher, CLI, runtime, About, receipts, manifests, packages, tags and Releases. Never lower, reuse or move a published version or tag.
+
+Do not commit proprietary firmware, games, keys, personal state, dumps/captures or generated proprietary translations; no leaked SDKs, protection bypasses or execution of scripts embedded in user content. No PR, ZIP, tag, Release, history rewrite, force-push or visibility change unless requested. Change another repository only when the task explicitly includes it. Report what was actually changed/tested; updating this policy does not implement the architecture or clean the user's disk.

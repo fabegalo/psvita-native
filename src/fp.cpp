@@ -33,12 +33,28 @@ template<class T>T binary(unsigned op,T aa,T bb,T old){
 uint32_t neon_unpack(Cpu& cpu,uint32_t value){
     if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;
 }
-uint32_t neon_multiply(Cpu& cpu,uint32_t a,uint32_t b){
+uint32_t neon_arithmetic(Cpu& cpu,unsigned op,uint32_t a,uint32_t b){
     a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
     uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu,sign=(a^b)&0x80000000u;
     if(aa>0x7f800000u||bb>0x7f800000u){
         if((aa>0x7f800000u&&!(a&0x400000u))||(bb>0x7f800000u&&!(b&0x400000u)))cpu.fpscr|=1;
         return 0x7fc00000u;
+    }
+    if(op==13||op==14){
+        const bool minimum=op==13;
+        if(!aa&&!bb)return minimum?a|b:a&b;
+        const bool less=std::bit_cast<float>(a)<std::bit_cast<float>(b);
+        return less==minimum?a:b;
+    }
+    if(op==11||op==12){
+        if(op==12)b^=0x80000000u;
+        if(aa==0x7f800000u&&bb==aa&&a!=b){cpu.fpscr|=1;return 0x7fc00000u;}
+        Environment env(cpu,true);
+        volatile float result=std::bit_cast<float>(a)+std::bit_cast<float>(b);
+        uint32_t bits=std::bit_cast<uint32_t>(float(result));
+        // A nonzero subnormal sum of normal F32 operands is exact before FZ.
+        if((bits&0x7fffffffu)&&(bits&0x7fffffffu)<0x00800000u){cpu.fpscr|=8;return bits&0x80000000u;}
+        return bits;
     }
     if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa)){cpu.fpscr|=1;return 0x7fc00000u;}
     if(aa==0x7f800000u||bb==0x7f800000u)return sign|0x7f800000u;
@@ -72,7 +88,7 @@ uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b){
     a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
     uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu;
     if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa))return 0x40000000u;
-    auto product=neon_multiply(cpu,a,b);
+    auto product=neon_arithmetic(cpu,8,a,b);
     if((product&0x7fffffffu)>0x7f800000u)return 0x7fc00000u;
     if((product&0x7fffffffu)==0x7f800000u)return product^0x80000000u;
     Environment env(cpu,true);
@@ -82,9 +98,10 @@ uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b){
 }
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
-    if(op>=8&&op<=10){
+    if(op>=8&&op<=14){
         if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
-        v.at(vd)=op==8?neon_multiply(*this,v.at(vn),v.at(vm)):op==9?neon_reciprocal(*this,v.at(vn)):neon_reciprocal_step(*this,v.at(vn),v.at(vm));return;
+        v.at(vd)=op==9?neon_reciprocal(*this,v.at(vn)):op==10?neon_reciprocal_step(*this,v.at(vn),v.at(vm)):
+            neon_arithmetic(*this,op,v.at(vn),v.at(vm));return;
     }
     Environment env(*this);
     if(dp)df(vd,binary(op,df(vn),df(vm),df(vd)));else sf(vd,binary(op,sf(vn),sf(vm),sf(vd)));

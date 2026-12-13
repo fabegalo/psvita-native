@@ -265,10 +265,14 @@ static std::string emit(const arm_insn& i) {
         }
         bool step=i.mode==ARM_T32?(w&0xffa00f10u)==0xef000f10u:(w&0xffa00f10u)==0xf2000f10u;
         bool vector_multiply=i.mode==ARM_T32?(w&0xffa00f10u)==0xff000d10u:(w&0xffa00f10u)==0xf3000d10u;
-        if(vector_multiply||step){
+        bool sum=(w&0xff900f10u)==(i.mode==ARM_T32?0xef000d00u:0xf2000d00u);
+        bool extreme=(w&0xff900f10u)==(i.mode==ARM_T32?0xef000f00u:0xf2000f00u);
+        if(vector_multiply||step||sum||extreme){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if((w&(1u<<20))||(words==4&&((dest|left|right)&1)))throw std::runtime_error("invalid/unsupported NEON floating multiply encoding");
-            return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary("+lit(step?10:8)+",false,"+lit(dest*2)+"+j,"+lit(left*2)+"+j,"+lit(right*2)+"+j);}";
+            bool alternate=w&(1u<<21);
+            unsigned op=sum?(alternate?12:11):extreme?(alternate?13:14):step?10:8;
+            return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary("+lit(op)+",false,"+lit(dest*2)+"+j,"+lit(left*2)+"+j,"+lit(right*2)+"+j);}";
         }
         bool reverse=i.mode==ARM_T32?(h&0xfff0)==0xfa90&&(tail&0xf0f0)==0xf0a0:
             (w>>28)!=15&&(w&0x0fff0ff0u)==0x06ff0f30u;

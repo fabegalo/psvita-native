@@ -1,6 +1,6 @@
 # Compatibility and current blockers
 
-Updated 2026-12-12. Original Vita homebrew instructions execute through offline
+Updated 2026-12-13. Original Vita homebrew instructions execute through offline
 native AOT on Windows x64. This is partial compatibility, not model certification.
 One CC0 GXM sample now renders through its original USSE shaders; the first
 milestone stays open until original LiveArea pixels exist.
@@ -14,13 +14,26 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original AppMgr path permissions and original `libpvf.suprx` execute into font initialization; no UI pixels | PVF calls library 0x47d4e06b / NID 0xe9176b09, supplied by original `libSceFt2.suprx`. Its LOAD flags 0x09d00005 include a nonzero additional-page field; allocation/relocation semantics need further audit and loader support. Shared-sync lifecycle and merge/CSC composition also remain unsupported |
+| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original PVF and FreeType execute, sa0 reads reach 2,525,048 bytes and PAF configures texture filters and addressing. No UI pixels | Last integrated stop at PAF Thumb 0x820c2e45 (VADD.F32). The updated AOT passes 1,024 packed-color cases on the isolated original 17-instruction block through 0x820c2e84. Reprepare the nine-module session and verify the next stop. Shared-sync lifecycle and merge/CSC composition also remain unsupported |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
 physical reset, original shell launch, gameplay, saves and suspend/resume have not
 been validated. Homebrews use direct module entry and HLE without firmware boot.
-Their framebuffer drawing does not exercise GXM/USSE.
+Direct framebuffer samples do not exercise GXM/USSE.
+
+For offline dependencies run `python scripts/firmware_dependencies.py <inventory.json> vs0/vsh/shell/shell.self vs0/sys/external/libpaf.suprx vs0/sys/external/libpvf.suprx os0/kd/sysmem.skprx os0/us/libgxm_es4.suprx --symbols`.
+These are export candidates by library, NID and kind, not runtime bindings. On 3.74
+six Shell imports lack matching exports in the inventory. PAF references 101 GXM
+and 18 PVF symbols. PVF references 19 FreeType symbols.
+
+On Windows x64, 21 texture descriptor operations matched the return value and
+16 descriptor bytes of their offline-compiled 3.74 SceGxm exports across 4,608
+inputs each. This shares the AOT implementation and is not hardware validation.
+Three original packed F16 fragment programs (one Shell and two PAF) paired with a
+PAF vertex program passed a synthetic 960×544 software quad and stride-padding
+comparison. The draw state and geometry were supplied by the test. No Shell frame
+was captured or replayed, and sampler state alone does not implement texture reads.
 
 ## Reproducible corpus identity
 

@@ -361,3 +361,10 @@ extract_arm:
     sbfx r1, r2, #28, #4
     ubfx r3, r2, #0, #32
     bx lr
+    vsub.f32 d31, d31, d0
+    bx lr
+.thumb
+    vadd.f32 q12, q1, q8
+    vmin.f32 q12, q12, q8
+    vmax.f32 q12, q12, q10
+    bx lr

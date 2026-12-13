@@ -249,6 +249,17 @@ int main(){try{
         if(field.r[0]!=(z?2u:1u)||field.r[1]!=0xfffffff8u||field.r[3]!=field.r[2]||field.cpsr!=z)
             throw Fault("conditional ARM bitfield extract");
     }
+    Cpu clamp;clamp.r[15]=0x1398;clamp.v[62]=0x00800000;clamp.v[0]=0x00800001;
+    clamp.v[63]=clamp.v[1]=0x7f800000;
+    reachable_code(reached,clamp,1);
+    if(clamp.v[62]!=0x80000000||clamp.v[63]!=0x7fc00000||clamp.fpscr!=9)throw Fault("ARM VSUB FZ and infinity");
+    clamp.r[15]=0x13a1;clamp.fpscr=0x00400000;
+    for(unsigned i=0;i<4;i++)clamp.sf(32+i,1.f);
+    clamp.sf(4,-2.f);clamp.sf(5,-0.5f);clamp.sf(6,2.f);clamp.v[7]=0x33800000;
+    reachable_code(reached,clamp,1);
+    if(clamp.v[51]!=0x3f800000||clamp.fpscr!=0x00400010)throw Fault("NEON add ignores VFP rounding mode");
+    reachable_code(reached,clamp,2);
+    if(clamp.v[48]||clamp.sf(49)!=0.5f||clamp.sf(50)!=1.f||clamp.sf(51)!=1.f)throw Fault("Thumb NEON clamp");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

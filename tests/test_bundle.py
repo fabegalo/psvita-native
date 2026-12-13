@@ -7,6 +7,8 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
+import usse
+from make_shader_fixture import fixture
 
 
 def module(library=0,nid=1,imports=None):
@@ -48,6 +50,14 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_packed_fragment_move_bounds_and_mask(self):
+        def lower(word, pa=2, sa=4):
+            return usse.primary_program(fixture(0x180001,pa,sa,0,[0xfa44070000000000,word]))[1]
+        self.assertEqual(lower(0x38800422c4000040), ['    pa[1]=sa[3];'])
+        with self.assertRaises(usse.ShaderError):lower(0x38800422c5000040,sa=3)
+        with self.assertRaises(usse.ShaderError):lower(0x38800422c5000040,pa=1)
+        with self.assertRaises(usse.ShaderError):lower(0x38800422c7000040)
+
     def test_audited_velf_bit_27_preserves_original_flags_and_relocations(self):
         data,info=self.root(imports=(0x123,3));dependency=bytearray(module(0x123,3))
         struct.pack_into('<I',dependency,52+24,0x08000005)

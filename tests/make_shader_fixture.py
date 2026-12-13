@@ -1,4 +1,4 @@
-"""Compile owned instruction fixtures, or four user-supplied GXP addresses, for the register-level test."""
+"""Compile owned fixtures or four user-supplied GXPs, plus a packed move contract."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -18,6 +18,9 @@ def fixture(flags, primary, secondary, outputs, words):
     struct.pack_into('<I', data, 0x14, flags)
     struct.pack_into('<IHH', data, 0x2c, 0x9c-0x2c, primary, secondary)
     struct.pack_into('<HII', data, 0x3a, 1, len(words), code-0x40)
+    struct.pack_into('<I', data, 0x64, secondary)
+    if flags & 1:
+        data[0x9c+10:0x9c+12] = bytes([1, 4])  # F16x4
     data[0x9c + 19] = outputs
     struct.pack_into('<' + 'Q' * len(words), data, code, *words)
     return bytes(data)
@@ -48,6 +51,7 @@ if __name__ == '__main__':
         programs = [usse.module_program([(image, metadata)], a)[0] for a in args.addresses]
     else:
         programs = examples()
+    programs.append(fixture(0x180001, 2, 4, 0, [0xfa44070000000000, 0x38800422c5000040]))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

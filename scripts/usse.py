@@ -72,6 +72,23 @@ def vertex_mul(word, primary, outputs):
     return lines
 
 
+def fragment_move(word, primary, secondary):
+    # Unconditional VMOV.F16, identity swizzle, SA -> PA. Mask bits 0 and 2
+    # select packed XY and ZW pairs. Preserve the half encodings verbatim.
+    fields = (5 << 24) | (63 << 18) | (63 << 6)
+    if word & ~fields != 0x38800422c0000000:
+        return None
+    dest = 2 * ((word >> 18) & 63)
+    src = 2 * ((word >> 6) & 63)
+    lines = []
+    for pair in range(2):
+        if word & (1 << (24 + 2 * pair)):
+            if dest + pair >= primary or src + pair >= secondary:
+                raise ShaderError('VMOV.F16 exceeds declared register file')
+            lines.append(f'    pa[{dest+pair}]=sa[{src+pair}];')
+    return lines or None
+
+
 def fragment_pack(word, primary, secondary):
     # VPCK, unconditional F32 to F16 into PA0/1, full mask, no scale or repeat.
     fields = (15 << 28) | (3 << 19) | (3 << 16) | (3 << 14) | (63 << 8) | 255
@@ -137,6 +154,8 @@ def primary_program(data):
         if index > 0 and (fragment or index < count - 1):
             if fragment:
                 operations = fragment_pack(word, primary, secondary)
+                if operations is None:
+                    operations = fragment_move(word, primary, secondary)
             else:
                 operations = vertex_mul(word, primary, outputs)
                 if operations is None:

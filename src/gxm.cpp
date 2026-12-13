@@ -75,6 +75,8 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};
     auto argument=[&](unsigned i){return i<4?c.r[i]:m.read(c.r[13]+(i-4)*4,4);};
+    // SceGxm 3.74 0x8100f038: the first eight words belong to the driver.
+    if(name=="sceGxmGetNotificationRegion")return initialized&&notification_buffer?notification_buffer+0x20:0;
     if(name=="sceGxmInitialize"||name=="sceGxmVshInitialize") {
         if(initialized)return 0x805b0001;
         if(!c.r[0])return 0x805b0004;
@@ -91,7 +93,15 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(params[2]&&!std::any_of(m.modules.begin(),m.modules.end(),[&](auto& module){auto pc=params[2]&~1u;
             return module.execute&&pc>=module.code_base&&uint64_t(pc)<uint64_t(module.code_base)+module.code_size;}))stop("GXM display callback outside prepared module");
         if((params[0]&4)&&m.kernel_objects->shared_gxm_parameter_buffer)stop("GXM shared parameter-buffer creation with an existing console allocation is not audited");
-        parameter_buffer=m.allocate_cdram(params[4],0);
+        const auto parameter=m.allocate_cdram(params[4],0);
+        // 0x8100cd34..0x8100cd68: one zero-filled allocation, including the
+        // private prefix. Do not publish the shared parameter UID on failure.
+        try{notification_buffer=m.allocate(0x820);}
+        catch(const Fault&){
+            std::erase_if(m.memory,[&](const auto& region){return region.base==parameter;});
+            return 0x805b0017;
+        }
+        parameter_buffer=parameter;
         if(params[0]&4){
             const auto owner=m.kernel_objects->thread_process.at(m.current);int uid=m.next_id++;
             m.blocks.emplace(uid,std::pair{parameter_buffer,params[4]});
@@ -114,7 +124,11 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         }
         if(display_thread){m.threads.at(display_thread).state=Thread::exited;display_thread=0;}
         mappings.clear();
-        m.memory.erase(std::remove_if(m.memory.begin(),m.memory.end(),[&](auto& region){return region.base==parameter_buffer;}),m.memory.end());
+        std::erase_if(m.memory,[&](const auto& region){
+            return region.base==parameter_buffer||region.base==notification_buffer;
+        });
+        m.next_memory=std::min(m.next_memory,notification_buffer);
+        notification_buffer=0;
         parameter_buffer=0;parameters={};initialized=false;return 0;
     }
     auto kind=name.find("VertexUsse")!=name.npos?MemoryKind::vertex_usse:MemoryKind::fragment_usse;

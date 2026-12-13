@@ -30,6 +30,7 @@ struct Gxm {
     bool initialized=false;
     std::array<uint32_t,5> parameters{};
     uint32_t parameter_buffer=0;
+    uint32_t notification_buffer=0;
     std::map<uint32_t,Mapping> mappings;
     std::map<uint32_t,Context> contexts;
     std::map<uint32_t,RenderTarget> render_targets;

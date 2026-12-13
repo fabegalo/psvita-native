@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include <algorithm>
 #include "../src/kernel_objects.hpp"
 #include <iostream>
 #include <vector>
@@ -12,6 +13,7 @@ int main(){try{
         unsigned i=0;for(auto value:values){if(i<4)cpu.r[i]=value;else m.write(cpu.r[13]+(i-4)*4,value,4);i++;}
         cpu.r[15]=0x8001;return m.gxm.service(m,cpu,Import{0x8001,0xf76b66bd,1,name});
     };
+    check(!call("sceGxmGetNotificationRegion",{}),"notification region absent before initialization");
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {
         constexpr uint32_t t=0x1900;
@@ -54,9 +56,15 @@ int main(){try{
     m.write(0x100c,4,4);
     check(call("sceGxmInitialize",{0x1000})==0&&m.gxm.initialized,"actual software GPU initialization");
     auto parameter=m.gxm.parameter_buffer;
+    const auto notifications=call("sceGxmGetNotificationRegion",{});
+    check(notifications&&notifications==m.gxm.notification_buffer+0x20,"driver prefix precedes notification region");
+    for(unsigned i=0;i<0x820;i+=4)check(!m.read(notifications-0x20+i,4),"notification allocation starts clear");
+    m.write(notifications,0x1234,4);m.write(notifications+0x7fc,0xaabbccdd,4);
     check(parameter==0xa0000000&&m.allocate_cdram(0x40000)==parameter+0x40000,"GPU and kernel share CDRAM budget");
     check(call("sceGxmInitialize",{0})==0x805b0001,"duplicate init precedence");
     check(call("sceGxmVshInitialize",{0})==0x805b0001,"retail and VSH initialization share the same duplicate-state check");
+    check(call("sceGxmGetNotificationRegion",{})==notifications&&m.read(notifications,4)==0x1234&&
+          m.read(notifications+0x7fc,4)==0xaabbccdd,"repeated queries and rejected init preserve both endpoints");
     check(call("sceGxmMapMemory",{0x10000,8192,3})==0,"source/destination GPU mapping");
     check(call("sceGxmMapMemory",{0x20000,4096,1})==0,"GPU read-only mapping");
     check(call("sceGxmTransferFill",{0xaabbccdd,0x60000,0x10000,1,2,3,2,32,0,0,0})==0,"strided rectangle fill");
@@ -114,6 +122,12 @@ int main(){try{
     check(call("sceGxmUnmapMemory",{0x10000})==0,"explicit unmap");
     blocked([&]{call("sceGxmTransferFill",{0xffffffff,0x60000,0x10000,0,0,1,1,32,0,0,0});});
     check(call("sceGxmTerminate",{})==0&&!m.gxm.initialized&&m.gxm.mappings.empty(),"terminate releases software GPU state");
+    check(!call("sceGxmGetNotificationRegion",{})&&std::none_of(m.memory.begin(),m.memory.end(),
+          [&](const auto& region){return region.base==notifications-0x20;}),"termination unmaps notification memory");
+    check(!call("sceGxmInitialize",{0x1000}),"reinitialize after releasing notifications");
+    const auto fresh=call("sceGxmGetNotificationRegion",{});
+    check(fresh&&!m.read(fresh,4)&&!m.read(fresh+0x7fc,4),"no stale notifications after reinitialization");
+    check(!call("sceGxmTerminate",{}),"release second notification region");
     check(m.allocate_cdram(0x40000)==parameter,"released parameter buffer is reusable by kernel");
     check(call("sceGxmCreateContext",{0,0})==0x805b0000,"context requires initialization");
     check(call("sceGxmSyncObjectCreate",{0x1100})==0x805b0000,"sync objects require initialization");
@@ -131,13 +145,21 @@ int main(){try{
         check(denied&&vsh.gxm.sync_objects.empty(),"shared-sync requests cannot silently allocate private sync objects");
         check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.gxm.initialized,"VSH termination releases the same GPU initialization");
         vsh.write(0x1000,6,4);
+        const auto next=vsh.next_memory;vsh.next_memory=0xa0000000;
+        const auto regions=vsh.memory.size();
+        check(initialize_vsh()==0x805b0017&&!vsh.gxm.initialized&&!vsh.gxm.notification_buffer&&
+              !vsh.kernel_objects->shared_gxm_parameter_buffer&&vsh.memory.size()==regions,"notification OOM rolls back CDRAM before sharing");
+        vsh.next_memory=next;
         check(initialize_vsh()==0&&vsh.kernel_objects->shared_gxm_parameter_buffer.has_value(),"VSH creates a real shared parameter allocation in the sole console GPU");
+        auto region=[&](){return vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,0xf76b66bd,0x8bde825a,"sceGxmGetNotificationRegion"});};
+        const auto address=region();check(address!=0,"VSH exposes notification memory");vsh.write(address,42,4);
         auto& shared=*vsh.kernel_objects->shared_gxm_parameter_buffer;auto shared_block=shared.block;auto shared_base=shared.base;
         check(shared.owner==1&&shared.references==1&&shared.size==0x40000&&vsh.blocks.at(shared_block)==std::pair<uint32_t,uint32_t>{shared_base,0x40000}&&vsh.gxm.pins(shared_base,0x40000),"shared parameter allocation has a kernel UID, owner, size and GPU memory pin");
         vsh.imports.emplace(0x8000,Import{0x8000,1,1,"sceKernelFreeMemBlock"});vsh_cpu.r[0]=uint32_t(shared_block);denied=false;
         try{vsh.service(vsh_cpu);}catch(const Fault&){denied=true;}
         check(denied&&vsh.blocks.contains(shared_block),"kernel free cannot invalidate the active shared GPU allocation");
         shared.references=2;denied=false;try{vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"});}catch(const Fault&){denied=true;}
+        check(region()==address&&vsh.read(address,4)==42,"failed termination keeps live notification memory");
         check(denied&&vsh.gxm.initialized&&vsh.blocks.contains(shared_block),"termination preserves a shared allocation with other references");shared.references=1;
         check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.kernel_objects->shared_gxm_parameter_buffer&&!vsh.blocks.contains(shared_block),"last owning termination releases the shared UID and GPU allocation");
     }

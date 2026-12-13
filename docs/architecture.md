@@ -656,6 +656,17 @@ acquire process-owned UIDs mapping the same bytes. Close uses the FreeMemBlock
 path as at 0x81009d94. Writable views, conflicting registrations and owner
 teardown with outstanding views still stop explicitly.
 
+### D21 — GXM notification memory (approved 2026-12-13)
+
+Selective HLE models the notification allocation in the existing Machine rather
+than adding a second GPU allocator or requiring the original libgpu_es4 bridge.
+SceGxm 3.74 requests and zeroes 0x820 bytes (0x8100cd34–0x8100cd68).
+The getter at 0x8100f038 exposes the last 0x800 bytes until termination.
+Retail and VSH use the same lifecycle. Both GPU paths must observe the same
+guest bytes and completion ordering. Main-memory backing is a compatibility
+choice, not a verified physical heap placement. Allocation alone does not
+signal work, implement waits or authorize a separate synchronization model.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

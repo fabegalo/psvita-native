@@ -95,6 +95,19 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'invalid partition map'):psvn.console_emmc(store,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_emmc(Path(directory).parents[2]/'emmc',output)
 
+    def test_sa0_is_bound_to_one_installed_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original=psvn.ROOT
+            self.addCleanup(setattr,psvn,'ROOT',original)
+            psvn.ROOT=Path(directory)
+            root=psvn.ROOT/'firmware'/'revision'/'sa0'
+            root.mkdir(parents=True)
+            self.assertEqual(psvn.console_sa0(root),str(root.resolve()))
+            outside=psvn.ROOT/'sa0'
+            outside.mkdir()
+            for bad in (outside,root.parent):
+                with self.assertRaisesRegex(ValueError,'installed partition'):psvn.console_sa0(bad)
+
     def test_console_media_declares_only_empty_sdstor_slots(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

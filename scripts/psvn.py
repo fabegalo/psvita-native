@@ -237,6 +237,7 @@ def main():
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
+    parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
@@ -610,6 +611,13 @@ def console_emmc(directory,output):
     return str(output)
 
 
+def console_sa0(directory):
+    root=directory.resolve(strict=True)
+    if not root.is_relative_to((ROOT/'firmware').resolve()) or root.name!='sa0' or not root.is_dir():
+        raise ContentError('sa0 must be an installed partition under firmware/')
+    return str(root)
+
+
 # SdStor 3.74 removable-media slots: game card, memory card and usd.
 MEDIA_SLOTS={'gcd','mcd','usd'}
 
@@ -696,6 +704,7 @@ def prepare(args,elf,info):
         store=str(registry_store(args.registry_store,registry)) if registry else ''
         attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
+        if args.sa0:command.append(console_sa0(args.sa0))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

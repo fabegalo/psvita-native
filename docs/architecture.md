@@ -635,6 +635,16 @@ Processmgr/boot code and dependencies, or preserve the stop. The declared virtua
 context permits progress without inventing factory data, but is not a physical
 boot trace and must not be reused as metadata for a different launch path.
 
+### D19 — Read-only system assets (approved 2026-12-13)
+
+Selective IoFileMgr HLE exposes original installed `sa0:` files to the same
+console and guest processes. SceShell, PVF and Ft2 execute their original code.
+`run --sa0 firmware/<revision>/sa0` selects a separate system-data installation.
+An omitted partition remains an explicit stop. Windows snapshots regular files
+before guest startup. Stat uses the installation's UTC dates and read-only
+permissions. The extractor does not preserve original volume timestamps.
+Directory operations and writable mounts remain outside this decision.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

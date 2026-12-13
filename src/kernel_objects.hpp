@@ -85,6 +85,14 @@ struct KernelObjects {
     uint8_t sdstor_active=0;
     // D13 removable-media slots the maintainer declared empty (gcd, mcd, usd).
     std::optional<std::set<std::string>> media_empty;
+    struct SystemFile {
+        std::array<uint8_t,0x58> stat{};
+        std::vector<uint8_t> bytes;
+    };
+    std::map<std::string,SystemFile> sa0;
+    uint64_t sa0_bytes_read=0;
+    struct ReadHandle {const SystemFile* file;uint32_t owner;int64_t position=0;};
+    std::map<int,ReadHandle> sa0_handles;
     // D14 read-only internal partition map: SdStor partitions the maintainer declared absent.
     std::optional<std::set<std::string>> emmc_absent;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).

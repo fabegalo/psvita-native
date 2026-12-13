@@ -440,6 +440,42 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(convert_path("vs0:data/external/other")==0x80800009u,"ACMgr allowlist does not grant an adjacent directory");
     Machine unknown_identity;Cpu unknown_query;unknown_identity.imports.emplace(0x3000,Import{0x3000,1,1,"sceAppMgrIsGameProgram"});unknown_query.r[15]=0x3000;
     blocked=false;try{unknown_identity.service(unknown_query);}catch(const Fault&){blocked=true;}check(blocked,"missing SELF metadata cannot fabricate a program classification");
+    {
+        Machine io;Cpu cpu;auto& k=*io.kernel_objects;
+        io.map(0x1000,0x400,6);
+        auto path=[&](const char* name){std::memcpy(io.ptr(0x1000,64,true),name,std::strlen(name)+1);};
+        auto call=[&](const char* name,uint32_t nid,uint32_t a,uint32_t b=0,uint32_t c=0,uint32_t d=0){
+            io.imports.insert_or_assign(0x2000,Import{0x2000,0xf2ff276e,nid,name});
+            cpu.r[15]=0x2000;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c;cpu.r[3]=d;
+            io.service(cpu);return cpu.r[0];
+        };
+        auto stat=[&](){return call("_sceIoGetstat",0x8e7e11f2,0x1000,0x1100);};
+        auto open=[&](unsigned flags){return call("_sceIoOpen",0xcc67b6fd,0x1000,flags,0,0x1200);};
+        path("sa0:/data/Asset.bin");
+        blocked=false;try{stat();}catch(const Fault&){blocked=true;}check(blocked,"sa0 must be installed explicitly");
+        auto& file=k.sa0["data/asset.bin"];file.bytes={1,2,3,4};file.stat[8]=4;
+        check(!stat()&&io.read(0x1108,4)==4,"sa0 canonical path and stat");
+        check(open(0x602)==0x8001001eu&&k.sa0_handles.empty(),"sa0 cannot be created or truncated");
+        auto fd=open(1),other=open(1);
+        check(fd!=other&&k.sa0_handles.size()==2,"sa0 independent descriptors");
+        auto read=[&](unsigned id,unsigned size){return call("sceIoRead",0xfdb32293,id,0x1300,size);};
+        check(read(fd,2)==2&&io.read(0x1300,2)==0x0201,"sa0 initial bytes");
+        io.write(0x1200,1,4);
+        check(call("_sceIoPread",0x539fd5c4,fd,0x1300,2,0x1200)==2&&io.read(0x1300,2)==0x0302,"sa0 offset ABI");
+        check(read(fd,8)==2&&io.read(0x1300,2)==0x0403&&!read(fd,1),"pread preserves cursor, short read then EOF");
+        io.write(0x1200,0xffffffff,4);io.write(0x1204,0xffffffff,4);io.write(0x1208,2,4);
+        check(call("_sceIoLseek",0xa604764a,fd,0x1200)==3&&!cpu.r[1]&&read(fd,1)==1&&io.read(0x1300,1)==4,"signed 64-bit seek from end");
+        check(call("sceIoLseek32",0x49252b9b,other,0xffffffff,0)==0x80010016u,"negative seek rejected");
+        k.processes.emplace(2,KernelObjects::Process{});k.thread_process[io.current]=2;
+        check(read(other,1)==0x80010009u,"sa0 descriptors are process owned");
+        k.thread_process[io.current]=1;
+        check(read(other,1)==1&&io.read(0x1300,1)==1,"failed operations preserve independent cursor");
+        check(!call("sceIoClose",0xc70b8886,fd)&&!k.sa0_handles.contains(int(fd)),"sa0 close releases handle");
+        path("sa0:data/missing");
+        check(stat()==0x80010002u&&!io.read(0x1108,4)&&open(1)==0x80010002u,"missing sa0 file clears stat");
+        path("sa0:data/../outside");
+        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"sa0 traversal rejected");
+    }
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
     blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");
     initialize_process_auth(model_query,0x2800000000008005ull);std::array<uint8_t,32> capability{};initialize_process_capability(model_query,capability);

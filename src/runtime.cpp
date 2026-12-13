@@ -251,6 +251,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
     else out<<"none";
     out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")<<"\n";
+    if(!kernel.sa0.empty())out<<"sa0_files="<<kernel.sa0.size()<<" sa0_handles="<<kernel.sa0_handles.size()<<" sa0_bytes_read="<<kernel.sa0_bytes_read<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
     out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
@@ -291,6 +292,58 @@ uint32_t Cpu::shift(uint32_t a,unsigned kind,unsigned n,bool flags){
     case 3:v=std::rotr(a,int(n&31));carry=v>>31;break;default:throw Fault("invalid shift type");}
     if(flags)cpsr=(cpsr&~(1u<<29))|(carry<<29);return v;
 }
+static std::string sa0_key(std::string path){
+    if(path.starts_with('/'))path.erase(0,1);
+    if(path.empty()||path.back()=='/'||path.find("//")!=std::string::npos)throw Fault("invalid sa0 path");
+    for(char& ch:path){
+        if(ch>='A'&&ch<='Z')ch+=32;
+        if(!((ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='/'||ch=='_'||ch=='-'||ch=='.'))throw Fault("unsupported sa0 filename");
+    }
+    if(path.starts_with('.')||path.find("/.")!=std::string::npos)throw Fault("invalid sa0 component");
+    return path;
+}
+
+// Only the host-selected installation is enumerated. Guest strings never reach host file APIs.
+static void load_sa0(KernelObjects& kernel,const std::filesystem::path& root){
+#ifdef _WIN32
+    namespace fs=std::filesystem;
+    uint64_t total=0;
+    for(const auto& item:fs::recursive_directory_iterator(root)){
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if(!GetFileAttributesExW(item.path().c_str(),GetFileExInfoStandard,&info)||
+           (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw Fault("invalid sa0 installation entry");
+        if(item.is_directory())continue;
+        uint64_t size=item.file_size();
+        if(!item.is_regular_file()||size>(128u<<20)||(total+=size)>(256u<<20)||kernel.sa0.size()>=4096)
+            throw Fault("invalid or oversized sa0 installation");
+        auto key=sa0_key(item.path().lexically_relative(root).generic_string());
+        auto [it,inserted]=kernel.sa0.try_emplace(key);
+        if(!inserted)throw Fault("ambiguous sa0 file name");
+        auto& file=it->second;
+        file.bytes.resize(size);
+        std::ifstream input(item.path(),std::ios::binary);
+        if(!input.read(reinterpret_cast<char*>(file.bytes.data()),std::streamsize(size))||input.peek()!=EOF)
+            throw Fault("sa0 file changed or unreadable");
+        // SceIoStat, exfatfs 3.74 0x81001af8. Regular file, user/system read, installation dates.
+        uint32_t mode=0020000|0400|04;
+        std::memcpy(file.stat.data(),&mode,4);
+        uint32_t attr=info.dwFileAttributes&0x27;
+        std::memcpy(file.stat.data()+4,&attr,4);
+        std::memcpy(file.stat.data()+8,&size,8);
+        auto date=[&](unsigned offset,const FILETIME& time){
+            SYSTEMTIME t{};
+            if(!FileTimeToSystemTime(&time,&t))throw Fault("invalid sa0 installation date");
+            uint16_t fields[]={t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond};
+            std::memcpy(file.stat.data()+offset,fields,sizeof fields);
+        };
+        date(16,info.ftCreationTime);date(32,info.ftLastAccessTime);date(48,info.ftLastWriteTime);
+    }
+    if(kernel.sa0.empty())throw Fault("empty sa0 installation");
+#else
+    throw Fault("sa0 installation metadata adapter unavailable");
+#endif
+}
+
 struct Host {
 #ifdef _WIN32
     HWND window=nullptr;HWAVEOUT wave=nullptr;WAVEHDR header{};std::vector<int16_t> samples;
@@ -1220,6 +1273,66 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(!kernel_objects->emmc_absent->contains(partition))fault(r[15],im.nid,("internal partition is not declared absent (D14): "+partition).c_str());
         result=0x80010013u;
     }
+    else if((n=="_sceIoGetstat"||n=="_sceIoOpen"||n=="sceIoOpen")&&string(r[0]).starts_with("sa0:")){
+        auto& k=*kernel_objects;
+        if(k.sa0.empty())fault(r[15],im.nid,"sa0 installation missing (D19)");
+        auto key=sa0_key(string(r[0]).substr(4));
+        auto file=k.sa0.find(key);
+        if(n=="_sceIoGetstat"){
+            if(r[1]){
+                auto out=ptr(r[1],0x58,true);
+                if(file==k.sa0.end())std::memset(out,0,0x58);
+                else std::memcpy(out,file->second.stat.data(),0x58);
+            }
+            if(file==k.sa0.end())result=0x80010002u;
+        }else{
+            if(n=="_sceIoOpen")ptr(r[3],8);
+            if(r[1]&0x702)result=0x8001001eu;
+            else if(r[1]!=1)fault(r[15],r[1],"unsupported sa0 open flags");
+            else if(file==k.sa0.end())result=0x80010002u;
+            else{
+                auto owner=process_id(*this,c);
+                result=next_id++;
+                k.sa0_handles.emplace(int(result),KernelObjects::ReadHandle{&file->second,owner});
+            }
+        }
+    }
+    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite")
+            &&kernel_objects->sa0_handles.contains(int(r[0]))){
+        auto& handles=kernel_objects->sa0_handles;
+        auto& handle=handles.at(int(r[0]));
+        const auto& data=handle.file->bytes;
+        bool wide=n=="_sceIoLseek";
+        if(handle.owner!=process_id(*this,c)){result=0x80010009u;if(wide)r[1]=0xffffffffu;}
+        else if(n=="sceIoClose")handles.erase(int(r[0]));
+        else if(n=="sceIoWrite")result=0x80010009u;
+        else if(wide||n=="sceIoLseek32"){
+            // libkernel 3.74 0x8100a4bc packs a signed offset and whence in r1.
+            int64_t delta=int32_t(r[1]);
+            if(wide)std::memcpy(&delta,ptr(r[1],12),8);
+            uint32_t whence=wide?read(r[1]+8,4):r[2];
+            int64_t base=whence==0?0:whence==1?handle.position:int64_t(data.size());
+            if(whence>2||delta< -base||delta>(wide?INT64_MAX:INT32_MAX)-base){result=0x80010016u;if(wide)r[1]=0xffffffffu;}
+            else{
+                handle.position=base+delta;
+                result=uint32_t(handle.position);
+                if(wide)r[1]=uint32_t(handle.position>>32);
+            }
+        }else{
+            int64_t pos=handle.position;
+            if(n=="_sceIoPread"){
+                // libkernel 3.74 0x8100a678 passes the stacked SceOff through r3.
+                std::memcpy(&pos,ptr(r[3],8),8);
+            }
+            if(pos<0||r[2]>INT32_MAX)result=0x80010016u;
+            else if(uint64_t(pos)<data.size()&&r[2]){
+                result=std::min(r[2],uint32_t(data.size()-pos));
+                std::memcpy(ptr(r[1],result,true),data.data()+pos,result);
+                kernel_objects->sa0_bytes_read+=result;
+                if(n=="sceIoRead")handle.position+=result;
+            }
+        }
+    }
     else if(n=="_sceIoGetstat"){
         // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
@@ -1475,7 +1588,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>11)throw Fault("unexpected runtime arguments");
+    if(argc>12)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -1483,6 +1596,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>8&&argv[8][0])load_idstorage(m,argv[8]);
     if(argc>9&&argv[9][0])load_declarations(m.kernel_objects->emmc_absent,argv[9],"psvn-emmc","absent");
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
+    if(argc>11&&argv[11][0])load_sa0(*m.kernel_objects,argv[11]);
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

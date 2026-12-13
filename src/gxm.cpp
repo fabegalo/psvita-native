@@ -219,6 +219,70 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         m.write(c.r[0]+0x280+c.r[1]*4,c.r[2],4);
         return 0;
     }
+    // SceGxm 3.74 0x8101a210..0x8101a5d4. Only Safe preserves the stride
+    // when clamping a linear-strided descriptor.
+    if(name=="sceGxmTextureSetUAddrMode"||name=="sceGxmTextureSetVAddrMode"||
+       name=="sceGxmTextureSetUAddrModeSafe"||name=="sceGxmTextureSetVAddrModeSafe"){
+        const uint32_t texture=c.r[0],mode=c.r[1];
+        if(!texture)return 0x805b0004;
+        const uint32_t layout=m.read(texture+4,4),type=layout>>29;
+        if(type==6||(!name.ends_with("Safe")&&(type==2||type==7))){
+            if(mode!=2)return 0x805b0009;
+            if(name.ends_with("Safe"))return 0;
+        }else if(mode>=4&&mode<=7){
+            // Format flags 1..4 in the 3.74 format table exclude extended address modes.
+            const unsigned format=((layout>>24)&31)|((m.read(texture,4)>>26)&32);
+            if((type!=0&&type!=5)||(format>=32&&format<=43)||(format>=48&&format<=50)||format==52||format==53)
+                return 0x805b0009;
+        }else if(mode==1&&type!=0)return 0x805b0009;
+        const unsigned shift=name.starts_with("sceGxmTextureSetU")?6:3;
+        m.write(texture,(m.read(texture,4)&~(7u<<shift))|((mode&7)<<shift),4);
+        return 0;
+    }
+    if(name=="sceGxmTextureGetUAddrMode"||name=="sceGxmTextureGetVAddrMode"||
+       name=="sceGxmTextureGetUAddrModeSafe"||name=="sceGxmTextureGetVAddrModeSafe"){
+        if(name.ends_with("Safe")&&(m.read(c.r[0]+4,4)>>29)==6)return 2;
+        return (m.read(c.r[0],4)>>(name.starts_with("sceGxmTextureGetU")?6:3))&7;
+    }
+    // SceGxm 3.74 0x8101a0fc..0x8101a20c and 0x8101a84c..0x8101a8e4.
+    // Linear-strided descriptors use the min/mip and LOD fields for the stride.
+    if(name=="sceGxmTextureSetMagFilter"||name=="sceGxmTextureSetMinFilter"||
+       name=="sceGxmTextureSetMipFilter"||name=="sceGxmTextureSetLodBias"){
+        const uint32_t texture=c.r[0],value=c.r[1];
+        if(!texture)return 0x805b0004;
+        uint32_t mask=0x3000,shift=12;
+        if(name!="sceGxmTextureSetMagFilter"){
+            if((m.read(texture+4,4)&0xe0000000)==0xc0000000)return 0x805b0009;
+            if(name=="sceGxmTextureSetMinFilter"){mask=0xc00;shift=10;}
+            else if(name=="sceGxmTextureSetMipFilter"){mask=0x200;shift=0;}
+            else{
+                if(value>63)return 0x805b0003;
+                mask=0x07e00000;shift=21;
+            }
+        }
+        m.write(texture,(m.read(texture,4)&~mask)|((value<<shift)&mask),4);
+        return 0;
+    }
+    if(name=="sceGxmTextureGetMagFilter")return (m.read(c.r[0],4)>>12)&3;
+    if(name=="sceGxmTextureGetMinFilter"||name=="sceGxmTextureGetMipFilter"||
+       name=="sceGxmTextureGetLodBias"||name=="sceGxmTextureGetMipmapCount"){
+        const bool strided=(m.read(c.r[0]+4,4)&0xe0000000)==0xc0000000;
+        if(name=="sceGxmTextureGetMinFilter")return (m.read(c.r[0],4)>>(strided?12:10))&3;
+        if(strided)return 0;
+        const uint32_t word=m.read(c.r[0],4);
+        if(name=="sceGxmTextureGetMipFilter")return word&0x200;
+        if(name=="sceGxmTextureGetLodBias")return (word>>21)&63;
+        return ((word>>17)+1)&15;
+    }
+    if(name=="sceGxmTextureGetType")return m.read(c.r[0]+4,4)&0xe0000000;
+    if(name=="sceGxmTextureGetFormat")return (m.read(c.r[0],4)&0x80000000)|
+        (m.read(c.r[0]+4,4)&0x1f000000)|(m.read(c.r[0]+14,2)&0x7000);
+    if(name=="sceGxmTextureGetWidth"||name=="sceGxmTextureGetHeight"){
+        const uint32_t word=m.read(c.r[0]+4,4);
+        const bool width=name=="sceGxmTextureGetWidth";
+        if(word&0xa0000000)return ((word>>(width?12:0))&4095)+1;
+        return 1u<<((word>>(width?16:0))&15);
+    }
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
         if(c.r[2]!=0x0c000000)stop("GXM linear texture format is not implemented");

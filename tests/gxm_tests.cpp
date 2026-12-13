@@ -13,6 +13,40 @@ int main(){try{
         cpu.r[15]=0x8001;return m.gxm.service(m,cpu,Import{0x8001,0xf76b66bd,1,name});
     };
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
+    {
+        constexpr uint32_t t=0x1900;
+        check(call("sceGxmTextureInitLinear",{t,0x10000,0x0c000000,63,17,4})==0,"linear texture");
+        const auto before=m.read(t,4);
+        check(call("sceGxmTextureSetMipFilter",{0,0})==0x805b0004,"null filter target");
+        check(!call("sceGxmTextureSetMipFilter",{t,0x201})&&!call("sceGxmTextureSetMinFilter",{t,5})&&
+              !call("sceGxmTextureSetMagFilter",{t,2})&&!call("sceGxmTextureSetLodBias",{t,63}),"texture filters");
+        check(m.read(t,4)==((before&~0x07e03e00u)|0x07e02600u)&&m.read(t+8,4)==0x10000,"preserve descriptor fields");
+        check(call("sceGxmTextureGetMinFilter",{t})==1&&call("sceGxmTextureGetMagFilter",{t})==2&&
+              call("sceGxmTextureGetMipFilter",{t})==0x200&&call("sceGxmTextureGetLodBias",{t})==63,"filter readback");
+        check(call("sceGxmTextureGetType",{t})==0x60000000&&call("sceGxmTextureGetFormat",{t})==0x0c000000&&
+              call("sceGxmTextureGetWidth",{t})==63&&call("sceGxmTextureGetHeight",{t})==17&&
+              call("sceGxmTextureGetMipmapCount",{t})==4,"linear texture metadata");
+        check(call("sceGxmTextureSetLodBias",{t,64})==0x805b0003&&
+              !call("sceGxmTextureSetMipFilter",{t,1})&&!call("sceGxmTextureGetMipFilter",{t}),"bias range and mip bit");
+        check(!call("sceGxmTextureSetUAddrMode",{t,0})&&!call("sceGxmTextureSetVAddrMode",{t,3})&&
+              call("sceGxmTextureSetUAddrMode",{t,1})==0x805b0009&&!call("sceGxmTextureGetUAddrMode",{t})&&
+              call("sceGxmTextureGetVAddrMode",{t})==3,"independent linear address modes");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x0c000000,63,17,256}),"strided texture");
+        const auto stride=m.read(t,4);
+        check(!call("sceGxmTextureSetUAddrModeSafe",{t,2})&&call("sceGxmTextureGetUAddrModeSafe",{t})==2&&
+              call("sceGxmTextureSetVAddrModeSafe",{t,0})==0x805b0009&&m.read(t,4)==stride,"safe strided clamp");
+        check(call("sceGxmTextureSetMinFilter",{t,1})==0x805b0009&&call("sceGxmTextureSetMipFilter",{t,0})==0x805b0009&&
+              call("sceGxmTextureSetLodBias",{t,64})==0x805b0009&&m.read(t,4)==stride,"stride fields protected");
+        check(!call("sceGxmTextureSetMagFilter",{t,1})&&call("sceGxmTextureGetMinFilter",{t})==1&&
+              !call("sceGxmTextureGetMipFilter",{t})&&!call("sceGxmTextureGetLodBias",{t})&&
+              !call("sceGxmTextureGetMipmapCount",{t}),"strided filter aliases");
+        m.write(t+4,0x40050003,4);
+        check(call("sceGxmTextureGetWidth",{t})==32&&call("sceGxmTextureGetHeight",{t})==8,"power of two dimensions");
+        m.write(t+4,0,4);m.write(t,0x80000000,4);
+        check(call("sceGxmTextureSetVAddrMode",{t,4})==0x805b0009,"restricted format");
+        m.write(t,0,4);
+        check(!call("sceGxmTextureSetVAddrMode",{t,4})&&call("sceGxmTextureGetVAddrMode",{t})==4,"extended address mode");
+    }
     m.write(0x1000,1,4);m.write(0x1010,0x40000,4);
     check(call("sceGxmInitialize",{0x1000})==0x805b0003,"retail init rejects VSH-only flags");
     m.write(0x1000,0,4);m.write(0x1004,2,4);m.write(0x100c,257,4);

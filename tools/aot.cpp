@@ -213,12 +213,14 @@ static std::string emit(const arm_insn& i) {
         auto misc=w&0xffbf0fd0u;
         bool widen=misc==(i.mode==ARM_T32?0xff880a10u:0xf3880a10u);
         bool half=misc==(i.mode==ARM_T32?0xff900a10u:0xf3900a10u);
+        bool signed_half=misc==(i.mode==ARM_T32?0xef900a10u:0xf2900a10u);
         bool high=(w&0xffbf0fd0u)==(i.mode==ARM_T32?0xffb20300u:0xf3b20300u);
-        if(widen||high||half){
-            // VMOVL.U8/U16 and VSHLL.I8 #8. Snapshot Dm before writing an overlapping Qd.
+        if(widen||high||half||signed_half){
+            // VMOVL and VSHLL.I8 #8. Snapshot Dm before writing an overlapping Qd.
             unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
             if(dest&1)throw std::runtime_error("invalid NEON widening destination");
-            auto expr=half?"pair&65535u":"((pair&255u)|((pair&0xff00u)<<8))<<"+lit(high?8:0);
+            auto expr=signed_half?"uint32_t(int32_t(int16_t(pair)))":half?"pair&65535u":
+                "((pair&255u)|((pair&0xff00u)<<8))<<"+lit(high?8:0);
             return "{uint64_t input=c.v["+lit(source*2)+"]|(uint64_t(c.v["+lit(source*2+1)+"])<<32);"
                    "for(unsigned j=0;j<4;j++){uint32_t pair=uint32_t(input>>(j*16));c.v["+lit(dest*2)+"+j]="+expr+";}}";
         }

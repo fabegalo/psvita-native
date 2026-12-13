@@ -340,3 +340,7 @@ fpscr_arm:
     vmsreq fpscr, r1
     vmrs r2, fpscr
     bx lr
+.thumb
+signed_widen_thumb:
+    vmovl.s16 q8, d16
+    bx lr

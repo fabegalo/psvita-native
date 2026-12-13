@@ -231,6 +231,10 @@ int main(){try{
         if(fp.fpscr!=((pc&1)||flags?0xfff7009fu:0x80u)||fp.r[2]!=fp.fpscr||(fp.cpsr&~0x20u)!=flags)
             throw Fault("VMSR/VMRS FPSCR fields or condition mismatch");
     }
+    Cpu signed_lanes;signed_lanes.r[15]=0x1365;signed_lanes.v[32]=0x7fff8000;signed_lanes.v[33]=0x0000ffff;
+    reachable_code(reached,signed_lanes,1);
+    if(signed_lanes.v[32]!=0xffff8000u||signed_lanes.v[33]!=32767||signed_lanes.v[34]!=0xffffffffu||signed_lanes.v[35])
+        throw Fault("VMOVL.S16 must sign extend overlapping lanes");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

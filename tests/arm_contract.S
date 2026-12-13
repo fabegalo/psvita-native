@@ -298,3 +298,45 @@ add_pc_thumb:
     movs r0, #1
     movs r0, #9
     bx lr
+.balign 4
+neon_pairs_thumb:
+    vld2.8 {d20-d23}, [r0]!
+    vshll.i8 q12, d20, #8
+    vmovl.u8 q11, d22
+    vorr q9, q11, q12
+    bx lr
+.balign 4
+.arm
+neon_pairs_arm:
+    vld2.8 {d0-d3}, [r0], r1
+    vshll.i8 q0, d1, #8
+    vmovl.u8 q1, d3
+    bx lr
+.thumb
+neon_range_thumb:
+    vmvn.i32 q12, #31
+    vmov.i32 q11, #95
+    vmov.i32 q10, #63
+    vmovl.u16 q1, d4
+    vmovl.u16 q2, d5
+    vadd.i32 q14, q1, q12
+    vadd.i32 q13, q2, q12
+    vcgt.u32 q14, q14, q11
+    vcgt.u32 q13, q13, q11
+    vbsl q14, q10, q1
+    vbsl q13, q10, q2
+    vmovn.i32 d28, q14
+    vmovn.i32 d29, q13
+    vmovn.i16 d28, q14
+    bx lr
+.balign 4
+fpscr_thumb:
+    vmsr fpscr, r1
+    vmrs r2, fpscr
+    bx lr
+.balign 4
+.arm
+fpscr_arm:
+    vmsreq fpscr, r1
+    vmrs r2, fpscr
+    bx lr

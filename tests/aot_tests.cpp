@@ -206,6 +206,34 @@ int main(){try{
     reachable_code(reached,computed,1);if(computed.r[0]!=9)throw Fault("Thumb ADD PC target mismatch");
     computed.r[15]=0x12e3;computed.r[14]=0x12b8;reachable_code(reached,computed,1);
     if(computed.r[15]!=0x12b8)throw Fault("Thumb BX must interwork to ARM state");
+    for(bool thumb:{true,false}){
+        Cpu pairs;pairs.r[15]=thumb?0x12ed:0x1300;pairs.r[0]=0x3181;pairs.r[1]=7;
+        pairs.cpsr=0xb0000000;pairs.fpscr=0x01000000;
+        for(unsigned i=0;i<32;i++)reached.write(0x3181+i,0x80+i,1);
+        reachable_code(reached,pairs,thumb?4:3);
+        if(pairs.r[0]!=0x3181+(thumb?32:7)||pairs.fpscr!=0x01000000||(pairs.cpsr&~0x20u)!=0xb0000000)
+            throw Fault("VLD2 writeback or flags");
+        for(unsigned i=0;i<8;i++){
+            unsigned even=0x80+(thumb?0:16)+2*i,odd=even+1;
+            auto lane=[&](unsigned word){return (pairs.v[word+i/2]>>(16*(i%2)))&65535;};
+            if(lane(thumb?48:0)!=(even<<8)||lane(thumb?44:4)!=odd||(thumb&&lane(36)!=((even<<8)|odd)))
+                throw Fault("VLD2.8 lane order or overlapping widening shift");
+        }
+    }
+    Cpu range;range.r[15]=0x1311;range.fpscr=0x01000000;range.cpsr=0xa0000000;
+    range.v[8]=0x001f0000;range.v[9]=0x00410020;range.v[10]=0x007f007e;range.v[11]=0xffff0080;
+    reachable_code(reached,range,14);
+    if(range.v[56]!=0x41203f3f||range.v[57]!=0x3f3f7f7e||range.fpscr!=0x01000000||(range.cpsr&~0x20u)!=0xa0000000)
+        throw Fault("unsigned NEON comparison, wraparound or narrowing mismatch");
+    for(unsigned pc:{0x134du,0x1358u})for(unsigned flags:{0u,0x40000000u}){
+        Cpu fp;fp.r[15]=pc;fp.cpsr=flags;fp.fpscr=0x80;fp.r[1]=0xffffffff;
+        reachable_code(reached,fp,2);
+        if(fp.fpscr!=((pc&1)||flags?0xfff7009fu:0x80u)||fp.r[2]!=fp.fpscr||(fp.cpsr&~0x20u)!=flags)
+            throw Fault("VMSR/VMRS FPSCR fields or condition mismatch");
+    }
+    Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
+    try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
+    if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");
     Machine split;split.map(0x3000,4096,6);Cpu partitioned;
     partitioned.r[15]=0x1001;partitioned.r[14]=0x5001;partitioned.r[5]=0x12345678;
     split_code(split,partitioned,2);

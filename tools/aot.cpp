@@ -193,6 +193,52 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        // Cortex-A9 NEON MPE TRM 2.7.2. VMRS to APSR transfers NZCV only.
+        if((i.mode==ARM_T32?h==0xeee1||h==0xeef1:(w>>28)!=15&&(h&0x0fef)==0x0ee1)&&(tail&0xfff)==0xa10){
+            unsigned rt=tail>>12;
+            if(h&16)return rt==15?"c.cpsr=(c.cpsr&0x0fffffffu)|(c.fpscr&0xf0000000u);":D(rt,"c.fpscr");
+            if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMSR register");
+            return "c.fpscr="+R(rt)+"&0xfff7009fu;";
+        }
+        // VLD2.8, four consecutive D registers with no explicit alignment.
+        if((w&0xffb00ff0u)==(i.mode==ARM_T32?0xf9200300u:0xf4200300u)){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),base=h&15,offset=tail&15;
+            if(dest>28||base==15)throw std::runtime_error("invalid VLD2 register group");
+            auto s="{uint32_t a="+R(base)+",words[8]={};"
+                   "for(unsigned j=0;j<32;j++)words[(j&1)*4+j/8]|=m.read(a+j,1)<<((j/2%4)*8);"
+                   "for(unsigned j=0;j<8;j++)c.v["+lit(dest*2)+"+j]=words[j];";
+            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(32):R(offset)));
+            return s+"}";
+        }
+        auto misc=w&0xffbf0fd0u;
+        bool widen=misc==(i.mode==ARM_T32?0xff880a10u:0xf3880a10u);
+        bool half=misc==(i.mode==ARM_T32?0xff900a10u:0xf3900a10u);
+        bool high=(w&0xffbf0fd0u)==(i.mode==ARM_T32?0xffb20300u:0xf3b20300u);
+        if(widen||high||half){
+            // VMOVL.U8/U16 and VSHLL.I8 #8. Snapshot Dm before writing an overlapping Qd.
+            unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
+            if(dest&1)throw std::runtime_error("invalid NEON widening destination");
+            auto expr=half?"pair&65535u":"((pair&255u)|((pair&0xff00u)<<8))<<"+lit(high?8:0);
+            return "{uint64_t input=c.v["+lit(source*2)+"]|(uint64_t(c.v["+lit(source*2+1)+"])<<32);"
+                   "for(unsigned j=0;j<4;j++){uint32_t pair=uint32_t(input>>(j*16));c.v["+lit(dest*2)+"+j]="+expr+";}}";
+        }
+        bool narrow16=misc==(i.mode==ARM_T32?0xffb20200u:0xf3b20200u);
+        bool narrow32=misc==(i.mode==ARM_T32?0xffb60200u:0xf3b60200u);
+        if(narrow16||narrow32){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
+            if(source&1)throw std::runtime_error("invalid VMOVN source");
+            auto expr=narrow16?"(x&255u)|((x>>8)&0xff00u)":"x&65535u";
+            return "{uint64_t out=0;for(unsigned j=0;j<4;j++){uint32_t x=c.v["+lit(source*2)+"+j];"
+                   "out|=uint64_t("+expr+")<<(16*j);}c.v["+lit(dest*2)+"]=uint32_t(out);c.v["+lit(dest*2+1)+"]=uint32_t(out>>32);}";
+        }
+        bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);
+        bool greater32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xff200300u:0xf3200300u);
+        if(add32||greater32){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
+            if(words==4&&((dest|left|right)&1))throw std::runtime_error("invalid NEON integer quad group");
+            return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t a=c.v["+lit(left*2)+"+j],b=c.v["+lit(right*2)+"+j];"
+                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":"a>b?0xffffffffu:0u")+";}}";
+        }
         bool reciprocal=i.mode==ARM_T32?(w&0xffbf0f90u)==0xffbb0500u:(w&0xffbf0f90u)==0xf3bb0500u;
         if(reciprocal){
             unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16),words=w&64?4:2;
@@ -403,7 +449,7 @@ static std::string emit(const arm_insn& i) {
             if(first+words>64||(words==4&&(first&3)))throw std::runtime_error("invalid NEON register group");
             unsigned imm=(((i.raw>>28)&1)<<7)|(((i.raw>>16)&7)<<4)|(i.raw&15),cmode=(i.raw>>8)&15,op=(i.raw>>5)&1;
             uint32_t value=0;uint64_t wide=0;
-            if(cmode<8&&!op&&!(cmode&1))value=imm<<((cmode/2)*8);
+            if(cmode<8&&!(cmode&1)){value=imm<<((cmode/2)*8);if(op)value=~value;}
             else if((cmode==8||cmode==10)&&!op){value=imm<<((cmode-8)*4);value|=value<<16;}
             else if(cmode==12&&!op)value=(imm<<8)|255;
             else if(cmode==13&&!op)value=(imm<<16)|65535;
@@ -536,8 +582,6 @@ static std::string emit(const arm_insn& i) {
         return "c.fp_binary("+lit(op)+","+lit(i.vfp_dp)+","+lit(i.vd)+","+lit(i.op==OP_VSQRT?i.vm:i.vn)+","+lit(i.vm)+");";
     }
     case OP_VCMP:return "c.fp_compare("+lit(i.vfp_dp)+","+lit(i.vd)+","+std::to_string(i.vm)+");";
-    case OP_VMRS:
-        return i.rt==15?"c.cpsr=(c.cpsr&0x0fffffffu)|(c.fpscr&0xf0000000u);":D(i.rt,"c.fpscr");
     case OP_VABS:case OP_VNEG:{
         unsigned from=i.vm*(i.vfp_dp?2:1),to=i.vd*(i.vfp_dp?2:1);std::string s;
         if(i.vfp_dp)s+="c.v["+std::to_string(to)+"]=c.v["+std::to_string(from)+"];";

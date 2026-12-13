@@ -645,6 +645,17 @@ before guest startup. Stat uses the installation's UTC dates and read-only
 permissions. The extractor does not preserve original volume timestamps.
 Directory operations and writable mounts remain outside this decision.
 
+### D20 — Sysmem named memory blocks (approved 2026-12-13)
+
+Selective Sysmem HLE keeps the original producers and consumers on the existing
+Machine block table. Sysmem 3.74 at 0x81009ab8 validates open modes before name
+lookup. Absent names return 0x8002450a. Private allocation labels do not publish
+shared data. The supported USER_MAIN_RW option (64 bytes, attributes 0x4020)
+publishes a name, access mask and capability requirements. Read-only opens
+acquire process-owned UIDs mapping the same bytes. Close uses the FreeMemBlock
+path as at 0x81009d94. Writable views, conflicting registrations and owner
+teardown with outstanding views still stop explicitly.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

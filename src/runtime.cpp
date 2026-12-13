@@ -389,6 +389,13 @@ void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){auto thread=threads.find(current);uint32_t pc=thread==threads.end()?0:thread->second.cpu.r[15];for(auto& r:memory)if(a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size){
     if(!write&&timer_base&&r.base==timer_base){auto h=static_cast<Host*>(host);auto ticks=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count());std::memcpy(r.data.data(),&ticks,8);}
     if(write&&!(r.flags&2))fault(pc,a,"write to protected memory; executable changes require offline AOT invalidation");
+    if(r.data.empty()){
+        for(auto& [uid,view]:kernel_objects->block_views)if(blocks.at(uid).first==r.base){
+            if(kernel_objects->thread_process.at(current)!=int(view.process))fault(pc,a,"memory block view belongs to another process");
+            return ptr(blocks.at(view.source).first+(a-r.base),n,write);
+        }
+        fault(pc,a,"memory block view lost its backing");
+    }
     if(write&&n)for(auto&[id,t]:threads)if(id!=current&&t.cpu.exclusive&&uint64_t(a)<uint64_t(t.cpu.exclusive_address&~31u)+32&&uint64_t(t.cpu.exclusive_address&~31u)<uint64_t(a)+n)t.cpu.exclusive=false;
     if(!write&&!(r.flags&4))throw Fault("memory is not readable");return r.data.data()+a-r.base;}
     fault(pc,a,"unmapped guest memory");
@@ -410,7 +417,9 @@ uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint6
 }
 void Machine::memory_barrier(){std::atomic_thread_fence(std::memory_order_seq_cst);barriers++;}
 std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i++){auto c=read(a+i,1);if(!c)return s;s+=char(c);}throw Fault("guest string exceeds bound");}
-uint32_t Machine::allocate(uint32_t size,uint32_t flags){
+static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view){
+    auto& memory=m.memory;
+    auto& next_memory=m.next_memory;
     if(!size||size>128*1024*1024)throw Fault("invalid main memory allocation size");
     uint64_t candidate=next_memory;
     while(candidate+size<=0xa0000000ull){
@@ -418,7 +427,9 @@ uint32_t Machine::allocate(uint32_t size,uint32_t flags){
             return candidate<uint64_t(region.base)+region.size&&uint64_t(region.base)<candidate+size;
         });
         if(overlap==memory.end()){
-            map(uint32_t(candidate),size,flags);
+            // A view reserves a guest address range, with bytes supplied by the owner in ptr().
+            if(view)memory.push_back(Region{uint32_t(candidate),size,flags,{}});
+            else m.map(uint32_t(candidate),size,flags);
             if(candidate==next_memory)next_memory=uint32_t((candidate+size+4095)&~uint64_t(4095));
             return uint32_t(candidate);
         }
@@ -426,6 +437,7 @@ uint32_t Machine::allocate(uint32_t size,uint32_t flags){
     }
     throw Fault("allocation exceeds PCH-1000 main memory budget");
 }
+uint32_t Machine::allocate(uint32_t size,uint32_t flags){return allocate_main(*this,size,flags,false);}
 uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     if(!size||size%0x40000||size>128*1024*1024)throw Fault("invalid CDRAM allocation size/alignment");
     uint64_t candidate=0xa0000000;
@@ -479,6 +491,47 @@ void Machine::present(){auto h=static_cast<Host*>(host);
     RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);StretchDIBits(dc,0,0,rect.right,rect.bottom,0,0,width,height,rgb.data(),&bi,DIB_RGB_COLORS,SRCCOPY);ReleaseDC(h->window,dc);
 #endif
     frames++;
+}
+static void check_block_owner(Machine& m,Cpu& cpu,int uid){
+    auto& k=*m.kernel_objects;
+    auto view=k.block_views.find(uid);
+    if(view!=k.block_views.end()&&view->second.process!=process_id(m,cpu))
+        m.fault(cpu.r[15],uid,"foreign memory block view");
+    for(const auto& [name,b]:k.named_blocks)if(b.source==uid&&b.owner!=process_id(m,cpu))
+        m.fault(cpu.r[15],uid,"foreign shared memory owner UID");
+}
+static uint32_t open_named_block(Machine& m,Cpu& cpu){
+    auto& k=*m.kernel_objects;
+    const auto& r=cpu.r;
+    // Sysmem 3.74 0x81009afa..9b28, 0x8100208a. The lookup key is at most 31 bytes.
+    if(!r[0]||(r[1]!=0x10&&r[1]!=0x30))return 0x80020005u;
+    std::string name;
+    for(unsigned i=0;i<31;i++){
+        char ch=char(m.read(r[0]+i,1));if(!ch)break;
+        name.push_back(ch);
+    }
+    auto found=k.named_blocks.find(name);
+    if(found==k.named_blocks.end())return 0x8002450au;
+    const auto& block=found->second;
+    auto owner=process_id(m,cpu);
+    auto& caps=k.processes.at(int(owner)).capability;
+    // 0x8101f728 accepts IDs 1 and 133 only, 0x8101f704 numbers SELF bits MSB first.
+    for(unsigned i=0;i<256;i++)if(block.required_capabilities[i/32]&(1u<<(i%32))){
+        if(i!=1&&i!=133)return 0x80010058u;
+        if(!caps)m.fault(r[15],i,"named block requires process capabilities");
+        if(!((*caps)[i/8]&(0x80u>>(i%8))))return 0x80010058u;
+    }
+    // 0x81009c0c..9c92 enforces the share mask and strips write for 0x10.
+    if(r[1]&~block.access)return 0x80024b0cu;
+    if(r[1]!=0x10)m.fault(r[15],r[1],"writable shared memory views require alias-aware exclusive stores");
+    if(!m.blocks.contains(block.source)||k.block_views.contains(block.source))m.fault(r[15],block.source,"missing named memory backing");
+    auto [base,size]=m.blocks.at(block.source);
+    m.ptr(base,size);
+    auto view=allocate_main(m,size,4,true);
+    int uid=m.next_id++;
+    m.blocks.emplace(uid,std::pair{view,size});
+    k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner});
+    return uid;
 }
 bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
@@ -553,15 +606,46 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
         bool main_rw=r[1]==0x0c20d060u||r[1]==0x0c208060u;
-        if((!cdram&&!main_rw)||r[3]||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/options/alignment unsupported");
+        if((!cdram&&!main_rw)||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/alignment unsupported");
+        std::string name;
+        KernelObjects::NamedBlock shared{};
+        if(r[3]){
+            // Sysmem 3.74 0x810085da copies the access mask and eight capability words.
+            // 0x8100aca4 selects sharing, 0x810292cc maps USER_MAIN_RW to 0x0cb0d060.
+            auto opt=r[3];
+            if(r[1]!=0x0c20d060u||read(opt,4)!=64||!r[0])fault(r[15],opt,"unsupported memory block options");
+            ptr(opt,64);
+            if(read(opt+4,4)!=0x4020||read(opt+60,4))fault(r[15],read(opt+4,4),"unsupported memory block attributes");
+            shared.owner=process_id(*this,c);
+            shared.access=read(opt+20,4);
+            std::memcpy(shared.required_capabilities.data(),ptr(opt+24,32),32);
+            name=string(r[0]);
+            if(name.empty()||name.size()>31||kernel_objects->named_blocks.contains(name))fault(r[15],r[0],"ambiguous or invalid shared block name");
+        }
         uint32_t a;
         if(cdram)a=allocate_cdram(r[2]);
         else a=allocate(r[2]);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
+        if(r[3]){
+            shared.source=id;
+            kernel_objects->named_blocks.emplace(name,shared);
+        }
     }
-    else if(n=="sceKernelGetMemBlockBase"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");write(r[1],b->second.first,4);}
-    else if(n=="sceKernelFreeMemBlock"){auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;
+    else if(im.library==0x37fe725au&&im.nid==0x8eb8dfbbu)result=open_named_block(*this,c);
+    else if(n=="sceKernelGetMemBlockBase"){
+        auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");
+        check_block_owner(*this,c,b->first);
+        write(r[1],b->second.first,4);
+    }
+    // sceKernelCloseMemBlock (0x81009d94) calls the same routine as FreeMemBlock.
+    else if(n=="sceKernelFreeMemBlock"||(im.library==0x37fe725au&&im.nid==0xb680e3a0u)){
+        auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;
+        check_block_owner(*this,c,b->first);
         if(gxm.pins(a,b->second.second))fault(r[15],im.nid,"memory block is still used by GXM");
+        auto& k=*kernel_objects;
+        for(auto& [id,v]:k.block_views)if(v.source==b->first)fault(r[15],r[0],"named block still has open views");
+        k.block_views.erase(b->first);
+        std::erase_if(k.named_blocks,[&](const auto& entry){return entry.second.source==b->first;});
         memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);
         if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);}
     else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}

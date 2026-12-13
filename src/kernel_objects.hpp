@@ -93,6 +93,11 @@ struct KernelObjects {
     uint64_t sa0_bytes_read=0;
     struct ReadHandle {const SystemFile* file;uint32_t owner;int64_t position=0;};
     std::map<int,ReadHandle> sa0_handles;
+    // Sysmem publishes a name separately from the debug label of a private allocation.
+    struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
+    std::map<std::string,NamedBlock> named_blocks;
+    struct BlockView {int source;uint32_t process;};
+    std::map<int,BlockView> block_views;
     // D14 read-only internal partition map: SdStor partitions the maintainer declared absent.
     std::optional<std::set<std::string>> emmc_absent;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).

@@ -98,6 +98,47 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     try{m.service(c);}catch(const Fault&){blocked=true;}check(blocked,"unknown memory type must stop");
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
+    {
+        Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
+        sys.map(0x1000,4096,6);
+        std::memcpy(sys.ptr(0x1000,7,true),"shared",7);
+        auto call=[&](const char* name,uint32_t nid,uint32_t a,uint32_t b=0,uint32_t size=0,uint32_t opt=0){
+            sys.imports.insert_or_assign(0x2000,Import{0x2000,0x37fe725a,nid,name});
+            cpu.r[15]=0x2000;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=size;cpu.r[3]=opt;
+            sys.service(cpu);return cpu.r[0];
+        };
+        auto open=[&](unsigned flags){return call("sceKernelOpenMemBlock",0x8eb8dfbb,0x1000,flags);};
+        auto close=[&](unsigned id){return call("sceKernelCloseMemBlock",0xb680e3a0,id);};
+        auto alloc=[&](unsigned opt){return call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c20d060,4096,opt);};
+        auto base=[&](unsigned id){call("sceKernelGetMemBlockBase",0xb8ef5818,id,0x1200);return sys.read(0x1200,4);};
+        check(open(0x20)==0x80020005&&open(0x10)==0x8002450a,"Sysmem validates access before lookup");
+        auto local=alloc(0);
+        check(open(0x10)==0x8002450a&&!close(local),"a private label does not publish a named block");
+        sys.write(0x1100,64,4);sys.write(0x1104,0x4020,4);sys.write(0x1114,0x10,4);
+        auto source=alloc(0x1100),address=base(source);
+        check(open(0x30)==0x80024b0c&&sys.blocks.size()==1,"shared access mask denies writable opens without allocation");
+        auto first=open(0x10),second=open(0x10),view=base(first);
+        sys.write(address+16,0xabcdef01,4);
+        check(view!=address&&base(second)!=view&&sys.read(view+16,4)==0xabcdef01,"separate views share owner bytes");
+        blocked=false;try{sys.write(view+16,1,4);}catch(const Fault&){blocked=true;}
+        check(blocked&&sys.read(address+16,4)==0xabcdef01,"read-only open does not grant write access");
+        k.processes.emplace(2,KernelObjects::Process{});k.thread_process[sys.current]=2;
+        blocked=false;try{close(first);}catch(const Fault&){blocked=true;}
+        check(blocked&&k.block_views.contains(int(first)),"foreign close cannot revoke an open view");
+        auto foreign=open(0x10);
+        check(sys.read(base(foreign)+16,4)==0xabcdef01&&!close(foreign),"another process obtains its own read-only mapping");
+        k.thread_process[sys.current]=1;
+        blocked=false;try{close(source);}catch(const Fault&){blocked=true;}
+        check(blocked&&sys.blocks.contains(int(source)),"unsupported owner teardown preserves live views");
+        check(!close(first)&&sys.read(base(second)+16,4)==0xabcdef01,"close releases one view");
+        check(!close(second)&&!close(source)&&open(0x10)==0x8002450a&&sys.blocks.empty(),"last close removes publication");
+        sys.write(0x1118,2,4);
+        source=alloc(0x1100);k.processes.at(1).capability.emplace();
+        check(open(0x10)==0x80010058u,"missing required capability denied");
+        (*k.processes.at(1).capability)[0]=0x40;
+        first=open(0x10);
+        check(k.block_views.contains(int(first))&&!close(first)&&!close(source),"SELF capability bit order");
+    }
     Machine linked;
     linked.modules.push_back(Module{"first",0,{}});linked.modules.back().code_base=0x1000;linked.modules.back().code_size=4;
     linked.modules.back().execute=[](Machine&,Cpu&cpu,unsigned){cpu.instructions++;cpu.r[15]=0x2001;};

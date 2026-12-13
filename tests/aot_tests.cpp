@@ -235,6 +235,20 @@ int main(){try{
     reachable_code(reached,signed_lanes,1);
     if(signed_lanes.v[32]!=0xffff8000u||signed_lanes.v[33]!=32767||signed_lanes.v[34]!=0xffffffffu||signed_lanes.v[35])
         throw Fault("VMOVL.S16 must sign extend overlapping lanes");
+    Cpu dup;dup.r[15]=0x136d;dup.v[0]=0x807fffffu;dup.v[35]=0xabcd1234;
+    reachable_code(reached,dup,2);
+    for(unsigned j=36;j<40;j++)if(dup.v[j]!=dup.v[0])throw Fault("Thumb VDUP.32");
+    if(dup.v[34]!=0xabcdabcdu||dup.v[35]!=dup.v[34])throw Fault("Thumb VDUP.16");
+    dup.r[15]=0x1378;dup.v[63]=0x12fe3456;dup.v[3]=0x80000001;
+    reachable_code(reached,dup,2);
+    for(unsigned j=60;j<64;j++)if(dup.v[j]!=0xfefefefeu)throw Fault("ARM VDUP.8");
+    if(dup.v[2]!=0x80000001||dup.v[3]!=dup.v[2])throw Fault("ARM VDUP.32");
+    for(uint32_t z:{0u,1u<<30}){
+        Cpu field;field.r[15]=0x1384;field.cpsr=z;field.r[0]=0x2400;field.r[2]=0x81234567;
+        reachable_code(reached,field,4);
+        if(field.r[0]!=(z?2u:1u)||field.r[1]!=0xfffffff8u||field.r[3]!=field.r[2]||field.cpsr!=z)
+            throw Fault("conditional ARM bitfield extract");
+    }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

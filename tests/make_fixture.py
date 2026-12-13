@@ -26,7 +26,9 @@ data=bytes.fromhex(
     '60f90d43f2ff2483c8ff366a66eff821704700bf010320f40103b2f3132a88f31eff2fe1'
     'c1ef7f80c5ef5f60c3ef5f4090ff142a90ff154a62ef68c864ef68a86cffe6c36affe6a354ffd2c154ffd4a1f6ff2cc2f6ff2ad2f2ff2cc2704700bf'
     'e1ee101af1ee102a704700bf101ae10e102af1ee1eff2fe1'
-    'd0ef300a704700bf')
+    'd0ef300a704700bf'
+    'f4ff402cfeff211c704700bf6fecfdf3011cbcf31eff2fe1'
+    '5006e1075005e117521ea3e75230ffe71eff2fe1')
 if len(sys.argv)>2:
     data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

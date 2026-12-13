@@ -43,3 +43,19 @@ with tempfile.TemporaryDirectory() as directory:
         try:psvn.discover_entries(modules,{},[invalid],folder,Path(sys.argv[1]))
         except psvn.ContentError:pass
         else:raise AssertionError('invalid explicit address/mode was accepted')
+
+    # MOVW lr,#0x1000; MOVT lr,#0; ADD.W r0,lr,#8; STR r0,[r7]; BX lr.
+    # Only a matching register and header select the relocated slot at 0x1008.
+    for rn,header,stored in ((13,0,0),(14,1,0),(14,0,1),(14,0,0)):
+        constructor=bytearray.fromhex('41f2000ec0f2000e0ef1080038607047')
+        constructor[8]=rn
+        constructor[12]|=stored
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,header,0x2009,0)+constructor,
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(rn==14 and not header and not stored)
+    # The narrow ADDS r1,#8 publishes the table to a stack slot.
+    caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001083101917047'),
+                 [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+    psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+    assert 0x2009 in modules[1][1]['aot_discovery']['entries']

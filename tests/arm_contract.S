@@ -344,3 +344,20 @@ fpscr_arm:
 signed_widen_thumb:
     vmovl.s16 q8, d16
     bx lr
+.balign 4
+duplicate_thumb:
+    vdup.32 q9, d0[0]
+    vdup.16 d17, d17[3]
+    bx lr
+.balign 4
+.arm
+duplicate_arm:
+    vdup.8 q15, d31[6]
+    vdup.32 d1, d1[1]
+    bx lr
+extract_arm:
+    ubfxeq r0, r0, #12, #2
+    ubfxne r0, r0, #10, #2
+    sbfx r1, r2, #28, #4
+    ubfx r3, r2, #0, #32
+    bx lr

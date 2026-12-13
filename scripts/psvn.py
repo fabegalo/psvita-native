@@ -430,6 +430,35 @@ def bundle(elf,info,paths):
     return ordered,bindings
 
 
+def thumb_table_address(image,code,source,target,sites):
+    # A relocated MOVT followed by ADD(S) can point past a vtable header.
+    # Require the two zero header words and a reached +8 adjustment. An arbitrary
+    # field offset can lead into unrelated pointer runs in a mixed RX segment.
+    offset=(source&~1)-code['address']
+    header=target-code['address']
+    if (not source&1 or source+4 not in sites or not 0<=offset<=code['filesz']-8
+            or target&3 or not 0<=header<=code['filesz']-12
+            or struct.unpack_from('<Q',image,code['offset']+header)[0]):
+        return None
+    at=code['offset']+offset
+    movt,operand,add=struct.unpack_from('<3H',image,at)
+    reg=(operand>>8)&15
+    if (movt&0xfbf0)!=0xf2c0 or reg in (13,15):return None
+    if reg<8 and add==0x3008+(reg<<8):
+        store=at+6
+    elif offset+10<=code['filesz'] and (add&0xffef)==0xf100+reg:
+        imm=struct.unpack_from('<H',image,at+6)[0]
+        if imm&0xf0ff!=8:return None
+        reg=imm>>8
+        store=at+8
+    else:return None
+    # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
+    if reg<8 and source+(store-at) in sites:
+        insn=struct.unpack_from('<H',image,store)[0]
+        if insn&0xffc7==0x6000+reg or insn>>8==0x90+reg:return target+8
+    return None
+
+
 def discover_entries(modules,bindings,extra,folder,aot):
     codes=[next(s for s in m['segments'] if s['flags']&1) for _,m in modules]
     def owner(pc):
@@ -465,12 +494,18 @@ def discover_entries(modules,bindings,extra,folder,aot):
         for i,(_,metadata) in enumerate(modules):
             reached=reports[i]
             targets=set(reached['edge'])
+            tables=set()
             targets.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
-            targets.update(target for source,target,kind in metadata['relocation_entries'] if source in reached[kind])
+            for source,target,kind in metadata['relocation_entries']:
+                if source not in reached[kind]:continue
+                targets.add(target)
+                if kind=='code':
+                    table=thumb_table_address(modules[i][0],codes[i],source,target,reached['code'])
+                    if table in data_references:tables.add(table)
             for pc in targets:
                 index=owner(pc)
                 if index is not None:entries[index].add(pc)
-            pending=list(targets|reached['data']);queued=set(pending)
+            pending=list(targets|reached['data']|tables);queued=set(pending)
             while pending:
                 pc=pending.pop();queued.discard(pc)
                 if pc in expanded:continue

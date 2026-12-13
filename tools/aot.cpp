@@ -15,6 +15,12 @@ static std::string emit(const arm_insn&);
 static bool decode_instruction(const std::vector<uint8_t>& bytes,uint32_t base,uint32_t pc,arm_mode mode,arm_insn& instruction){
     if(!arm_decode(bytes.data(),base,uint32_t(bytes.size()),pc,mode,&instruction))return false;
     uint32_t raw=instruction.raw;
+    // The pinned decoder handles Thumb bitfield extracts but misses their A32 forms.
+    if(mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0fa00070u)==0x07a00050u){
+        instruction.op=raw&(1u<<22)?OP_UBFX:OP_SBFX;
+        instruction.cls=A_ALU;instruction.rd=(raw>>12)&15;instruction.rn=raw&15;
+        instruction.bf_lsb=(raw>>7)&31;instruction.bf_width=((raw>>16)&31)+1;
+    }
     if(instruction.width==4&&((mode==ARM_T32&&(raw&0xffa00e00u)==0xec800a00u)||
        (mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0fa00e00u)==0x0c800a00u))){
         // The pinned decoder omits increment-after VFP lists without writeback.
@@ -210,6 +216,16 @@ static std::string emit(const arm_insn& i) {
             if(offset!=15)s+=D(base,"a+"+(offset==13?lit(32):R(offset)));
             return s+"}";
         }
+        // VDUP (scalar): the lowest set bit selects element size, upper bits select the lane.
+        if((w&0xffb00f90u)==(i.mode==ARM_T32?0xffb00c00u:0xf3b00c00u)){
+            unsigned imm=h&15,dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
+            unsigned words=w&64?4:2;
+            if(!(imm&7)||(words==4&&(dest&1)))throw std::runtime_error("invalid NEON scalar duplicate");
+            unsigned size=std::countr_zero(imm),bits=8u<<size,offset=(imm>>(size+1))*bits;
+            unsigned mask=0xffffffffu>>(32-bits);
+            return "{uint32_t lane=(c.v["+lit(source*2+offset/32)+"]>>"+lit(offset%32)+")&"+lit(mask)+";"
+                   "for(unsigned j=0;j<"+lit(words)+";j++)c.v["+lit(dest*2)+"+j]=lane*"+lit(0xffffffffu/mask)+";}";
+        }
         auto misc=w&0xffbf0fd0u;
         bool widen=misc==(i.mode==ARM_T32?0xff880a10u:0xf3880a10u);
         bool half=misc==(i.mode==ARM_T32?0xff900a10u:0xf3900a10u);
@@ -362,6 +378,14 @@ static std::string emit(const arm_insn& i) {
         s+="if(a&3u)m.fault("+lit(i.addr)+",a,\"unaligned VFP register-list transfer\");";
         for(unsigned j=0;j<words;j++)s+=i.op==OP_VLDM?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
         if(i.writeback)s+=D(i.rn,R(i.rn)+(i.mem_add?"+":"-")+lit(words*4));return s+"}";
+    }
+    if(i.op==OP_UBFX||i.op==OP_SBFX){
+        if(i.rd==15||i.rn==15||!i.bf_width||i.bf_lsb+i.bf_width>32)
+            throw std::runtime_error("invalid bitfield extract");
+        uint32_t mask=i.bf_width==32?~0u:(1u<<i.bf_width)-1;
+        auto value="(("+R(i.rn)+">>"+lit(i.bf_lsb)+")&"+lit(mask)+")";
+        if(i.op==OP_SBFX&&i.bf_width<32)value="uint32_t(int32_t("+value+"<<"+lit(32-i.bf_width)+")>>"+lit(32-i.bf_width)+")";
+        return D(i.rd,value);
     }
     if(i.mode==ARM_A32)return emit_arm(i);
     auto flags=i.sets_flags?"flags":"false";
@@ -589,12 +613,6 @@ static std::string emit(const arm_insn& i) {
         if(i.vfp_dp)s+="c.v["+std::to_string(to)+"]=c.v["+std::to_string(from)+"];";
         unsigned bit=i.vfp_dp?1:0;
         return s+"c.v["+std::to_string(to+bit)+"]=c.v["+std::to_string(from+bit)+"]"+(i.op==OP_VABS?"&0x7fffffffu;":"^0x80000000u;");
-    }
-    case OP_UBFX:case OP_SBFX:{
-        uint32_t mask=i.bf_width==32?~0u:(1u<<i.bf_width)-1;
-        auto value="(("+R(i.rn)+">>"+lit(i.bf_lsb)+")&"+lit(mask)+")";
-        if(i.op==OP_SBFX&&i.bf_width<32)value="uint32_t(int32_t("+value+"<<"+lit(32-i.bf_width)+")>>"+lit(32-i.bf_width)+")";
-        return D(i.rd,value);
     }
     case OP_BFI:case OP_BFC:{
         uint32_t mask=(i.bf_width==32?~0u:(1u<<i.bf_width)-1)<<i.bf_lsb;

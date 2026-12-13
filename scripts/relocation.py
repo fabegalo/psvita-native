@@ -161,19 +161,10 @@ def records(table, segments):
     return rows
 
 
-def entry_candidates(elf, info):
-    if sum(s['size'] for s in info['segments'])>512*1024*1024:raise RelocationError('module exceeds PCH-1000 memory budget')
-    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
-    entries=set()
-    for section in info['relocations']:
-        for target,offset,code,symbol,addend in records(elf[section['offset']:section['offset']+section['size']],segments):
-            if code not in (2,38,43,44,47,48):continue
-            value=(segments[symbol]['address']+addend)&0xffffffff
-            if any(s['address']<=(value&~1)<s['address']+s['size'] for s in info['segments']):
-                source=segments[target]['address']+offset
-                if code in (47,48):source|=1
-                entries.add((source,value,'data' if code in (2,38) else 'code'))
-    return sorted(entries)
+def reservation_end(segment):
+    end=segment['address']+segment['size']
+    pages=(segment['flags']>>20)&127
+    return ((end+4095)&~4095)+pages*4096 if pages else end
 
 
 def patch_instruction(original, code, value, place):
@@ -221,13 +212,23 @@ def relocate(elf, info, new_base):
     old_base=min(s['address'] for s in info['segments']);delta=new_base-old_base
     if delta%4096:raise RelocationError('module slide must be page aligned')
     phoff=word(elf,28)
-    if any((align:=word(elf,phoff+s['program_header']*32+28)) and delta%align for s in info['segments']):
-        raise RelocationError('module slide violates LOAD alignment')
     if not 0<=new_base<=0xffffffff:raise RelocationError('module base outside address space')
-    if sum(s['size'] for s in info['segments'])>512*1024*1024:raise RelocationError('module exceeds PCH-1000 memory budget')
+    if sum(reservation_end(s)-s['address'] for s in info['segments'])>512*1024*1024:
+        raise RelocationError('module exceeds PCH-1000 memory budget')
     segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
-    if any(not 0<=s['address']+delta or s['address']+delta+s['size']>0x100000000 for s in segments.values()):
-        raise RelocationError('relocated LOAD address overflow')
+    # Modulemgr 3.74 0x8100018e..196, 0x81000350..36c: allocate extra
+    # pages after the rounded LOAD, retaining its in-page offset.
+    addresses={}
+    end=new_base
+    for i,s in sorted(segments.items(),key=lambda item:item[1]['address']):
+        align=max(4096,word(elf,phoff+i*32+28))
+        address=s['address']+delta
+        if address<end:
+            address+=((end-address+align-1)//align)*align
+        if (address-s['address'])%align:raise RelocationError('module slide violates LOAD alignment')
+        addresses[i]=address
+        end=address+reservation_end(s)-s['address']
+        if end>0x100000000:raise RelocationError('relocated LOAD address overflow')
     rows=[]
     for section in info['relocations']:
         if section['flags'] not in (0,0x10000):raise RelocationError(f'unsupported relocation section flags {section["flags"]:#x}')
@@ -236,9 +237,16 @@ def relocate(elf, info, new_base):
         rows.extend(records(table,segments))
     needs={target for target,offset,_,_,_ in rows if offset+4>segments[target]['filesz']}
     out,layout=materialize(elf,info,needs)
+    entries=set()
     for target,offset,code,symbol,addend in rows:
-        segment=layout[target];at=segment['offset']+offset;value=segments[symbol]['address']+delta+addend
-        changed=patch_instruction(word(out,at),code,value,segment['address']+delta+offset)
+        at=layout[target]['offset']+offset
+        value=addresses[symbol]+addend
+        place=addresses[target]+offset
+        changed=patch_instruction(word(out,at),code,value,place)
         struct.pack_into('<I',out,at,changed)
-    for i,s in segments.items():struct.pack_into('<I',out,phoff+i*32+8,s['address']+delta)
-    return bytes(out),len(rows)
+        if code in (2,38,43,44,47,48):
+            pointer=value&0xffffffff
+            if any(base<=(pointer&~1)<base+segments[i]['size'] for i,base in addresses.items()):
+                entries.add((place|int(code in (47,48)),pointer,'data' if code in (2,38) else 'code'))
+    for i,address in addresses.items():struct.pack_into('<I',out,phoff+i*32+8,address)
+    return bytes(out),len(rows),sorted(entries)

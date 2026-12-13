@@ -62,6 +62,19 @@ class BundleChecks(unittest.TestCase):
             struct.pack_into('<I',dependency,52+24,0x08000007)
             with self.assertRaisesRegex(psvn.ContentError,'executable permissions'):psvn.inspect(dependency)
 
+    def test_velf_rx_reservation_precedes_next_module(self):
+        data,info=self.root(imports=(2,2))
+        with tempfile.TemporaryDirectory() as name:
+            first=Path(name)/'first.elf';second=Path(name)/'second.elf'
+            image=bytearray(module(1,1))
+            struct.pack_into('<I',image,76,0x09d00005)
+            first.write_bytes(image);second.write_bytes(module(2,2))
+            modules,bindings=psvn.bundle(data,info,[first,second])
+            self.assertEqual(bindings,{0x1000:0x82020001})
+            self.assertEqual(modules[1][1]['segments'][0]['size'],512)
+            struct.pack_into('<I',image,76,0x09d00006)
+            with self.assertRaisesRegex(psvn.ContentError,'segment attributes'):psvn.inspect(image)
+
     def test_system_module_registration_requires_exact_prepared_dependency(self):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'library.elf';path.write_bytes(b'own')

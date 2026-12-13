@@ -122,7 +122,9 @@ def inspect(data, inventory=False):
             raise ContentError('unsupported executable permissions')
         # Modulemgr 3.74 0x8100082a..0x81000836 retains the low byte and bits 20..26;
         # VELF bit 27 has no mapped permission/segment field. Preserve it in the inventory.
-        if flags & ~(0x08000007 if kind==0xfe04 else 7):
+        allowed=0x08000007 if kind==0xfe04 else 7
+        if kind==0xfe04 and flags&7==5:allowed|=0x07f00000
+        if flags & ~allowed:
             if not inventory:raise ContentError(f'unsupported segment attributes {flags:#x}')
             blockers.append(f'unsupported segment attributes {flags:#x}')
         if any(va < s['address']+s['size'] and s['address'] < va+mem for s in segments):
@@ -334,28 +336,25 @@ def bundle(elf,info,paths):
     bad=[b for b in info['execution_blockers'] if b!=variable_blocker]
     if bad:raise ContentError(f'{info["name"]}: '+', '.join(bad))
     try:
-        entries=relocation.entry_candidates(elf,info)
-        elf,count=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
+        elf,count,entries=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
     elf,checked=inspect(elf,inventory=True)
     try:elf,references=relocation.bind_function_references(elf,checked)
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
     entries=entries+references
     checked.update({k:info[k] for k in ('sha256','source','profile','auth_id') if k in info})
-    checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at linked LOAD addresses')
+    checked.update(relocation_count=count,relocation_policy='SCE relocations validated/applied offline at prepared LOAD addresses')
     checked['relocation_entries']=entries
     info=checked
     modules=[(elf,info)]
-    base=max(0x82000000,(max(s['address']+s['size'] for s in info['segments'])+65535)&~65535)
+    base=max(0x82000000,(max(relocation.reservation_end(s) for s in info['segments'])+65535)&~65535)
     for path in paths:
         if not path.is_file() or path.stat().st_size>256*1024*1024:raise ContentError('dependency missing or over module budget')
         original=path.read_bytes();data,metadata=inspect(original,inventory=True)
         bad=[b for b in metadata['execution_blockers'] if b not in ('module has no start entry; dependency loading required',variable_blocker)]
         if bad:raise ContentError(f'{metadata["name"]}: '+', '.join(bad))
         try:
-            entries=relocation.entry_candidates(data,metadata)
-            slide=base-min(s['address'] for s in metadata['segments'])
-            data,count=relocation.relocate(data,metadata,base)
+            data,count,entries=relocation.relocate(data,metadata,base)
         except relocation.RelocationError as exc:raise ContentError(f'{metadata["name"]}: {exc}') from exc
         data,metadata=inspect(data,inventory=True)
         try:data,references=relocation.bind_function_references(data,metadata)
@@ -363,10 +362,10 @@ def bundle(elf,info,paths):
         metadata.update(sha256=hashlib.sha256(original).hexdigest(),source=str(path.resolve()),
                         profile=info['profile'],relocated_sha256=hashlib.sha256(data).hexdigest(),relocation_count=count,
                         relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
-        metadata['relocation_entries']=[(source+slide,target+slide,kind) for source,target,kind in entries]+references
+        metadata['relocation_entries']=entries+references
         if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
         modules.append((data,metadata))
-        base=(max(s['address']+s['size'] for s in metadata['segments'])+65535)&~65535
+        base=(max(relocation.reservation_end(s) for s in metadata['segments'])+65535)&~65535
         if base>0x90000000:raise ContentError('dependency mappings exceed initial module address budget')
     providers={}
     for index,(_,metadata) in enumerate(modules):

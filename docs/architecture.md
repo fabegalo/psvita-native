@@ -758,10 +758,12 @@ The VELF loader preserves segment bit 27 in the inventory and original hashes.
 Modulemgr 3.74 0x8100082a..0x81000836 copies only the low byte and bits 20..26
 to its load record; this audited bit has no mapped permission effect. Host memory
 receives the low three R/W/X bits. Other unknown attributes still stop, and
-writable executable segments remain rejected. Original PVF now executes through
-this loader; its Ft2 provider still stops on 0x09d00005. The original allocator
-includes the nonzero bits-20..26 field as additional pages; supporting that
-reservation and its segment placement requires further audit before preparation.
+writable executable segments remain rejected. For RX VELF segments, Modulemgr
+3.74 (0x8100018e–196 and 0x81000350–36c) adds bits 20..26 in pages to the
+page-rounded allocation and preserves the in-page offset. Offline placement
+reserves this tail without extending the executable image. Relocations and AOT
+references use each segment's final base. In libSceFt2 the 29 extra pages
+move the following data segment from offset 0x51000 to 0x6e000.
 
 The shared Machine now owns software GXM initialization, parameter-buffer
 reservation in the same CDRAM allocator as kernel allocations, GPU mapping

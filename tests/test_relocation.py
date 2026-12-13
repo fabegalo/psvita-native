@@ -113,12 +113,28 @@ class RelocationChecks(unittest.TestCase):
             dict(address=0x1000,size=64,offset=128,filesz=64,flags=5,program_header=0),
             dict(address=0x2000,size=128,offset=192,filesz=64,flags=6,program_header=1)],
             'relocations':[dict(offset=256,size=12,flags=0x10000)]}
-        changed,count=rel.relocate(data,info,0x3000)
+        changed,count,entries=rel.relocate(data,info,0x3000)
         self.assertEqual(count,1)
         self.assertEqual(rel.word(changed,rel.word(changed,88)+96),0x300c)
         self.assertEqual(rel.word(changed,140),0x10000)
         self.assertEqual(rel.word(changed,100),128)
         self.assertEqual(rel.word(data,100),64)
+        self.assertEqual(entries,[(0x4060,0x300c,'data')])
+
+        info['segments'][0]['flags']=0x09d00005
+        struct.pack_into('<I',data,76,0x09d00005)
+        data[268:292]=words((1<<4)|(2<<8),4,8,(1<<16)|(3<<8),12,100)
+        struct.pack_into('<I',data,132,36)
+        info['relocations'][0]['size']=36
+        changed,count,entries=rel.relocate(data,info,0x3000)
+        self.assertEqual(count,3)
+        self.assertEqual(rel.word(changed,92),0x21000)
+        self.assertEqual(rel.word(changed,136),0x21004)
+        self.assertEqual(rel.word(changed,rel.word(changed,88)+96),0x300c)
+        self.assertEqual(rel.word(changed,rel.word(changed,88)+100),(0x300c-0x21064)&0xffffffff)
+        self.assertEqual(entries,[(0x3008,0x21004,'data'),(0x21060,0x300c,'data')])
+        with self.assertRaisesRegex(rel.RelocationError,'overflow'):
+            rel.relocate(data,info,0xffff0000)
 
 
 if __name__=='__main__':unittest.main()

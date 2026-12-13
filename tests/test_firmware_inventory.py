@@ -9,6 +9,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import firmware_inventory as firmware
+from firmware_dependencies import dependencies
 from test_content import elf
 
 
@@ -30,6 +31,19 @@ def replace_bytes(data,offset,value):
 
 
 class FirmwareToolChecks(unittest.TestCase):
+    def test_provider_candidates_are_kind_and_library_specific(self):
+        symbol = dict(library=1, nid=2)
+        caller = dict(path='caller', inventory=dict(imports=[symbol, dict(library=3, nid=2)],
+                                                   variable_imports=[symbol]))
+        export = dict(library=1, symbols=[dict(nid=2, kind='function')])
+        modules = [caller] + [dict(path=p, inventory=dict(exports=[export])) for p in ('b', 'a')]
+        groups = dict(dependencies(modules, ['caller']))['caller']
+        self.assertEqual(groups[('a', 'b')], [(1, 2, 'function')])
+        self.assertEqual(groups[()], [(3, 2, 'function'), (1, 2, 'variable')])
+        for paths in (['absent'], ['caller']):
+            with self.assertRaises(ValueError):
+                list(dependencies(modules + [caller], paths))
+
     def test_bootimage_exported_directory(self):
         data,info=bootimage();entries=firmware.bootimage_entries(data,info)
         self.assertEqual([p.as_posix() for p,_,_ in entries],['os0/kd/one.skprx','os0/kd/two.skprx'])

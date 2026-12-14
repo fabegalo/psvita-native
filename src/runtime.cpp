@@ -241,6 +241,16 @@ static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callback
     m.kernel_objects->sema_waiters[m.current]={uid,need,callbacks,false,m.kernel_objects->lw_sequence++};
     m.threads.at(m.current).state=Thread::waiting;c.exclusive=false;m.service_redirected=true;
 }
+// ThreadMgr 3.74 0x8100f27a/0x8100f3a8: report the entire matched
+// pattern before applying CLEAR_PAT or CLEAR, including for immediate waits.
+static bool consume_event(Machine& m,KernelObjects::EventFlag& flag,const KernelObjects::EventWait& wait){
+    const auto matched=flag.pattern&wait.bits;
+    if((wait.mode&1)?!matched:matched!=wait.bits)return false;
+    if(wait.output)m.write(wait.output,flag.pattern,4);
+    if(wait.mode&4)flag.pattern&=~wait.bits;
+    if(wait.mode&2)flag.pattern=0;
+    return true;
+}
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
 static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
@@ -1010,11 +1020,49 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
+    else if(n=="_sceKernelWaitEventFlag"){
+        // LibKernel 0x8100a8d4 packs output and timeout into a 16-byte block.
+        ptr(r[3],16);
+        const auto output=read(r[3],4),timeout=read(r[3]+4,4);
+        auto found=kernel_objects->event_flags.find(int(r[0]));
+        if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
+        else if((r[2]&~7u)||(r[2]&6)==6)result=0x80020010u;
+        else if(!r[1])result=0x80020005u;
+        else if(!(found->second.attributes&0x1000)&&!found->second.waiting.empty())result=0x800280e2u;
+        else if(timeout)fault(r[15],timeout,"timed event flag waits are not implemented");
+        else{
+            auto& flag=found->second;
+            KernelObjects::EventWait request{current,r[1],r[2],output};
+            if(!consume_event(*this,flag,request)){
+                flag.waiting.push_back(request);
+                threads.at(current).state=Thread::waiting;
+            }
+        }
+        if(result&&output)write(output,0,4);
+    }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
         auto found=kernel_objects->event_flags.find(int(r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
-        else if(n=="sceKernelDeleteEventFlag")kernel_objects->event_flags.erase(found);
-        else if(n=="sceKernelSetEventFlag")found->second.pattern|=r[1];
+        else if(n=="sceKernelDeleteEventFlag"){
+            for(auto& wait:found->second.waiting){
+                auto& thread=threads.at(wait.thread);
+                if(wait.output)write(wait.output,0,4);
+                thread.cpu.r[0]=0x80028006u;thread.state=Thread::ready;
+            }
+            kernel_objects->event_flags.erase(found);
+        }
+        else if(n=="sceKernelSetEventFlag"){
+            auto& flag=found->second;
+            flag.pattern|=r[1];
+            if(flag.attributes&0x2000)std::stable_sort(flag.waiting.begin(),flag.waiting.end(),[&](auto& a,auto& b){
+                return threads.at(a.thread).priority<threads.at(b.thread).priority;
+            });
+            std::erase_if(flag.waiting,[&](const auto& wait){
+                if(!consume_event(*this,flag,wait))return false;
+                threads.at(wait.thread).state=Thread::ready;
+                return true;
+            });
+        }
         else if(n=="sceKernelClearEventFlag")found->second.pattern&=r[1];
         else{
             uint32_t size;
@@ -1023,6 +1071,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             auto& flag=found->second;std::memset(ptr(r[1],56,true),0,56);write(r[1],56,4);write(r[1]+4,r[0],4);
             std::memcpy(ptr(r[1]+8,uint32_t(flag.name.size()),true),flag.name.data(),flag.name.size());
             write(r[1]+40,flag.attributes,4);write(r[1]+44,flag.initial,4);write(r[1]+48,flag.pattern,4);
+            write(r[1]+52,uint32_t(flag.waiting.size()),4);
         }
     }
     else if(im.library==0xe23fad62u&&im.nid==0x34bdfaceu){

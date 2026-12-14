@@ -471,7 +471,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(flag_call(1,5)==0&&flag_call(2,0xfb)==0,"event flag set and AND-mask clear update the actual pattern");
     ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
     check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
-    check(flag_call(4,0)==0&&flag_call(1,1)==0xc00280e1,"deleted event flag cannot be signaled");
+    {
+        ipc.imports.emplace(0x3160,Import{0x3160,0x859a24b1,0xfce2f728,"_sceKernelWaitEventFlag"});
+        auto id=ipc.create_thread(0x1001,4096,74);
+        auto& worker=ipc.threads.at(id);
+        ipc.write(0x1600,0x1620,4);ipc.write(0x1620,42,4);
+        auto await_flag=[&](uint32_t bits,uint32_t mode){
+            ipc.current=id;auto& c=worker.cpu;c.r[15]=0x3160;c.r[0]=flag_uid;c.r[1]=bits;c.r[2]=mode;
+            c.r[3]=0x1600;c.r[14]=0x1001;ipc.service(c);ipc.current=1;return c.r[0];
+        };
+        check(await_flag(0,6)==0x80020010&&await_flag(0,1)==0x80020005&&!ipc.read(0x1620,4),"event wait validates mode before bits");
+        check(!await_flag(3,4)&&worker.state==Thread::waiting&&!flag_call(3,0x1400)&&ipc.read(0x1434,4)==1,"event WAITAND queues thread");
+        check(!flag_call(1,5)&&worker.state==Thread::waiting&&!flag_call(1,2)&&worker.state==Thread::ready&&
+              worker.cpu.r[15]==0x1001&&ipc.read(0x1620,4)==7,"event wake reports full pattern before consuming bits");
+        check(!await_flag(12,3)&&ipc.read(0x1620,4)==4&&!flag_call(3,0x1400)&&!ipc.read(0x1430,4)&&
+              !ipc.read(0x1434,4),"immediate WAITOR clears all");
+        check(!await_flag(1,0)&&!flag_call(4,0)&&worker.cpu.r[0]==0x80028006&&worker.state==Thread::ready,
+              "deleting an event releases a blocked thread");
+    }
+    check(flag_call(1,1)==0xc00280e1,"deleted event flag cannot be signaled");
     ipc.map(0x8000,4096,5);ipc.imports.emplace(0x3180,Import{0x3180,0x859a24b1,0xb19cf7e9,"sceKernelCreateCallback"});
     auto create_callback=[&](uint32_t name,uint32_t attributes,uint32_t function){endpoint.r[15]=0x3180;endpoint.r[0]=name;endpoint.r[1]=attributes;endpoint.r[2]=function;endpoint.r[3]=0x55;ipc.service(endpoint);return endpoint.r[0];};
     next_uid=ipc.next_id;

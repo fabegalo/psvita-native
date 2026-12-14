@@ -768,8 +768,9 @@ open/close handle lifetime and waiter scheduling remain unimplemented.
 Semaphore creation also accepts the observed 3.74 packed maximum/options block
 and openable attributes. Event flags register their actual initial/current pattern,
 set by OR, clear by AND with the supplied keep mask, expose the complete info
-layout and delete the registered object. Published-name handle aliases, waits,
-timeouts and cancellation stop until their shared-state semantics are implemented.
+layout and delete the registered object. Untimed event waits use scheduler
+queues, returning the matched pattern before clearing bits. Published-name
+handle aliases, callback-enabled waits, timeouts and cancellation still stop.
 User UID errors retain the observed Threadmgr PUID error prefixes.
 
 Threads have registered process ownership. Direct entry creates a process without

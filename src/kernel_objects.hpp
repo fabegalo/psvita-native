@@ -143,7 +143,8 @@ struct KernelObjects {
     };
     std::map<int,MessagePipe> message_pipes;
     uint32_t pipe_bytes=0;
-    struct EventFlag {std::string name;uint32_t attributes,initial,pattern;};
+    struct EventWait {int thread;uint32_t bits,mode,output;};
+    struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};};
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};

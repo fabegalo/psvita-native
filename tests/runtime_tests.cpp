@@ -11,7 +11,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
-namespace psvn {void check_shell_watchdog(Machine&,uint64_t);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -47,6 +47,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     c.fpscr=1u<<22;c.fp_binary(0,false,2,0,1);check(c.v[2]==0x3f800001u,"VFP upward rounding");
     c.fpscr=0;c.df(0,-1.75);c.fp_to_int(true,false,true,3,0);check(c.v[3]==0xffffffffu&&(c.fpscr&16),"VFP signed truncation");
     c.fpscr=0;c.sf(0,1.0f);c.sf(1,2.0f);c.fp_compare(false,0,1);check((c.fpscr>>28)==8,"VFP comparison flags");
+    c.fpscr=16;c.v[1]=0x80000000;c.fp_binary(3,false,2,0,1);
+    check(c.v[2]==0xff800000&&c.fpscr==18,"VFP division by negative zero preserves sticky flags and sets DZC");
+    c.fp_binary(0,false,2,2,0);
+    check(c.v[2]==0xff800000&&c.fpscr==18,"infinity plus finite remains infinite");
+    c.fp_binary(2,false,2,2,1);
+    check(c.v[2]==0x7fc00000&&c.fpscr==19,"infinity times zero yields default NaN and sets IOC");
     c.v[0]=0x7fc00000u;bool blocked=false;try{c.fp_binary(0,false,2,0,1);}catch(const Fault&){blocked=true;}check(blocked,"unimplemented NaN path must stop");
     for(auto test:std::array<std::array<uint32_t,4>,18>{{
         {0x3fc00000,0x40000000,0x40400000,0},{0x80000000,0xc0000000,0,0},
@@ -322,6 +328,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             "a CB wait first runs the notified callback with notifyId, count, argument and common");
         token.r[0]=1;token.r[15]=Machine::guest_return_address;sema.dispatch(token,1);
         check(!objects.callbacks.contains(900)&&token.r[15]==0x4000&&token.r[0]==0&&!sema.semaphores.at(int(shared_uid)).count,"a nonzero callback return deletes it and the wait then takes the tokens");
+        objects.callbacks.emplace(901,KernelObjects::Callback{"timer",0x5001,0x77,first});
+        objects.timers.emplace(902,KernelObjects::Timer{"pulse",0,true,0,100,KernelObjects::TimerEvent{1,1,50,50},{900,901}});
+        wait(first,shared_uid,1);
+        sema.microseconds=149;expire_timers(sema);
+        check(waiters.contains(first)&&!objects.callbacks.at(901).notify_count,"no early timer wake");
+        sema.microseconds=550;expire_timers(sema);expire_timers(sema);
+        check(!waiters.contains(first)&&sema.threads.at(first).state==Thread::ready,"timer wakes a callback-enabled waiter");
+        wait(first,shared_uid,1);
+        check(token.r[15]==0x5001&&token.r[0]==902&&token.r[1]==3&&!token.r[2]&&token.r[3]==0x77,"pulse catches up once per deadline and supplies timer UID");
+        token.r[0]=0;token.r[15]=Machine::guest_return_address;sema.dispatch(token,1);
+        auto& timer=objects.timers.at(902);
+        timer.event=KernelObjects::TimerEvent{0,0,10,460};
+        sema.microseconds=560;expire_timers(sema);expire_timers(sema);
+        check(!timer.event&&timer.running&&objects.callbacks.at(901).notify_count==1,"one-shot disarms without stopping timer");
     }
     Machine ipc;ipc.map(0x1000,4096,6);Cpu endpoint;
     std::vector<std::string> pipe_calls={"_sceKernelCreateMsgPipeWithLR","_sceKernelGetMsgPipeInfo","sceKernelDeleteMsgPipe"};
@@ -405,6 +425,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     try{ipc.present();}catch(const Fault& e){blocked=std::string(e.what()).find("IFTU")!=std::string::npos;}
     check(blocked&&ipc.scanout.empty(),"unaudited merge composition cannot silently display an unmerged layer");
     ipc.framebuffer=ipc.pitch=ipc.width=ipc.height=0;
+    ipc.imports.emplace(0x32ec,Import{0x32ec,0x5ed8f994,0x7a8cb78e,"_sceDisplaySetFrameBufInternal"});
+    auto submit=[&](uint32_t head,uint32_t address){
+        ipc.write(0x1804,address,4);endpoint.r[15]=0x32ec;endpoint.r[0]=head;endpoint.r[1]=1;endpoint.r[2]=0x1800;endpoint.r[3]=0x1820;
+        ipc.service(endpoint);return endpoint.r[0];};
+    ipc.write(0x1800,24,4);ipc.write(0x1808,2,4);ipc.write(0x180c,0,4);ipc.write(0x1810,1,4);ipc.write(0x1814,2,4);
+    ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);ipc.microseconds=16666;
+    check(!merge_conf(2,256)&&!submit(0,0x1900)&&!submit(1,0x1940),"both original overlay destinations accept descriptors");
+    latch_overlays(ipc);check(!ipc.framebuffer,"overlay remains pending before vblank");
+    ipc.write(0x1900,0xff030201,4);ipc.write(0x1908,0x00ff8040,4);
+    ipc.microseconds++;latch_overlays(ipc);compose_panel(ipc);
+    check(apps.active_overlay[1]->base==0x1940&&ipc.scanout==std::vector<uint8_t>{1,2,3,64,128,255},"panel uses live RGB with pitch and full plane alpha independently of HDMI");
+    apps.display_color_configured=true;apps.display_invert[0]=1;compose_panel(ipc);
+    check(ipc.scanout==std::vector<uint8_t>{254,253,252,191,127,0}&&ipc.read(0x1900,4)==0xff030201,"CSC inversion preserves original pixels");
+    apps.display_owner[0][0]=2;blocked=false;try{compose_panel(ipc);}catch(const Fault&){blocked=true;}
+    check(blocked,"a second owned plane cannot be dropped");apps.display_owner[0][0]=-1;
     ipc.imports.emplace(0x320e,Import{0x320e,1,1,"sceCtrlSetButtonRemappingInfo"});
     apps.ctrl_remapping_enabled=true;endpoint.r[15]=0x320e;endpoint.r[0]=0x1600;blocked=false;
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");

@@ -203,8 +203,8 @@ static Thread* sema_waiter(Machine& m,int sema){
 }
 // ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
 // in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
-static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument){
-    callback.notify_count++;callback.notify_argument=argument;
+static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1){
+    callback.notify_id=source;callback.notify_count+=count;callback.notify_argument=argument;
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
     if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted){
         m.kernel_objects->sema_waiters.erase(waiter);m.threads.at(callback.thread).state=Thread::ready;
@@ -216,7 +216,7 @@ static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&)> th
     for(auto& [uid,callback]:m.kernel_objects->callbacks){
         if(callback.thread!=m.current||!callback.notify_count)continue;
         auto count=callback.notify_count,argument=callback.notify_argument;callback.notify_count=callback.notify_argument=0;
-        m.call_guest(c,callback.function,{0xffffffffu,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
+        m.call_guest(c,callback.function,{callback.notify_id,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
             if(result)m.kernel_objects->callbacks.erase(uid);
             then(m,c);
         });
@@ -471,22 +471,55 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
 #endif
     if(!input_replay.empty()){buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
 }
+// D16: retain each destination independently. Only the built-in panel
+// feeds the host window. Latch descriptors, not copies of guest pixels.
+void latch_overlays(Machine& m){
+    auto& k=*m.kernel_objects;
+    for(unsigned head=0;head<2;head++){
+        auto& pending=k.pending_overlay[head];
+        if(!pending||pending->latch>m.microseconds)continue;
+        if(k.display_owner[head][1]!=pending->owner)m.fault(0,head,"IFTU overlay ownership changed before latch");
+        k.active_overlay[head]=pending;
+        if(!head){
+            m.framebuffer=pending->base;m.pitch=pending->pitch;m.width=pending->width;m.height=pending->height;
+        }
+        pending.reset();
+    }
+}
+void compose_panel(Machine& m){
+    auto& k=*m.kernel_objects;
+    if(k.display_merge_configured||k.display_color_configured||k.active_overlay[0]){
+        const auto& plane=k.active_overlay[0];
+        if(!plane||k.display_owner[0][0]!=-1||k.display_owner[0][1]!=plane->owner||
+           plane->base!=m.framebuffer||k.display_merge_conf[0]!=std::array<uint32_t,2>{2,256})
+            m.fault(0,0,"IFTU merge/color-conversion requires the sole full-alpha overlay");
+        if(k.display_invert[0]>1)m.fault(0,k.display_invert[0],"unsupported panel color-conversion mode");
+    }
+    // Display 3.74 0x810030be/0x810031c8: full-range RGB has diagonal
+    // coefficients 512/512. Inversion negates them and adds full scale.
+    const auto mask=k.display_invert[0]==1?255u:0u;
+    auto source=m.ptr(m.framebuffer,m.pitch*m.height*4);
+    m.scanout.resize(size_t(m.width)*m.height*3);m.scanout_width=m.width;m.scanout_height=m.height;
+    for(unsigned y=0;y<m.height;y++)for(unsigned x=0;x<m.width;x++){
+        auto p=source+(size_t(y)*m.pitch+x)*4;
+        auto out=&m.scanout[(size_t(y)*m.width+x)*3];
+        for(unsigned i=0;i<3;i++)out[i]=uint8_t(p[i]^mask);
+    }
+}
 void Machine::present(){auto h=static_cast<Host*>(host);
+    latch_overlays(*this);
     if(!framebuffer){
 #ifdef _WIN32
         if(h->window){RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));ReleaseDC(h->window,dc);}
 #endif
         return;
     }
-    if(kernel_objects->display_merge_configured)fault(0,0,"configured IFTU merge scanout composition is not audited");
-    if(kernel_objects->display_color_configured)fault(0,0,"configured display color-conversion scanout is not audited");
-    {auto source=ptr(framebuffer,pitch*height*4);scanout.resize(size_t(width)*height*3);scanout_width=width;scanout_height=height;
-        for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)std::memcpy(&scanout[(size_t(y)*width+x)*3],source+(size_t(y)*pitch+x)*4,3);}
+    compose_panel(*this);
 #ifdef _WIN32
     if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
         h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
-    auto pixels=ptr(framebuffer,pitch*height*4);std::vector<uint32_t> rgb(width*height);
-    for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++){auto p=pixels+(y*pitch+x)*4;rgb[y*width+x]=(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
+    std::vector<uint32_t> rgb(width*height);
+    for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++){auto p=scanout.data()+(y*width+x)*3;rgb[y*width+x]=(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
     BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-int(height);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
     RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);StretchDIBits(dc,0,0,rect.right,rect.bottom,0,0,width,height,rgb.data(),&bi,DIB_RGB_COLORS,SRCCOPY);ReleaseDC(h->window,dc);
 #endif
@@ -918,8 +951,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else if(n=="sceKernelDeleteTimer")kernel_objects->timers.erase(found);
             else if(r[1]>1)result=0x8002000cu;
             else if(!r[2])result=0x80020006u;
-            // The armed event is only observable through timer waits, which are not implemented and stop.
-            else timer.event=KernelObjects::TimerEvent{r[1],r[3],uint64_t(read(r[2],4))|(uint64_t(read(r[2]+4,4))<<32)};
+            else{
+                const uint64_t interval=uint64_t(read(r[2],4))|(uint64_t(read(r[2]+4,4))<<32);
+                const auto elapsed=timer.accumulated+(timer.running?microseconds-timer.started:0);
+                if(interval>UINT64_MAX-elapsed)fault(r[15],r[0],"timer deadline overflow");
+                timer.event=KernelObjects::TimerEvent{r[1],r[3],interval,elapsed+interval};
+            }
         }
     }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
@@ -1492,7 +1529,25 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // The original user wrapper copies width before height, including when their destinations alias.
         if(r[0])write(r[0],maximum_width,4);if(r[1])write(r[1],maximum_height,4);
     }
+    else if(n=="_sceDisplaySetFrameBufInternal"){
+        // DriverUser 3.74 +0x4230 supplies timing and descriptor size on the stack.
+        const auto head=r[0],a=r[2],opt=r[3];
+        auto& k=*kernel_objects;
+        const auto pid=int(process_id(*this,c));
+        if(head>1||r[1]!=1||k.display_owner[head][1]!=pid||k.display_owner[head][0]!=-1)
+            fault(r[15],head,"unsupported internal display head, plane or ownership");
+        if(!a||!opt||read(opt,4)!=1||read(opt+4,4)!=24||read(a,4)!=24||read(a+12,4)!=0)
+            fault(r[15],a,"unsupported internal framebuffer format or timing");
+        const auto base=read(a+4,4),stride=read(a+8,4),w=read(a+16,4),h=read(a+20,4);
+        if(!base||!w||!h||w>960||h>544||stride<w||stride>2048)
+            fault(r[15],a,"invalid internal framebuffer geometry");
+        ptr(base,stride*h*4);
+        latch_overlays(*this);
+        if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
+        k.pending_overlay[head]=KernelObjects::Overlay{pid,base,stride,w,h,(microseconds/16667+1)*16667};
+    }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
+        if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
         else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}}
     else if(n=="sceDisplayWaitVblankStart"){
@@ -1614,12 +1669,33 @@ static void finish_module_starts(Machine& machine){
         start=starts.erase(start);
     }
 }
+// ThreadMgr 3.74 0x8101a1e8/0x8101a32e: set and pulse both notify with
+// the event UID and zero argument. Repeats advance from the previous deadline
+// with a 200 us minimum (0x8101a29e). Timer waits remain unsupported.
+void expire_timers(Machine& machine){
+    auto& kernel=*machine.kernel_objects;
+    for(auto& [uid,timer]:kernel.timers){
+        if(!timer.running||!timer.event)continue;
+        const auto elapsed=timer.accumulated+(machine.microseconds-timer.started);
+        auto& event=*timer.event;
+        if(elapsed<event.deadline)continue;
+        uint64_t count=1;
+        if(event.repeat){
+            const auto period=std::max<uint64_t>(200,event.interval);
+            count+=(elapsed-event.deadline)/period;
+            if(count>(UINT64_MAX-event.deadline)/period)machine.fault(0,uint32_t(uid),"timer repeat overflow");
+            event.deadline+=period*count;
+        }else timer.event.reset();
+        for(auto id:timer.callbacks){
+            auto cb=kernel.callbacks.find(id);
+            if(cb!=kernel.callbacks.end())notify_callback(machine,cb->second,0,uint32_t(uid),uint32_t(count));
+        }
+    }
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
-    for(const auto& [uid,timer]:machine.kernel_objects->timers)
-        if(timer.running&&timer.event&&!timer.callbacks.empty()&&timer.accumulated+machine.microseconds-timer.started>=timer.event->interval)
-            machine.fault(0,uint32_t(uid),"timer event expiry callback notification is not audited");
+    expire_timers(machine);
     finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){

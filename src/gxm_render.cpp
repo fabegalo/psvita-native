@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include "kernel_objects.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -178,7 +179,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
     if(name=="sceGxmDisplayQueueAddEntry"){
         if(!gxm.initialized)return 0x805b0000;
         if(!c.r[0]||!c.r[1]||(gxm.parameters[3]&&!c.r[2]))return 0x805b0004;
-        if(!gxm.sync_objects.contains(c.r[0])||!gxm.sync_objects.contains(c.r[1]))stop("GXM display queue sync object does not exist");
+        if(!m.kernel_objects->can_use_sync(m.current,c.r[0])||!m.kernel_objects->can_use_sync(m.current,c.r[1]))stop("GXM display queue sync object does not exist");
         if(!gxm.display_thread)stop("GXM display queue has no callback");
         // A full queue blocks the caller, which repeats the call when an entry retires.
         if(gxm.display_queue.size()>=std::max(1u,gxm.parameters[1]))return block();
@@ -230,7 +231,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(std::none_of(gxm.mappings.begin(),gxm.mappings.end(),[&](const auto& item){return item.second.kind==Gxm::MemoryKind::fragment_usse&&
             item.first<=ring.base&&uint64_t(ring.base)+ring.size<=uint64_t(item.first)+item.second.size;}))
             stop("GXM context fragment USSE ring lacks a fragment USSE mapping");
-        if(stack(1)&&!gxm.sync_objects.contains(stack(1)))stop("GXM fragment sync object does not exist");
+        if(stack(1)&&!m.kernel_objects->can_use_sync(m.current,stack(1)))stop("GXM fragment sync object does not exist");
         (void)depth;
         m.ptr(color,48);
         if(m.read(color,4)!=4||m.read(color+4,4)!=0x10000)stop("GXM color surface format/layout is not implemented");

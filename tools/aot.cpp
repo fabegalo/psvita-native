@@ -308,10 +308,14 @@ static std::string emit(const arm_insn& i) {
         unsigned unary=w&0xffbf0f90u;
         bool negative=unary==(thumb?0xffb90780u:0xf3b90780u);
         bool le=unary==(thumb?0xffb90580u:0xf3b90580u),lt=unary==(thumb?0xffb90600u:0xf3b90600u);
-        if(negative||le||lt){
+        bool equal_zero=unary==(thumb?0xffb90100u:0xf3b90100u);
+        bool absolute=unary==(thumb?0xffb90700u:0xf3b90700u);
+        bool greater_zero=unary==(thumb?0xffb90400u:0xf3b90400u);
+        if(negative||absolute||le||lt||greater_zero||equal_zero){
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid unary NEON quad group");
-            auto operation=negative?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]^0x80000000u;":
-                "c.fp_binary("+lit(le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,0);";
+            auto operation=equal_zero?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]?0u:0xffffffffu;":
+                (negative||absolute)?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]"+(negative?"^0x80000000u;":"&0x7fffffffu;"):
+                "c.fp_binary("+lit(greater_zero?24:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,0);";
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
         }
         bool equal32=(w&0xffb00f10u)==(thumb?0xff200810u:0xf3200810u);

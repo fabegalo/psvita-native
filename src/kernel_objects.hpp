@@ -66,6 +66,8 @@ struct KernelObjects {
     bool display_merge_configured=false;
     std::array<uint32_t,2> display_invert{};
     bool display_color_configured=false;
+    struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
+    std::array<std::optional<Overlay>,2> pending_overlay,active_overlay;
     // Ctrl 3.74 remapping-enable byte at 0x81009c70; the retained 16-byte map is not yet modelled.
     bool ctrl_remapping_enabled=false;
     // D17: AVConfig after the original boot callback phase 0x200, before any display-on request.
@@ -74,6 +76,14 @@ struct KernelObjects {
     // One console-owned shared GXM parameter allocation; opening it from another process is not yet supported.
     struct GxmParameterBuffer {uint32_t base,size;int block,owner;uint32_t references=1;};
     std::optional<GxmParameterBuffer> shared_gxm_parameter_buffer;
+    struct SyncAccess {int owner;uint32_t key=0;std::map<int,uint32_t> opens;};
+    std::map<uint32_t,SyncAccess> gxm_sync_access;
+    bool can_use_sync(int thread,uint32_t handle) const {
+        auto item=gxm_sync_access.find(handle);
+        if(item==gxm_sync_access.end())return false;
+        int pid=thread_process.at(thread);
+        return item->second.owner==pid||item->second.opens.contains(pid);
+    }
     uint32_t audio_adopt_mode=0;
     // Foreground snapshot from AppMgr 3.74 0x81005bbc, initialized before shell declaration.
     std::array<int32_t,7> foreground{{-1,-1,-1,-1,0,-1,0}};
@@ -124,12 +134,12 @@ struct KernelObjects {
     uint32_t pipe_bytes=0;
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern;};
     std::map<int,EventFlag> event_flags;
-    // ThreadMgr 3.74 timer: accumulated microseconds plus the running span; the event is armed, not delivered.
-    struct TimerEvent {uint32_t type,repeat;uint64_t interval;};
+    // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
+    struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};
     struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;std::vector<int> callbacks;};
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; CB semaphore waits deliver notifications.
-    struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0;};
+    struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0,notify_id=0xffffffffu;};
     std::map<int,Callback> callbacks;
     // RegMgr 3.74 keeps 16 notification slots holding a callback GUID and up to five watched categories.
     // An empty category is RegMgr's watch-everything marker (0xfffe) set when a slot starts with no category.

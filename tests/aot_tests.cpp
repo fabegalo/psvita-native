@@ -302,6 +302,17 @@ int main(){try{
     window.r[15]=0x1435;window.v[4]=7;window.v[5]=11;
     reachable_code(reached,window,1);
     if(window.v[4]!=11||window.v[5]!=7)throw Fault("Thumb VEXT in-place rotation");
+    window.r[15]=0x143d;window.v[34]=0;window.v[35]=0x80000000;
+    reachable_code(reached,window,1);
+    if(window.v[34]!=~0u||window.v[35])throw Fault("Thumb VCEQ.I32 zero in place");
+    window.r[15]=0x1444;window.v[4]=1;window.v[5]=0;window.v[6]=~0u;window.v[7]=0;
+    reachable_code(reached,window,1);
+    if(window.v[0]||window.v[1]!=~0u||window.v[2]||window.v[3]!=~0u)throw Fault("ARM VCEQ.I32 zero quad");
+    window.r[15]=0x144d;window.v[32]=0xffc12345;window.v[33]=0xbf800000;window.fpscr=0;
+    reachable_code(reached,window,1);
+    if(window.v[32]!=0x7fc12345||window.v[33]!=0x3f800000||window.fpscr)throw Fault("VABS preserves NaN payload");
+    reachable_code(reached,window,1);
+    if(window.v[34]||window.v[35]!=~0u||window.fpscr!=1)throw Fault("VCGT.F32 zero with unordered lane");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

@@ -417,3 +417,14 @@ vext_arm:
 vext_thumb:
     vext.32 d2, d2, d2, #1
     bx lr
+.balign 4
+    vceq.i32 d17, d17, #0
+    bx lr
+.balign 4
+.arm
+    vceq.i32 q0, q1, #0
+    bx lr
+.thumb
+    vabs.f32 d16, d16
+    vcgt.f32 d17, d16, #0
+    bx lr

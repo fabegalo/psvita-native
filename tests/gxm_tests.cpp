@@ -141,8 +141,23 @@ int main(){try{
         initialize_process_auth(vsh,0x2800000000000001ull);std::array<uint8_t,32> system_capability{};system_capability[0]=0x40;initialize_process_capability(vsh,system_capability);
         check(initialize_vsh()==0&&vsh.gxm.initialized&&vsh.gxm.parameters[0]==2&&vsh.gxm.parameter_buffer==0xa0000000u,"VSH shared-sync initialization retains its flag and uses the existing CDRAM GPU state");
         vsh_cpu.r[0]=0;check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmInitialize"})==0x805b0001,"VSH initialization prevents a second retail GPU state");
-        vsh_cpu.r[0]=0x1000;denied=false;try{vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmSyncObjectCreate"});}catch(const Fault&){denied=true;}
-        check(denied&&vsh.gxm.sync_objects.empty(),"shared-sync requests cannot silently allocate private sync objects");
+        auto sync=[&](const char* name,uint32_t a,uint32_t b=0){
+            vsh_cpu.r[0]=a;vsh_cpu.r[1]=b;return vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,name});};
+        auto& kernel=*vsh.kernel_objects;
+        check(!sync("sceGxmSyncObjectCreate",0x1018),"allocate the underlying VSH fence");
+        const auto handle=vsh.read(0x1018,4);
+        check(sync("sceGxmVshSyncObjectCreate",0,0)==0x805b0004&&sync("sceGxmVshSyncObjectCreate",0,handle)==0x805b0003,"VSH checks handle before key");
+        check(!sync("sceGxmVshSyncObjectCreate",7,handle)&&sync("sceGxmVshSyncObjectCreate",7,handle)==0x805b0017,"publish once");
+        kernel.thread_process[2]=2;vsh.current=2;
+        check(!kernel.can_use_sync(2,handle)&&sync("sceGxmVshSyncObjectOpen",8,0x101c)==0x805b0017,"unknown key grants no access");
+        check(!sync("sceGxmVshSyncObjectOpen",7,0x101c)&&vsh.read(0x101c,4)==handle&&kernel.can_use_sync(2,handle),"opening grants the original fence");
+        check(!sync("sceGxmVshSyncObjectOpen",7,0x101c)&&!sync("sceGxmVshSyncObjectClose",7,handle)&&kernel.can_use_sync(2,handle),"nested opens are counted");
+        vsh.current=1;
+        check(sync("sceGxmVshSyncObjectDestroy",7)==0x805b0017&&sync("sceGxmSyncObjectDestroy",handle)==0x805b0017,"published fence survives outstanding references");
+        vsh.current=2;
+        check(!sync("sceGxmVshSyncObjectClose",7,handle)&&!kernel.can_use_sync(2,handle)&&sync("sceGxmVshSyncObjectDestroy",7)==0x805b0017,"close drops access without transferring ownership");
+        vsh.current=1;
+        check(!sync("sceGxmVshSyncObjectDestroy",7)&&!sync("sceGxmSyncObjectDestroy",handle)&&vsh.gxm.sync_objects.empty()&&kernel.gxm_sync_access.empty(),"unpublish then destroy");
         check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.gxm.initialized,"VSH termination releases the same GPU initialization");
         vsh.write(0x1000,6,4);
         const auto next=vsh.next_memory;vsh.next_memory=0xa0000000;

@@ -19,8 +19,8 @@ struct Environment {
         if(flags&FE_UNDERFLOW)guest|=8;if(flags&FE_INEXACT)guest|=16;cpu.fpscr|=guest;std::fesetenv(&saved);}
 };
 template<class T>T supported(T value){
-    if(!std::isfinite(value)||std::fpclassify(value)==FP_SUBNORMAL)
-        throw Fault("VFP NaN/infinity/subnormal semantics not implemented; execution stopped");
+    if(std::isnan(value)||std::fpclassify(value)==FP_SUBNORMAL)
+        throw Fault("VFP NaN input or subnormal semantics not implemented; execution stopped");
     return value;
 }
 template<class T>T binary(unsigned op,T aa,T bb,T old){
@@ -28,7 +28,11 @@ template<class T>T binary(unsigned op,T aa,T bb,T old){
     switch(op){case 0:v=a+b;break;case 1:v=a-b;break;case 2:v=a*b;break;case 3:v=a/b;break;
     case 4:v=std::sqrt(a);break;case 5:{volatile T product=a*b;v=supported(old)+product;break;}
     case 6:{volatile T product=a*b;v=supported(old)-product;break;}case 7:v=-(a*b);break;
-    default:throw Fault("unsupported VFP arithmetic");}return supported(T(v));
+    default:throw Fault("unsupported VFP arithmetic");}
+    // With NaN inputs excluded, invalid arithmetic produces the ARM default
+    // quiet NaN. The scoped FP environment also records IOC/DZC/OFC.
+    if(std::isnan(T(v)))return std::numeric_limits<T>::quiet_NaN();
+    return supported(T(v));
 }
 uint32_t neon_unpack(Cpu& cpu,uint32_t value){
     if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;
@@ -112,13 +116,13 @@ uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b,bool root){
 }
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
-    if(op>=8&&op<=23){
+    if(op>=8&&op<=24){
         if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
         if(op==15){ // VPADD.F32 reads both D registers before either result is written.
             auto x=neon_arithmetic(*this,11,v.at(vn),v.at(vn+1));
             auto y=neon_arithmetic(*this,11,v.at(vm),v.at(vm+1));
             v.at(vd)=x;v.at(vd+1)=y;
-        }else if((op>=16&&op<=18)||op==21){
+        }else if((op>=16&&op<=18)||op==21||op==24){
             auto a=neon_unpack(*this,v.at(vn)),b=(op==16||op==21)?neon_unpack(*this,v.at(vm)):0u;
             if((a&0x7fffffffu)>0x7f800000u||(b&0x7fffffffu)>0x7f800000u){
                 auto signaling=[](uint32_t x){return (x&0x7fffffffu)>0x7f800000u&&!(x&0x400000u);};
@@ -126,7 +130,7 @@ void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
                 v.at(vd)=0;
             }else{
                 float x=std::bit_cast<float>(a),y=std::bit_cast<float>(b);
-                bool pass=op==16?x>y:op==17?x<=0.f:op==18?x<0.f:x==y;
+                bool pass=(op==16||op==24)?x>y:op==17?x<=0.f:op==18?x<0.f:x==y;
                 v.at(vd)=pass?0xffffffffu:0;
             }
         }else if(op==22||op==23){

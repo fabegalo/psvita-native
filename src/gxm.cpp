@@ -115,6 +115,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(!contexts.empty())stop("GXM termination with live immediate contexts");
         if(!render_targets.empty())stop("GXM termination with live render targets");
         if(!display_queue.empty()||display_busy)stop("GXM termination with pending display queue entries");
+        if(!sync_objects.empty())stop("GXM termination with live synchronization objects");
         if(parameters[0]&4){
             auto& shared=m.kernel_objects->shared_gxm_parameter_buffer;
             auto owner=m.kernel_objects->thread_process.find(m.current);
@@ -382,12 +383,53 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         m.next_memory=std::min(m.next_memory,target->first);
         render_targets.erase(target);return 0;
     }
+    // SceGxm 3.74 0x81019710..0x81019934. PAF publishes an existing
+    // sync handle under a nonzero key (0x8108e2c8), then unpublishes it
+    // before destroying the original handle. Open never creates a new fence.
+    const bool publish=name=="sceGxmVshSyncObjectCreate",open=name=="sceGxmVshSyncObjectOpen";
+    const bool close=name=="sceGxmVshSyncObjectClose",unpublish=name=="sceGxmVshSyncObjectDestroy";
+    if(publish||open||close||unpublish){
+        if(!initialized||((publish||open)&&!(parameters[0]&2)))return 0x805b0000;
+        const auto key=c.r[0],arg=c.r[1];
+        if(!unpublish&&!arg)return 0x805b0004;
+        if(!key)return 0x805b0003;
+        auto& access=m.kernel_objects->gxm_sync_access;
+        const int pid=m.kernel_objects->thread_process.at(m.current);
+        auto found=std::find_if(access.begin(),access.end(),[&](const auto& item){return item.second.key==key;});
+        if(publish){
+            auto handle=access.find(arg);
+            if(found!=access.end()||handle==access.end()||handle->second.owner!=pid||handle->second.key)return 0x805b0017;
+            handle->second.key=key;
+        }else{
+            if(found==access.end())return 0x805b0017;
+            auto& object=found->second;
+            if(open){
+                if(object.opens.contains(pid)&&object.opens.at(pid)==UINT32_MAX)return 0x805b0017;
+                m.write(arg,found->first,4);
+                ++object.opens[pid];
+            }else if(close){
+                auto ref=object.opens.find(pid);
+                if(found->first!=arg||ref==object.opens.end())return 0x805b0017;
+                if(!--ref->second)object.opens.erase(ref);
+            }else{
+                if(object.owner!=pid||!object.opens.empty())return 0x805b0017;
+                object.key=0;
+            }
+        }
+        return 0;
+    }
     if(name=="sceGxmSyncObjectCreate"||name=="sceGxmSyncObjectDestroy") {
         if(!initialized)return 0x805b0000;
         if(!c.r[0])return 0x805b0004;
-        if(parameters[0]&2)stop("GXM shared-sync object lifecycle is not implemented");
+        auto& access=m.kernel_objects->gxm_sync_access;
+        const int pid=m.kernel_objects->thread_process.at(m.current);
         if(name=="sceGxmSyncObjectDestroy"){
-            if(!sync_objects.erase(c.r[0]))stop("GXM sync object does not exist");
+            auto handle=access.find(c.r[0]);
+            if(handle==access.end())stop("GXM sync object does not exist");
+            if(handle->second.owner!=pid||handle->second.key)return 0x805b0017;
+            for(const auto& entry:display_queue)
+                if(entry.old_sync==c.r[0]||entry.new_sync==c.r[0])stop("GXM sync object still queued for display");
+            access.erase(handle);sync_objects.erase(c.r[0]);
             return 0;
         }
         // The 3.74 object lives in the GPU driver; guests only hold its handle.
@@ -395,6 +437,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(next_sync_object>=0x00ffffff)stop("GXM sync object handle space exhausted");
         uint32_t handle=0xd0000000u+16*++next_sync_object;
         m.write(c.r[0],handle,4);sync_objects.insert(handle);
+        access.emplace(handle,KernelObjects::SyncAccess{pid,0,{}});
         return 0;
     }
     if(name=="sceGxmTransferFinish") {

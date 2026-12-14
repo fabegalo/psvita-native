@@ -589,8 +589,13 @@ contract. The GXM/USSE shader boundary is unchanged.
 Implemented: AppMgr's merge cache and both destinations follow 3.74, including
 caching rejected alpha values before returning Display's error and identical
 retry behavior. VSH inversion retains each head's raw setting after its original
-permission check. Configured merge or CSC scanout still stops before pixels:
-composition and color conversion are not yet implemented. Ctrl's original null
+permission check. DriverUser 3.74 +0x4230 submits an internal descriptor through
+the original wrapper. Each head latches its own overlay on the existing vblank
+grid. The panel supports a sole owned full-alpha overlay (2, 256) with full-range
+RGB and optional inversion. The full-range path is a compatibility choice,
+not a measured panel calibration. Other merge modes, simultaneous base and
+overlay, additional color matrices and external output remain unverified.
+Ctrl's original null
 remapping reset clears its enable state; non-null maps still stop.
 
 ### D17 — AVConfig display lifecycle (approved 2026-12-12)
@@ -666,6 +671,16 @@ Retail and VSH use the same lifecycle. Both GPU paths must observe the same
 guest bytes and completion ordering. Main-memory backing is a compatibility
 choice, not a verified physical heap placement. Allocation alone does not
 signal work, implement waits or authorize a separate synchronization model.
+
+### D22 — Shared GXM synchronization (approved 2026-12-13)
+
+Selective HLE extends the existing GXM completion path. ScePaf 3.74 at
+0x8108e2c8 publishes an allocated sync handle by key. Opening that key grants
+a process a counted reference to the same fence. Close, unpublish and native
+handle destruction are distinct operations. Both GPU paths share access and
+display queue ordering. No second driver or libgpu_es4 execution is required.
+Rejecting conflicting publications and destruction with outstanding references
+is a compatibility choice pending verification of driver failure paths.
 
 ### Shared runtime execution
 
@@ -755,7 +770,10 @@ its deadline, with the observed 200-microsecond minimum. The shared dispatcher
 selects ready work by priority and rotates equals at bounded instruction quanta.
 An initializer remains pending through its waits and completes only after its
 original return/exit. Zero-delay and callback variants remain unsupported. This
-initial timer scheduler does not certify multicore, interrupt or hardware timing.
+scheduler delivers timer notifications to the registering callback's thread,
+including CB semaphore wakeups. Repeats advance from the previous expiry
+with a 200-microsecond minimum. Timer waits, multicore interrupt delivery and
+hardware timing are not certified.
 The uninitialized motion device reports not-ready; its observed failure state
 retains the firmware error. Sampling/calibration and a physical sensor adapter
 remain unimplemented, so no initialized sensor data is fabricated.
@@ -805,7 +823,7 @@ shaders or separate GPU memory copies. Termination releases GPU mappings/reserva
 kernel free refuses still-mapped buffers. VSH initialization uses the same GXM
 state, preserves its low-five-bit flag validation and supports shared parameter
 buffer creation in CDRAM with one registered kernel UID and owning reference.
-Shared-sync object lifecycle, parameter-buffer open, LPDDR and extended formats
+VSH sync publication and lookup use D22. Parameter-buffer open, LPDDR and extended formats
 still stop; no private-handle fallback substitutes for shared resources. The observed transfer path completes
 synchronously, and TransferFinish fences completed work. Scenes are also synchronous:
 each Draw runs the offline-prepared original USSE programs and writes the guest color

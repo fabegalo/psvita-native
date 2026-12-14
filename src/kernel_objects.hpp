@@ -20,7 +20,9 @@ struct KernelObjects {
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // SceTouch 3.74 0x8100146e..14bc enables region zero on each panel.
-        std::array<uint8_t,2> active_touch_regions{1,1};};
+        std::array<uint8_t,2> active_touch_regions{1,1};
+        // SceTouch 3.74 clears the process record at 0x81001384.
+        uint8_t touch_sampling_mask=0;};
     std::map<int,Process> processes{{1,{}}};
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;

@@ -156,6 +156,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(k.processes.at(2).active_touch_regions[1]&&!activate(0,0,0)&&mask[0],"touch enable masks are process-local");
         k.thread_process[touch.current]=1;
         check(!activate(1,0,1)&&!activate(1,0,1)&&mask[1]==1,"default region activation is idempotent");
+        touch.imports.emplace(0x200c,Import{0x200c,0x3e4f4a81,0x1b9c5d14,"sceTouchSetSamplingState"});
+        touch.imports.emplace(0x2010,Import{0x2010,0x3e4f4a81,0x26531526,"sceTouchGetSamplingState"});
+        auto sampling=[&](bool set,uint32_t port,uint32_t arg){
+            cpu.r[15]=set?0x200c:0x2010;cpu.r[0]=port;cpu.r[1]=arg;touch.service(cpu);return cpu.r[0];
+        };
+        touch.write(0x1100,42,4);
+        check(sampling(false,2,0x1100)==0x80350001&&touch.read(0x1100,4)==42&&
+              sampling(false,1,0)==0x80350001&&sampling(true,0,2)==0x80350001,"invalid sampling arguments");
+        check(!sampling(true,0,1)&&sampling(true,0,1)==1&&!sampling(false,1,0x1100)&&
+              touch.read(0x1100,4)==0,"sampling returns old state and preserves other panel");
+        k.thread_process[touch.current]=2;
+        check(!sampling(false,0,0x1100)&&!touch.read(0x1100,4),"sampling starts disabled per process");
+        k.thread_process[touch.current]=1;
+        check(!sampling(false,0,0x1100)&&touch.read(0x1100,4)==1&&sampling(true,0,0)==1&&
+              !sampling(true,0,0),"sampling stop returns previous bit");
         touch.kernel_objects->panel_hardware_flags=1;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
         check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");

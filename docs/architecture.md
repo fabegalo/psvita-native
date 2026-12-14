@@ -703,13 +703,14 @@ other models remain unverified.
 
 Selective SceTouch HLE keeps regions and sampling in the shared kernel process
 state. Only real host input may supply contacts through the host adapter.
-The initial implementation covers activation of the default full active area
-and deactivation. Custom region definitions, sampling and event timing still
-require verification.
+The default full active area can be enabled and disabled. Each process has
+independent front and rear sampling bits. Setting a bit returns its previous
+value. Custom regions, buffered reports and event timing remain unverified.
 
 ### D26 — AppMgr Shell events (approved 2026-12-14)
 
-The shared application table owns orientation preferences. AppMgr maintains
+The shared application table owns orientation preferences. The global
+recommendation starts at 1 independently of either per-app setting. AppMgr maintains
 one Shell FIFO of up to 180 original 64-byte records. Orientation notifications
 coalesce, and the authenticated count query refreshes the existing watchdog.
 Other event producers and their side effects require separate verification.

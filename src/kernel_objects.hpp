@@ -110,10 +110,10 @@ struct KernelObjects {
         std::array<uint8_t,0x58> stat{};
         std::vector<uint8_t> bytes;
     };
-    std::map<std::string,SystemFile> sa0;
-    uint64_t sa0_bytes_read=0;
-    struct ReadHandle {const SystemFile* file;uint32_t owner;int64_t position=0;};
-    std::map<int,ReadHandle> sa0_handles;
+    std::map<std::string,SystemFile> sa0,vs0;
+    uint64_t sa0_bytes_read=0,vs0_bytes_read=0;
+    struct ReadHandle {const SystemFile* file;uint32_t owner;bool vs0;int64_t position=0;};
+    std::map<int,ReadHandle> asset_handles;
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
     std::map<std::string,NamedBlock> named_blocks;

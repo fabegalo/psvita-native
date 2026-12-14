@@ -238,6 +238,7 @@ def main():
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
+    parser.add_argument('--vs0',type=Path,help='read-only vs0 RCO resources from the selected firmware inventory (D30)')
     parser.add_argument('--power-callback-state',type=lambda value:int(value,0),
                         help='measured ScePower startup status AND global mask before process filtering (D29)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
@@ -480,6 +481,16 @@ def thumb_table_address(image,code,source,target,sites):
                 if init!=base and field==publish+64+init and source+delta+2 in sites:return target+8
                 return None
             if (word&0xffc0!=0x1c00 and word&0xf800!=0x6800) or word&7==base:return None
+        return None
+    elif add&0xf800==0x6800 and reg<8 and offset+12<=code['filesz']:
+        # Publish a derived vptr between copies of members from another
+        # object. The intervening load may not overwrite the table register.
+        adjust,member,publish=struct.unpack_from('<3H',image,at+6)
+        dest=publish>>3&7
+        if (add&7!=reg and adjust==0x3008+(reg<<8) and publish==0x6000+(dest<<3)+reg
+                and dest!=reg and member&0xf838==0x6000+(dest<<3) and member&0x7c0
+                and member&7!=reg and all(source+i in sites for i in (6,8,10))):
+            return target+8
         return None
     elif add&0xffb8==0xef80 and reg<8:
         # SIMD constructors can initialize vector constants between MOVT,
@@ -884,6 +895,29 @@ def console_emmc(directory,output):
     return str(output)
 
 
+def console_vs0(directory,inventory):
+    if not inventory:raise ContentError('vs0 requires a matching firmware inventory')
+    record=json.loads(inventory.read_bytes())
+    root=directory.resolve(strict=True)
+    if (root!=Path(record['source']).resolve(strict=True)/'vs0' or not root.is_dir()
+            or not root.is_relative_to((ROOT/'firmware').resolve())):
+        raise ContentError('vs0 does not belong to the selected firmware')
+    expected={f['path']:f for f in record['files'] if f['path'].startswith('vs0/') and f['path'].lower().endswith('.rco')}
+    total=0
+    for path in root.rglob('*'):
+        if path.suffix.lower()!='.rco':continue
+        entry=expected.pop(path.relative_to(root.parent).as_posix(),None)
+        if not entry or not path.resolve(strict=True).is_relative_to(root) or not path.is_file():
+            raise ContentError('unexpected vs0 resource')
+        size=path.stat().st_size
+        total+=size
+        if (size!=entry['size'] or size>128<<20 or total>256<<20
+                or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']):
+            raise ContentError('vs0 resource identity or size mismatch')
+    if expected or not total:raise ContentError('incomplete vs0 resource installation')
+    return str(root)
+
+
 def console_sa0(directory):
     root=directory.resolve(strict=True)
     if not root.is_relative_to((ROOT/'firmware').resolve()) or root.name!='sa0' or not root.is_dir():
@@ -977,8 +1011,9 @@ def prepare(args,elf,info):
         store=str(registry_store(args.registry_store,registry)) if registry else ''
         attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
-        if args.sa0 or args.power_callback_state is not None:command.append(console_sa0(args.sa0) if args.sa0 else '')
-        if args.power_callback_state is not None:command.append(str(args.power_callback_state))
+        if args.sa0 or args.power_callback_state is not None or args.vs0:command.append(console_sa0(args.sa0) if args.sa0 else '')
+        if args.power_callback_state is not None or args.vs0:command.append(str(args.power_callback_state) if args.power_callback_state is not None else '')
+        if args.vs0:command.append(console_vs0(args.vs0,args.firmware_inventory))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

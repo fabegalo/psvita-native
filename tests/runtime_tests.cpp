@@ -726,7 +726,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto convert_path=[&](const std::string& path,uint32_t size=256){std::memcpy(paths.ptr(0x1100,uint32_t(path.size()+1),true),path.c_str(),path.size()+1);path_cpu.r[15]=0x3000;path_cpu.r[0]=0x1100;path_cpu.r[1]=0x1300;path_cpu.r[2]=size;path_cpu.r[3]=0x1500;paths.service(path_cpu);return path_cpu.r[0];};
     check(convert_path("vs0:app",63)==0x80800001u&&paths.read(0x1300,1)==0,"short vs0 output returns original parameter error and copies the empty local result");
     blocked=false;try{convert_path("vs0:app");}catch(const Fault&){blocked=true;}check(blocked,"vs0 path conversion cannot guess missing SELF attributes");
-    initialize_process_auth(paths,0x2800000000000001ull);std::array<uint8_t,32> path_attribute{};path_attribute[16]=0x40;initialize_process_attribute(paths,path_attribute);
+    initialize_process_auth(paths,0x2800000000000001ull);std::array<uint8_t,32> path_attribute{};initialize_process_attribute(paths,path_attribute);
+    check(convert_path("vs0:vsh/shell/example.rco")==0&&paths.string(0x1300)=="vs0:vsh/shell/example.rco","clear attribute 0x81 preserves a system resource path");
     check(convert_path("vs0:app/NPXS10000")==0&&paths.string(0x1300)=="vs0:app/NPXS10000","authorized ordinary vs0 paths are preserved");
     check(convert_path(std::string(80,'x'),64)==0x80800001u&&paths.read(0x133f,1)=='x',"truncated vs0 output retains original nonterminated bytes and error");
     check(convert_path("vs0:sys/external/a")==0x80801002u&&paths.read(0x1300,1)==0,"external path conversion requires an actual AppMgr application");
@@ -735,7 +736,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(convert_path("vs0:sys/external/"+std::string(70,'x'),64)==0&&paths.string(0x1300).size()==63,"missing user-drive mount follows original forced termination on truncation");
     paths.kernel_objects->applications[0]->user_drive_mounts.emplace(0x3ef,"test:");blocked=false;try{convert_path("vs0:sys/external/a");}catch(const Fault&){blocked=true;}check(blocked,"registered mount substitution cannot be silently skipped");
     blocked=false;try{initialize_process_attribute(paths,path_attribute);}catch(const Fault&){blocked=true;}check(blocked,"SELF attribute bootstrap cannot overwrite permissions");
-    paths.kernel_objects->processes.at(1).attribute->fill(0);check(convert_path("vs0:app")==0x80800009u&&paths.read(0x1300,1)==0,"shell authority without attribute 0x81 follows the original path permission refusal");
+    paths.kernel_objects->processes.at(1).attribute->at(16)=0x40;
+    check(convert_path("vs0:app")==0x80800009u&&paths.read(0x1300,1)==0,"set attribute 0x81 requires a matching authority and path");
     paths.kernel_objects->processes.at(1).auth_id=0x2800000000008005ull;
     check(convert_path("vs0:/data/external/cert/a")==0&&paths.string(0x1300)=="vs0:/data/external/cert/a","ACMgr's matching authority and path prefix grant access without an attribute bypass");
     check(convert_path("vs0:data/external/other")==0x80800009u,"ACMgr allowlist does not grant an adjacent directory");
@@ -756,9 +758,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         blocked=false;try{stat();}catch(const Fault&){blocked=true;}check(blocked,"sa0 must be installed explicitly");
         auto& file=k.sa0["data/asset.bin"];file.bytes={1,2,3,4};file.stat[8]=4;
         check(!stat()&&io.read(0x1108,4)==4,"sa0 canonical path and stat");
-        check(open(0x602)==0x8001001eu&&k.sa0_handles.empty(),"sa0 cannot be created or truncated");
+        check(open(0x602)==0x8001001eu&&k.asset_handles.empty(),"sa0 cannot be created or truncated");
         auto fd=open(1),other=open(1);
-        check(fd!=other&&k.sa0_handles.size()==2,"sa0 independent descriptors");
+        check(fd!=other&&k.asset_handles.size()==2,"sa0 independent descriptors");
         auto read=[&](unsigned id,unsigned size){return call("sceIoRead",0xfdb32293,id,0x1300,size);};
         check(read(fd,2)==2&&io.read(0x1300,2)==0x0201,"sa0 initial bytes");
         io.write(0x1200,1,4);
@@ -771,11 +773,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(read(other,1)==0x80010009u,"sa0 descriptors are process owned");
         k.thread_process[io.current]=1;
         check(read(other,1)==1&&io.read(0x1300,1)==1,"failed operations preserve independent cursor");
-        check(!call("sceIoClose",0xc70b8886,fd)&&!k.sa0_handles.contains(int(fd)),"sa0 close releases handle");
+        check(!call("sceIoClose",0xc70b8886,fd)&&!k.asset_handles.contains(int(fd)),"sa0 close releases handle");
         path("sa0:data/missing");
         check(stat()==0x80010002u&&!io.read(0x1108,4)&&open(1)==0x80010002u,"missing sa0 file clears stat");
         path("sa0:data/../outside");
         blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"sa0 traversal rejected");
+        path("vs0:/vsh/example.RCO");
+        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"missing vs0 stops");
+        k.vs0["vsh/example.rco"].bytes={5,6};
+        check(open(2)==0x8001001eu,"vs0 denies writes");
+        auto asset=open(1);
+        k.thread_process[io.current]=2;
+        check(read(asset,2)==0x80010009u,"vs0 descriptor ownership");
+        k.thread_process[io.current]=1;
+        check(read(asset,3)==2&&io.read(0x1300,2)==0x605&&k.vs0_bytes_read==2,"vs0 reads installed bytes");
+        check(!call("sceIoClose",0xc70b8886,asset),"close vs0 resource");
+        path("vs0:vsh/absent.rco");
+        check(open(1)==0x80010002u,"absent vs0 RCO");
+        path("vs0:vsh/module.self");
+        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"unprepared resource types stop");
     }
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
     blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");

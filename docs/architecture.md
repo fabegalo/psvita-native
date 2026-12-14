@@ -745,6 +745,15 @@ permission masks. Its [sample](https://github.com/vitasdk/samples/blob/master/po
 prints the filtered argument. Later physical power transitions and battery
 telemetry remain unimplemented.
 
+### D30 — Read-only vs0 resources (approved 2026-12-14)
+
+The D19 IoFileMgr service also owns process-scoped reads from installed
+`vs0:` resources. Initial coverage is RCO files. Windows snapshots them
+at startup after `run --vs0 firmware/<revision>/vs0` verifies the set,
+sizes and hashes against the selected firmware inventory. Original Paf
+and Shell code must request and process the assets. Other resource types,
+writes and executable loading through this mount remain unsupported.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

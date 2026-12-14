@@ -1,4 +1,6 @@
 import hashlib
+import json
+from unittest.mock import patch
 from pathlib import Path
 import struct
 import sys
@@ -50,6 +52,22 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_vs0_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(psvn,'ROOT',Path(tmp)):
+            revision=Path(tmp)/'firmware'/'revision'
+            root=revision/'vs0'
+            root.mkdir(parents=True)
+            file=root/'test.rco'
+            file.write_bytes(b'RCOF')
+            inventory=Path(tmp)/'inventory.json'
+            inventory.write_text(json.dumps(dict(source=str(revision),files=[
+                dict(path='vs0/test.rco',size=4,sha256=hashlib.sha256(b'RCOF').hexdigest())])))
+            self.assertEqual(psvn.console_vs0(root,inventory),str(root.resolve()))
+            file.write_bytes(b'xxxx')
+            with self.assertRaises(psvn.ContentError):psvn.console_vs0(root,inventory)
+            file.unlink()
+            with self.assertRaises(psvn.ContentError):psvn.console_vs0(root,inventory)
+
     def test_gxp_relative_ranges_and_uniform_move(self):
         words=[0xfa44070000000000,0x38801521c3080000,0xfb275000a0200000]
         valid=fixture(0x190004,2,4,8,words)

@@ -649,6 +649,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");
     endpoint.r[15]=0x320e;endpoint.r[0]=0;endpoint.r[1]=0xffffffffu;ipc.service(endpoint);
     check(endpoint.r[0]==0&&!apps.ctrl_remapping_enabled,"null remapping resets the real enable state and ignores the unused second register");
+    for(auto [index,name]:{std::pair<unsigned,const char*>{0,"sceCtrlPeekBufferPositive"},{1,"sceCtrlPeekBufferPositive2"}}){
+        ipc.imports.emplace(0x3218+index*4,Import{0x3218+index*4,1,1,name});
+        ipc.input_replay={{0,0x4318}};std::memset(ipc.ptr(0x1700,32,true),0xaa,32);
+        endpoint.r[15]=0x3218+index*4;endpoint.r[0]=0;endpoint.r[1]=0x1700;endpoint.r[2]=1;ipc.service(endpoint);
+        bool zero=true;for(unsigned j=16;j<32;j++)zero&=!ipc.read(0x1700+j,1);
+        check(endpoint.r[0]==1&&ipc.read(0x1708,4)==(index?0x4c18u:0x4318u)&&ipc.read(0x170c,4)==0x80808080u&&zero,
+              "Positive reports L/R while Positive2 reports raw L1/R1, both with zero pressure bytes");
+    }
+    ipc.input_replay.clear();ipc.buttons=0;
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
     check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
     ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");

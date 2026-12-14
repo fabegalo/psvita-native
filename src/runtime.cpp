@@ -1865,7 +1865,13 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[0])fault(r[15],im.nid,"non-null controller remapping table is not audited");
         kernel_objects->ctrl_remapping_enabled=false;
     }
-    else if(n=="sceCtrlPeekBufferPositive"){if(kernel_objects->ctrl_remapping_enabled)fault(r[15],im.nid,"enabled controller remapping is not implemented");poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);write(a+8,buttons,4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
+    else if(n=="sceCtrlPeekBufferPositive"||n=="sceCtrlPeekBufferPositive2"){
+        // Ctrl 3.74 0x81002d78/0x81003ef8: with remapping disabled the handheld
+        // sample is zeroed apart from centered sticks (0x81002346), so both
+        // report zero pressure and reserved bytes. Positive folds the raw L1/R1
+        // shoulders into L/R (0x100/0x200); Positive2 returns them raw.
+        if(kernel_objects->ctrl_remapping_enabled)fault(r[15],im.nid,"enabled controller remapping is not implemented");poll();if(r[0]||r[2]<1||r[2]>64)fault(r[15],im.nid,"unsupported controller request");auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);
+        write(a+8,n=="sceCtrlPeekBufferPositive"?buttons:(buttons&~0x300u)|((buttons&0x300u)<<2),4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
 #ifdef _WIN32
         auto h=static_cast<Host*>(host);if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");

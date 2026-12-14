@@ -754,6 +754,15 @@ sizes and hashes against the selected firmware inventory. Original Paf
 and Shell code must request and process the assets. Other resource types,
 writes and executable loading through this mount remain unsupported.
 
+### D31 — VFS buffer-cache ioctls on system assets (approved 2026-12-14)
+
+The same IoFileMgr service answers `sceIoIoctl` 0x1001 (set) and 0x1002
+(query) on sa0 and vs0 descriptors, as IoFileMgr 3.74 handles them itself
+(0x810083b9, 0x81008184). Both exFAT mounts carry flags 0x1002 (no NOBUF).
+Only PfsMgr creates buffer caches. A record whose word 6 is clear therefore
+returns 0x80010069 and writes nothing. A missing record or a nonzero word 6
+returns 0x80010016. Records shorter than 0x1c bytes and other commands stop.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

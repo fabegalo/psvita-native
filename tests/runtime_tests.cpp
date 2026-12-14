@@ -773,6 +773,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(read(other,1)==0x80010009u,"sa0 descriptors are process owned");
         k.thread_process[io.current]=1;
         check(read(other,1)==1&&io.read(0x1300,1)==1,"failed operations preserve independent cursor");
+        {
+            // D31: libpvf/libSceFt2 request a VFS buffer cache; exFAT sa0/vs0 files have none.
+            auto ioctl=[&](unsigned id,unsigned command,uint32_t arg,uint32_t arglen,uint32_t buf=0,uint32_t buflen=0){
+                io.write(0x1380,arglen,4);io.write(0x1384,buf,4);io.write(0x1388,buflen,4);
+                return call("_sceIoIoctl",0x1d2988f1,id,command,arg,0x1380);
+            };
+            for(unsigned i=0;i<8;i++)io.write(0x1340+4*i,0,4);
+            io.write(0x134c,0x8000,4);io.write(0x1354,8,4);
+            check(ioctl(fd,0x1001,0x1340,0x20)==0x80010069u,"sa0 files have no VFS buffer cache");
+            check(ioctl(fd,0x1001,0,0)==0x80010016u,"cache setting requires an argument record");
+            io.write(0x1358,1,4);
+            check(ioctl(fd,0x1001,0x1340,0x20)==0x80010016u,"cache setting rejects a nonzero reserved word");
+            io.write(0x1358,0,4);io.write(0x1360,0x12345678,4);
+            check(ioctl(fd,0x1002,0,0,0x1340,0x20)==0x80010069u&&io.read(0x1360,4)==0x12345678,"cache query writes nothing without a cache");
+            check(ioctl(fd,0x1002,0x1340,0x20)==0x80010016u,"cache query requires an output record");
+            blocked=false;try{ioctl(fd,0x1001,0x1340,0x18);}catch(const Fault&){blocked=true;}check(blocked,"short cache record stops");
+            blocked=false;try{ioctl(fd,0x1003,0x1340,0x20);}catch(const Fault&){blocked=true;}check(blocked,"unaudited asset ioctl stops");
+            k.thread_process[io.current]=2;
+            check(ioctl(fd,0x1001,0x1340,0x20)==0x80010009u,"foreign descriptor ioctl rejected");
+            k.thread_process[io.current]=1;
+        }
         check(!call("sceIoClose",0xc70b8886,fd)&&!k.asset_handles.contains(int(fd)),"sa0 close releases handle");
         path("sa0:data/missing");
         check(stat()==0x80010002u&&!io.read(0x1108,4)&&open(1)==0x80010002u,"missing sa0 file clears stat");

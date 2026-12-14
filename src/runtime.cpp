@@ -1684,7 +1684,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
-    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd")
+    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")
             &&kernel_objects->asset_handles.contains(int(r[0]))){
         auto& handles=kernel_objects->asset_handles;
         auto& handle=handles.at(int(r[0]));
@@ -1698,6 +1698,23 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else std::memcpy(out,handle.file->stat.data(),0x58);
         }
         else if(handle.owner!=process_id(*this,c)){result=0x80010009u;if(wide)r[1]=0xffffffffu;}
+        else if(n=="_sceIoIoctl"){
+            // D31: IoFileMgr 3.74 0x810022b4 copies {arglen, buf, buflen} from r3; 0x81016cfc copies argp and a 0xff-filled
+            // buf in, and 0x810083b9 owns 0x1001 (set) and 0x1002 (query) of the per-vnode VFS buffer cache itself. The input
+            // record needs word 6 clear (0x80010016). 0x81008184 then fails with 0x80010030 on NOBUF mounts and 0x80010069
+            // without a cache. The sa0 and vs0 exFAT mount parameters carry flags 0x1002, and only PfsMgr creates caches, so
+            // both commands end at 0x80010069 without writing the output.
+            const auto request=ptr(r[3],12);uint32_t arglen,buf,buflen;
+            std::memcpy(&arglen,request,4);std::memcpy(&buf,request+4,4);std::memcpy(&buflen,request+8,4);
+            if(r[1]!=0x1001&&r[1]!=0x1002)fault(r[15],r[1],"system asset ioctl command is not audited");
+            const uint32_t record=r[1]==0x1001?r[2]:buf,size=r[1]==0x1001?arglen:buflen;
+            if(r[2])ptr(r[2],arglen);
+            if(buf)ptr(buf,buflen);
+            if(!record)result=0x80010016u;
+            else if(size<0x1c)fault(r[15],size,"short buffer cache record reads unaudited kernel bytes");
+            else if(read(record+0x18,4))result=0x80010016u;
+            else result=0x80010069u;
+        }
         else if(n=="sceIoClose")handles.erase(int(r[0]));
         else if(n=="sceIoWrite")result=0x80010009u;
         else if(wide||n=="sceIoLseek32"){

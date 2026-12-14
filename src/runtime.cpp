@@ -1684,13 +1684,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
-    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite")
+    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd")
             &&kernel_objects->asset_handles.contains(int(r[0]))){
         auto& handles=kernel_objects->asset_handles;
         auto& handle=handles.at(int(r[0]));
         const auto& data=handle.file->bytes;
         bool wide=n=="_sceIoLseek";
-        if(handle.owner!=process_id(*this,c)){result=0x80010009u;if(wide)r[1]=0xffffffffu;}
+        if(n=="_sceIoGetstatByFd"){
+            // IoFileMgr 3.74 0x81002314 copies a zero-initialized SceIoStat even on lookup failure.
+            if(!r[1])fault(r[15],im.nid,"null descriptor stat output unsupported");
+            auto out=ptr(r[1],0x58,true);
+            if(handle.owner!=process_id(*this,c)){std::memset(out,0,0x58);result=0x80010009u;}
+            else std::memcpy(out,handle.file->stat.data(),0x58);
+        }
+        else if(handle.owner!=process_id(*this,c)){result=0x80010009u;if(wide)r[1]=0xffffffffu;}
         else if(n=="sceIoClose")handles.erase(int(r[0]));
         else if(n=="sceIoWrite")result=0x80010009u;
         else if(wide||n=="sceIoLseek32"){

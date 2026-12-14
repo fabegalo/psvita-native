@@ -781,9 +781,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         path("vs0:/vsh/example.RCO");
         blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"missing vs0 stops");
         k.vs0["vsh/example.rco"].bytes={5,6};
+        k.vs0["vsh/example.rco"].stat[8]=2;
         check(open(2)==0x8001001eu,"vs0 denies writes");
         auto asset=open(1);
+        auto fstat=[&](){return call("_sceIoGetstatByFd",0xe6c53567,asset,0x1100);};
+        check(!fstat()&&io.read(0x1108,4)==2,"descriptor stat reports the opened resource size");
         k.thread_process[io.current]=2;
+        check(fstat()==0x80010009u&&!io.read(0x1108,4),"foreign descriptor stat clears output");
         check(read(asset,2)==0x80010009u,"vs0 descriptor ownership");
         k.thread_process[io.current]=1;
         check(read(asset,3)==2&&io.read(0x1300,2)==0x605&&k.vs0_bytes_read==2,"vs0 reads installed bytes");

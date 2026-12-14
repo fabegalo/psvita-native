@@ -735,18 +735,21 @@ Physical attachment and reports remain unimplemented.
 ### D29 — Power notifications (approved 2026-12-14)
 
 Shared ScePower registrations notify the owning thread immediately with
-the process-filtered state. The initial word depends on live Syscon inputs
-(3.74 ScePower 0x81000264–0x8100028c). For a measured startup snapshot,
-`run --power-callback-state` accepts the observed 32-bit status AND global
-enable mask before process filtering. It is run-local and has no default.
-The direct-entry wakeup factor cannot supply this value. Registration still
-queues the notification and wakes a CB waiter. An unknown argument blocks
-delivery before guest entry unless superseded by another notification.
+the process-filtered state. Extended 2026-12-14: one `PowerState` per
+virtual console, shared by ScePower and future Syscon power queries, is a
+deterministic virtual-console policy, not certified against physical
+hardware. The handheld class (0x10000, PCH-1000/2000) starts with a battery,
+no external power and no critical condition. PS TV (0x20000) starts with
+external power and no battery. Other model classes have no profile and stop
+at registration. ScePower 3.74 0x8100024c builds the status word from the
+same inputs: 0x100 for a battery and 0x1000 for external power. Other bits
+change only on Syscon events. Module start 0x810006e6 sets the global enable
+mask to all ones; registration (0x810008ac) notifies status AND that mask AND
+the caller class mask. The run-local `--power-callback-state` measurement is
+retired. Charging, low battery, suspend and resume events are never generated.
 [VitaSDK](https://github.com/vitasdk/vita-headers/blob/c00157c2abd6dfa05c126e7f2f4efb29e8431ba6/include/psp2common/power.h)
-identifies battery presence (0x100), external power (0x1000) and both
-permission masks. Its [sample](https://github.com/vitasdk/samples/blob/master/power/src/main.c)
-prints the filtered argument. Later physical power transitions and battery
-telemetry remain unimplemented.
+names the bits and both permission masks. Battery telemetry and physical
+power transitions remain unimplemented.
 
 ### D30 — Read-only vs0 resources (approved 2026-12-14)
 

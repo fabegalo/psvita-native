@@ -51,7 +51,28 @@ struct KernelObjects {
     std::map<int,uint32_t> io_thread_priorities;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
-    std::optional<uint32_t> power_callback_state;
+    // D29 virtual console power policy, shared by ScePower and Syscon services:
+    // deterministic per model, not certified against physical hardware.
+    // Physical transitions (charging, suspend, resume, low battery) are never generated.
+    struct PowerState {
+        bool battery_present=false,external_power=false;
+        // sceKernelGetModel class: handheld 0x10000 (PCH-1000/2000) or PS TV 0x20000.
+        static std::optional<PowerState> initial(uint32_t model_info){
+            switch(model_info&0xffff0000u){
+            case 0x10000u: return PowerState{true,false};
+            case 0x20000u: return PowerState{false,true};
+            default: return std::nullopt;
+            }
+        }
+        // ScePower 3.74 0x8100024c: the status word starts empty and gains 0x100 when the
+        // Syscon battery query returns 1 and 0x1000 with external power. Other bits change
+        // only on Syscon events (0x81000380/0x81000a60).
+        uint32_t status() const {return (battery_present?0x100u:0u)|(external_power?0x1000u:0u);}
+    };
+    std::optional<PowerState> power_state=PowerState::initial(model_info);
+    // ScePower 3.74 module_start 0x810006e6 enables every callback bit;
+    // only kernel kscePowerSetCallbackState (0x810007e8) narrows it.
+    uint32_t power_callback_enable=0xffffffffu;
     std::optional<uint32_t> wakeup_factor;
     // ScePower 3.74 clears all eight slots at initialization; callback configuration is unsupported.
     std::array<std::optional<uint64_t>,8> pending_idle_activity;
@@ -161,7 +182,7 @@ struct KernelObjects {
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; CB semaphore waits deliver notifications.
     struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0;
-        std::optional<uint32_t> notify_argument=0;
+        uint32_t notify_argument=0;
         uint32_t notify_id=0xffffffffu;
         bool keyboard_enum_hint=false,keyboard_read_hint=false;
         uint32_t power_mask=0;};

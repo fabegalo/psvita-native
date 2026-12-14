@@ -203,7 +203,7 @@ static Thread* sema_waiter(Machine& m,int sema){
 }
 // ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
 // in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
-static void notify_callback(Machine& m,KernelObjects::Callback& callback,std::optional<uint32_t> argument,uint32_t source=0xffffffffu,uint32_t count=1){
+static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1){
     callback.notify_id=source;callback.notify_count+=count;callback.notify_argument=argument;
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
     if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted){
@@ -216,8 +216,7 @@ static void notify_callback(Machine& m,KernelObjects::Callback& callback,std::op
 static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&,int)> then,int after=-1){
     for(auto& [uid,callback]:m.kernel_objects->callbacks){
         if(uid<=after||callback.thread!=m.current||!callback.notify_count)continue;
-        if(!callback.notify_argument)m.fault(c.r[15],uint32_t(uid),"missing measured ScePower startup notification state (--power-callback-state)");
-        auto count=callback.notify_count,argument=*callback.notify_argument;
+        auto count=callback.notify_count,argument=callback.notify_argument;
         callback.notify_count=0;callback.notify_argument=0;
         m.call_guest(c,callback.function,{callback.notify_id,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
             if(result)m.kernel_objects->callbacks.erase(uid);
@@ -264,7 +263,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
-    if(kernel.power_callback_state)out<<" power_callback_state=0x"<<std::hex<<*kernel.power_callback_state<<std::dec;
+    if(kernel.power_state)out<<" power_status=0x"<<std::hex<<kernel.power_state->status()<<std::dec;
     out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<" idstorage_leaves=";
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
@@ -1115,12 +1114,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else cb->second.power_mask=0;
         }else if(cb->second.power_mask)result=0x802b0001u;
         else{
+            if(!k.power_state)fault(r[15],im.nid,"no D29 virtual power profile for this model_info");
             const auto mask=is_system_program(*this,c,im.nid)?0xfcf71f80u:0x00361180u;
-            // Registration, count and wakeup are independent of the payload.
-            // ThreadMgr replaces the argument on a subsequent notification.
-            auto argument=k.power_callback_state;
-            if(argument)*argument&=mask;
-            notify_callback(*this,cb->second,argument);
+            // Power 3.74 0x810008ac notifies status AND global enable AND caller class.
+            notify_callback(*this,cb->second,k.power_state->status()&k.power_callback_enable&mask);
             cb->second.power_mask=mask;
         }
     }
@@ -2098,7 +2095,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>14)throw Fault("unexpected runtime arguments");
+    if(argc>13)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -2107,13 +2104,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>9&&argv[9][0])load_declarations(m.kernel_objects->emmc_absent,argv[9],"psvn-emmc","absent");
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
     if(argc>11&&argv[11][0])load_assets(m.kernel_objects->sa0,argv[11],false);
-    if(argc>13&&argv[13][0])load_assets(m.kernel_objects->vs0,argv[13],true);
-    if(argc>12&&argv[12][0]){
-        std::string word=argv[12];
-        if(word.empty()||word.size()>10||word.find_first_not_of("0123456789")!=std::string::npos||
-           std::stoull(word)>0xffffffffu)throw Fault("invalid ScePower startup notification state");
-        m.kernel_objects->power_callback_state=uint32_t(std::stoull(word));
-    }
+    if(argc>12&&argv[12][0])load_assets(m.kernel_objects->vs0,argv[12],true);
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

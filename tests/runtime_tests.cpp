@@ -136,17 +136,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.callbacks.emplace(12,KernelObjects::Callback{"power",0x3001,0,power.current});
         auto& cb=k.callbacks.at(12);
         check(call(true,0)==0xc00280a1&&call(false,12)==0x802b0002,"power UID and missing registration");
-        k.callbacks.emplace(13,KernelObjects::Callback{"unknown",0x3001,0,power.current});
-        check(!call(true,13)&&k.callbacks.at(13).notify_count==1&&!k.callbacks.at(13).notify_argument.has_value()&&
-              call(true,13)==0x802b0001,"missing measurement preserves subscription and pending notification");
-        k.power_callback_state=~0u;
-        check(!call(true,12)&&cb.notify_argument==0x00361180&&cb.notify_id==~0u&&
-              call(true,12)==0x802b0001&&cb.notify_count==1,"normal power notification mask and duplicate");
+        using PowerState=KernelObjects::PowerState;
+        check(k.power_state&&k.power_state->battery_present&&!k.power_state->external_power&&k.power_state->status()==0x100&&
+              k.power_callback_enable==~0u,"D29 handheld profile: battery present, no external power, every callback bit enabled");
+        check(PowerState::initial(0x10200)->status()==0x100&&PowerState::initial(0x20000)->status()==0x1000&&
+              !PowerState::initial(0x20000)->battery_present&&!PowerState::initial(0x30000)&&!PowerState::initial(0),
+              "D29 profiles by model class: PS TV has external power and no battery; unknown classes have none");
+        check(!call(true,12)&&cb.notify_argument==0x100&&cb.notify_id==~0u&&
+              call(true,12)==0x802b0001&&cb.notify_count==1,"normal caller receives battery presence once");
         check(!call(false,12)&&!cb.power_mask&&cb.notify_count==1,"removal preserves pending notifications");
+        k.power_state->external_power=true;k.power_callback_enable=~0x100u;
+        check(!call(true,12)&&cb.notify_argument==0x1000&&cb.notify_count==2,"payload follows the shared state and global enable mask");
+        k.power_state->battery_present=false;k.power_state->external_power=false;
+        check(!call(false,12)&&!call(true,12)&&cb.notify_argument==0&&cb.notify_count==3,"an empty state still notifies with zero");
+        *k.power_state=*PowerState::initial(0x10100);k.power_callback_enable=~0u;
         capability[0]=0x40;
-        check(!call(true,12)&&cb.notify_argument==0xfcf71f80&&cb.notify_count==2,"system power mask");
-        k.power_callback_state=0;
-        check(!call(false,12)&&!call(true,12)&&cb.notify_argument==0&&cb.notify_count==3,"observed zero differs from missing");
+        check(!call(false,12)&&!call(true,12)&&cb.notify_argument==0x100&&cb.power_mask==0xfcf71f80&&cb.notify_count==4,"system power mask");
+        k.callbacks.emplace(13,KernelObjects::Callback{"unprofiled",0x3001,0,power.current});
+        k.power_state.reset();
+        bool unprofiled=false;try{call(true,13);}catch(const Fault& error){unprofiled=std::string(error.what()).find("D29")!=std::string::npos;}
+        check(unprofiled&&!k.callbacks.at(13).notify_count&&!k.callbacks.at(13).power_mask,"a model without a power profile stops before registration");
     }
     {
         Machine hid;Cpu cpu;hid.map(0x1000,4096,6);
@@ -504,11 +513,6 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(signal(1)==0&&sema.threads.at(first).state==Thread::ready&&waiters.at(first).granted&&!sema.semaphores.at(int(shared_uid)).count,"a fitting signal hands the tokens over");
         check(wait(first,shared_uid,2)==0&&token.r[15]==0x4000&&waiters.empty(),"the woken waiter re-enters and returns success");
         objects.callbacks.emplace(900,KernelObjects::Callback{"cb",0x5001,0x77,first,2,9});
-        objects.callbacks.at(900).notify_argument.reset();
-        blocked=false;try{wait(first,shared_uid,1);}catch(const Fault& error){
-            blocked=std::string(error.what()).find("ScePower")!=std::string::npos;
-        }
-        check(blocked&&objects.callbacks.at(900).notify_count==2&&token.r[15]!=0x5001,"unknown payload stops before guest delivery");
         objects.callbacks.at(900).notify_argument=9;
         sema.semaphores.at(int(shared_uid)).count=1;wait(first,shared_uid,1);
         check(token.r[15]==0x5001&&token.r[0]==0xffffffffu&&token.r[1]==2&&token.r[2]==9&&token.r[3]==0x77&&token.r[14]==Machine::guest_return_address&&!objects.callbacks.at(900).notify_count,

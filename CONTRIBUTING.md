@@ -1,8 +1,8 @@
 # Contributing
 
 Read [AGENTS.md](AGENTS.md), the [architecture](docs/architecture.md) and
-[current evidence](docs/compatibility.md). Use Ponytail full: the smallest complete
-change, focused validation and explicit limitations. Use English Conventional
+[current evidence](docs/compatibility.md). Validate the requested behavior
+and report any remaining limitations. Use English Conventional
 Commits, for example `docs(architecture): record approved firmware boundary`.
 
 Architectural choices need maintainer validation before implementation. Fix

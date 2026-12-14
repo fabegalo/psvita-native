@@ -336,6 +336,17 @@ int main(){try{
         try{reachable_code(reached,hint,1);}catch(const Fault&){stopped=true;}
         if(!stopped)throw Fault("Thumb PLD register rejects SP and PC offsets");
     }
+    Cpu insert;insert.r[15]=0x1495;insert.r[4]=0x3100;insert.r[10]=0x90400010;insert.r[9]=0x7f800123;
+    insert.v.fill(0xdeadbeef);insert.fpscr=0x10;
+    reachable_code(reached,insert,3);
+    if(reached.read(0x3100,4)!=insert.r[10]||reached.read(0x3104,4)!=insert.r[9]||insert.fpscr!=0x10)
+        throw Fault("Thumb VMOV.32 to high D lanes followed by VST1.32 must preserve raw words");
+    insert.r[15]=0x14a4;insert.r[0]=0x80000000;insert.r[1]=0x40404040;
+    reachable_code(reached,insert,2);
+    for(unsigned j=0;j<64;++j){
+        const auto expected=j==4?insert.r[0]:j==5?insert.r[1]:j==34?insert.r[10]:j==35?insert.r[9]:0xdeadbeefu;
+        if(insert.v[j]!=expected)throw Fault("VMOV.32 changed unrelated lanes");
+    }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

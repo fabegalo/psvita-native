@@ -464,10 +464,13 @@ static std::string emit(const arm_insn& i) {
     if(i.width==4&&(i.mode==ARM_T32||(i.raw>>28)!=15)){
         auto w=i.raw;
         if((w&0xffff0fff)==0xee1d0f70&&((w>>12)&15)!=15)return D((w>>12)&15,"c.tpidruro");
-        if((w&0x0fd00f7fu)==0x0e100b10u&&(i.mode==ARM_A32||(w>>28)==14)){
-            unsigned rt=(w>>12)&15,source=((w>>16)&15)|((w>>3)&16);
-            if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMOV.32 destination");
-            return D(rt,"c.v["+lit(2*source+((w>>21)&1))+"]");
+        // Both directions transfer raw bits. The decoder can classify a
+        // core-to-lane transfer as scalar VFP arithmetic.
+        if((w&0x0fc00f7fu)==0x0e000b10u&&(i.mode==ARM_A32||(w>>28)==14)){
+            unsigned rt=(w>>12)&15,d=((w>>16)&15)|((w>>3)&16);
+            if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMOV.32 core register");
+            auto lane="c.v["+lit(2*d+((w>>21)&1))+"]";
+            return w&(1u<<20)?D(rt,lane):lane+"="+R(rt)+";";
         }
         if((w&0x0f900f5fu)==0x0e800b10u){
             unsigned d=((w>>16)&15)|(((w>>7)&1)<<4),rt=(w>>12)&15;

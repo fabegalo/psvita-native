@@ -59,3 +59,10 @@ with tempfile.TemporaryDirectory() as directory:
                  [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
     psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
     assert 0x2009 in modules[1][1]['aot_discovery']['entries']
+    # STR r2,[r4,#12]; ADDS.W r0,r1,#8; STR r2,[r4,#16]; ADDS r5,r4,#4; STR r0,[r4].
+    for middle,expected in (('251d',True),('201d',False),('00e0',False)):
+        constructor=bytes.fromhex('41f20001c0f20001e26011f108002261'+middle+'20607047')
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected

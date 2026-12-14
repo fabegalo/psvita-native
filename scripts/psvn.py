@@ -441,20 +441,35 @@ def thumb_table_address(image,code,source,target,sites):
             or struct.unpack_from('<Q',image,code['offset']+header)[0]):
         return None
     at=code['offset']+offset
-    movt,operand,add=struct.unpack_from('<3H',image,at)
+    movt,operand=struct.unpack_from('<2H',image,at)
     reg=(operand>>8)&15
     if (movt&0xfbf0)!=0xf2c0 or reg in (13,15):return None
+    # Constructors can interleave field initialization with the table address.
+    # Cross only reached narrow stores and ADDS Rd,Rn,#imm3 preserving the
+    # tracked register. Never scan across a branch or an unknown instruction.
+    def next_use(pos,tracked):
+        for _ in range(3):
+            if pos+2>code['offset']+code['filesz'] or source+(pos-at) not in sites:return None
+            word=struct.unpack_from('<H',image,pos)[0]
+            if word&0xf800==0x6000:
+                if word&7==tracked:return pos,word
+            elif word&0xfe00!=0x1c00 or word&7==tracked:return pos,word
+            pos+=2
+        return None
+    use=next_use(at+4,reg)
+    if not use:return None
+    pos,add=use
     if reg<8 and add==0x3008+(reg<<8):
-        store=at+6
-    elif offset+10<=code['filesz'] and (add&0xffef)==0xf100+reg:
-        imm=struct.unpack_from('<H',image,at+6)[0]
+        store=pos+2
+    elif pos+4<=code['offset']+code['filesz'] and (add&0xffef)==0xf100+reg:
+        imm=struct.unpack_from('<H',image,pos+2)[0]
         if imm&0xf0ff!=8:return None
         reg=imm>>8
-        store=at+8
+        store=pos+4
     else:return None
-    # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
-    if reg<8 and source+(store-at) in sites:
-        insn=struct.unpack_from('<H',image,store)[0]
+    use=next_use(store,reg)
+    if reg<8 and use:
+        _,insn=use
         if insn&0xffc7==0x6000+reg or insn>>8==0x90+reg:return target+8
     return None
 

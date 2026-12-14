@@ -50,9 +50,10 @@ uint32_t driver_memory_size(uint32_t width,uint32_t height,uint32_t scenes,uint3
 std::array<uint32_t,4> linear_texture(uint32_t data,uint32_t width,uint32_t height,uint32_t mips,uint32_t stride_bytes,uint32_t format=0x0c000000) {
     uint32_t size=((width-1)<<12)|(height-1)|(format&0x1f000000);
     const uint32_t control=0x80000000u|((format&0x7000)<<16);
-    if(!stride_bytes)return {0x03e00090|(((mips-1)&15)<<17),0x60000000|size,data,control};
+    const uint32_t extended=format&0x80000000u;
+    if(!stride_bytes)return {0x03e00090|(((mips-1)&15)<<17)|extended,0x60000000|size,data,control};
     uint32_t stride=stride_bytes/4-1;
-    return {0x90|((stride<<9)&0xe00)|((stride<<14)&0x07fe0000)|((stride>>12)&6),0xc0000000|size,data,control};
+    return {0x90|((stride<<9)&0xe00)|((stride<<14)&0x07fe0000)|((stride>>12)&6)|extended,0xc0000000|size,data,control};
 }
 }
 bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
@@ -280,6 +281,20 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         m.write(texture,(m.read(texture,4)&~mask)|((value<<shift)&mask),4);
         return 0;
     }
+    // SceGxm 3.74 0x8101aec0/0x8101af5c. Word 3 keeps its top six bits and holds the 64-byte palette index.
+    // Only P4 and P8 are paletted in the 0x8102200c table. A palette that does not match the format is
+    // accepted only under the SDK-dependent 0x800 compatibility flag (0x8100d630), which is not modeled.
+    if(name=="sceGxmTextureSetPalette"){
+        const uint32_t texture=c.r[0],palette=c.r[1];
+        if(!texture)return 0x805b0004;
+        if(palette&63)return 0x805b0005;
+        const uint32_t base=(m.read(texture,4)&0x80000000)|(m.read(texture+4,4)&0x1f000000);
+        if((base==0x94000000||base==0x95000000)!=(palette!=0))
+            stop("GXM palette/format mismatch depends on the SDK compatibility flags");
+        m.write(texture+12,(m.read(texture+12,4)&0xfc000000)|(palette>>6),4);
+        return 0;
+    }
+    if(name=="sceGxmTextureGetPalette")return m.read(c.r[0]+12,4)<<6;
     if(name=="sceGxmTextureGetMagFilter")return (m.read(c.r[0],4)>>12)&3;
     if(name=="sceGxmTextureGetMinFilter"||name=="sceGxmTextureGetMipFilter"||
        name=="sceGxmTextureGetLodBias"||name=="sceGxmTextureGetMipmapCount"){
@@ -302,7 +317,10 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     }
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
-        if(c.r[2]!=0x0c000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
+        // libgxm 3.74 0x81019b3c/0x81019fb4 validate only the base format through the 0x8102200c table (U8U8U8U8
+        // and P8: valid, supported, 4-byte aligned, linear-capable). Bit 31 goes to word 0 and the swizzle to word 3.
+        const uint32_t base=c.r[2]&~0x7000u;
+        if(base!=0x0c000000&&base!=0x95000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
         if(c.r[1]&3)return 0x805b0005;
         m.ptr(c.r[13],8);
         uint32_t width=c.r[3],height=argument(4),last=argument(5);

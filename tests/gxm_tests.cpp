@@ -22,6 +22,26 @@ int main(){try{
               call("sceGxmTextureGetFormat",{t})==0x5000,"linear U8_1RRR preserves the channel swizzle");
         check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x5000,8,8,16})&&
               m.read(t+4,4)==0xc0007007&&call("sceGxmTextureGetFormat",{t})==0x5000,"strided U8_1RRR shares format packing");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x0c001000,8,8,1})&&m.read(t,4)==0x03e00090&&
+              m.read(t+4,4)==0x6c007007&&m.read(t+12,4)==0x90000000&&
+              call("sceGxmTextureGetFormat",{t})==0x0c001000,"linear U8U8U8U8_ARGB keeps its swizzle");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x0c003000,8,8,32})&&m.read(t+4,4)==0xcc007007&&
+              m.read(t+12,4)==0xb0000000,"strided U8U8U8U8_BGRA shares format packing");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x95000000,8,8,1})&&m.read(t,4)==0x83e00090&&
+              m.read(t+4,4)==0x75007007&&m.read(t+12,4)==0x80000000&&
+              call("sceGxmTextureGetFormat",{t})==0x95000000,"linear P8 sets the extended format bit");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x95000000,8,8,16})&&(m.read(t,4)&0x80000000)&&
+              m.read(t+4,4)==0xd5007007,"strided P8 sets the extended format bit");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x95000000,8,8,1})&&
+              call("sceGxmTextureSetPalette",{0,0x20000})==0x805b0004&&
+              call("sceGxmTextureSetPalette",{t,0x20020})==0x805b0005&&
+              !call("sceGxmTextureSetPalette",{t,0x20040})&&m.read(t+12,4)==0x80000801&&
+              call("sceGxmTextureGetPalette",{t})==0x20040,"P8 palette address keeps the control bits");
+        {
+            bool stopped=false;
+            try{call("sceGxmTextureSetPalette",{t,0});}catch(const Fault&){stopped=true;}
+            check(stopped&&m.read(t+12,4)==0x80000801,"unpaletted P8 depends on SDK compatibility flags");
+        }
         check(call("sceGxmTextureInitLinear",{t,0x10000,0x0c000000,63,17,4})==0,"linear texture");
         const auto before=m.read(t,4);
         check(call("sceGxmTextureSetMipFilter",{0,0})==0x805b0004,"null filter target");

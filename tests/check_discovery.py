@@ -112,6 +112,23 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # Sparse named descriptors have a gap before their callback fields.
+    # No root, malformed names or missing relocations must not seed code.
+    for omit,expected in (('none',True),('name',False),('slot',False),('root',False)):
+        data=bytearray(112)
+        data[:4]=bytes.fromhex('00487047' if omit!='root' else '00bf7047')
+        data[72:80]=b'ONE\0TWO\0'
+        if omit=='name':data[76]=0
+        data[96:104]=bytes.fromhex('0120704702207047')
+        pointers={4:0x1008,8:0x1010,12:0x102c}
+        for at,label in ((16,72),(44,76)):
+            data[at:at+4]=b'TEST'
+            pointers.update({at+4:0x1000+label,at+16:0x1061,at+20:0x1065})
+        for at,value in pointers.items():struct.pack_into('<I',data,at,value)
+        caller=image(0x1000,0x1001,data,[(0x1000+a,v,'data') for a,v in pointers.items()
+                                        if omit!='slot' or a!=64])
+        psvn.discover_entries([caller],{},[],folder,Path(sys.argv[1]))
+        assert (0x1061 in caller[1]['aot_discovery']['entries'])==expected
     # High-register object base, STR.W of the vptr, MOVS.W zero and STRB.W.
     for body,expected in (('c9f800105ff0000a89f808a0',True),
                           ('c9f804105ff0000a89f808a0',False),

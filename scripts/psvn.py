@@ -610,6 +610,40 @@ def thumb_table_address(image,code,source,target,sites):
     return None
 
 
+def descriptor_callbacks(image,code,refs):
+    """Find repeated FourCC + name records with a separate callback array."""
+    base=code['address']
+    data=memoryview(image)[code['offset']:code['offset']+code['filesz']]
+    def single(slot):
+        values=refs.get(slot)
+        return next(iter(values)) if values and len(values)==1 else None
+    def record(address):
+        if address is None or address&3 or not base<=address<=base+len(data)-16:return None
+        tag=bytes(data[address-base:address-base+4])
+        if not tag.isalpha() or not tag.isupper():return None
+        name=single(address+4)
+        if name is None or not base<=name<base+len(data):return None
+        label,zero,_=bytes(data[name-base:name-base+64]).partition(b'\0')
+        if not zero or not label or not all(32<=c<127 for c in label):return None
+        # Require two adjacent relocated Thumb callbacks after scalar fields.
+        # Stop at the first pointer, including an unrelated object reference.
+        for offset in range(8,min(64,base+len(data)-address-7),4):
+            if address+offset not in refs:continue
+            if offset==8:return None
+            for slot in (address+offset,address+offset+4):
+                pc=single(slot)
+                if pc is None or not pc&1 or not base<=pc<base+len(data) or pc&~1 in refs:return None
+            return offset
+    result={}
+    for slot in refs:
+        if slot+4 not in refs:continue
+        first,second=single(slot),single(slot+4)
+        offset=record(first)
+        if offset and second!=first and record(second)==offset and abs(second-first)>=offset+8:
+            for address in (first,second):result[address]=address+offset
+    return result
+
+
 def discover_entries(modules,bindings,extra,folder,aot):
     codes=[next(s for s in m['segments'] if s['flags']&1) for _,m in modules]
     def owner(pc):
@@ -632,7 +666,9 @@ def discover_entries(modules,bindings,extra,folder,aot):
     # RX also contains literal pools and tables. A relocation to their storage
     # is a data edge, even if the address happens to satisfy ARM alignment.
     storage=set(data_references)
+    callbacks={}
     for (image,_),code in zip(modules,codes):
+        callbacks.update(descriptor_callbacks(image,code,data_references))
         start=code['offset']
         end=start+code['filesz']
         for match in re.finditer(b'GXP\0',memoryview(image)[start:end]):
@@ -647,6 +683,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
             delta=slot-code['address']
             if 8<=delta<code['filesz'] and not struct.unpack_from('<Q',image,code['offset']+delta-8)[0]:
                 storage.add(slot-8)
+    storage.update(callbacks)
     expanded=set()
     for iteration in range(128):
         for i,(_,metadata) in enumerate(modules):
@@ -682,7 +719,9 @@ def discover_entries(modules,bindings,extra,folder,aot):
                 expanded.add(pc)
                 if len(expanded)>2000000:raise ContentError('offline relocation discovery exceeds address budget')
                 # Conservative pointer runs include initializer arrays and version-prefixed callback tables.
-                for start in (pc&~1,(pc&~1)+4):
+                starts=(pc&~1,(pc&~1)+4)
+                if pc in callbacks:starts+=(callbacks[pc],)
+                for start in starts:
                     for offset in range(1024):
                         pointers=data_references.get(start+offset*4)
                         if not pointers:break

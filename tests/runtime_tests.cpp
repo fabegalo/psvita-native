@@ -511,6 +511,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(flag_call(1,5)==0&&flag_call(2,0xfb)==0,"event flag set and AND-mask clear update the actual pattern");
     ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
     check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
+    ipc.imports.emplace(0x3170,Import{0x3170,0x859a24b1,0xdab1b1c8,"_sceKernelPollEventFlag"});
+    auto poll_flag=[&](uint32_t uid,uint32_t bits,uint32_t mode){ipc.write(0x1640,42,4);endpoint.r[15]=0x3170;endpoint.r[0]=uid;
+        endpoint.r[1]=bits;endpoint.r[2]=mode;endpoint.r[3]=0x1640;ipc.service(endpoint);return endpoint.r[0];};
+    check(poll_flag(flag_uid,0,6)==0x80020005&&!ipc.read(0x1640,4)&&poll_flag(flag_uid,1,6)==0x80020010&&
+          poll_flag(flag_uid+1,1,0)==0xc00280e1,"event poll validates the UID, then bits before mode, copying out zero");
+    check(!flag_call(1,5)&&poll_flag(flag_uid,3,4)==0x800280e3&&ipc.read(0x1640,4)==5&&!flag_call(3,0x1400)&&ipc.read(0x1430,4)==5,
+          "failed event poll reports the pattern without consuming it");
+    check(!poll_flag(flag_uid,3,5)&&ipc.read(0x1640,4)==5&&!flag_call(3,0x1400)&&ipc.read(0x1430,4)==4&&
+          !poll_flag(flag_uid,4,2)&&ipc.read(0x1640,4)==4&&!flag_call(3,0x1400)&&!ipc.read(0x1430,4),"event poll applies CLEAR_PAT and CLEAR after a match");
     {
         ipc.imports.emplace(0x3160,Import{0x3160,0x859a24b1,0xfce2f728,"_sceKernelWaitEventFlag"});
         auto id=ipc.create_thread(0x1001,4096,74);

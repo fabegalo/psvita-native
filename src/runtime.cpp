@@ -1046,6 +1046,21 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
         if(result&&output)write(output,0,4);
     }
+    else if(n=="_sceKernelPollEventFlag"){
+        // ThreadMgr 3.74 0x8102a4f4/0x8100f9d8: the syscall copies out the whole
+        // pattern even when the condition fails (0x800280e3), else zero.
+        uint32_t pattern=0;
+        auto found=kernel_objects->event_flags.find(int(r[0]));
+        if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
+        else if(!r[1])result=0x80020005u;
+        else if((r[2]&~7u)||(r[2]&6)==6)result=0x80020010u;
+        else if(!(found->second.attributes&0x1000)&&!found->second.waiting.empty())result=0x800280e2u;
+        else{
+            pattern=found->second.pattern;
+            if(!consume_event(*this,found->second,KernelObjects::EventWait{current,r[1],r[2],0}))result=0x800280e3u;
+        }
+        if(r[3]){ptr(r[3],4);write(r[3],pattern,4);}
+    }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
         auto found=kernel_objects->event_flags.find(int(r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;

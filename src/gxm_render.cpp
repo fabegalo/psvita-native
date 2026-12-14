@@ -39,6 +39,7 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
     if(primitive!=0&&primitive!=0x0c000000)stop("GXM primitive type is not implemented");
     if(index_format!=0&&index_format!=0x01000000)stop("GXM index format is invalid");
     if(m.read(ctx+532,4)&0x10003)stop("GXM culling or disabled viewport is not implemented");
+    if(m.read(ctx+452,4)&0x38000)stop("GXM front polygon modes other than fill are not implemented");
     const uint32_t depth=m.read(ctx+452,4)&0x1c00000;
     // As in SceGxm 3.74 0x810070b8, a zero or ALWAYS function needs no depth read.
     if(depth&&depth!=0x1c00000)stop("GXM depth testing is not implemented");

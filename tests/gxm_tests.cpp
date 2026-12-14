@@ -150,6 +150,14 @@ int main(){try{
           m.read(0x44204,4)==0x40400000u&&m.read(0x441c0,4)==0x100,"viewport stores raw s0-s5 words and marks state dirty");
     for(unsigned i=0;i<6;i++){cpu.v[i]=0;m.write(0x441f0+i*4,0,4);}
     m.write(0x441c0,0,4);
+    check(call("sceGxmSetFrontDepthFunc",{0x44000,0xffffffff})==0x44000&&m.read(0x441c4,4)==0x1c00000&&m.read(0x441c0,4)==1&&
+          m.read(0x44004,4)==0x800,"front depth function marks front state and the depth flag");
+    check(call("sceGxmSetBackDepthWriteEnable",{0x44000,0x100000})==0x44000&&m.read(0x441d0,4)==0x100000&&m.read(0x441c0,4)==9,"back depth write marks back state");
+    check(call("sceGxmSetFrontStencilRef",{0x44000,0x1ff})==0x44000&&m.read(0x441c4,4)==0x1c001ff,"stencil ref ORs the unmasked value into the cleared byte");
+    check(call("sceGxmSetFrontPointLineWidth",{0x44000,3})==0x44000&&m.read(0x441c4,4)==0x21c001ff,"point line width stores width minus one in the top nibble");
+    m.write(0x441c0,0,4);m.write(0x44004,0,4);
+    check(call("sceGxmSetBackDepthFunc",{0x44000,0})==0x44000&&!m.read(0x441c0,4)&&!m.read(0x44004,4),"unchanged back depth function stays clean");
+    m.write(0x441c4,0,4);m.write(0x441d0,0,4);
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");

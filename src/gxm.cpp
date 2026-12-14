@@ -359,6 +359,30 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         clip(c.r[0]+20,c.r[1],c.r[2]);clip(c.r[0]+24,c.r[3],argument(4));
         return c.r[0]+20;
     }
+    {
+        // libgxm 3.74 0x8100a5a4-0x8100a810: each front (+0x1c4) or back (+0x1d0)
+        // setter replaces one field and, on change, marks +0x1c0 bit 1 or 8; depth
+        // functions also set +4 bit 0x800. Stencil ref ORs r1 unmasked into the
+        // cleared low byte; point/line width stores (width-1)<<28. No validation.
+        struct Field {const char* name;bool back;uint32_t mask;bool depth;};
+        static constexpr Field fields[]={
+            {"sceGxmSetFrontDepthFunc",false,0x1c00000,true},{"sceGxmSetBackDepthFunc",true,0x1c00000,true},
+            {"sceGxmSetFrontDepthWriteEnable",false,0x100000,false},{"sceGxmSetBackDepthWriteEnable",true,0x100000,false},
+            {"sceGxmSetFrontLineFillLastPixelEnable",false,0x80000,false},{"sceGxmSetBackLineFillLastPixelEnable",true,0x80000,false},
+            {"sceGxmSetFrontPolygonMode",false,0x38000,false},{"sceGxmSetBackPolygonMode",true,0x38000,false},
+            {"sceGxmSetFrontStencilRef",false,0xff,false},{"sceGxmSetBackStencilRef",true,0xff,false},
+            {"sceGxmSetFrontPointLineWidth",false,0xf0000000u,false},{"sceGxmSetBackPointLineWidth",true,0xf0000000u,false}};
+        for(const auto& field:fields)if(name==field.name){
+            const uint32_t at=c.r[0]+(field.back?0x1d0:0x1c4),old=m.read(at,4);
+            const uint32_t input=field.mask==0xff?c.r[1]:field.mask==0xf0000000u?(c.r[1]-1)<<28:c.r[1]&field.mask;
+            const uint32_t value=(old&~field.mask)|input;
+            if(value!=old){
+                m.write(at,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|(field.back?8u:1u),4);
+                if(field.depth)m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
+            }
+            return c.r[0];
+        }
+    }
     if(name=="sceGxmSetViewport") {
         // libgxm 3.74 0x8100aa2c (hard-float): x/y/z offset and scale from s0-s5
         // replace +0x1f0..+0x204 when any raw word differs, marking +0x1c0 bit 0x100.

@@ -383,6 +383,22 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             return c.r[0];
         }
     }
+    if(name=="sceGxmSetRegionClip") {
+        // libgxm 3.74 0x8100ab04: bounds become 32-pixel tiles; an immediate context
+        // clamps yMax to the scene's valid-region yMax (+0x4b4) when yMin lies at or
+        // below it. +0x1e8 = mode|xMin<<16|xMax and +0x1ec = yMin<<16|yMax (8-bit
+        // tiles); a change marks +0x1c0 bit 0x80. No validation; r0 is returned.
+        m.ptr(c.r[13],8);
+        const uint32_t x0=c.r[2]>>5,y0=c.r[3]>>5,x1=m.read(c.r[13],4)>>5;
+        uint32_t y1=m.read(c.r[13]+4,4)>>5;
+        if(!m.read(c.r[0],4)){const uint32_t limit=m.read(c.r[0]+0x4b4,4)>>5;if(y0<=limit&&limit<y1)y1=limit;}
+        const uint32_t first=c.r[1]|(x1&0xff)|((x0<<16)&0xff0000u),second=(y1&0xff)|((y0<<16)&0xff0000u);
+        if(m.read(c.r[0]+0x1e8,4)!=first||m.read(c.r[0]+0x1ec,4)!=second){
+            m.write(c.r[0]+0x1e8,first,4);m.write(c.r[0]+0x1ec,second,4);
+            m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|0x80u,4);
+        }
+        return c.r[0];
+    }
     if(name=="sceGxmSetViewport") {
         // libgxm 3.74 0x8100aa2c (hard-float): x/y/z offset and scale from s0-s5
         // replace +0x1f0..+0x204 when any raw word differs, marking +0x1c0 bit 0x100.

@@ -158,6 +158,14 @@ int main(){try{
     m.write(0x441c0,0,4);m.write(0x44004,0,4);
     check(call("sceGxmSetBackDepthFunc",{0x44000,0})==0x44000&&!m.read(0x441c0,4)&&!m.read(0x44004,4),"unchanged back depth function stays clean");
     m.write(0x441c4,0,4);m.write(0x441d0,0,4);
+    m.write(0x444b4,543,4);
+    check(call("sceGxmSetRegionClip",{0x44000,0x80000000u,64,32,959,1000})==0x44000&&m.read(0x441e8,4)==0x8002001du&&
+          m.read(0x441ec,4)==0x00010010u&&m.read(0x441c0,4)==0x80,"region clip stores tiles and clamps yMax to the valid region");
+    m.write(0x441c0,0,4);
+    check(call("sceGxmSetRegionClip",{0x44000,0x80000000u,64,32,959,1000})==0x44000&&!m.read(0x441c0,4),"unchanged region clip stays clean");
+    check(call("sceGxmSetRegionClip",{0x44000,0,0,600,959,1000})==0x44000&&m.read(0x441ec,4)==0x00120000u+31u,
+          "yMax is not clamped when yMin lies past the valid region");
+    for(uint32_t at:{0x441e8u,0x441ecu,0x441c0u,0x444b4u})m.write(at,0,4);
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");

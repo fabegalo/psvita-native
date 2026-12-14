@@ -106,6 +106,13 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
     uint8_t* const surface=m.ptr(context.color,context.stride*4*(context.height-1)+context.width*4,true);
     const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
     const auto height=std::min(context.height,gxm.render_targets.at(context.target).height);
+    // Region clip (+0x1e8/+0x1ec, inclusive 32-pixel tiles): OUTSIDE keeps the tiles inside.
+    const uint32_t region=m.read(ctx+0x1e8,4),region_y=m.read(ctx+0x1ec,4);
+    int clip_x0=0,clip_y0=0,clip_x1=int(width)-1,clip_y1=int(height)-1;
+    if((region&0xc0000000u)==0x80000000u){
+        clip_x0=int((region>>16)&0xff)*32;clip_x1=std::min(clip_x1,int(region&0xff)*32+31);
+        clip_y0=int((region_y>>16)&0xff)*32;clip_y1=std::min(clip_y1,int(region_y&0xff)*32+31);
+    }else if(region&0xc0000000u)stop("GXM region clip modes other than none and outside are not implemented");
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
         // shortcut: 8 subpixel bits and a top-left fill rule; SGX rasterization rules are not hardware-verified.
         auto fixed=[](double v){return int64_t(std::llround(v*256.0));};
@@ -122,8 +129,8 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
             return (y0==y1&&x1<x0)||(y1<y0);
         };
         const bool t0=top_left(bx,by,dx,dy),t1=top_left(dx,dy,ax,ay),t2=top_left(ax,ay,bx,by);
-        const int x0=int(std::max<int64_t>(0,std::min({ax,bx,dx})>>8)),x1=int(std::min<int64_t>(width-1,std::max({ax,bx,dx})>>8));
-        const int y0=int(std::max<int64_t>(0,std::min({ay,by,dy})>>8)),y1=int(std::min<int64_t>(height-1,std::max({ay,by,dy})>>8));
+        const int x0=int(std::max<int64_t>(clip_x0,std::min({ax,bx,dx})>>8)),x1=int(std::min<int64_t>(clip_x1,std::max({ax,bx,dx})>>8));
+        const int y0=int(std::max<int64_t>(clip_y0,std::min({ay,by,dy})>>8)),y1=int(std::min<int64_t>(clip_y1,std::max({ay,by,dy})>>8));
         const double total=double(flip?-area:area);
         for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
             const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
@@ -243,8 +250,11 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         context.width=(size&0xfff)+1;context.height=((size>>12)&0xfff)+1;
         if(!gxm.mapped(context.color,context.stride*4*(context.height-1)+context.width*4,2))stop("GXM color surface is not GPU-writable mapped memory");
         context.target=target;
-        // SceGxm 3.74 0x8100ad50: full region clip and a viewport covering the render target.
+        // SceGxm 3.74 0x81004abc: without a valid region, +0x4b0/+0x4b4 hold the render
+        // target's inclusive maximum; 0x8100ad50 then sets a full region clip and a
+        // viewport covering the render target.
         const auto& rt=gxm.render_targets.at(target);
+        m.write(ctx+0x4b0,rt.width-1,4);m.write(ctx+0x4b4,rt.height-1,4);
         const float half_width=0.5f*float(rt.width),half_height=0.5f*float(rt.height);
         m.write(ctx+488,0x80000000u|(((rt.width-1)>>5)&255),4);m.write(ctx+492,((rt.height-1)>>5)&255,4);
         for(auto [at,value]:{std::pair{496u,half_width},{500u,half_width},{504u,half_height},{508u,-half_height},{512u,0.5f},{516u,0.5f}})

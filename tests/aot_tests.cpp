@@ -364,6 +364,19 @@ int main(){try{
     if(link.r[15]!=0x14cc||link.r[14]!=0x14cb)throw Fault("Thumb BLX LR lost ARM target");
     reachable_code(reached,link,1);
     if(link.r[15]!=0x14cb||link.r[14]!=0x14d0)throw Fault("ARM BLX LR lost Thumb target");
+    Cpu extend;extend.r[15]=0x14d5;extend.r[1]=0x10;extend.r[2]=0xff80;extend.r[3]=0x100;extend.r[4]=0xab00;
+    extend.r[6]=0x00010002;extend.r[7]=0xff7f0180;
+    reachable_code(reached,extend,1);
+    if(extend.r[1]!=0xffffff90u)throw Fault("Thumb SXTAH must add the sign-extended halfword");
+    reachable_code(reached,extend,1);
+    if(extend.r[0]!=0x1abu)throw Fault("Thumb UXTAB must rotate before extending");
+    reachable_code(reached,extend,1);
+    if(extend.r[5]!=0xff810081u)throw Fault("Thumb SXTAB16 must add both sign-extended lanes");
+    reachable_code(reached,extend,1);
+    if(extend.r[0]!=0xffffffffu)throw Fault("Thumb SXTB.W must honor ROR #24");
+    extend.r[15]=0x14e8;extend.r[1]=0x1000;extend.r[2]=0x00fffe00;
+    reachable_code(reached,extend,1);
+    if(extend.r[0]!=0x10ffeu)throw Fault("ARM UXTAH must rotate before adding");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

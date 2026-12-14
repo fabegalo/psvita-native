@@ -221,6 +221,31 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        // ARM ARM A8.8.220-A8.8.227/A8.8.271-A8.8.278: extend (Rn==15) and extend-and-add with ROR #0/8/16/24.
+        // Lowered before the pinned decoder, whose wide SXTH/UXTH/SXTB/UXTB drop the rotation and which lacks the add forms.
+        const bool thumb_extend=i.mode==ARM_T32&&(h&0xff80)==0xfa00&&(tail&0xf0c0)==0xf080&&((h>>4)&7)<6;
+        const bool arm_extend=i.mode!=ARM_T32&&(w>>28)!=15&&(w&0x0f8003f0u)==0x06800070u&&((w>>20)&7)!=1&&((w>>20)&7)!=5;
+        if(thumb_extend||arm_extend){
+            static const unsigned thumb_kind[6]={3,7,0,4,2,6};
+            const unsigned kind=thumb_extend?thumb_kind[(h>>4)&7]:(w>>20)&7,
+                rn=thumb_extend?h&15:(w>>16)&15,rd=thumb_extend?(tail>>8)&15:(w>>12)&15,
+                rm=w&15,rotation=(thumb_extend?(tail>>4)&3:(w>>10)&3)*8;
+            if(rd==15||rm==15||(thumb_extend&&(rd==13||rm==13||rn==13)))throw std::runtime_error("unpredictable extend register");
+            const bool sign=kind<4;const unsigned width=kind&3;
+            auto x=rotation?"std::rotr("+R(rm)+","+std::to_string(rotation)+")":R(rm);
+            if(width==0){
+                auto lane=[&](unsigned shift){
+                    auto byte="(("+x+">>"+lit(shift)+")&255u)";
+                    return sign?"uint32_t(int32_t(int8_t("+byte+")))":byte;
+                };
+                auto lo=lane(0),hi=lane(16);
+                if(rn!=15){lo="("+R(rn)+"+"+lo+")";hi="(("+R(rn)+">>16)+"+hi+")";}
+                return D(rd,"((("+hi+")&65535u)<<16|(("+lo+")&65535u))");
+            }
+            auto value=width==2?(sign?"uint32_t(int32_t(int8_t("+x+")))":"("+x+"&255u)")
+                               :(sign?"uint32_t(int32_t(int16_t("+x+")))":"("+x+"&65535u)");
+            return D(rd,rn==15?value:"("+R(rn)+"+"+value+")");
+        }
         // The pinned decoder conflates VNMLA with VNMUL and omits VNMLS.
         // Decode these scalar forms before the generic VMUL lowering.
         const auto product=w&0x0fb00e50u;

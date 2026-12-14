@@ -1331,14 +1331,18 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(!r[0])result=0x80802016u;
         if(r[0])write(r[0],result?0:kernel_objects->recommended_orientation,4);
     }
-    else if(im.library==0x8af17416u&&im.nid==0x75876896u){
-        // AppMgr 3.74 0x810119d4 stores the raw word, then 0x81014920
-        // notifies the registered Shell. Duplicate 0x11 records coalesce.
+    else if(im.library==0x8af17416u&&(im.nid==0x75876896u||im.nid==0x10e23253u)){
+        // AppMgr 3.74 0x81011760 and 0x810119d4 share the notification
+        // at 0x81014920. Only +0x23f8 requires a privileged enum value.
+        const bool orientation=im.nid==0x10e23253u;
         const auto pid=int(process_id(*this,c));auto& k=*kernel_objects;
         auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](const auto& a){return a&&a->pid==pid;});
-        if(app==k.applications.end())result=0x8080201cu;
+        if(orientation&&(r[0]<1||r[0]>4))result=0x80802002u;
+        else if(orientation&&!is_system_program(*this,c,im.nid))result=0x8080201fu;
+        else if(app==k.applications.end())result=0x8080201cu;
         else{
-            (*app)->recommended_orientation_active=r[0];
+            if(orientation)(*app)->shell_orientation=r[0];
+            else (*app)->recommended_orientation_active=r[0];
             if(k.shell_pid&&k.applications[0]&&k.applications[0]->pid==*k.shell_pid&&
                std::none_of(k.shell_events.begin(),k.shell_events.end(),[](const auto& e){return e[0]==0x11;})){
                 if(k.shell_events.size()>=180)fault(r[15],im.nid,"AppMgr orientation event queue overflow triggers kernel failure");

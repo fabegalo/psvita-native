@@ -86,3 +86,11 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # Multiple initialized members share one base. A high-register MOV
+    # can prepare an argument but must preserve the pending table.
+    for move,expected in (('4146',True),('4346',False)):
+        body='256211f10803656204f13408a56214f5b876656314f13007a56314f14800e563'+move+'2564e56222636560a5602360'
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected

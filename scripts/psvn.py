@@ -517,27 +517,44 @@ def thumb_table_address(image,code,source,target,sites):
             if dest in (reg,base,initializer,13,15):return None
         return None
     elif offset+16<=code['filesz'] and add&0xf800==0x6000:
-        # Interleaved constructor: STR field, ADD.W table,#8, STR next
-        # field, ADDS member,base,#imm3, STR table,[base]. Require one
-        # object base and consecutive stores of the same initializer.
-        if any(source+j not in sites for j in (6,10,14)):return None
-        adjust,imm,field,member,publish=struct.unpack_from('<5H',image,at+6)
-        base=(add>>3)&7
+        # Interleaved constructor. Follow a single initialized object
+        # through reached field stores and member address computations.
+        base,init=(add>>3)&7,add&7
+        if reg in (base,init) or base==init:return None
+        pos=at+6
+        adjust,arg=struct.unpack_from('<2H',image,pos)
+        if source+6 not in sites:return None
         if reg<8 and adjust==0x3008+(reg<<8):
-            # Narrow table adjustment and wide member adjustment.
-            if (source+8 not in sites or imm!=add+64 or imm&0xf800!=0x6000
-                    or reg in (base,add&7) or (field&0xffef)!=0xf100+base
-                    or member&0xf000 or member>>8 in (reg,base,13,15)
-                    or publish!=0x6000+(base<<3)+reg):return None
-            return target+8
-        if source+12 not in sites:return None
-        dest=imm>>8
-        if ((adjust&0xffef)!=0xf100+reg or imm&0xf0ff!=8 or dest>=8
-                or field!=add+64 or field&0xf800!=0x6000
-                or member&0xfe38!=0x1c00+(base<<3) or member&7 in (base,dest)
-                or dest in (base,field&7) or reg==base
-                or publish!=0x6000+(base<<3)+dest):return None
-        return target+8
+            pos+=2
+        elif (adjust&0xffef)==0xf100+reg and arg&0xf0ff==8:
+            reg=arg>>8
+            pos+=4
+        else:return None
+        if reg>=8 or reg in (base,init):return None
+        fields={add>>6&31}
+        for _ in range(20):
+            if pos+2>code['offset']+code['filesz'] or source+pos-at not in sites:return None
+            word=struct.unpack_from('<H',image,pos)[0]
+            pos+=2
+            if word&0xf838==0x6000+(base<<3):
+                slot=word>>6&31
+                if word&7==reg:
+                    if slot==0 and (fields=={3,4} or {1,2,8,9}<=fields):return target+8
+                    return None
+                if not slot:return None
+                if word&7==init:fields.add(slot)
+                else:fields.discard(slot)
+                continue
+            if word&0xfe38==0x1c00+(base<<3):dest=word&7
+            elif word&0xffc0==0x4640:dest=word&7
+            elif word&0xfbef==0xf100+base and pos+2<=code['offset']+code['filesz']:
+                arg=struct.unpack_from('<H',image,pos)[0]
+                if arg&0x8000:return None
+                dest=(arg>>8)&15
+                pos+=2
+            else:return None
+            if dest in (reg,base,init,13,15):return None
+        return None
     else:return None
     # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
     if reg<8 and source+(store-at) in sites:

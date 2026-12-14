@@ -138,6 +138,11 @@ int main(){try{
     {bool stopped=false;try{call("sceGxmSetYuvProfile",{0x44000,0,4});}catch(const Fault&){stopped=true;}
      check(stopped&&!m.read(0x4454c,4),"out-of-range YUV profiles stop on the unmodelled SDK compatibility flags");}
     check(!call("sceGxmSetYuvProfile",{0x44000,1,0}),"restore YUV profile");
+    check(call("sceGxmSetViewportEnable",{0x44000,0xfffeffff})==0x44000&&!m.read(0x44214,4)&&!m.read(0x441c0,4),"unchanged viewport state stays clean");
+    check(call("sceGxmSetViewportEnable",{0x44000,0x10000})==0x44000&&m.read(0x44214,4)==0x10000&&m.read(0x441c0,4)==0x1000,"viewport disable marks state dirty");
+    check(call("sceGxmSetCullMode",{0x44000,6})==0x44000&&m.read(0x44214,4)==0x10002,"cull mode keeps two bits and the viewport bit");
+    check(call("sceGxmSetCullMode",{0x44000,0})==0x44000&&call("sceGxmSetViewportEnable",{0x44000,0})==0x44000&&!m.read(0x44214,4),"restore viewport and culling");
+    m.write(0x441c0,0,4);
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");

@@ -522,6 +522,40 @@ def thumb_table_address(image,code,source,target,sites):
             elif (word&0xff80,arg&0x0fd0) in ((0xff80,0x90),(0xef80,0x590)):pos+=4
             else:return None
         return None
+    elif add&0xfff0==0xf880:
+        # Flag bytes and a cleared word member can be initialized between
+        # MOVT and publication of the primary vptr. Follow one object through
+        # STRB.W/STR.W immediate stores and MOV(S).W immediates only.
+        pos=at+4
+        base=None
+        stored={}
+        live=set()
+        adjusted=False
+        for _ in range(9):
+            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
+            word,arg=struct.unpack_from('<2H',image,pos)
+            if word&0xffb0==0xf880:
+                rn,rt,disp=word&15,arg>>12,arg&4095
+                if rn>=13 or rn==reg or base not in (None,rn) or rt in (13,15):return None
+                base=rn
+                if rt==reg:
+                    if (word&0x40 and not disp and adjusted and 1 in stored.values()
+                            and 4 in stored.values()):return target+8
+                    return None
+                if rt==base or disp in stored:return None
+                stored[disp]=4 if word&0x40 else 1
+                if word&0x40 and (disp&3 or rt not in live):return None
+            elif word&0xfbef==0xf04f and not arg&0x8000:
+                dest=(arg>>8)&15
+                if dest in (reg,base,13,15):return None
+                live.add(dest)
+            elif word==0x3008+(reg<<8) and reg<8 and not adjusted:
+                adjusted=True
+                pos+=2
+                continue
+            else:return None
+            pos+=4
+        return None
     elif add&0xfff0==0xf8c0 or add&0xf800==0x9800:
         # Nested object initialization interleaves the two field stores
         # with member address arithmetic and stack reloads. Track only a

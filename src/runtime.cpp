@@ -1325,6 +1325,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(r[1]){auto end=std::find(output.begin(),output.end(),uint8_t(0));auto count=std::min(size_t(end-output.begin())+1,output.size());std::memcpy(ptr(r[1],uint32_t(count),true),output.data(),count);}
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0x37e94672u){
+        // 3.74 0x81011960 and 0x81035f4c copy a cleared temporary on denial.
+        if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
+        else if(!r[0])result=0x80802016u;
+        if(r[0])write(r[0],result?0:kernel_objects->recommended_orientation,4);
+    }
     else if(im.library==0x8af17416u&&im.nid==0x75876896u){
         // AppMgr 3.74 0x810119d4 stores the raw word, then 0x81014920
         // notifies the registered Shell. Duplicate 0x11 records coalesce.

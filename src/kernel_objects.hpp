@@ -67,6 +67,7 @@ struct KernelObjects {
     std::array<std::array<int,2>,2> display_owner{{{-1,-1},{-1,-1}}};
     // AppMgr 3.74 initializes (merge setting, alpha) to (2, 256); Display has two destinations.
     std::array<uint32_t,2> appmgr_merge_conf{{2,256}};
+    uint32_t recommended_orientation=1; // AppMgr 3.74 0x81008a1a, global +0x7c
     std::array<std::array<uint32_t,2>,2> display_merge_conf{{{2,256},{2,256}}};
     bool display_merge_configured=false;
     std::array<uint32_t,2> display_invert{};

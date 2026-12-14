@@ -488,6 +488,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         constexpr uint32_t orientation=0x75876896,count=0xfb67babd,receive=0xe0dadf51;
         check(!app_call(orientation,1)&&!app_call(orientation,3)&&shell.recommended_orientation_active==3&&
               apps.shell_events.size()==1,"orientation stores raw value and coalesces notifications");
+        constexpr uint32_t get_orientation=0x37e94672;
+        auto& capability=apps.processes.at(1).capability;
+        const auto saved=capability;
+        capability.emplace();
+        ipc.write(0x1500,42,4);
+        check(app_call(get_orientation,0x1500)==0x8080201f&&ipc.read(0x1500,4)==0,"orientation denial clears output");
+        (*capability)[0]=0x40;
+        check(app_call(get_orientation,0)==0x80802016&&!app_call(get_orientation,0x1500)&&
+              ipc.read(0x1500,4)==1,"global orientation is independent of activation");
+        capability=saved;
         apps.shell_watchdog->refreshed=~uint64_t(0);
         apps.processes.at(1).auth_id=0x2800000000000002ull;
         check(app_call(count,0)==0x8080201f&&app_call(receive,0x1500)==0x8080201f&&

@@ -705,7 +705,10 @@ Selective SceTouch HLE keeps regions and sampling in the shared kernel process
 state. Only real host input may supply contacts through the host adapter.
 The default full active area can be enabled and disabled. Each process has
 independent front and rear sampling bits. Setting a bit returns its previous
-value. Custom regions, buffered reports and event timing remain unverified.
+value. PeekRegion copies the newest samples from 64-entry per-process rings
+through the shared kernel record buffer without consuming them. Only host
+panel frames may advance a ring, so without them records stay zeroed.
+Custom regions, report filtering, Read and frame timing remain unverified.
 
 ### D26 — AppMgr Shell events (approved 2026-12-14)
 

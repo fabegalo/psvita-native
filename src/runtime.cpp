@@ -1023,6 +1023,11 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             write(r[1]+40,flag.attributes,4);write(r[1]+44,flag.initial,4);write(r[1]+48,flag.pattern,4);
         }
     }
+    else if(im.library==0x35c5acd4u&&im.nid==0x334e9fd3u){
+        // VshBridge 3.74 0x81000838 forwards directly to Motion 0x810070c0.
+        const auto id=kernel_objects->motion_device_info_id;
+        result=id>=0x1010&&id<0x1200;
+    }
     else if(n=="sceMotionDevIsReady"){
         auto state=kernel_objects->motion_state;
         result=(state==1||state==2)?1u:state==128?0x80360006u:0u;

@@ -715,6 +715,13 @@ one Shell FIFO of up to 180 original 64-byte records. Orientation notifications
 coalesce, and the authenticated count query refreshes the existing watchdog.
 Other event producers and their side effects require separate verification.
 
+### D27 — Motion device queries (approved 2026-12-14)
+
+Selective HLE uses shared motion device state for verified capability and
+status queries. The filter capability depends on the first halfword of the
+device information record, initially zero in BSS. Readiness is independent.
+No sensor initialization, calibration or input samples are synthesized.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

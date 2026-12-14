@@ -561,6 +561,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
     check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
     ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");
+    ipc.imports.emplace(0x3214,Import{0x3214,0x35c5acd4,0x334e9fd3,"vshMotionNoiseFilterIsAvailable"});
+    auto filter=[&](){endpoint.r[15]=0x3214;ipc.service(endpoint);return endpoint.r[0];};
+    auto& device_id=ipc.kernel_objects->motion_device_info_id;
+    check(!device_id&&!filter(),"uninitialized motion information has no filter");
+    device_id=0x100f;check(!filter(),"below noise filter range");
+    device_id=0x1010;check(filter()==1,"filter lower bound is independent of readiness");
+    device_id=0x11ff;check(filter()==1,"last supported motion ID");
+    device_id=0x1200;check(!filter(),"filter upper bound is exclusive");
+    device_id=0;
     Machine scheduled;bool slept=false,worker_ran=false,resumed=false;uint64_t wake=0;
     scheduled.modules.push_back(Module{"own-initializer",0x2001,{}});scheduled.modules.back().dependency=true;
     scheduled.imports.emplace(0x4000,Import{0x4000,1,1,"sceKernelDelayThread"});

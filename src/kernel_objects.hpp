@@ -124,6 +124,7 @@ struct KernelObjects {
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};
     std::map<int,MountEvent> mount_events;
     uint32_t motion_state=0;
+    uint16_t motion_device_info_id=0; // SceMotion 3.74 BSS at 0x81011ba4
     struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
     std::map<int,ModuleStart> module_starts;
     struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};

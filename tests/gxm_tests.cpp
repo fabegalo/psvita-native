@@ -17,6 +17,11 @@ int main(){try{
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {
         constexpr uint32_t t=0x1900;
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x5000,8,8,1})&&m.read(t,4)==0x03e00090&&
+              m.read(t+4,4)==0x60007007&&m.read(t+8,4)==0x10000&&m.read(t+12,4)==0xd0000000&&
+              call("sceGxmTextureGetFormat",{t})==0x5000,"linear U8_1RRR preserves the channel swizzle");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x5000,8,8,16})&&
+              m.read(t+4,4)==0xc0007007&&call("sceGxmTextureGetFormat",{t})==0x5000,"strided U8_1RRR shares format packing");
         check(call("sceGxmTextureInitLinear",{t,0x10000,0x0c000000,63,17,4})==0,"linear texture");
         const auto before=m.read(t,4);
         check(call("sceGxmTextureSetMipFilter",{0,0})==0x805b0004,"null filter target");

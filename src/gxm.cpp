@@ -46,11 +46,12 @@ uint32_t driver_memory_size(uint32_t width,uint32_t height,uint32_t scenes,uint3
     return align_up(1600+3280*scenes,4096)+align_up(control,4096)+
         align_up(headers,4096)+4096+8192+align_up(tiles,4096);
 }
-std::array<uint32_t,4> linear_texture(uint32_t data,uint32_t width,uint32_t height,uint32_t mips,uint32_t stride_bytes) {
-    uint32_t size=((width-1)<<12)|(height-1);
-    if(!stride_bytes)return {0x03e00090|(((mips-1)&15)<<17),0x6c000000|size,data,0x80000000};
+std::array<uint32_t,4> linear_texture(uint32_t data,uint32_t width,uint32_t height,uint32_t mips,uint32_t stride_bytes,uint32_t format=0x0c000000) {
+    uint32_t size=((width-1)<<12)|(height-1)|(format&0x1f000000);
+    const uint32_t control=0x80000000u|((format&0x7000)<<16);
+    if(!stride_bytes)return {0x03e00090|(((mips-1)&15)<<17),0x60000000|size,data,control};
     uint32_t stride=stride_bytes/4-1;
-    return {0x90|((stride<<9)&0xe00)|((stride<<14)&0x07fe0000)|((stride>>12)&6),0xcc000000|size,data,0x80000000};
+    return {0x90|((stride<<9)&0xe00)|((stride<<14)&0x07fe0000)|((stride>>12)&6),0xc0000000|size,data,control};
 }
 }
 bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
@@ -300,7 +301,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     }
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
-        if(c.r[2]!=0x0c000000)stop("GXM linear texture format is not implemented");
+        if(c.r[2]!=0x0c000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
         if(c.r[1]&3)return 0x805b0005;
         m.ptr(c.r[13],8);
         uint32_t width=c.r[3],height=argument(4),last=argument(5);
@@ -308,7 +309,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         bool strided=name=="sceGxmTextureInitLinearStrided";
         if(strided&&last%4)return 0x805b0005;
         if(strided?(!last||last>131072):last>13)return 0x805b0003;
-        auto words=linear_texture(c.r[1],width,height,strided?0:last,strided?last:0);
+        auto words=linear_texture(c.r[1],width,height,strided?0:last,strided?last:0,c.r[2]);
         m.ptr(c.r[0],16,true);
         for(unsigned i=0;i<words.size();i++)m.write(c.r[0]+i*4,words[i],4);
         return 0;

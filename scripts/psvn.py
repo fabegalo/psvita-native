@@ -451,6 +451,27 @@ def thumb_table_address(image,code,source,target,sites):
         if imm&0xf0ff!=8:return None
         reg=imm>>8
         store=at+8
+    elif add&0xffb8==0xef80 and reg<8:
+        # SIMD constructors can initialize vector constants between MOVT,
+        # ADDS and publication. Only cross vector-only immediate operations
+        # and independent scalar field initialization on the reached path.
+        pos=at+4
+        adjusted=False
+        for _ in range(11):
+            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
+            word,arg=struct.unpack_from('<2H',image,pos)
+            if word&0xffc7==0x6000+reg:
+                if adjusted and (word>>3)&7!=reg:return target+8
+                return None
+            if word==0x3008+(reg<<8) and not adjusted:
+                adjusted=True
+                pos+=2
+            elif word&0xf800==0x2000 and (word>>8)&7!=reg:pos+=2
+            elif word&0xfff0==0xf880 and word&15<13 and arg>>12<13:pos+=4
+            elif word&0xffb8==0xef80 and arg&0x0ff0==0x10:pos+=4
+            elif (word&0xff80,arg&0x0fd0) in ((0xff80,0x90),(0xef80,0x590)):pos+=4
+            else:return None
+        return None
     elif add&0xfff0==0xf8c0 or add&0xf800==0x9800:
         # Nested object initialization interleaves the two field stores
         # with member address arithmetic and stack reloads. Track only a

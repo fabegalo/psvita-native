@@ -78,3 +78,11 @@ with tempfile.TemporaryDirectory() as directory:
             caller=image(0x1000,0x1011,data,[(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
             psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
             assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(delta==0)
+    # Vector immediate and lane shifts leave the scalar table pointer intact.
+    for init,expected in (('0023',True),('0021',False)):
+        body='c0ef1050'+init+'c0ef107080f8c1300831e0ffb04080f8b830e0efb165c0ef1000e0ffb2100160'
+        constructor=bytes.fromhex('41f20001c0f20001'+body+'7047')
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected

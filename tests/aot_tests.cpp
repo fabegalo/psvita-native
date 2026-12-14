@@ -359,6 +359,11 @@ int main(){try{
     mac.r[15]=0x14c5;stopped=false;
     try{reachable_code(reached,mac,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("Thumb SMLABB must reject SP as accumulator");
+    Cpu link;link.r[15]=0x14c9;link.r[14]=0x14cc;
+    reachable_code(reached,link,1);
+    if(link.r[15]!=0x14cc||link.r[14]!=0x14cb)throw Fault("Thumb BLX LR lost ARM target");
+    reachable_code(reached,link,1);
+    if(link.r[15]!=0x14cb||link.r[14]!=0x14d0)throw Fault("ARM BLX LR lost Thumb target");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

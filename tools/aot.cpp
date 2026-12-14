@@ -130,6 +130,8 @@ static std::string emit_arm(const arm_insn& i) {
         if((w&0xfe000000)==0xfa000000)return "r[14]="+lit(i.addr+4)+";r[15]="+lit(i.target|1)+";";
         throw std::runtime_error("unsupported unconditional ARM encoding");
     }
+    // BLX LR consumes the old link register before writing the return PC.
+    if((w&0x0fffffff)==0x012fff3e)return dst(15,R(rm))+"r[14]="+lit(i.addr+4)+";";
     if((w&0x0ffffff0)==0x012fff10||(w&0x0ffffff0)==0x012fff30)
         return std::string(w&0x20?"r[14]="+lit(i.addr+4)+";":"")+dst(15,R(rm));
     if((w&0x0ff00000)==0x03000000||(w&0x0ff00000)==0x03400000){
@@ -713,6 +715,7 @@ static std::string emit(const arm_insn& i) {
         if(i.has_target)break;
         // The decoder labels Thumb hi-register MOV/ADD PC,Rm as BX; they are BranchWritePC (no interworking), ADD adds PC.
         if(i.mode==ARM_T32&&i.width==2&&(i.raw&0xfc00)==0x4400&&(i.raw&0x300)!=0x300)return D(15,"(("+std::string((i.raw&0x300)==0?lit(i.addr+4)+"+":"")+R(i.rm)+")|1u)");
+        if(i.op==OP_BLX&&i.rm==14)return D(15,R(i.rm))+"r[14]="+lit((i.addr+i.width)|(i.mode==ARM_T32?1:0))+";";
         return std::string(i.op==OP_BLX?"r[14]="+lit((i.addr+i.width)|(i.mode==ARM_T32?1:0))+";":"")+D(15,R(i.rm));
     case OP_CBZ:case OP_CBNZ:return "if("+R(i.rn)+(i.op==OP_CBZ?"==":"!=")+"0)r[15]="+lit(i.target|1)+";";
     case OP_SXTB:case OP_SXTH:case OP_UXTB:case OP_UXTH:

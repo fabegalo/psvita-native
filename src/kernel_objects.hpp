@@ -114,8 +114,13 @@ struct KernelObjects {
     // One console-owned shared GXM parameter allocation; opening it from another process is not yet supported.
     struct GxmParameterBuffer {uint32_t base,size;int block,owner;uint32_t references=1;};
     std::optional<GxmParameterBuffer> shared_gxm_parameter_buffer;
-    struct SharedFb {uint32_t index,owner;int block;};
+    // AppMgr 3.74 slot 0x81083eb4+i*0x1b0. Client entries (+0x70) stay at their
+    // creation value -1 because opening a shared framebuffer is not modelled.
+    struct SharedFb {uint32_t index,owner;int block;std::optional<std::array<uint8_t,0x40>> render_info{};};
     std::array<std::optional<SharedFb>,2> shared_fb{};
+    // Update in progress (+0x364 slot, +0x360 handoff step), cleared by each Begin.
+    std::optional<size_t> shared_fb_update;
+    uint32_t shared_fb_update_step=0;
     struct SyncAccess {int owner;uint32_t key=0;std::map<int,uint32_t> opens;};
     std::map<uint32_t,SyncAccess> gxm_sync_access;
     bool can_use_sync(int thread,uint32_t handle) const {

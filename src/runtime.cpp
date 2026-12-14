@@ -679,19 +679,52 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
+    else if(im.library==0x32a0442eu&&im.nid==0xf9754ad9u){
+        // AppMgr 3.74 0x81037fa4: after the system check the current update is
+        // cleared, then the 0x40-byte render info replaces the slot's copy. The
+        // count is the client entries (+0x70) found in the rendering list; with
+        // no opened clients every entry is -1, so no handoff is required.
+        auto& k=*kernel_objects;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            k.shared_fb_update.reset();k.shared_fb_update_step=0;
+            const auto uid=int(r[0]);
+            if(!r[2])result=0x80200007u;
+            else if(!blocks.contains(uid))fault(r[15],r[0],"unknown shared framebuffer UID");
+            else{
+                check_block_owner(*this,c,uid);
+                auto slot=std::find_if(k.shared_fb.begin(),k.shared_fb.end(),[&](const auto& fb){return fb&&fb->block==uid;});
+                if(slot==k.shared_fb.end())result=0x80200004u;
+                else{
+                    std::array<uint8_t,0x40> info;std::memcpy(info.data(),ptr(r[1],0x40),0x40);
+                    (*slot)->render_info=info;
+                    write(r[2],0,4);
+                    k.shared_fb_update=size_t(slot-k.shared_fb.begin());
+                }
+            }
+        }
+    }
+    else if(im.library==0x32a0442eu&&im.nid==0x565a9ab6u){
+        // AppMgr 3.74 0x81038694 signals each opened client missing from the
+        // rendering list, then clears the slot event flag; none are opened here.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!kernel_objects->shared_fb_update)fault(r[15],im.nid,"shared framebuffer update end without a successful begin");
+    }
     else if(im.library==0x32a0442eu&&im.nid==0x819954fbu){
-        // AppMgr 0x81038750 copies the slot's 0x58 bytes. Only base and size
-        // have been published before the first rendering update.
+        // AppMgr 0x81038750 copies the slot's 0x58 bytes from +0x18: base, size,
+        // then the render info of the latest update (zero before the first).
         const auto uid=int(r[0]);
         if(!blocks.contains(uid))fault(r[15],r[0],"unknown shared framebuffer UID");
         check_block_owner(*this,c,uid);
         if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"shared framebuffer client access is not audited");
         auto& slots=kernel_objects->shared_fb;
-        if(std::none_of(slots.begin(),slots.end(),[&](const auto& fb){return fb&&fb->block==uid;}))result=0x80200004u;
+        auto slot=std::find_if(slots.begin(),slots.end(),[&](const auto& fb){return fb&&fb->block==uid;});
+        if(slot==slots.end())result=0x80200004u;
         else{
             const auto [base,size]=blocks.at(uid);
             std::memset(ptr(r[1],0x58,true),0,0x58);
             write(r[1],base,4);write(r[1]+4,size,4);
+            if((*slot)->render_info)std::memcpy(ptr(r[1]+8,0x40,true),(*slot)->render_info->data(),0x40);
         }
     }
     else if(n=="sceKernelAllocMemBlock"){

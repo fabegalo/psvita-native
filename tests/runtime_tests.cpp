@@ -296,6 +296,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::memset(sys.ptr(0x1100,0x59,true),0xaa,0x59);
         check(!call(info,first,0x1100)&&sys.read(0x1100,4)==sys.blocks.at(int(first)).first&&
               sys.read(0x1104,4)==0x40000&&sys.read(0x1154,4)==0&&sys.read(0x1158,1)==0xaa,"initial framebuffer info extent");
+        {
+            constexpr uint32_t begin=0xf9754ad9,end=0x565a9ab6;
+            auto update=[&](uint32_t uid,uint32_t render,uint32_t count){cpu.r[2]=count;return call(begin,uid,render);};
+            for(uint32_t i=0;i<0x40;i+=4)sys.write(0x1200+i,0x1000+i,4);
+            sys.write(0x1300,0xaaaaaaaa,4);
+            bool stopped=false;try{call(end,0);}catch(const Fault&){stopped=true;}
+            check(stopped,"update end without a begin stops instead of dereferencing a null slot");
+            check(update(first,0x1200,0)==0x80200007u&&!k.shared_fb_update,"update begin requires a count pointer");
+            stopped=false;try{update(0x7777,0x1200,0x1300);}catch(const Fault&){stopped=true;}
+            check(stopped&&!k.shared_fb_update,"unknown update UIDs stop like the other shared framebuffer calls");
+            check(!update(second,0x1200,0x1300)&&sys.read(0x1300,4)==0&&k.shared_fb_update==1u,
+                  "with no opened clients the update needs no process handoff");
+            std::memset(sys.ptr(0x1100,0x58,true),0xaa,0x58);
+            check(!call(info,second,0x1100)&&sys.read(0x1108,4)==0x1000&&sys.read(0x1144,4)==0x103c&&
+                  sys.read(0x1148,4)==0&&sys.read(0x1154,4)==0,"info publishes the latest render info after base and size");
+            check(!call(info,first,0x1100)&&sys.read(0x1108,4)==0,"render info belongs to the updated slot only");
+            check(!call(end,0)&&k.shared_fb_update==1u,"update end with no clients signals nothing");
+            (*k.processes.at(1).capability)[0]=0;
+            check(update(second,0x1200,0x1300)==0x80010058u&&k.shared_fb_update==1u&&call(end,0)==0x80010058u,
+                  "update calls require a system program before touching the current update");
+            (*k.processes.at(1).capability)[0]=0x40;
+            check(update(second,0x1200,0)==0x80200007u&&!k.shared_fb_update,"a failed begin still clears the current update");
+        }
         k.processes.emplace(2,KernelObjects::Process{});k.thread_process[sys.current]=2;
         failed=false;try{call(remove,first);}catch(const Fault&){failed=true;}
         check(failed&&sys.blocks.size()==2,"foreign UID cannot destroy the owner's framebuffer");

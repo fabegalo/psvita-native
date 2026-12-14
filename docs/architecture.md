@@ -687,8 +687,11 @@ is a compatibility choice pending verification of driver failure paths.
 Selective SceSharedFb HLE in AppMgr owns the framebuffer slots and process
 access, exchange and release lifecycle. Original Paf uses the same Sysmem
 backing, GXM synchronization and Display/IFTU output as both GPU paths.
-The initial system-owner path covers creation, initial info and deletion.
-Client opens, rendering updates and begin/end synchronization remain explicit gaps.
+The initial system-owner path covers creation, info, deletion and the update
+begin/end pair. Begin stores the 0x40-byte render info that info then reports.
+Its handoff count matches opened client entries against the rendering list;
+with no opened clients it is 0, so End signals nothing.
+Client opens, per-process handoffs and client begin/end remain explicit gaps.
 
 ### D24 — Read-only touch panel queries (approved 2026-12-13)
 

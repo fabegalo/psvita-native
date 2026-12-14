@@ -136,8 +136,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.callbacks.emplace(12,KernelObjects::Callback{"power",0x3001,0,power.current});
         auto& cb=k.callbacks.at(12);
         check(call(true,0)==0xc00280a1&&call(false,12)==0x802b0002,"power UID and missing registration");
-        bool missing=false;try{call(true,12);}catch(const Fault&){missing=true;}
-        check(missing&&!cb.notify_count&&!cb.power_mask,"missing power state must not subscribe or notify");
+        k.callbacks.emplace(13,KernelObjects::Callback{"unknown",0x3001,0,power.current});
+        check(!call(true,13)&&k.callbacks.at(13).notify_count==1&&!k.callbacks.at(13).notify_argument.has_value()&&
+              call(true,13)==0x802b0001,"missing measurement preserves subscription and pending notification");
         k.power_callback_state=~0u;
         check(!call(true,12)&&cb.notify_argument==0x00361180&&cb.notify_id==~0u&&
               call(true,12)==0x802b0001&&cb.notify_count==1,"normal power notification mask and duplicate");
@@ -145,7 +146,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability[0]=0x40;
         check(!call(true,12)&&cb.notify_argument==0xfcf71f80&&cb.notify_count==2,"system power mask");
         k.power_callback_state=0;
-        check(!call(false,12)&&!call(true,12)&&!cb.notify_argument&&cb.notify_count==3,"observed zero differs from missing");
+        check(!call(false,12)&&!call(true,12)&&cb.notify_argument==0&&cb.notify_count==3,"observed zero differs from missing");
     }
     {
         Machine hid;Cpu cpu;hid.map(0x1000,4096,6);
@@ -160,7 +161,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.callbacks.emplace(12,KernelObjects::Callback{"keyboard",0x3001,0,hid.current});
         auto& cb=k.callbacks.at(12);
         check(call(subscribe,0)==0x80024501&&!call(subscribe,12)&&!call(subscribe,12)&&
-              cb.notify_count==1&&!cb.notify_argument&&cb.notify_id==~0u,"initial HID hint only once");
+              cb.notify_count==1&&cb.notify_argument==0&&cb.notify_id==~0u,"initial HID hint only once");
         check(!call(0x1c740a7a,12)&&cb.notify_count==2&&cb.keyboard_read_hint,"distinct HID read list");
         k.processes.emplace(2,KernelObjects::Process{});k.thread_process[2]=2;hid.current=2;
         check(call(unsubscribe,12)==0x80024501&&cb.keyboard_enum_hint,"foreign callback UID rejected");
@@ -449,6 +450,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(signal(1)==0&&sema.threads.at(first).state==Thread::ready&&waiters.at(first).granted&&!sema.semaphores.at(int(shared_uid)).count,"a fitting signal hands the tokens over");
         check(wait(first,shared_uid,2)==0&&token.r[15]==0x4000&&waiters.empty(),"the woken waiter re-enters and returns success");
         objects.callbacks.emplace(900,KernelObjects::Callback{"cb",0x5001,0x77,first,2,9});
+        objects.callbacks.at(900).notify_argument.reset();
+        blocked=false;try{wait(first,shared_uid,1);}catch(const Fault& error){
+            blocked=std::string(error.what()).find("ScePower")!=std::string::npos;
+        }
+        check(blocked&&objects.callbacks.at(900).notify_count==2&&token.r[15]!=0x5001,"unknown payload stops before guest delivery");
+        objects.callbacks.at(900).notify_argument=9;
         sema.semaphores.at(int(shared_uid)).count=1;wait(first,shared_uid,1);
         check(token.r[15]==0x5001&&token.r[0]==0xffffffffu&&token.r[1]==2&&token.r[2]==9&&token.r[3]==0x77&&token.r[14]==Machine::guest_return_address&&!objects.callbacks.at(900).notify_count,
             "a CB wait first runs the notified callback with notifyId, count, argument and common");
@@ -952,7 +959,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         model_query.imports.emplace(0x30e8,Import{0x30e8,0x35c5acd4,0xc9970eda,"vshRtcRegisterCallback"});
         auto rtc_callback=[&](uint32_t uid){model_cpu.r[15]=0x30e8;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
         {auto notified=k.callbacks.at(116).notify_count;k.callbacks.at(116).notify_argument=5;
-            check(rtc_callback(116)==0&&k.rtc_callback==116u&&k.callbacks.at(116).notify_count==notified+1&&!k.callbacks.at(116).notify_argument,"RTC callback registration notifies at once without an alarm");
+            check(rtc_callback(116)==0&&k.rtc_callback==116u&&k.callbacks.at(116).notify_count==notified+1&&k.callbacks.at(116).notify_argument==0,"RTC callback registration notifies at once without an alarm");
             check(rtc_callback(116)==0x80251003u&&k.callbacks.at(116).notify_count==notified+1,"RTC accepts a single callback");
             k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;
             auto owner=k.callbacks.at(116).thread;model_query.threads[owner].state=Thread::waiting;k.sema_waiters[owner]={1,1,true,false,0};
@@ -1096,7 +1103,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(set_key(0x6060,0x6080,1)==0&&model_query.kernel_objects->registry.at("/CONFIG/SPECIFIC/idu_mode")==1&&store_text()==header+keys&&!callbacks.at(102).notify_count,"access class 0x1000 changes RegMgr memory only");
     callbacks.at(101).notify_argument=9;
     check(set_key(0x6000,0x6020,3)==0&&model_query.kernel_objects->registry.at("/CONFIG/SYSTEM/initialize")==3&&store_text().find("int /CONFIG/SYSTEM/initialize 3\nint /CONFIG/SYSTEM/launch_check 0\n")!=std::string::npos,"a changed value replaces its store record");
-    check(callbacks.at(101).notify_count==1&&!callbacks.at(101).notify_argument&&callbacks.at(102).notify_count==1&&!callbacks.at(100).notify_count&&!callbacks.at(103).notify_count,"a changed value notifies started callbacks watching its key, its category or every key");
+    check(callbacks.at(101).notify_count==1&&callbacks.at(101).notify_argument==0&&callbacks.at(102).notify_count==1&&!callbacks.at(100).notify_count&&!callbacks.at(103).notify_count,"a changed value notifies started callbacks watching its key, its category or every key");
     callbacks.erase(101);callbacks.erase(103);callbacks.erase(104);slots[4]->started=true;slots[4]->categories={"/REGISTRY"};
     check(set_key(0x6000,0x6020,4)==0&&!slots[1]&&!slots[3]&&slots[4]&&callbacks.at(102).notify_count==2,"RegMgr frees idle or watching slots whose callback was deleted");
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){

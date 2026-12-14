@@ -152,7 +152,9 @@ struct KernelObjects {
     struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;std::vector<int> callbacks;};
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; CB semaphore waits deliver notifications.
-    struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0,notify_id=0xffffffffu;
+    struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0;
+        std::optional<uint32_t> notify_argument=0;
+        uint32_t notify_id=0xffffffffu;
         bool keyboard_enum_hint=false,keyboard_read_hint=false;
         uint32_t power_mask=0;};
     // Hid 3.74 0x81003480 scans at most eight slots. No host HID attached.

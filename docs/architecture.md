@@ -736,8 +736,14 @@ the process-filtered state. The initial word depends on live Syscon inputs
 (3.74 ScePower 0x81000264–0x8100028c). For a measured startup snapshot,
 `run --power-callback-state` accepts the observed 32-bit status AND global
 enable mask before process filtering. It is run-local and has no default.
-The direct-entry wakeup factor cannot supply this value. Later physical
-power transitions and battery telemetry remain unimplemented.
+The direct-entry wakeup factor cannot supply this value. Registration still
+queues the notification and wakes a CB waiter. An unknown argument blocks
+delivery before guest entry unless superseded by another notification.
+[VitaSDK](https://github.com/vitasdk/vita-headers/blob/c00157c2abd6dfa05c126e7f2f4efb29e8431ba6/include/psp2common/power.h)
+identifies battery presence (0x100), external power (0x1000) and both
+permission masks. Its [sample](https://github.com/vitasdk/samples/blob/master/power/src/main.c)
+prints the filtered argument. Later physical power transitions and battery
+telemetry remain unimplemented.
 
 ### Shared runtime execution
 

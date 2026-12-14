@@ -203,7 +203,7 @@ static Thread* sema_waiter(Machine& m,int sema){
 }
 // ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
 // in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
-static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1){
+static void notify_callback(Machine& m,KernelObjects::Callback& callback,std::optional<uint32_t> argument,uint32_t source=0xffffffffu,uint32_t count=1){
     callback.notify_id=source;callback.notify_count+=count;callback.notify_argument=argument;
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
     if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted){
@@ -215,7 +215,9 @@ static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_
 static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&)> then){
     for(auto& [uid,callback]:m.kernel_objects->callbacks){
         if(callback.thread!=m.current||!callback.notify_count)continue;
-        auto count=callback.notify_count,argument=callback.notify_argument;callback.notify_count=callback.notify_argument=0;
+        if(!callback.notify_argument)m.fault(c.r[15],uint32_t(uid),"missing measured ScePower startup notification state (--power-callback-state)");
+        auto count=callback.notify_count,argument=*callback.notify_argument;
+        callback.notify_count=0;callback.notify_argument=0;
         m.call_guest(c,callback.function,{callback.notify_id,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
             if(result)m.kernel_objects->callbacks.erase(uid);
             then(m,c);
@@ -1089,8 +1091,11 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }else if(cb->second.power_mask)result=0x802b0001u;
         else{
             const auto mask=is_system_program(*this,c,im.nid)?0xfcf71f80u:0x00361180u;
-            if(!k.power_callback_state)fault(r[15],im.nid,"missing measured ScePower startup notification state (--power-callback-state)");
-            notify_callback(*this,cb->second,*k.power_callback_state&mask);
+            // Registration, count and wakeup are independent of the payload.
+            // ThreadMgr replaces the argument on a subsequent notification.
+            auto argument=k.power_callback_state;
+            if(argument)*argument&=mask;
+            notify_callback(*this,cb->second,argument);
             cb->second.power_mask=mask;
         }
     }

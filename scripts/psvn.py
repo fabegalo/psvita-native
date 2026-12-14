@@ -634,13 +634,30 @@ def descriptor_callbacks(image,code,refs):
                 pc=single(slot)
                 if pc is None or not pc&1 or not base<=pc<base+len(data) or pc&~1 in refs:return None
             return offset
-    result={}
+    offsets={}
     for slot in refs:
         if slot+4 not in refs:continue
         first,second=single(slot),single(slot+4)
         offset=record(first)
         if offset and second!=first and record(second)==offset and abs(second-first)>=offset+8:
-            for address in (first,second):result[address]=address+offset
+            for address in (first,second):offsets[address]=offset
+    # Optional callbacks can be null. Restrict traversal to the record:
+    # stop before the next descriptor, its inline name or any non-pointer
+    # payload, and never jump a missing relocation on a nonzero word.
+    result={}
+    ordered=sorted(offsets)
+    for address,end in zip(ordered,ordered[1:]+[base+len(data)]):
+        name=single(address+4)
+        if name>address:end=min(end,name)
+        functions=[]
+        for slot in range(address+offsets[address],min(end,address+64)-3,4):
+            pc=single(slot)
+            if pc is None:
+                if slot in refs or struct.unpack_from('<I',data,slot-base)[0]:break
+                continue
+            if not pc&1 or not base<=pc<base+len(data) or pc&~1 in refs:break
+            functions.append(pc)
+        if len(functions)>=2:result[address]=tuple(functions)
     return result
 
 
@@ -718,10 +735,11 @@ def discover_entries(modules,bindings,extra,folder,aot):
                 if pc in expanded:continue
                 expanded.add(pc)
                 if len(expanded)>2000000:raise ContentError('offline relocation discovery exceeds address budget')
+                if pc in callbacks:
+                    entries[owner(pc)].update(callbacks[pc])
+                    continue
                 # Conservative pointer runs include initializer arrays and version-prefixed callback tables.
-                starts=(pc&~1,(pc&~1)+4)
-                if pc in callbacks:starts+=(callbacks[pc],)
-                for start in starts:
+                for start in (pc&~1,(pc&~1)+4):
                     for offset in range(1024):
                         pointers=data_references.get(start+offset*4)
                         if not pointers:break

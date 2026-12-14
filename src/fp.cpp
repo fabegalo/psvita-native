@@ -168,4 +168,19 @@ void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned 
     else if(integral>maximum){v.at(vd)=is_unsigned?0xffffffffu:0x7fffffffu;fpscr|=1;}
     else{v.at(vd)=is_unsigned?uint32_t(integral):uint32_t(int32_t(integral));if(integral!=value)fpscr|=16;}
 }
+// Advanced SIMD VCVT between F32 and 32-bit integers (op: F32.S32, F32.U32,
+// S32.F32, U32.F32) uses the standard FPSCR value: integers round to nearest
+// even, floats flush subnormal inputs (IDC) and truncate; NaN converts to 0 and
+// saturation raises IOC (ARM ARM FixedToFP/FPToFixed).
+void Cpu::neon_convert(unsigned op,unsigned vd,unsigned vm){
+    uint32_t a=v.at(vm);
+    if(op<2){Environment env(*this,true);volatile float value=op?float(a):float(int32_t(a));v.at(vd)=std::bit_cast<uint32_t>(float(value));return;}
+    a=neon_unpack(*this,a);
+    if((a&0x7fffffffu)>0x7f800000u){fpscr|=1;v.at(vd)=0;return;}
+    const bool is_unsigned=op==3;const double value=std::bit_cast<float>(a),integral=std::trunc(value);
+    const double minimum=is_unsigned?0.0:-2147483648.0,maximum=is_unsigned?4294967295.0:2147483647.0;
+    if(integral<minimum){v.at(vd)=is_unsigned?0:0x80000000u;fpscr|=1;}
+    else if(integral>maximum){v.at(vd)=is_unsigned?0xffffffffu:0x7fffffffu;fpscr|=1;}
+    else{v.at(vd)=is_unsigned?uint32_t(integral):uint32_t(int32_t(integral));if(integral!=value)fpscr|=16;}
+}
 }

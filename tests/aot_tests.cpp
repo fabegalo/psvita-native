@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include <array>
 #include <iostream>
 #include <fstream>
 #include <iterator>
@@ -377,6 +378,34 @@ int main(){try{
     extend.r[15]=0x14e8;extend.r[1]=0x1000;extend.r[2]=0x00fffe00;
     reachable_code(reached,extend,1);
     if(extend.r[0]!=0x10ffeu)throw Fault("ARM UXTAH must rotate before adding");
+    // NEON VCVT truncates with saturation, NaN to zero and flushed inputs.
+    Cpu convert;convert.r[15]=0x14f1;convert.fpscr=0;
+    for(unsigned j=0;j<4;j++)convert.v[32+j]=std::array<uint32_t,4>{0x406ccccd,0xbf800000,0x7fc00000,0x4f9502f9}[j];
+    reachable_code(reached,convert,1);
+    if(convert.v[32]!=3||convert.v[33]||convert.v[34]||convert.v[35]!=~0u||convert.fpscr!=0x11)throw Fault("Thumb VCVT.U32.F32 quad");
+    convert.fpscr=0;convert.v[2]=0xfffffffd;convert.v[3]=16777217;
+    reachable_code(reached,convert,1);
+    if(convert.v[0]!=0xc0400000u||convert.v[1]!=0x4b800000u||convert.fpscr!=16)throw Fault("Thumb VCVT.F32.S32 rounds to nearest");
+    convert.r[15]=0x14fc;convert.fpscr=0;
+    for(unsigned j=0;j<4;j++)convert.v[8+j]=std::array<uint32_t,4>{0xc0200000,1,0x4f32d05e,0x80000000}[j];
+    reachable_code(reached,convert,1);
+    if(convert.v[4]!=0xfffffffeu||convert.v[5]||convert.v[6]!=0x7fffffffu||convert.v[7]||convert.fpscr!=0x91)throw Fault("ARM VCVT.S32.F32 quad");
+    // Saturating narrows clamp each lane and set QC, reading Qm before Dd.
+    Cpu narrow;narrow.r[15]=0x1505;narrow.fpscr=0;
+    narrow.v[32]=3;narrow.v[33]=70000;narrow.v[34]=0x10000;narrow.v[35]=65535;
+    reachable_code(reached,narrow,1);
+    if(narrow.v[32]!=0xffff0003u||narrow.v[33]!=~0u||narrow.fpscr!=0x08000000u)throw Fault("Thumb VQMOVN.U32");
+    narrow.fpscr=0;reachable_code(reached,narrow,1);
+    if(narrow.v[32]!=0xffffff03u||narrow.v[33]!=0x00ff0100u||narrow.fpscr!=0x08000000u)throw Fault("Thumb VQMOVN.U16");
+    narrow.r[15]=0x1510;narrow.fpscr=0;narrow.v[4]=0xfffffffb;narrow.v[5]=~0u;narrow.v[6]=0;narrow.v[7]=1;
+    reachable_code(reached,narrow,1);
+    if(narrow.v[0]!=0xfffffffbu||narrow.v[1]!=0x7fffffffu||narrow.fpscr!=0x08000000u)throw Fault("ARM VQMOVN.S64");
+    narrow.fpscr=0;narrow.v[8]=0x80000100;narrow.v[9]=0x007fffff;narrow.v[10]=0x80;narrow.v[11]=0;
+    reachable_code(reached,narrow,1);
+    if(narrow.v[2]!=0x7f0000ffu||narrow.v[3]!=0x80u||narrow.fpscr!=0x08000000u)throw Fault("ARM VQMOVUN.S16");
+    narrow.fpscr=0;narrow.v[4]=7;narrow.v[5]=0;narrow.v[6]=0xfffffff0u;narrow.v[7]=~0u;narrow.r[15]=0x1510;
+    reachable_code(reached,narrow,1);
+    if(narrow.v[0]!=7||narrow.v[1]!=0xfffffff0u||narrow.fpscr)throw Fault("ARM VQMOVN.S64 in range");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

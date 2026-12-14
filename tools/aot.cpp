@@ -330,14 +330,25 @@ static std::string emit(const arm_insn& i) {
             return "{uint64_t input=c.v["+lit(source*2)+"]|(uint64_t(c.v["+lit(source*2+1)+"])<<32);"
                    "for(unsigned j=0;j<4;j++){uint32_t pair=uint32_t(input>>(j*16));c.v["+lit(dest*2)+"+j]="+expr+";}}";
         }
-        bool narrow16=misc==(i.mode==ARM_T32?0xffb20200u:0xf3b20200u);
-        bool narrow32=misc==(i.mode==ARM_T32?0xffb60200u:0xf3b60200u);
-        if(narrow16||narrow32){
-            unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
-            if(source&1)throw std::runtime_error("invalid VMOVN source");
-            auto expr=narrow16?"(x&255u)|((x>>8)&0xff00u)":"x&65535u";
-            return "{uint64_t out=0;for(unsigned j=0;j<4;j++){uint32_t x=c.v["+lit(source*2)+"+j];"
-                   "out|=uint64_t("+expr+")<<(16*j);}c.v["+lit(dest*2)+"]=uint32_t(out);c.v["+lit(dest*2+1)+"]=uint32_t(out>>32);}";
+        // VMOVN, VQMOVUN, VQMOVN.S and VQMOVN.U: two-register misc A=10,
+        // B=010<op>. Saturation sets FPSCR.QC. Qm is read before Dd is written.
+        if((w&0xffb30f10u)==(i.mode==ARM_T32?0xffb20200u:0xf3b20200u)){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16),size=(w>>18)&3,op=(w>>6)&3;
+            if(source&1||size==3)throw std::runtime_error("invalid NEON narrowing operands");
+            const unsigned bits=16u<<size,half=64/bits;
+            auto u64=[](uint64_t x){return std::to_string(x)+"ull";};
+            const uint64_t umax=(1ull<<(bits/2))-1,smax=umax>>1;
+            std::string extend=bits==64?"int64_t(x)":"(int64_t(x<<"+std::to_string(64-bits)+")>>"+std::to_string(64-bits)+")";
+            std::string lane=op==0?"uint64_t r=x&"+u64(umax)+";":
+                op==1?"int64_t s="+extend+";uint64_t r=s<0?0:uint64_t(s)>"+u64(umax)+"?"+u64(umax)+":uint64_t(s);if(uint64_t(s)!=r)c.fpscr|=0x08000000u;":
+                op==2?"int64_t s="+extend+",t=s<-"+std::to_string(smax)+"ll-1?-"+std::to_string(smax)+"ll-1:s>"+std::to_string(smax)+"ll?"+std::to_string(smax)+"ll:s;"
+                      "if(t!=s)c.fpscr|=0x08000000u;uint64_t r=uint64_t(t)&"+u64(umax)+";":
+                "uint64_t r=x>"+u64(umax)+"?"+u64(umax)+":x;if(r!=x)c.fpscr|=0x08000000u;";
+            return "{const uint64_t in[2]={c.v["+lit(source*2)+"]|(uint64_t(c.v["+lit(source*2+1)+"])<<32),"
+                   "c.v["+lit(source*2+2)+"]|(uint64_t(c.v["+lit(source*2+3)+"])<<32)};uint64_t out=0;"
+                   "for(unsigned j=0;j<"+lit(2*half)+";j++){uint64_t x=(in[j/"+lit(half)+"]>>((j%"+lit(half)+")*"+lit(bits)+"))"+
+                   (bits==64?"":"&"+u64((1ull<<bits)-1))+";"+lane+"out|=r<<(j*"+lit(bits/2)+");}"
+                   "c.v["+lit(dest*2)+"]=uint32_t(out);c.v["+lit(dest*2+1)+"]=uint32_t(out>>32);}";
         }
         // Normalize the two Advanced SIMD opcode prefixes for the shared lane forms.
         const bool thumb=i.mode==ARM_T32;
@@ -408,6 +419,11 @@ static std::string emit(const arm_insn& i) {
                 (negative||absolute)?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]"+(negative?"^0x80000000u;":"&0x7fffffffu;"):
                 "c.fp_binary("+lit(float_equal_zero?21:greater_zero?24:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,~0u);";
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
+        }
+        // VCVT between F32 and S32/U32, Advanced SIMD two-register misc.
+        if((w&0xffbf0e10u)==(thumb?0xffbb0600u:0xf3bb0600u)){
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VCVT quad group");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++)c.neon_convert("+lit((w>>7)&3)+","+lit(2*d)+"+j,"+lit(2*m)+"+j);}";
         }
         bool equal32=(w&0xffb00f10u)==(thumb?0xff200810u:0xf3200810u);
         bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);

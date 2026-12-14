@@ -212,28 +212,34 @@ static void notify_callback(Machine& m,KernelObjects::Callback& callback,std::op
 }
 // ThreadMgr 3.74 0x8100c110 runs the calling thread's notified callbacks as
 // (notifyId, count, argument, common), clearing count/argument first; a nonzero return deletes it.
-static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&)> then){
+// `after` resumes one pass over the list; `then` receives the UID that ran.
+static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&,int)> then,int after=-1){
     for(auto& [uid,callback]:m.kernel_objects->callbacks){
-        if(callback.thread!=m.current||!callback.notify_count)continue;
+        if(uid<=after||callback.thread!=m.current||!callback.notify_count)continue;
         if(!callback.notify_argument)m.fault(c.r[15],uint32_t(uid),"missing measured ScePower startup notification state (--power-callback-state)");
         auto count=callback.notify_count,argument=*callback.notify_argument;
         callback.notify_count=0;callback.notify_argument=0;
         m.call_guest(c,callback.function,{callback.notify_id,count,argument,callback.argument},[uid,then](Machine& m,Cpu& c,uint32_t result){
             if(result)m.kernel_objects->callbacks.erase(uid);
-            then(m,c);
+            then(m,c,uid);
         });
         return true;
     }
     return false;
 }
 static void finish_after_callbacks(Machine& m,Cpu& c,uint32_t result){
-    if(!run_callback(m,c,[=](Machine& m,Cpu& c){finish_after_callbacks(m,c,result);}))m.finish_service(c,result);
+    if(!run_callback(m,c,[=](Machine& m,Cpu& c,int){finish_after_callbacks(m,c,result);}))m.finish_service(c,result);
+}
+// ThreadMgr 3.74 0x8100ca40/0x8100c110: one pass over the calling thread's
+// notified callbacks; the result is how many ran, 0 when none were pending.
+static void check_callbacks(Machine& m,Cpu& c,int after,uint32_t ran){
+    if(!run_callback(m,c,[=](Machine& m,Cpu& c,int uid){check_callbacks(m,c,uid,ran+1);},after))m.finish_service(c,ran);
 }
 // ThreadMgr 3.74 0x81011bc0 after argument checks: a CB wait runs pending callbacks, then takes
 // tokens unless a queued waiter goes first (0x81011b88); otherwise the thread blocks with its PC
 // on the import stub, so a wake re-enters this service.
 static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout){
-    if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c){wait_semaphore(m,c,uid,need,callbacks,timeout);}))return;
+    if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c,int){wait_semaphore(m,c,uid,need,callbacks,timeout);}))return;
     auto& object=m.semaphores.at(uid);auto first=sema_waiter(m,uid);
     if(first&&!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
     bool ahead=first&&(!(object.attributes&0x2000)||first->priority<=m.threads.at(m.current).priority);
@@ -909,6 +915,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{auto name=string(r[0]);name.resize(std::min<std::size_t>(name.size(),31));
             int uid=next_id++;kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{name,r[2],r[3],current});result=uint32_t(uid);}
     }
+    else if(n=="sceKernelCheckCallback")check_callbacks(*this,c,-1,0);
     else if(n=="sceKernelCreateThreadForUser"){
         // ThreadMgr 3.74: copy the 0x18-byte LibKernel parameters {size, stack, attributes, affinity, option, caller}; names truncate to 31 bytes and are not retained.
         ptr(r[3],0x18);

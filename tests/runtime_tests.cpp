@@ -529,6 +529,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         timer.event=KernelObjects::TimerEvent{0,0,10,460};
         sema.microseconds=560;expire_timers(sema);expire_timers(sema);
         check(!timer.event&&timer.running&&objects.callbacks.at(901).notify_count==1,"one-shot disarms without stopping timer");
+        // ThreadMgr 3.74 0x8100ca40: one pass over the caller's notified callbacks.
+        sema.imports.emplace(0x3210,Import{0x3210,0xe2c40624,0xe53e41f6,"sceKernelCheckCallback"});
+        auto check_callback=[&](int thread){sema.current=thread;token.r[15]=0x3210;token.r[14]=0x4000;sema.service(token);};
+        check_callback(second);
+        check(token.r[15]==0x4000&&token.r[0]==0,"no pending callbacks returns zero");
+        objects.callbacks.emplace(903,KernelObjects::Callback{"later",0x5001,0x88,first,1,5});
+        check_callback(first);
+        check(token.r[15]==0x5001&&token.r[0]==902&&token.r[3]==0x77,"the first notified callback runs first");
+        objects.callbacks.at(901).notify_count=1;
+        token.r[0]=0;token.r[15]=Machine::guest_return_address;sema.dispatch(token,1);
+        check(token.r[15]==0x5001&&token.r[2]==5&&token.r[3]==0x88,"the pass continues with later callbacks");
+        token.r[0]=0;token.r[15]=Machine::guest_return_address;sema.dispatch(token,1);
+        check(token.r[15]==0x4000&&token.r[0]==2&&objects.callbacks.at(901).notify_count==1,
+              "the result counts callbacks run and earlier renotifications wait for the next check");
     }
     Machine ipc;ipc.map(0x1000,4096,6);Cpu endpoint;
     std::vector<std::string> pipe_calls={"_sceKernelCreateMsgPipeWithLR","_sceKernelGetMsgPipeInfo","sceKernelDeleteMsgPipe"};

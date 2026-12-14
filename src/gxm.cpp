@@ -318,9 +318,9 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
         // libgxm 3.74 0x81019b3c/0x81019fb4 validate only the base format through the 0x8102200c table (U8U8U8U8
-        // and P8: valid, supported, 4-byte aligned, linear-capable). Bit 31 goes to word 0 and the swizzle to word 3.
+        // and P4/P8: valid, supported, 4-byte aligned, linear-capable). Bit 31 goes to word 0 and the swizzle to word 3.
         const uint32_t base=c.r[2]&~0x7000u;
-        if(base!=0x0c000000&&base!=0x95000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
+        if(base!=0x0c000000&&base!=0x94000000&&base!=0x95000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
         if(c.r[1]&3)return 0x805b0005;
         m.ptr(c.r[13],8);
         uint32_t width=c.r[3],height=argument(4),last=argument(5);

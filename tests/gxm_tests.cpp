@@ -32,6 +32,8 @@ int main(){try{
               call("sceGxmTextureGetFormat",{t})==0x95000000,"linear P8 sets the extended format bit");
         check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x95000000,8,8,16})&&(m.read(t,4)&0x80000000)&&
               m.read(t+4,4)==0xd5007007,"strided P8 sets the extended format bit");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x94000000,8,8,1})&&m.read(t,4)==0x83e00090&&
+              m.read(t+4,4)==0x74007007&&!call("sceGxmTextureSetPalette",{t,0x20040}),"linear P4 takes a palette");
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x95000000,8,8,1})&&
               call("sceGxmTextureSetPalette",{0,0x20000})==0x805b0004&&
               call("sceGxmTextureSetPalette",{t,0x20020})==0x805b0005&&

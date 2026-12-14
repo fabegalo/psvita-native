@@ -126,6 +126,30 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
     {
+        Machine hid;Cpu cpu;hid.map(0x1000,4096,6);
+        auto& k=*hid.kernel_objects;
+        auto call=[&](uint32_t nid,uint32_t arg,uint32_t count=0){
+            hid.imports.insert_or_assign(0x2000,Import{0x2000,0xe23fad62,nid,"SceHid"});
+            cpu.r[15]=0x2000;cpu.r[0]=arg;cpu.r[1]=count;hid.service(cpu);return cpu.r[0];
+        };
+        constexpr uint32_t enumerate=0x34bdface,subscribe=0x743a066f,unsubscribe=0x8068d61e;
+        hid.write(0x1000,42,4);
+        check(call(enumerate,0)==0x803b0001&&!call(enumerate,0x1000,8)&&hid.read(0x1000,4)==42,"empty HID bus preserves buffer");
+        k.callbacks.emplace(12,KernelObjects::Callback{"keyboard",0x3001,0,hid.current});
+        auto& cb=k.callbacks.at(12);
+        check(call(subscribe,0)==0x80024501&&!call(subscribe,12)&&!call(subscribe,12)&&
+              cb.notify_count==1&&!cb.notify_argument&&cb.notify_id==~0u,"initial HID hint only once");
+        check(!call(0x1c740a7a,12)&&cb.notify_count==2&&cb.keyboard_read_hint,"distinct HID read list");
+        k.processes.emplace(2,KernelObjects::Process{});k.thread_process[2]=2;hid.current=2;
+        check(call(unsubscribe,12)==0x80024501&&cb.keyboard_enum_hint,"foreign callback UID rejected");
+        hid.current=1;
+        check(!call(unsubscribe,12)&&!call(unsubscribe,12)&&!cb.keyboard_enum_hint&&cb.keyboard_read_hint&&
+              !call(0xf73c5fba,12)&&!cb.keyboard_read_hint&&cb.notify_count==2,"removal preserves pending hints");
+        k.keyboards[1]=37;k.keyboards[7]=85;
+        check(!call(enumerate,0x1000,~0u)&&!call(enumerate,0x1000,1)&&call(enumerate,0x1000,9)==2&&
+              hid.read(0x1000,4)==37&&hid.read(0x1004,4)==85,"keyboard scan bounds slots and packs IDs");
+    }
+    {
         Machine touch;Cpu cpu;touch.map(0x1000,4096,6);
         touch.imports.emplace(0x2000,Import{0x2000,0x3e4f4a81,0xf0704cf3,"sceTouchGetPixelDensity"});
         auto density=[&](uint32_t a,uint32_t b){

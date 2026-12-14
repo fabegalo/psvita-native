@@ -722,6 +722,13 @@ status queries. The filter capability depends on the first halfword of the
 device information record, initially zero in BSS. Readiness is independent.
 No sensor initialization, calibration or input samples are synthesized.
 
+### D28 — Shared HID peripherals (approved 2026-12-14)
+
+Selective HID enumeration and hint subscriptions use the existing kernel
+callbacks and their owning processes. Host keys mapped to Vita controls
+do not attach a guest HID keyboard. The initial bus has no keyboards.
+Physical attachment and reports remain unimplemented.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

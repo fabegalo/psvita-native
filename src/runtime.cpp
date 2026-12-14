@@ -1023,6 +1023,37 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             write(r[1]+40,flag.attributes,4);write(r[1]+44,flag.initial,4);write(r[1]+48,flag.pattern,4);
         }
     }
+    else if(im.library==0xe23fad62u&&im.nid==0x34bdfaceu){
+        // Hid 3.74 0x81003434 bounds the slot scan, then copies only live IDs.
+        if(!r[0])result=0x803b0001u;
+        else{
+            const auto& devices=kernel_objects->keyboards;
+            std::array<uint32_t,8> ids{};
+            const int limit=std::min(int32_t(r[1]),int(devices.size()));
+            for(int i=0;i<limit;++i)if(devices[i])ids[result++]=*devices[i];
+            if(result)std::memcpy(ptr(r[0],4*result,true),ids.data(),4*result);
+        }
+    }
+    else if(im.library==0xe23fad62u&&(im.nid==0x743a066fu||im.nid==0x8068d61eu||
+                                    im.nid==0x1c740a7au||im.nid==0xf73c5fbau)){
+        // Hid 3.74 0x810051d4/5484: each list deduplicates the converted
+        // callback UID. Keep membership on the object so deletion retires it.
+        auto& k=*kernel_objects;
+        auto cb=k.callbacks.find(int(r[0]));
+        const int pid=int(process_id(*this,c));
+        if(cb==k.callbacks.end()||!k.thread_process.contains(cb->second.thread)||
+           k.thread_process.at(cb->second.thread)!=pid)result=0x80024501u;
+        else{
+            auto& callback=cb->second;
+            const bool read_hint=im.nid==0x1c740a7au||im.nid==0xf73c5fbau;
+            auto& subscribed=read_hint?callback.keyboard_read_hint:callback.keyboard_enum_hint;
+            const bool enable=im.nid==0x743a066fu||im.nid==0x1c740a7au;
+            // 0x81000350 tests bit 0x10 of the driver mask, cleared at
+            // startup. An initial notification is independent of device count.
+            if(enable&&!subscribed)notify_callback(*this,callback,0);
+            subscribed=enable;
+        }
+    }
     else if(im.library==0x35c5acd4u&&im.nid==0x334e9fd3u){
         // VshBridge 3.74 0x81000838 forwards directly to Motion 0x810070c0.
         const auto id=kernel_objects->motion_device_info_id;

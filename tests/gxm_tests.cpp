@@ -14,6 +14,11 @@ int main(){try{
         cpu.r[15]=0x8001;return m.gxm.service(m,cpu,Import{0x8001,0xf76b66bd,1,name});
     };
     check(!call("sceGxmGetNotificationRegion",{}),"notification region absent before initialization");
+    m.write(0x1a14,0x51u,4);
+    check(call("sceGxmProgramGetType",{0x1a00})==1&&!call("sceGxmProgramIsDiscardUsed",{0x1a00})&&call("sceGxmProgramIsDepthReplaceUsed",{0x1a00})==1&&
+          !call("sceGxmProgramIsSpriteCoordUsed",{0x1a00})&&call("sceGxmProgramIsNativeColorUsed",{0x1a00})==1&&!call("sceGxmProgramIsFragColorUsed",{0x1a00}),
+          "program usage queries read single header bits");
+    m.write(0x1a14,0,4);
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {
         constexpr uint32_t t=0x1900;

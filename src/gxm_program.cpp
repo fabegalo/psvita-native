@@ -50,6 +50,10 @@ uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
     }
     if(name=="sceGxmProgramGetSize"){m.ptr(p,12);return m.read(p+8,4);}
     if(name=="sceGxmProgramGetType"){m.ptr(p,24);return m.read(p+20,4)&1u;}
+    // libgxm 3.74 0x8101324c-0x81013284: single bits of header word +20, no validation.
+    for(auto [query,bit]:{std::pair{"sceGxmProgramIsDiscardUsed",3u},{"sceGxmProgramIsDepthReplaceUsed",4u},
+        {"sceGxmProgramIsSpriteCoordUsed",5u},{"sceGxmProgramIsNativeColorUsed",6u},{"sceGxmProgramIsFragColorUsed",7u}})
+        if(name==query){m.ptr(p,24);return (m.read(p+20,4)>>bit)&1u;}
     if(name=="sceGxmProgramGetDefaultUniformBufferSize"){m.ptr(p,104);return m.read(p+100,4)*4u;}
     if(name=="sceGxmProgramGetParameterCount"){m.ptr(p,40);return m.read(p+36,4);}
     if(name!="sceGxmProgramGetParameter"&&name!="sceGxmProgramFindParameterByName"&&

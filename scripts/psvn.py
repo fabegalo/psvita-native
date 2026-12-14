@@ -461,6 +461,15 @@ def thumb_table_address(image,code,source,target,sites):
         # initialization of a nearby member through the same live alias.
         base=add&7
         adjust,arg,publish=struct.unpack_from('<3H',image,at+6)
+        # A scalar member can be cleared before publishing the vptr.
+        if adjust&0xf8ff==0x2000 and offset+16<=code['filesz']:
+            init=adjust>>8&7
+            if not base or reg in (0,base,init) or init==base:return None
+            if arg-(base<<3)-init not in (0x6040,0x6080):return None
+            imm,store=struct.unpack_from('<2H',image,at+12)
+            if (publish&0xffef==0xf100+reg and imm==8 and store==0x6000+(base<<3)
+                    and all(source+i in sites for i in (6,8,10,14))):return target+8
+            return None
         if (not base or reg in (0,base) or adjust&0xffef!=0xf100+reg
                 or arg!=8 or publish!=0x6000+(base<<3)
                 or source+6 not in sites or source+10 not in sites):return None

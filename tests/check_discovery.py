@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
-    for body in ('e3680831f0603160','041c11f1080020605ff0ff35a560',
+    for body in ('041c0025a56011f108002060','e3680831f0603160','041c11f1080020605ff0ff35a560',
                  'e5600831256114f118002160','c4f890500831c4f8845014f18407c4f88010',
                  'c4f8605214f51576c4f854520831c4f85012',
                  '009e0831c4f89854301cc4f88c54c4f88814',

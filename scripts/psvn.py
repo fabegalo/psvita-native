@@ -451,18 +451,50 @@ def thumb_table_address(image,code,source,target,sites):
         if imm&0xf0ff!=8:return None
         reg=imm>>8
         store=at+8
-    elif offset+22<=code['filesz'] and add&0xfff0==0xf8c0:
-        # A nested object uses STR.W for all three fields. The incoming
-        # pointer is adjusted in place before publication at the object base.
-        if any(source+j not in sites for j in (8,10,14,18)):return None
-        first,adjust,second,field,member,operand,publish,slot=struct.unpack_from('<8H',image,at+6)
-        base=add&15
-        if (reg>=8 or base>=13 or reg==base or adjust!=0x3008+(reg<<8)
-                or second!=add or publish!=add or first>>12!=field>>12 or first>>12 in (reg,15)
-                or (member&0xffef)!=0xf100+base or operand&0xf000 or operand>>8 in (base,reg,13,15)
-                or slot>>12!=reg or slot&3 or (field&4095)!=(slot&4095)+4
-                or (first&4095)!=(slot&4095)+16):return None
-        return target+8
+    elif add&0xfff0==0xf8c0 or add&0xf800==0x9800:
+        # Nested object initialization interleaves the two field stores
+        # with member address arithmetic and stack reloads. Track only a
+        # straight-line sequence ending in STR.W table,[object,#offset].
+        pos=at+4
+        base=initializer=None
+        fields=set()
+        adjusted=False
+        for _ in range(7):
+            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
+            word,arg=struct.unpack_from('<2H',image,pos)
+            if word&0xfff0==0xf8c0:
+                rn,rt,disp=word&15,arg>>12,arg&4095
+                if rn>=13 or disp&3 or rn==reg or base not in (None,rn):return None
+                if rt==reg:
+                    if adjusted and fields=={disp+4,disp+16}:return target+8
+                    return None
+                if initializer not in (None,rt) or rt==15:return None
+                base,initializer=rn,rt
+                fields.add(disp)
+                pos+=4
+                continue
+            if word&0xffef==0xf100+reg and arg&0xf0ff==8 and not adjusted:
+                reg=(arg>>8)&15
+                if reg in (13,15,base,initializer):return None
+                adjusted=True
+                pos+=4
+                continue
+            if word&0xf800==0x3000 or word&0xf800==0x9800:
+                dest=(word>>8)&7
+                if word==0x3008+(reg<<8) and not adjusted:
+                    adjusted=True
+                    pos+=2
+                    continue
+                pos+=2
+            elif word&0xfe00==0x1c00:
+                dest=word&7
+                pos+=2
+            elif word&0xfbe0==0xf100 and not arg&0x8000:
+                dest=(arg>>8)&15
+                pos+=4
+            else:return None
+            if dest in (reg,base,initializer,13,15):return None
+        return None
     elif offset+16<=code['filesz'] and add&0xf800==0x6000:
         # Interleaved constructor: STR field, ADD.W table,#8, STR next
         # field, ADDS member,base,#imm3, STR table,[base]. Require one

@@ -218,6 +218,49 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.thread_process[touch.current]=1;
         check(!sampling(false,0,0x1100)&&touch.read(0x1100,4)==1&&sampling(true,0,0)==1&&
               !sampling(true,0,0),"sampling stop returns previous bit");
+        touch.map(0x4000,0x3000,6);
+        touch.imports.emplace(0x2014,Import{0x2014,0x3e4f4a81,0x04440622,"sceTouchPeekRegion"});
+        auto peek=[&](uint32_t port,uint32_t buffer,uint32_t count,uint32_t region){
+            cpu.r[15]=0x2014;cpu.r[0]=port;cpu.r[1]=buffer;cpu.r[2]=count;cpu.r[3]=region;touch.service(cpu);return cpu.r[0];
+        };
+        std::memset(touch.ptr(0x4000,0x3000,true),0xaa,0x3000);
+        check(peek(0,0,1,0)==0x80350001&&peek(0,0x4000,0,0)==0x80350001&&peek(0,0x4000,65,0)==0x80350001&&
+              peek(2,0x4000,1,0)==0x80350001&&peek(0,0x4000,1,0x100)==0x80350001&&touch.read(0x4000,1)==0xaa,
+              "invalid peek arguments leave the buffer untouched");
+        auto zero=[&](uint32_t from,uint32_t size){
+            for(uint32_t i=0;i<size;i++)if(touch.read(from+i,1))return false;
+            return true;
+        };
+        check(peek(0,0x4000,16,1)==16&&zero(0x4000,16*0x90)&&touch.read(0x4000+16*0x90,1)==0xaa,
+              "no host panel frames yield zeroed records without contacts");
+        check(peek(1,0x4000,64,0xff)==64&&zero(0x4000,64*0x90),"rear panel accepts all 64 records");
+        auto& front=k.processes.at(1).touch_rings[0];
+        front.samples[0]={100,7,0};front.samples[1]={200,9,0};front.next=2;
+        auto record=[&](uint32_t index){
+            const uint32_t at=0x4000+index*0x90;
+            return std::array<uint32_t,4>{touch.read(at,4),touch.read(at+4,4),touch.read(at+8,4),touch.read(at+12,4)};
+        };
+        check(peek(0,0x4000,3,0)==3&&record(0)==std::array<uint32_t,4>{0,0,0,0}&&
+              record(1)==std::array<uint32_t,4>{100,0,7,0}&&record(2)==std::array<uint32_t,4>{200,0,9,0},
+              "peek returns the newest samples last");
+        check(peek(0,0x4000,1,0)==1&&record(0)==std::array<uint32_t,4>{200,0,9,0}&&front.next==2,
+              "peek does not consume samples");
+        check(peek(1,0x4000,1,0)==1&&zero(0x4000,0x90),"rear ring is independent");
+        k.touch_data_buffer[0x20]=0x55;
+        check(peek(0,0x4000,1,0)==1&&touch.read(0x4020,1)==0x55,"unwritten report bytes come from the shared buffer");
+        k.touch_data_buffer[0x20]=0;
+        front.samples[1].reports=1;
+        check(peek(0,0x4000,1,0)==1&&!touch.read(0x400c,4),"reports are withheld while sampling is off");
+        sampling(true,0,1);
+        {
+            bool failed=false;try{peek(0,0x4000,1,0);}catch(const Fault&){failed=true;}
+            check(failed,"enabled report filtering stops explicitly");
+        }
+        sampling(true,0,0);front=KernelObjects::Process::TouchRing{};
+        k.thread_process[touch.current]=2;
+        k.processes.at(1).touch_rings[0].samples[63]={5,1,0};
+        check(peek(0,0x4000,1,0)==1&&zero(0x4000,0x90),"touch rings are process-local");
+        k.thread_process[touch.current]=1;
         touch.kernel_objects->panel_hardware_flags=1;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
         check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");

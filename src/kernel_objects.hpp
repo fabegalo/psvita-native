@@ -22,8 +22,16 @@ struct KernelObjects {
         // SceTouch 3.74 0x8100146e..14bc enables region zero on each panel.
         std::array<uint8_t,2> active_touch_regions{1,1};
         // SceTouch 3.74 clears the process record at 0x81001384.
-        uint8_t touch_sampling_mask=0;};
+        uint8_t touch_sampling_mask=0;
+        // SceTouch 3.74 rings at +0xa8+port*0x3498: 64 samples of 0xd0 bytes,
+        // zeroed with the record. Only host panel frames (D25) advance them.
+        struct TouchSample {uint64_t timestamp=0;uint32_t status=0,reports=0;};
+        struct TouchRing {std::array<TouchSample,64> samples{};uint32_t next=0;};
+        std::array<TouchRing,2> touch_rings{};};
     std::map<int,Process> processes{{1,{}}};
+    // SceTouch 3.74 BSS buffer 0x81009a78: 64 SceTouchData records shared by
+    // every caller; fields a sample does not rewrite keep earlier bytes.
+    std::array<uint8_t,64*0x90> touch_data_buffer{};
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
     uint32_t model_info=0x10100;

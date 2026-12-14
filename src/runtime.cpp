@@ -1185,20 +1185,46 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
     else if(im.library==0x3e4f4a81u&&(im.nid==0xf0704cf3u||im.nid==0x10a2ca25u||im.nid==0xbd59d652u||
-                                    im.nid==0x1b9c5d14u||im.nid==0x26531526u)){
+                                    im.nid==0x1b9c5d14u||im.nid==0x26531526u||im.nid==0x04440622u)){
         const bool density=im.nid==0xf0704cf3u;
         const bool activate=im.nid==0xbd59d652u;
         const bool set_sampling=im.nid==0x1b9c5d14u;
         const bool get_sampling=im.nid==0x26531526u;
+        const bool peek_region=im.nid==0x04440622u;
         // Touch 3.74 0x81004d7c validates both pointers before the two ordered copies.
+        // PeekRegion 0x81004a2c rejects a null buffer, counts outside 1..64 and
+        // ports above 1; its filler 0x81002458 also rejects region bits above 7.
         const bool invalid_port=density?!r[0]:r[0]>1;
-        const bool invalid_arg=activate?(r[1]>7||r[2]>1):set_sampling?r[1]>1:!r[1];
+        const bool invalid_arg=activate?(r[1]>7||r[2]>1):set_sampling?r[1]>1:
+                               peek_region?(!r[1]||r[2]-1u>63u||(r[3]&~0xffu)):!r[1];
         if(invalid_port||invalid_arg)result=0x80350001u;
         else{
             auto& k=*kernel_objects;
             if(k.model_info!=0x10100||k.panel_hardware_flags||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
                 fault(r[15],im.nid,"touch is only verified for the retail PCH-1000 Wi-Fi panel");
-            if(set_sampling||get_sampling){
+            if(peek_region){
+                // 0x81003b84 without the read bit: copy min(count,64) samples
+                // ending at the newest, without moving any read position.
+                // Each record gets timestamp, status and reportNum 0; reports
+                // are added only while sampling is on (flag bit 31).
+                auto& process=k.processes.at(int(process_id(*this,c)));
+                const auto& ring=process.touch_rings[r[0]];
+                const bool sampling=(process.touch_sampling_mask>>r[0])&1;
+                const uint32_t count=std::min(r[2],64u);
+                uint32_t slot=ring.next;
+                for(uint32_t i=count;i--;){
+                    slot=slot?slot-1:63;
+                    const auto& sample=ring.samples[slot];
+                    if(sampling&&sample.reports)fault(r[15],r[3],"touch report region filtering is not implemented");
+                    uint8_t* record=k.touch_data_buffer.data()+i*0x90;
+                    std::memcpy(record,&sample.timestamp,8);
+                    std::memcpy(record+8,&sample.status,4);
+                    std::memset(record+12,0,4);
+                }
+                // 0x81004a86 copies the whole shared records to the caller.
+                std::memcpy(ptr(r[1],count*0x90,true),k.touch_data_buffer.data(),count*0x90);
+                result=count;
+            }else if(set_sampling||get_sampling){
                 // 0x810028bc returns the previous bit even for a repeated
                 // request. 0x81004c0c copies the current bit on success only.
                 auto& mask=k.processes.at(int(process_id(*this,c))).touch_sampling_mask;

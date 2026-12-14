@@ -29,7 +29,11 @@ data=bytes.fromhex(
     'd0ef300a704700bf'
     'f4ff402cfeff211c704700bf6fecfdf3011cbcf31eff2fe1'
     '5006e1075005e117521ea3e75230ffe71eff2fe1'
-    '80fd6ff21eff2fe142ef608d68efe08f48efe48f704700bf')
+    '80fd6ff21eff2fe142ef608d68efe08f48efe48f704700bf'
+    '42ffa32d42ffa44de0ffb690faffa420a0ef400960ff016e36ee900bf9ff8105f9ff8137704700bf'
+    'a165fbf3b17f67f2b88861f32196f9f3faa0c0f31eff2fe1400d00f3'
+    '4aefa99e704700bf'
+    'e0ffb2a5e0ffb024e0efb695e0ffc12148effa4d704700bf912580f3901480f34220b8f36445a5f2186d27f21eff2fe1')
 if len(sys.argv)>2:
     data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

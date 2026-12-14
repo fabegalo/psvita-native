@@ -368,3 +368,45 @@ extract_arm:
     vmin.f32 q12, q12, q8
     vmax.f32 q12, q12, q10
     bx lr
+.balign 4
+pair_thumb:
+    vpadd.f32 d18, d18, d19
+    vpadd.f32 d20, d18, d20
+    vshr.u64 d25, d22, #32
+    vtrn.32 d18, d20
+    vmul.f32 d0, d0, d0[0]
+    vcgt.f32 d22, d0, d1
+    vmov.32 r0, d22[1]
+    vcle.f32 d16, d1, #0
+    vneg.f32 d19, d1
+    bx lr
+.balign 4
+.arm
+root_arm:
+    vrsqrte.f32 d22, d17
+    vrsqrts.f32 d23, d23, d17
+    vceq.i32 d24, d17, d24
+    vclt.f32 d25, d17, #0
+    vshr.u64 q13, q13, #64
+    bx lr
+    .word 0xf3000d40
+.thumb
+    vceq.f32 d25, d26, d25
+    bx lr
+.balign 4
+matrix_thumb:
+    vsli.64 d26, d18, #32
+    vsri.64 d18, d16, #32
+    vshl.i64 d25, d22, #32
+    vmla.f32 q9, q8, d1[0]
+    vmla.f32 q10, q12, q13
+    bx lr
+.balign 4
+.arm
+insert_arm:
+    vsli.64 d2, d1, #0
+    vsri.64 d1, d0, #64
+    vrev64.32 q1, q1
+    vmls.f32 d4, d5, d4[1]
+    vmls.f32 d6, d7, d8
+    bx lr

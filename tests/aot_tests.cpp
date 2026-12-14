@@ -260,6 +260,41 @@ int main(){try{
     if(clamp.v[51]!=0x3f800000||clamp.fpscr!=0x00400010)throw Fault("NEON add ignores VFP rounding mode");
     reachable_code(reached,clamp,2);
     if(clamp.v[48]||clamp.sf(49)!=0.5f||clamp.sf(50)!=1.f||clamp.sf(51)!=1.f)throw Fault("Thumb NEON clamp");
+    Cpu pairs;pairs.r[15]=0x13b1;
+    for(unsigned i=0;i<6;i++)pairs.sf(36+i,float(i+1));
+    pairs.v[45]=0x81234567;pairs.sf(0,2);pairs.sf(1,3);pairs.sf(2,5);pairs.v[3]=0x80000000;
+    reachable_code(reached,pairs,9);
+    if(pairs.sf(36)!=3||pairs.sf(37)!=10||pairs.sf(40)!=7||pairs.sf(41)!=11||
+       pairs.v[50]!=0x81234567||pairs.v[51])throw Fault("pairwise reduction, shift and transpose");
+    if(pairs.sf(0)!=4||pairs.sf(1)!=6||pairs.v[44]||pairs.r[0]!=0xffffffffu||
+       pairs.v[32]||pairs.v[33]!=0xffffffffu||pairs.sf(38)!=-5||pairs.v[39])throw Fault("scalar multiply alias or NEON predicate");
+    Cpu root;root.r[15]=0x13d8;root.sf(34,1);root.sf(35,-1);root.sf(46,1);root.sf(47,1);root.sf(48,1);
+    for(unsigned i=52;i<56;i++)root.v[i]=0xffffffffu;
+    reachable_code(reached,root,5);
+    if(root.v[44]!=0x3f7f8000||root.v[45]!=0x7fc00000||root.fpscr!=1||
+       root.sf(46)!=1||root.sf(47)!=2||root.v[48]!=0xffffffffu||root.v[49]||
+       root.v[50]||root.v[51]!=0xffffffffu)throw Fault("ARM reciprocal square root and masks");
+    for(unsigned i=52;i<56;i++)if(root.v[i])throw Fault("VSHR.U64 full width");
+    root.r[15]=0x13f0;stopped=false;
+    try{reachable_code(reached,root,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("invalid VPADD quad group");
+    root.r[15]=0x13f5;root.fpscr=0;root.v[50]=0x80000000;root.v[51]=0x7fc00001;
+    reachable_code(reached,root,1);
+    if(root.v[50]!=0xffffffffu||root.v[51]||root.fpscr)throw Fault("VCEQ.F32 compares signed zeros and quiet NaN");
+    Cpu matrix;matrix.r[15]=0x13fd;
+    for(unsigned j=0;j<4;j++){matrix.sf(32+j,float(j+1));matrix.sf(36+j,3);matrix.sf(40+j,1);matrix.sf(48+j,2);matrix.sf(52+j,4);}
+    matrix.sf(44,5);matrix.sf(2,2);
+    reachable_code(reached,matrix,3);
+    if(matrix.sf(52)!=4||matrix.sf(53)!=3||matrix.sf(36)!=2||matrix.sf(37)!=3||matrix.v[50]||matrix.sf(51)!=5)
+        throw Fault("64-bit shifts preserve the correct half");
+    reachable_code(reached,matrix,2);
+    if(matrix.sf(36)!=4||matrix.sf(39)!=11||matrix.sf(40)!=9||matrix.sf(41)!=7||matrix.sf(43)!=21)
+        throw Fault("vector and scalar VMLA");
+    matrix.r[15]=0x1414;matrix.v[2]=1;matrix.v[3]=2;matrix.sf(8,5);matrix.sf(9,2);matrix.sf(10,3);matrix.sf(11,4);
+    matrix.sf(12,1);matrix.v[14]=0x3f800001;matrix.v[16]=0x3f7ffffe;
+    reachable_code(reached,matrix,5);
+    if(matrix.v[2]!=1||matrix.v[3]!=2||matrix.v[4]!=2||matrix.v[5]!=1||matrix.sf(8)!=-1||matrix.sf(9)!=-6||
+       matrix.v[12]||!(matrix.fpscr&16))throw Fault("full-width insert and separately rounded VMLS");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

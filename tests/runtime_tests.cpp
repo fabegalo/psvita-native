@@ -1,6 +1,7 @@
 #include <psvn/runtime.hpp>
 #include "../src/kernel_objects.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <fstream>
@@ -84,6 +85,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         Cpu reciprocal;reciprocal.v[0]=test[0];reciprocal.v[1]=test[1];reciprocal.fpscr=0xfbf79f00;reciprocal.fp_binary(10,false,0,0,1);
         check(reciprocal.v[0]==test[2]&&reciprocal.fpscr==(0xfbf79f00|test[3]),"Armv7 reciprocal step rounds its multiply separately, handles zero-times-infinity and retains sticky exceptions");
     }
+    // Independent midpoint reference for both exponent parities and all 128 bins.
+    for(unsigned exponent:{126u,127u})for(unsigned bin=0;bin<128;bin++){
+        Cpu estimate;estimate.fpscr=0xfbf79f00;
+        estimate.v[0]=(exponent<<23)|(bin<<16);
+        const double midpoint=(1.0+(bin+0.5)/128.0)*(exponent==126?0.5:0.25);
+        const auto rounded=unsigned(std::lround(256.0/std::sqrt(midpoint)));
+        estimate.fp_binary(19,false,0,0,0);
+        check(estimate.v[0]==(((380-exponent)/2<<23)|((rounded-256)<<15))&&estimate.fpscr==0xfbf79f00,
+              "VRSQRTE.F32 mantissa bin and standard controls");
+    }
+    for(auto test:std::array<std::array<uint32_t,3>,6>{{
+        {0,0x7f800000,2},{0x80000001,0xff800000,0x82},{0x7f800000,0,0},
+        {0xff800000,0x7fc00000,1},{0xffc12345,0x7fc00000,0},{0x7f812345,0x7fc00000,1}
+    }}){
+        Cpu estimate;estimate.v[0]=test[0];estimate.fp_binary(19,false,0,0,0);
+        check(estimate.v[0]==test[1]&&estimate.fpscr==test[2],"VRSQRTE.F32 exceptional operand");
+    }
+    Cpu refinement;refinement.v[0]=0x7f800000;refinement.v[1]=0;
+    refinement.fp_binary(20,false,2,0,1);
+    check(refinement.v[2]==0x3fc00000&&!refinement.fpscr,"VRSQRTS.F32 infinity times zero");
     Machine m;m.map(0x1000,16,6);m.write(0x1001,0x12345678,4);
     check(m.read(0x1001,4)==0x12345678,"unaligned little-endian memory");
     try{m.map(0x1008,8,6);throw std::runtime_error("overlap accepted");}catch(const Fault&){}

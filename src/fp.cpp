@@ -72,36 +72,71 @@ uint32_t neon_arithmetic(Cpu& cpu,unsigned op,uint32_t a,uint32_t b){
     if(exponent>=255){cpu.fpscr|=0x14;return sign|0x7f800000u;}
     return sign|(uint32_t(exponent)<<23)|(significand&0x7fffffu);
 }
-uint32_t neon_reciprocal(Cpu& cpu,uint32_t value){
+uint32_t neon_reciprocal(Cpu& cpu,uint32_t value,bool root){
     value=neon_unpack(cpu,value);uint32_t magnitude=value&0x7fffffffu,sign=value&0x80000000u;
     if(magnitude>0x7f800000u){if(!(value&0x400000u))cpu.fpscr|=1;return 0x7fc00000u;}
-    if(magnitude==0x7f800000u)return sign;
     if(!magnitude){cpu.fpscr|=2;return sign|0x7f800000u;}
+    if(root&&sign){cpu.fpscr|=1;return 0x7fc00000u;}
+    if(magnitude==0x7f800000u)return sign;
     unsigned exponent=magnitude>>23;
+    if(root){
+        // ARM RecipSqrtEstimate: compare the squared half-integer rounding
+        // boundaries with the midpoint of the selected mantissa bin.
+        unsigned midpoint=257+2*((value>>16)&127);
+        if(!(exponent&1))midpoint*=2;
+        unsigned lo=256,hi=512;
+        while(lo+1<hi){
+            unsigned mid=(lo+hi)/2,edge=2*mid-1;
+            if(midpoint*edge*edge<(1u<<28))lo=mid;
+            else hi=mid;
+        }
+        return ((380-exponent)/2<<23)|((lo-256)<<15);
+    }
     if(exponent>=253){cpu.fpscr|=8;return sign;}
     // Quantize the normalized operand to a 1/512 bin and round its midpoint reciprocal to 1/256.
     unsigned denominator=2*(256+((value&0x7fffffu)>>15))+1;
     unsigned estimate=262144/denominator+(2*(262144%denominator)>=denominator?1:0);
     return sign|((253-exponent)<<23)|((estimate-256)<<15);
 }
-uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b){
+uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b,bool root){
     a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
     uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu;
-    if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa))return 0x40000000u;
+    if((aa==0x7f800000u&&!bb)||(bb==0x7f800000u&&!aa))return root?0x3fc00000u:0x40000000u;
     auto product=neon_arithmetic(cpu,8,a,b);
     if((product&0x7fffffffu)>0x7f800000u)return 0x7fc00000u;
     if((product&0x7fffffffu)==0x7f800000u)return product^0x80000000u;
     Environment env(cpu,true);
-    // Armv7 rounds the product before subtracting it from two. This difference cannot be subnormal.
-    volatile float operand=std::bit_cast<float>(product),result=2.0f-operand;
+    // Armv7 rounds the product before the subtraction in both refinement steps.
+    volatile float operand=std::bit_cast<float>(product),result=root?(3.0f-operand)*0.5f:2.0f-operand;
     return std::bit_cast<uint32_t>(float(result));
 }
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
-    if(op>=8&&op<=14){
+    if(op>=8&&op<=23){
         if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
-        v.at(vd)=op==9?neon_reciprocal(*this,v.at(vn)):op==10?neon_reciprocal_step(*this,v.at(vn),v.at(vm)):
-            neon_arithmetic(*this,op,v.at(vn),v.at(vm));return;
+        if(op==15){ // VPADD.F32 reads both D registers before either result is written.
+            auto x=neon_arithmetic(*this,11,v.at(vn),v.at(vn+1));
+            auto y=neon_arithmetic(*this,11,v.at(vm),v.at(vm+1));
+            v.at(vd)=x;v.at(vd+1)=y;
+        }else if((op>=16&&op<=18)||op==21){
+            auto a=neon_unpack(*this,v.at(vn)),b=(op==16||op==21)?neon_unpack(*this,v.at(vm)):0u;
+            if((a&0x7fffffffu)>0x7f800000u||(b&0x7fffffffu)>0x7f800000u){
+                auto signaling=[](uint32_t x){return (x&0x7fffffffu)>0x7f800000u&&!(x&0x400000u);};
+                if(op!=21||signaling(a)||signaling(b))fpscr|=1;
+                v.at(vd)=0;
+            }else{
+                float x=std::bit_cast<float>(a),y=std::bit_cast<float>(b);
+                bool pass=op==16?x>y:op==17?x<=0.f:op==18?x<0.f:x==y;
+                v.at(vd)=pass?0xffffffffu:0;
+            }
+        }else if(op==22||op==23){
+            // Cortex-A9 VMLA/VMLS round the product separately from the sum.
+            auto product=neon_arithmetic(*this,8,v.at(vn),v.at(vm));
+            v.at(vd)=neon_arithmetic(*this,op==22?11:12,v.at(vd),product);
+        }else if(op==9||op==19)v.at(vd)=neon_reciprocal(*this,v.at(vn),op==19);
+        else if(op==10||op==20)v.at(vd)=neon_reciprocal_step(*this,v.at(vn),v.at(vm),op==20);
+        else v.at(vd)=neon_arithmetic(*this,op,v.at(vn),v.at(vm));
+        return;
     }
     Environment env(*this);
     if(dp)df(vd,binary(op,df(vn),df(vm),df(vd)));else sf(vd,binary(op,sf(vn),sf(vm),sf(vd)));

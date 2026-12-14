@@ -249,29 +249,86 @@ static std::string emit(const arm_insn& i) {
             return "{uint64_t out=0;for(unsigned j=0;j<4;j++){uint32_t x=c.v["+lit(source*2)+"+j];"
                    "out|=uint64_t("+expr+")<<(16*j);}c.v["+lit(dest*2)+"]=uint32_t(out);c.v["+lit(dest*2+1)+"]=uint32_t(out>>32);}";
         }
+        // Normalize the two Advanced SIMD opcode prefixes for the shared lane forms.
+        const bool thumb=i.mode==ARM_T32;
+        const unsigned d=((w>>12)&15)|((w>>18)&16),n=((w>>16)&15)|((w>>3)&16),m=(w&15)|((w>>1)&16);
+        const unsigned lanes=w&64?4:2;
+        if((w&0xffb00f50u)==(thumb?0xff000d00u:0xf3000d00u))
+            return "c.fp_binary(15,false,"+lit(2*d)+","+lit(2*n)+","+lit(2*m)+");";
+        unsigned shift_form=w&0xff800f90u;
+        bool shr=shift_form==(thumb?0xff800090u:0xf3800090u),shl=shift_form==(thumb?0xef800590u:0xf2800590u);
+        bool sri=shift_form==(thumb?0xff800490u:0xf3800490u),sli=shift_form==(thumb?0xff800590u:0xf3800590u);
+        if(shr||shl||sri||sli){
+            unsigned shift=shr||sri?64-(h&63):h&63;
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid NEON shift quad group");
+            auto pair=[&](unsigned reg){return "(uint64_t(c.v["+lit(2*reg)+"+j])|(uint64_t(c.v["+lit(2*reg+1)+"+j])<<32))";};
+            std::string value=shift==64?"0ull":pair(m)+(shr||sri?">>":"<<")+lit(shift);
+            if(sli||sri){
+                uint64_t keep=shift==64?~0ull:sli?~(~0ull<<shift):~(~0ull>>shift);
+                value+="|("+pair(d)+"&"+std::to_string(keep)+"ull)";
+            }
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j+=2){uint64_t x="+value+";c.v["+lit(2*d)+"+j]=uint32_t(x);c.v["+lit(2*d+1)+"+j]=uint32_t(x>>32);}}";
+        }
+        if((w&0xffbf0f90u)==(thumb?0xffb80000u:0xf3b80000u)){
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VREV64.32 quad group");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j+=2){auto low=c.v["+lit(2*m)+"+j];c.v["+lit(2*d)+"+j]=c.v["+lit(2*m+1)+"+j];c.v["+lit(2*d+1)+"+j]=low;}}";
+        }
+        if((w&0xffbf0f90u)==(thumb?0xffba0080u:0xf3ba0080u)){
+            if(d==m||(lanes==4&&((d|m)&1)))throw std::runtime_error("invalid VTRN.32 operands");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j+=2)std::swap(c.v["+lit(2*d+1)+"+j],c.v["+lit(2*m)+"+j]);}";
+        }
+        unsigned scalar_form=w&(thumb?0xefb00f50u:0xfeb00f50u);
+        bool mul=scalar_form==(thumb?0xefa00940u:0xf2a00940u);
+        bool mla=scalar_form==(thumb?0xefa00140u:0xf2a00140u);
+        bool mls=scalar_form==(thumb?0xefa00540u:0xf2a00540u);
+        if(mul||mla||mls){
+            // Write the selected source lane last if it aliases Vd.
+            unsigned count=w&(1u<<(thumb?28:24))?4:2,scalar=2*(w&15)+((w>>5)&1);
+            if(count==4&&((d|n)&1))throw std::runtime_error("invalid VMUL scalar quad group");
+            auto lane=[&](unsigned j){return "c.fp_binary("+lit(mul?8:mla?22:23)+",false,"+lit(2*d+j)+","+lit(2*n+j)+","+lit(scalar)+");";};
+            std::string code;
+            for(unsigned j=0;j<count;j++)if(2*d+j!=scalar)code+=lane(j);
+            if(scalar>=2*d&&scalar<2*d+count)code+=lane(scalar-2*d);
+            return code;
+        }
+        unsigned unary=w&0xffbf0f90u;
+        bool negative=unary==(thumb?0xffb90780u:0xf3b90780u);
+        bool le=unary==(thumb?0xffb90580u:0xf3b90580u),lt=unary==(thumb?0xffb90600u:0xf3b90600u);
+        if(negative||le||lt){
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid unary NEON quad group");
+            auto operation=negative?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]^0x80000000u;":
+                "c.fp_binary("+lit(le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,0);";
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
+        }
+        bool equal32=(w&0xffb00f10u)==(thumb?0xff200810u:0xf3200810u);
         bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);
         bool greater32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xff200300u:0xf3200300u);
-        if(add32||greater32){
+        if(add32||greater32||equal32){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if(words==4&&((dest|left|right)&1))throw std::runtime_error("invalid NEON integer quad group");
             return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t a=c.v["+lit(left*2)+"+j],b=c.v["+lit(right*2)+"+j];"
-                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":"a>b?0xffffffffu:0u")+";}}";
+                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":equal32?"a==b?0xffffffffu:0u":"a>b?0xffffffffu:0u")+";}}";
         }
         bool reciprocal=i.mode==ARM_T32?(w&0xffbf0f90u)==0xffbb0500u:(w&0xffbf0f90u)==0xf3bb0500u;
-        if(reciprocal){
+        bool root=unary==(thumb?0xffbb0580u:0xf3bb0580u);
+        if(reciprocal||root){
             unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16),words=w&64?4:2;
             if(words==4&&((dest|source)&1))throw std::runtime_error("invalid NEON reciprocal quad group");
-            return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary(9,false,"+lit(dest*2)+"+j,"+lit(source*2)+"+j,0);}";
+            return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary("+lit(root?19:9)+",false,"+lit(dest*2)+"+j,"+lit(source*2)+"+j,0);}";
         }
         bool step=i.mode==ARM_T32?(w&0xffa00f10u)==0xef000f10u:(w&0xffa00f10u)==0xf2000f10u;
         bool vector_multiply=i.mode==ARM_T32?(w&0xffa00f10u)==0xff000d10u:(w&0xffa00f10u)==0xf3000d10u;
         bool sum=(w&0xff900f10u)==(i.mode==ARM_T32?0xef000d00u:0xf2000d00u);
         bool extreme=(w&0xff900f10u)==(i.mode==ARM_T32?0xef000f00u:0xf2000f00u);
-        if(vector_multiply||step||sum||extreme){
+        bool root_step=(w&0xffb00f10u)==(thumb?0xef200f10u:0xf2200f10u);
+        bool gt=(w&0xffb00f10u)==(thumb?0xff200e00u:0xf3200e00u);
+        bool eq=(w&0xffb00f10u)==(thumb?0xef000e00u:0xf2000e00u);
+        bool accumulate=(w&0xff900f10u)==(thumb?0xef000d10u:0xf2000d10u);
+        if(vector_multiply||step||sum||extreme||root_step||gt||eq||accumulate){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if((w&(1u<<20))||(words==4&&((dest|left|right)&1)))throw std::runtime_error("invalid/unsupported NEON floating multiply encoding");
             bool alternate=w&(1u<<21);
-            unsigned op=sum?(alternate?12:11):extreme?(alternate?13:14):step?10:8;
+            unsigned op=accumulate?(alternate?23:22):sum?(alternate?12:11):extreme?(alternate?13:14):step?10:root_step?20:gt?16:eq?21:8;
             return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary("+lit(op)+",false,"+lit(dest*2)+"+j,"+lit(left*2)+"+j,"+lit(right*2)+"+j);}";
         }
         bool reverse=i.mode==ARM_T32?(h&0xfff0)==0xfa90&&(tail&0xf0f0)==0xf0a0:
@@ -356,6 +413,11 @@ static std::string emit(const arm_insn& i) {
     if(i.width==4&&(i.mode==ARM_T32||(i.raw>>28)!=15)){
         auto w=i.raw;
         if((w&0xffff0fff)==0xee1d0f70&&((w>>12)&15)!=15)return D((w>>12)&15,"c.tpidruro");
+        if((w&0x0fd00f7fu)==0x0e100b10u&&(i.mode==ARM_A32||(w>>28)==14)){
+            unsigned rt=(w>>12)&15,source=((w>>16)&15)|((w>>3)&16);
+            if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMOV.32 destination");
+            return D(rt,"c.v["+lit(2*source+((w>>21)&1))+"]");
+        }
         if((w&0x0f900f5fu)==0x0e800b10u){
             unsigned d=((w>>16)&15)|(((w>>7)&1)<<4),rt=(w>>12)&15;
             bool byte=w&(1u<<22),half=w&32,quad=w&(1u<<21);

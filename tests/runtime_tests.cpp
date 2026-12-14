@@ -725,6 +725,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");
     endpoint.r[15]=0x320e;endpoint.r[0]=0;endpoint.r[1]=0xffffffffu;ipc.service(endpoint);
     check(endpoint.r[0]==0&&!apps.ctrl_remapping_enabled,"null remapping resets the real enable state and ignores the unused second register");
+    {
+        ipc.imports.emplace(0x32f0,Import{0x32f0,0xd197e3c7,0x324f1b66,"sceCtrlGetControllerPortInfo"});
+        auto port_info=[&](uint32_t out){endpoint.r[15]=0x32f0;endpoint.r[0]=out;ipc.service(endpoint);return endpoint.r[0];};
+        std::memset(ipc.ptr(0x1700,17,true),0xaa,17);
+        check(port_info(0)==0x80340001u&&!port_info(0x1700)&&ipc.read(0x1700,4)==1&&ipc.read(0x1704,4)==0&&
+              ipc.read(0x1708,4)==0&&ipc.read(0x170c,4)==0&&ipc.read(0x1710,1)==0xaa,
+              "PCH-1000 port info reports only the built-in controller without a virtual driver");
+        apps.model_info=0x20000;blocked=false;
+        try{port_info(0x1700);}catch(const Fault&){blocked=true;}
+        check(blocked,"PS TV loads ds3.skprx, so its port info stops until the driver is modelled");
+        apps.model_info=0x10100;
+    }
     for(auto [index,name]:{std::pair<unsigned,const char*>{0,"sceCtrlPeekBufferPositive"},{1,"sceCtrlPeekBufferPositive2"}}){
         ipc.imports.emplace(0x3218+index*4,Import{0x3218+index*4,1,1,name});
         ipc.input_replay={{0,0x4318}};std::memset(ipc.ptr(0x1700,32,true),0xaa,32);

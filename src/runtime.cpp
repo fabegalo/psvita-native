@@ -1912,6 +1912,17 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         poll();auto& thread=threads.at(current);thread.wake=(microseconds/16667+1)*16667;thread.state=Thread::waiting;
     }
     else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
+    else if(im.library==0xd197e3c7u&&im.nid==0x324f1b66u){
+        // Ctrl 3.74 0x81006c0c/0x81005e10: null fails; with no virtual controller
+        // driver (only PS TV's psp2config loads ds3.skprx) the 16 bytes are
+        // cleared and port 0 reports the built-in controller (type 1).
+        if(!r[0])result=0x80340001u;
+        else{
+            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"controller ports for this model_info are not implemented");
+            std::array<uint8_t,16> info{};info[0]=1;
+            std::memcpy(ptr(r[0],16,true),info.data(),16);
+        }
+    }
     else if(n=="sceCtrlSetButtonRemappingInfo"){
         // Ctrl 3.74 0x81006e54 / 0x810061a0: null disables remapping without reading r1 or erasing the map.
         if(r[0])fault(r[15],im.nid,"non-null controller remapping table is not audited");

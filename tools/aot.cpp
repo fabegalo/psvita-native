@@ -578,10 +578,16 @@ static std::string emit(const arm_insn& i) {
             else if(tail&16)throw std::runtime_error("invalid multiply accumulate");
             return D((tail>>8)&15,value);
         }
-        if((h&0xfff0)==0xfb10&&(tail&0xf0c0)==0xf000){
+        if((h&0xfff0)==0xfb10&&!(tail&0xc0)){
+            unsigned acc=tail>>12,rd=(tail>>8)&15;
+            auto bad=[](unsigned r){return r==13||r==15;};
+            if(bad(h&15)||bad(tail&15)||bad(rd)||acc==13)throw std::runtime_error("invalid Thumb signed halfword multiply");
             auto a="int32_t(int16_t("+R(h&15)+">>"+lit((tail&32)?16:0)+"))";
             auto b="int32_t(int16_t("+R(tail&15)+">>"+lit((tail&16)?16:0)+"))";
-            return D((tail>>8)&15,"uint32_t("+a+"*"+b+")");
+            if(acc==15)return D(rd,"uint32_t("+a+"*"+b+")");
+            // SMLAxy wraps the sum and sets sticky Q on signed overflow.
+            return "{int64_t sum=int64_t(int32_t("+R(acc)+"))+"+a+"*"+b+
+                ";if(sum!=int32_t(uint32_t(sum)))c.cpsr|=0x08000000u;"+D(rd,"uint32_t(sum)")+"}";
         }
         if(((h&0xfff0)==0xfb80||(h&0xfff0)==0xfba0||(h&0xfff0)==0xfbc0||(h&0xfff0)==0xfbe0)&&!(tail&0xf0)){
             bool sign=(h&32)==0,acc=h&64;unsigned lo=tail>>12,hi=(tail>>8)&15;

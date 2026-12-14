@@ -347,6 +347,18 @@ int main(){try{
         const auto expected=j==4?insert.r[0]:j==5?insert.r[1]:j==34?insert.r[10]:j==35?insert.r[9]:0xdeadbeefu;
         if(insert.v[j]!=expected)throw Fault("VMOV.32 changed unrelated lanes");
     }
+    Cpu mac;mac.r[15]=0x14b1;mac.r[9]=0xfffe0003;mac.r[4]=0x0004ffff;
+    mac.r[11]=0x80000001;mac.cpsr=0xa0000000;
+    for(auto expected:{0x7ffffffeu,0x8000000au,0x8000000cu,0x80000004u}){
+        reachable_code(reached,mac,1);
+        if(mac.r[11]!=expected||mac.cpsr!=0xa8000000)throw Fault("SMLAxy halves, wrap or sticky Q");
+    }
+    mac.r[15]=0x14b1;mac.r[11]=4;mac.cpsr=0x20000000;
+    reachable_code(reached,mac,1);
+    if(mac.r[11]!=1||mac.cpsr!=0x20000000)throw Fault("exact SMLABB must preserve flags");
+    mac.r[15]=0x14c5;stopped=false;
+    try{reachable_code(reached,mac,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("Thumb SMLABB must reject SP as accumulator");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

@@ -1634,6 +1634,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             kernel_objects->sdstor_active|=(1u<<2)|(1u<<4);
         }
     }
+    // IoFileMgr 3.74, 0x81011ee8 (open): before VFS lookup, a path without
+    // a device separator must start with '/'. This includes the empty string.
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&[&]{
+        const auto path=string(r[0]);
+        return path.size()<0x400&&!path.starts_with('/')&&path.find(':')==std::string::npos;
+    }()){
+        result=0x80010016u;
+    }
     else if((n=="sceIoOpen"||n=="_sceIoOpen")&&string(r[0]).rfind("sdstor0:",0)==0){
         // D14: the SdStor 3.74 lookup vop (0x810032e1) returns 0x80010013 when the eMMC partition table has no such partition;
         // IoFileMgr open (0x81001b29, 0x81016274, 0x81002cc0) passes it through. The generic VFS walk 0x81008b35 is not audited.

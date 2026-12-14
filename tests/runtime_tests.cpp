@@ -992,6 +992,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             for(unsigned i=0;i<27;i++)model_query.write(0x9040+i,"sdstor0:int-lp-ign-userext"[i],1);
             for(unsigned i=0;i<24;i++)model_query.write(0x9060+i,"sdstor0:int-lp-ign-user"[i],1);
             auto open=[&](uint32_t path){model_cpu.r[15]=0x3fe0;model_cpu.r[0]=path;model_cpu.r[1]=1;model_cpu.r[2]=0;model_cpu.r[3]=0x9100;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(open(0x9080)==0x80010016u,"empty paths fail before mount lookup");
+            model_query.write(0x9080,'x',1);
+            check(open(0x9080)==0x80010016u,"relative paths without a device are invalid");
+            model_query.write(0x9081,':',1);
+            blocked=false;try{open(0x9080);}catch(const Fault&){blocked=true;}check(blocked,"unknown devices still stop");
             blocked=false;try{open(0x9040);}catch(const Fault&){blocked=true;}check(blocked,"a console without a partition map cannot report a missing partition");
             k.emmc_absent.emplace(std::set<std::string>{"userext"});
             check(open(0x9040)==0x80010013u,"a partition declared absent fails like a missing eMMC partition");

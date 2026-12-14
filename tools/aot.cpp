@@ -9,6 +9,11 @@ extern "C" {
 #include <iostream>
 #include <cctype>
 #include <set>
+#include <map>
+#include <optional>
+#include <array>
+#include <bit>
+#include <cstring>
 #include <filesystem>
 
 static std::string emit(const arm_insn&);
@@ -47,16 +52,42 @@ struct Reachability {
     size_t sites=0;
     bool decoded(size_t offset) const {return (state[offset]&0x80)!=0;}
 };
-static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external) {
+// Offline evidence from the module: relocated MOVW/MOVT sites and data slots,
+// and, when the module info has an ARM EHABI index, the end of its executable
+// text and every indexed function start.
+struct Evidence {
+    std::map<uint32_t,uint32_t> code,data,functions;
+    std::optional<uint32_t> text_end;
+    // A derived site must lie in the text and share its function's ISA.
+    bool executable(uint32_t pc) const {
+        if(!text_end)return true;
+        if((pc&~1u)>=*text_end)return false;
+        // Bit 0 or halfword alignment proves Thumb; some Thumb assembly omits
+        // bit 0, so a word-aligned even start admits either ISA.
+        auto it=functions.upper_bound(pc&~1u);
+        return it!=functions.begin()&&((pc&1)||!((--it)->second&3));
+    }
+};
+enum class Origin{seed,flow,pointer};
+static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external,const Evidence& evidence) {
     std::ifstream seeds(entries);if(!seeds)throw std::runtime_error("AOT entry manifest missing");
     std::vector<std::pair<uint32_t,unsigned>> pending;
     Reachability reached;
     reached.state.resize(bytes.size()+1); // Last byte may carry the Thumb bit.
     size_t visited=0;
-    auto push=[&](uint32_t pc,unsigned it){
+    // Derived flow cannot leave an indexed module's text, so every Thumb
+    // halfword and ARM word position in it, plus the bounded seeds, bounds the
+    // sites. Without that evidence a fixed budget guards against data runs.
+    size_t site_budget=1500000;
+    if(evidence.text_end){size_t text=*evidence.text_end-base;site_budget=text/2+text/4+262144;}
+    // Direct control flow cannot leave a relocatable module: imports go through
+    // stubs. Such a branch, or flow into rodata or the other ISA, is data decoded
+    // as code, so it is not followed. Explicit and evidence-backed seeds stay.
+    auto push=[&](uint32_t pc,unsigned it,Origin origin=Origin::flow){
         auto address=pc&~1u;
-        if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){external.insert(pc);return;}
+        if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){if(origin!=Origin::flow)external.insert(pc);return;}
         if(!(pc&1)&&(pc&3))return;
+        if(origin!=Origin::seed&&!evidence.executable(pc))return;
         auto& state=reached.state[pc-base];
         if(state&(1u<<it))return;
         if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");
@@ -65,15 +96,15 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
     };
     std::string value;while(seeds>>value){size_t used;auto pc=std::stoull(value,&used,0);
         if(used!=value.size()||pc>0xffffffffull||(pc&~1ull)<base||(pc&~1ull)>=uint64_t(base)+bytes.size()||(!(pc&1)&&(pc&3)))throw std::runtime_error("invalid AOT entry/mode");
-        push(uint32_t(pc),0);if(pending.size()>262144)throw std::runtime_error("AOT entry manifest exceeds budget");}
+        push(uint32_t(pc),0,Origin::seed);if(pending.size()>262144)throw std::runtime_error("AOT entry manifest exceeds budget");}
     if(!seeds.eof())throw std::runtime_error("invalid AOT entry manifest");
     while(!pending.empty()) {
         auto [pc,it]=pending.back();pending.pop_back();
-        if(++visited>3000000)throw std::runtime_error("offline reachability exceeds site budget");
+        if(++visited>2*site_budget)throw std::runtime_error("offline reachability exceeds site budget");
         auto mode=pc&1?ARM_T32:ARM_A32;arm_insn instruction;
         if(!decode_instruction(bytes,base,pc&~1u,mode,instruction))continue;
         if(!reached.decoded(pc-base)){
-            if(++reached.sites>1500000)throw std::runtime_error("offline reachability exceeds site budget");
+            if(++reached.sites>site_budget)throw std::runtime_error("offline reachability exceeds site budget");
             reached.state[pc-base]|=0x80;
         }
         bool conditional=mode==ARM_T32?it!=0:((instruction.raw>>28)!=14&&(instruction.raw>>28)!=15);
@@ -100,7 +131,7 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
         if(mode==ARM_T32&&instruction.width==4&&(instruction.raw>>16&0xff7f)==0xf85f){literal=(instruction.addr+4)&~3u;literal=instruction.raw&(1u<<23)?literal+(instruction.raw&4095):literal-(instruction.raw&4095);load_literal=true;load_pc=(instruction.raw>>12&15)==15;}
         if(mode==ARM_T32&&instruction.width==2&&(instruction.raw&0xf800)==0x4800){literal=((instruction.addr+4)&~3u)+(instruction.raw&255)*4;load_literal=true;}
         if(load_literal&&literal>=base&&uint64_t(literal)+4<=uint64_t(base)+bytes.size()){
-            reads.insert(literal);unsigned at=literal-base;uint32_t target=0;for(unsigned b=0;b<4;b++)target|=uint32_t(bytes[at+b])<<(8*b);if(load_pc)push(target,0);
+            reads.insert(literal);unsigned at=literal-base;uint32_t target=0;for(unsigned b=0;b<4;b++)target|=uint32_t(bytes[at+b])<<(8*b);if(load_pc)push(target,0,Origin::pointer);
         }
         if(mode==ARM_A32&&instruction.raw==0xe08cf00f&&uint64_t(instruction.addr)+8<=uint64_t(base)+bytes.size()&&instruction.addr>=base+4){
             auto word=[&](uint32_t address){uint32_t value=0;for(unsigned b=0;b<4;b++)value|=uint32_t(bytes[address-base+b])<<(8*b);return value;};
@@ -787,9 +818,289 @@ static std::string emit(const arm_insn& i) {
     throw std::runtime_error(i.mnemonic);
 }
 
+// D32: forward value tracking from relocated table references to vtable publication.
+// Precisely modeled instructions propagate values; every other translatable
+// instruction clobbers exactly the registers its native lowering assigns.
+namespace table_trace {
+enum Kind:uint8_t{UNKNOWN,CONSTANT,LOW,POINTER,STACK};
+// POINTER keeps the relocated reference it derives from: an address point must
+// come from a reference to its table symbol, at or before its header.
+struct Value{Kind kind=UNKNOWN;uint32_t v=0,origin=0;bool operator==(const Value&) const=default;};
+struct Path{std::array<Value,16> r{};std::map<uint32_t,Value> stack;uint32_t pc=0;unsigned it=0;};
+using Relocations=Evidence;
+struct Limits{unsigned instructions=256,paths=32;};
+
+static uint32_t written(const std::string& s){
+    uint32_t mask=0;
+    for(size_t at=s.find("r[");at!=std::string::npos;at=s.find("r[",at+2)){
+        if(at&&(std::isalnum(static_cast<unsigned char>(s[at-1]))||s[at-1]=='_'||s[at-1]=='.'))continue;
+        size_t p=at+2;unsigned n=0;bool digits=false;
+        while(p<s.size()&&std::isdigit(static_cast<unsigned char>(s[p]))){n=n*10+unsigned(s[p]-'0');p++;digits=true;}
+        if(!digits||n>15||p>=s.size()||s[p]!=']')return 0xffff; // Computed index: assume every register.
+        p++;
+        bool compound=p+1<s.size()&&std::strchr("+-|&^",s[p])&&s[p+1]=='=';
+        bool plain=p<s.size()&&s[p]=='='&&(p+1>=s.size()||s[p+1]!='=');
+        if(compound||plain)mask|=1u<<n;
+    }
+    return mask;
+}
+static uint32_t thumb_immediate(uint32_t imm12){
+    uint32_t imm8=imm12&255;
+    if(!(imm12>>10))switch((imm12>>8)&3){case 0:return imm8;case 1:return imm8*0x00010001u;case 2:return imm8*0x01000100u;default:return imm8*0x01010101u;}
+    return std::rotr(0x80u|(imm12&127),int((imm12>>7)&31));
+}
+
+class Tracer {
+public:
+    Tracer(const std::vector<uint8_t>& bytes,uint32_t base,const Reachability& reached,const Relocations& relocations,Limits limits={})
+        :bytes(bytes),base(base),reached(reached),relocations(relocations),limits(limits){
+        for(auto [slot,target]:this->relocations.data)if(!(slot&3)&&inside(slot-8,12)&&!word(slot-4))points.insert(slot);
+    }
+    std::set<uint32_t> run(){
+        std::set<uint32_t> found;
+        for(size_t index=0;index<reached.state.size();index++){
+            if(!reached.decoded(index)||(reached.state[index]&0x1e))continue; // Skip seeds inside IT blocks.
+            uint32_t pc=base+uint32_t(index),reference;
+            if(!seed(pc,reference)||!near(reference))continue;
+            trace(pc,found);
+        }
+        return found;
+    }
+    unsigned traces=0,steps=0;
+private:
+    const std::vector<uint8_t>& bytes;uint32_t base;const Reachability& reached;const Relocations& relocations;Limits limits;
+    std::set<uint32_t> points;
+    bool inside(uint32_t address,uint32_t size) const {return address>=base&&uint64_t(address-base)+size<=bytes.size();}
+    uint32_t word(uint32_t address) const {uint32_t v=0;for(unsigned b=0;b<4;b++)v|=uint32_t(bytes[address-base+b])<<(8*b);return v;}
+    bool near(uint32_t reference) const {auto it=points.lower_bound(reference);return it!=points.end()&&*it-reference<=256;}
+    // An address point is a relocated slot after offset-to-top and a null
+    // type_info, derived from a reference to the table header. A primary or
+    // member vptr has offset-to-top 0; a secondary one matches its displacement.
+    bool point(Value v,std::optional<uint32_t> displacement) const {
+        if(v.kind!=POINTER||!points.count(v.v)||v.v-v.origin<8||v.v-v.origin>4096)return false;
+        uint32_t top=word(v.v-8);
+        return !top||(displacement&&top==0u-*displacement);
+    }
+    bool decode(uint32_t pc,arm_insn& i) const {return decode_instruction(bytes,base,pc&~1u,pc&1?ARM_T32:ARM_A32,i);}
+    bool seed(uint32_t pc,uint32_t& reference) const {
+        arm_insn i;if(!decode(pc,i))return false;
+        auto code=relocations.code.find(pc);
+        if(code!=relocations.code.end()){
+            bool movw=pc&1?i.width==4&&((i.raw>>16)&0xfbf0)==0xf240:(i.raw>>28)!=15&&(i.raw&0x0ff00000)==0x03000000;
+            reference=code->second;return movw;
+        }
+        uint32_t slot;if(!literal(i,slot))return false;
+        auto data=relocations.data.find(slot);if(data==relocations.data.end())return false;
+        reference=data->second;return true;
+    }
+    static bool literal(const arm_insn& i,uint32_t& slot){
+        uint32_t w=i.raw;
+        if(i.mode==ARM_T32&&i.width==2&&(w&0xf800)==0x4800){slot=((i.addr+4)&~3u)+(w&255)*4;return true;}
+        if(i.mode==ARM_T32&&i.width==4&&((w>>16)&0xff7f)==0xf85f){slot=(i.addr+4)&~3u;slot=w&(1u<<23)?slot+(w&4095):slot-(w&4095);return true;}
+        if(i.mode==ARM_A32&&(w>>28)!=15&&(w&0x0f7f0000)==0x051f0000){slot=i.addr+8;slot=w&(1u<<23)?slot+(w&4095):slot-(w&4095);return true;}
+        return false;
+    }
+    Value pool(uint32_t slot) const {
+        auto data=relocations.data.find(slot);
+        if(data!=relocations.data.end())return {POINTER,data->second,data->second};
+        return inside(slot,4)?Value{CONSTANT,word(slot)}:Value{};
+    }
+    static Value plus(Value a,uint32_t k){return a.kind==CONSTANT||a.kind==POINTER||a.kind==STACK?Value{a.kind,a.v+k,a.origin}:Value{};}
+    static uint64_t digest(const Path& s){
+        uint64_t h=1469598103934665603ull;
+        auto mix=[&](uint64_t v){h=(h^v)*1099511628211ull;};
+        mix(s.it);
+        for(auto& v:s.r){mix(v.kind);mix(v.v);mix(v.origin);}
+        for(auto& [k,v]:s.stack){mix(k);mix(v.kind);mix(v.v);mix(v.origin);}
+        return h;
+    }
+    static bool live(const Path& s){
+        for(auto& v:s.r)if(v.kind==POINTER||v.kind==LOW)return true;
+        for(auto& [_,v]:s.stack)if(v.kind==POINTER)return true;
+        return false;
+    }
+    struct Step {
+        Path& s;bool conditional;std::set<uint32_t>& found;const Tracer& t;bool contradiction=false;
+        void put(unsigned d,Value v){
+            if(d==15)return;
+            if(conditional&&!(s.r[d]==v))v={};
+            if(d==13&&v.kind!=STACK)s.stack.clear();
+            s.r[d]=v;
+        }
+        Value load(unsigned n,uint32_t k){
+            auto b=s.r[n];if(b.kind!=STACK)return {};
+            auto it=s.stack.find(b.v+k);return it==s.stack.end()?Value{}:it->second;
+        }
+        void store(unsigned n,uint32_t k,Value v){
+            auto b=s.r[n];
+            // Code cannot store into its RX image: the interpretation is wrong.
+            if(b.kind==POINTER&&t.inside(b.v,1)){contradiction=true;return;}
+            if(b.kind==STACK){
+                // A local object or a spill slot: no displacement evidence.
+                if(t.point(v,std::nullopt))found.insert(v.v);
+                auto& slot=s.stack[b.v+k];
+                slot=conditional&&!(slot==v)?Value{}:v;
+                return;
+            }
+            // Any other address may alias a tracked frame slot.
+            s.stack.clear();
+            if(b.kind!=CONSTANT&&b.kind!=LOW&&t.point(v,k))found.insert(v.v);
+        }
+        bool push(uint32_t list){
+            if(conditional||s.r[13].kind!=STACK||(list&0xa000))return false;
+            uint32_t at=s.r[13].v-4*uint32_t(std::popcount(list));s.r[13].v=at;
+            for(unsigned j=0;j<16;j++)if(list&(1u<<j)){s.stack[at]=s.r[j];at+=4;}
+            return true;
+        }
+        bool pop(uint32_t list){
+            if(conditional||(list&0xa000))return false;
+            auto b=s.r[13];
+            for(unsigned j=0,at=0;j<16;j++)if(list&(1u<<j)){s.r[j]=b.kind==STACK&&s.stack.count(b.v+at)?s.stack[b.v+at]:Value{};at+=4;}
+            if(b.kind==STACK)s.r[13].v=b.v+4*uint32_t(std::popcount(list));
+            return true;
+        }
+        bool move16(uint32_t pc,unsigned d,uint32_t imm,bool top){
+            if(d==13||d==15)return false;
+            auto code=t.relocations.code.find(pc);
+            bool relocated=code!=t.relocations.code.end();
+            if(!top)put(d,relocated&&(code->second&65535)==imm?Value{LOW,code->second}:Value{CONSTANT,imm});
+            else if(relocated&&s.r[d]==Value{LOW,code->second}&&code->second>>16==imm)put(d,{POINTER,code->second,code->second});
+            else put(d,s.r[d].kind==CONSTANT?Value{CONSTANT,(s.r[d].v&65535)|(imm<<16)}:Value{});
+            return true;
+        }
+        bool transfer(unsigned n,unsigned rt,uint32_t offset,bool index,bool add,bool writeback,bool load_word){
+            if(n==15||rt==15||(writeback&&n==rt))return false;
+            uint32_t delta=add?offset:0u-offset;
+            if(load_word)put(rt,load(n,index?delta:0));else store(n,index?delta:0,s.r[rt]);
+            if(writeback)put(n,plus(s.r[n],delta));
+            return true;
+        }
+        bool thumb16(const arm_insn& i){
+            unsigned h=i.raw&65535;
+            if((h&0xf800)==0x2000){put((h>>8)&7,{CONSTANT,h&255});return true;}
+            if((h&0xff00)==0x4600){unsigned d=(h&7)|((h>>4)&8),m=(h>>3)&15;if(d==15||m==15)return false;put(d,s.r[m]);return true;}
+            if((h&0xfc00)==0x1c00){uint32_t k=(h>>6)&7;put(h&7,plus(s.r[(h>>3)&7],h&0x200?0u-k:k));return true;}
+            if((h&0xf000)==0x3000){unsigned d=(h>>8)&7;uint32_t k=h&255;put(d,plus(s.r[d],h&0x800?0u-k:k));return true;}
+            if((h&0xf800)==0xa800){put((h>>8)&7,plus(s.r[13],(h&255)*4));return true;}
+            if((h&0xff00)==0xb000){uint32_t k=(h&127)*4;put(13,plus(s.r[13],h&0x80?0u-k:k));return true;}
+            if((h&0xf000)==0x6000)return transfer((h>>3)&7,h&7,((h>>6)&31)*4,true,true,false,h&0x800);
+            if((h&0xf000)==0x9000)return transfer(13,(h>>8)&7,(h&255)*4,true,true,false,h&0x800);
+            if((h&0xf800)==0x4800){put((h>>8)&7,t.pool(((i.addr+4)&~3u)+(h&255)*4));return true;}
+            if((h&0xfe00)==0xb400)return push((h&255)|(h&0x100?0x4000u:0u));
+            if((h&0xfe00)==0xbc00)return !(h&0x100)&&pop(h&255);
+            return false;
+        }
+        bool thumb32(const arm_insn& i){
+            unsigned h=i.raw>>16,w=i.raw&65535,n=h&15,d=(w>>8)&15;
+            if((h&0xfb70)==0xf240)return move16(i.addr|1,d,((h&15)<<12)|(((h>>10)&1)<<11)|(((w>>12)&7)<<8)|(w&255),h&0x80);
+            if(((h&0xfbe0)==0xf100||(h&0xfbe0)==0xf1a0)&&!(w&0x8000)){
+                if(d==15)return true; // CMN/CMP write only flags.
+                if(n==15)return false;
+                uint32_t k=thumb_immediate((((h>>10)&1)<<11)|(((w>>12)&7)<<8)|(w&255));
+                put(d,plus(s.r[n],(h&0xfbe0)==0xf1a0?0u-k:k));return true;
+            }
+            if(((h&0xfbf0)==0xf200||(h&0xfbf0)==0xf2a0)&&!(w&0x8000)&&n!=15&&d!=15){
+                uint32_t k=(((h>>10)&1)<<11)|(((w>>12)&7)<<8)|(w&255);
+                put(d,plus(s.r[n],(h&0xfbf0)==0xf2a0?0u-k:k));return true;
+            }
+            if((h&0xfff0)==0xf8c0)return transfer(n,w>>12,w&4095,true,true,false,false);
+            if((h&0xfff0)==0xf8d0)return transfer(n,w>>12,w&4095,true,true,false,true);
+            if((h&0xff7f)==0xf85f){if((w>>12)==15)return false;put(w>>12,t.pool(((i.addr+4)&~3u)+(h&0x80?w&4095:0u-(w&4095))));return true;}
+            if(((h&0xfff0)==0xf840||(h&0xfff0)==0xf850)&&(w&0x0800)){
+                bool index=w&0x400,add=w&0x200,back=w&0x100;
+                if((index&&add&&!back)||(!index&&!back))return false;
+                return transfer(n,w>>12,w&255,index,add,back,h&0x10);
+            }
+            if(h==0xe92d)return push(w);
+            if(h==0xe8bd)return pop(w);
+            return false;
+        }
+        bool arm(const arm_insn& i){
+            uint32_t w=i.raw;unsigned n=(w>>16)&15,d=(w>>12)&15;
+            if((w>>28)==15)return false;
+            if((w&0x0fb00000)==0x03000000)return move16(i.addr,d,((w>>4)&0xf000)|(w&0xfff),w&0x400000);
+            if((w&0x0fef0ff0)==0x01a00000){if(d==15||(w&15)==15)return false;put(d,s.r[w&15]);return true;}
+            if((w&0x0fe00000)==0x02800000||(w&0x0fe00000)==0x02400000){
+                if(d==15||n==15)return false;
+                uint32_t k=std::rotr(w&255u,int(((w>>8)&15)*2));
+                put(d,plus(s.r[n],(w&0x0fe00000)==0x02400000?0u-k:k));return true;
+            }
+            if((w&0x0e400000)==0x04000000){
+                bool index=w&(1u<<24),add=w&(1u<<23),back=w&(1u<<21),load_word=w&(1u<<20);
+                if(!index&&back)return false;
+                if(n==15){if(!load_word||!index||back||d==15)return false;put(d,t.pool(add?i.addr+8+(w&4095):i.addr+8-(w&4095)));return true;}
+                return transfer(n,d,w&4095,index,add,back||!index,load_word);
+            }
+            if((w&0x0fff0000)==0x092d0000)return push(w&65535);
+            if((w&0x0fff0000)==0x08bd0000)return pop(w&65535);
+            return false;
+        }
+    };
+    void trace(uint32_t start,std::set<uint32_t>& found){
+        traces++;
+        // Publication is a property of one path: explore paths, keyed by PC
+        // and abstract state, rather than joining states at merge points.
+        std::vector<Path> work;std::set<std::pair<uint32_t,uint64_t>> visited;unsigned budget=limits.instructions,forks=0;
+        Path first;first.r[13]={STACK,0};first.pc=start;work.push_back(first);
+        while(!work.empty()&&budget){
+            Path s=std::move(work.back());work.pop_back();
+            while(budget){
+                if(!inside(s.pc&~1u,2)||!reached.decoded(s.pc-base)||!visited.insert({s.pc,digest(s)}).second)break;
+                budget--;steps++;
+                bool thumb=s.pc&1;arm_insn i;if(!decode(s.pc,i))break;
+                std::string native;try{native=emit(i);}catch(const std::runtime_error&){break;}
+                bool conditional=thumb?s.it!=0:(i.raw>>28)<14;
+                unsigned next_it=s.it?s.it-1:0;
+                if(thumb&&i.op==OP_IT&&i.it_mask)next_it=4-std::countr_zero(unsigned(i.it_mask));
+                uint32_t writes=written(native),next=(i.addr+i.width)|(thumb?1u:0u);
+                bool call=i.cls==A_CALL||((writes>>15)&1&&(writes>>14)&1);
+                Step step{s,conditional,found,*this};
+                if(call){
+                    // AAPCS: the callee preserves r4-r11 and SP; it may write any memory.
+                    for(unsigned r:{0u,1u,2u,3u,12u,14u})s.r[r]={};
+                    s.stack.clear();
+                }else if(!(thumb?(i.width==2?step.thumb16(i):step.thumb32(i)):step.arm(i))){
+                    if(native.find("m.write(")!=std::string::npos||native.find("store_exclusive")!=std::string::npos){
+                        if(i.rn>=0&&i.rn<15&&s.r[i.rn].kind==POINTER&&inside(s.r[i.rn].v,1))break;
+                        s.stack.clear();
+                    }
+                    for(unsigned r=0;r<15;r++)if((writes>>r)&1)step.put(r,{});
+                }
+                if(step.contradiction)break;
+                s.it=next_it;
+                if(!call&&(writes>>15)&1){
+                    bool branch=conditional||i.conditional;
+                    if(i.has_target&&i.cls==A_BRANCH){
+                        uint32_t target=i.target|((thumb^bool(i.switches_mode))?1u:0u);
+                        if(branch&&forks<limits.paths){forks++;Path other=s;other.pc=target;other.it=0;work.push_back(std::move(other));}
+                        if(!branch){s.pc=target;s.it=0;continue;}
+                    }else if(!branch)break; // Return or computed transfer.
+                }
+                s.pc=next;
+                if(!live(s))break;
+            }
+        }
+    }
+};
+}
+
+static Evidence load_evidence(const char* path){
+    std::ifstream in(path);if(!in)throw std::runtime_error("evidence manifest missing");
+    Evidence evidence;std::string kind;uint64_t first;
+    while(in>>kind>>first){
+        if(first>0xffffffffull)throw std::runtime_error("invalid evidence manifest");
+        if(kind=="text"){if(evidence.text_end)throw std::runtime_error("duplicate text extent");evidence.text_end=uint32_t(first);continue;}
+        if(kind=="function"){evidence.functions[uint32_t(first)&~1u]=uint32_t(first);continue;}
+        uint64_t target;if(!(in>>target)||target>0xffffffffull||(kind!="code"&&kind!="data"))throw std::runtime_error("invalid evidence manifest");
+        (kind=="code"?evidence.code:evidence.data)[uint32_t(first)]=uint32_t(target);
+    }
+    if(!in.eof()||(evidence.text_end.has_value()==evidence.functions.empty()))throw std::runtime_error("invalid evidence manifest");
+    return evidence;
+}
+
 int main(int argc,char** argv) {
     try {
-        if(argc<4||argc>7)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp [symbol [entries.txt [report.txt]]]");
+        if(argc<4||argc>8)throw std::runtime_error("usage: psvn-aot code.bin base output.cpp [symbol [entries.txt [report.txt [relocations.txt]]]]");
         std::string symbol=argc>=5?argv[4]:"native_code";
         if(symbol.empty()||symbol.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")!=std::string::npos||std::isdigit(static_cast<unsigned char>(symbol[0])))throw std::runtime_error("invalid native symbol");
         std::ifstream f(argv[1],std::ios::binary|std::ios::ate);
@@ -798,15 +1109,21 @@ int main(int argc,char** argv) {
         uint32_t base=uint32_t(std::stoul(argv[2],nullptr,0));
         if(uint64_t(base)+bytes.size()>0x100000000ull)throw std::runtime_error("code address overflow");
         std::set<uint32_t> reads,external;
-        auto reached=argc>=6?discover(bytes,base,argv[5],reads,external):Reachability{};
-        if(argc==7){
+        auto evidence=argc==8?load_evidence(argv[7]):Evidence{};
+        auto reached=argc>=6?discover(bytes,base,argv[5],reads,external,evidence):Reachability{};
+        if(argc>=7&&std::string(argv[6])!="-"){
             std::ofstream report(argv[6]);
             for(size_t i=0;i<reached.state.size();i++)if(reached.decoded(i))report<<"code "<<base+i<<"\n";
             for(auto address:reads)report<<"data "<<address<<"\n";
             for(auto pc:external)report<<"edge "<<pc<<"\n";
+            if(argc==8){
+                table_trace::Tracer tracer(bytes,base,reached,evidence);
+                for(auto address:tracer.run())report<<"table "<<address<<"\n";
+                std::cout<<"table traces="<<tracer.traces<<" steps="<<tracer.steps<<"\n";
+            }
             if(!report)throw std::runtime_error("cannot write offline discovery report");
         }
-        if(std::string(argv[3])=="--scan"){if(argc!=7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<reached.sites<<"\n";return 0;}
+        if(std::string(argv[3])=="--scan"){if(argc<7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<reached.sites<<"\n";return 0;}
         std::ofstream main_out(argv[3]);if(!main_out)throw std::runtime_error("cannot create AOT output");
         main_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
         bool split=bytes.size()>262144;std::ofstream part_out;

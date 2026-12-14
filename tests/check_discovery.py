@@ -51,105 +51,114 @@ with tempfile.TemporaryDirectory() as directory:
         except psvn.ContentError:pass
         else:raise AssertionError('invalid explicit address/mode was accepted')
 
-    # MOVW lr,#0x1000; MOVT lr,#0; ADD.W r0,lr,#8; STR r0,[r7]; BX lr.
-    # Only a matching register and header select the relocated slot at 0x1008.
-    for rn,header,stored in ((13,0,0),(14,1,0),(14,0,1),(14,0,0)):
-        constructor=bytearray.fromhex('41f2000ec0f2000e0ef1080038607047')
-        constructor[8]=rn
-        constructor[12]|=stored
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,header,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+    # D32: forward value tracking proves vtable publication. A relocated
+    # MOVW/MOVT pair or literal names a table header; the value derived from it
+    # is an address point after offset-to-top 0 (or the store displacement)
+    # and a null type_info, and is stored to an object, a member subobject or
+    # a frame slot. Byte sequences of the earlier peephole rules are kept; a
+    # store already made is evidence whatever follows it, so cases they
+    # rejected only for lack of a later member store are publications now.
+    header=struct.pack('<4I',0,0,0x2009,0)
+    pair=[(0x1011,0x1000,'code'),(0x1015,0x1000,'code'),(0x1008,0x2009,'data')]
+    def published(body,table=header,relocations=pair,prefix='41f20001c0f20001'):
+        caller=image(0x1000,0x1011,table+bytes.fromhex(prefix+body+'704700bf00bf'),relocations)
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(rn==14 and not header and not stored)
-    # ADDS r4,r0,#0; ADDS.W r0,r1,#8; STR r0,[r4]; MOVS r7,#0; STR r7,[r4,#4].
-    # Reject clobbering the table or the saved object, and unrelated stores.
+        return 0x2009 in modules[1][1]['aot_discovery']['entries']
+    # MOVW lr; MOVT lr; ADD.W r0,lr,#8; STR r0,[r7]. Deriving from SP, a
+    # type_info word or storing the unadjusted register is no evidence.
+    for rn,typeinfo,stored,expected in ((14,0,0,True),(13,0,0,False),(14,1,0,False),(14,0,1,False)):
+        table=struct.pack('<4I',0,typeinfo,0x2009,0)
+        assert published(f'{rn:02x}f10800{0x38|stored:02x}60',table,prefix='41f2000ec0f2000e')==expected
+    # ADDS r4,r0,#0; ADDS.W r0,r1,#8; STR r0,[r4|r5] publishes before later
+    # stores, branches and clobbers. Clobbering r1 before deriving does not.
     for body,expected in (('041c11f10800206000276760',True),('011c11f10800206000276760',False),
-                          ('041c11f1080020600f1c786800236360',True),('041c11f1080020600f1c7c6800236360',False),
-                          ('041c11f1080020600c1c786800236360',False),('041c11f10800206000e0786800236360',False),
-                          ('041c11f10800286000276760',False),('041c11f10800206000246460',False),
-                          ('041c11f10800206000276f60',False),('041c11f10800206000276660',False)):
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
-        assert 0x1000 not in caller[1]['aot_discovery']['entries']
-    # The narrow ADDS r1,#8 publishes the table to a stack slot.
-    caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001083101917047'),
-                 [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-    psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-    assert 0x2009 in modules[1][1]['aot_discovery']['entries']
-    # STR r2,[r4,#12]; ADDS.W r0,r1,#8; STR r2,[r4,#16]; ADDS r5,r4,#4; STR r0,[r4].
+                          ('041c11f1080020600f1c786800236360',True),('041c11f1080020600f1c7c6800236360',True),
+                          ('041c11f1080020600c1c786800236360',True),('041c11f10800206000e0786800236360',True),
+                          ('041c11f10800286000276760',True),('041c11f10800206000246460',True),
+                          ('041c11f10800206000276f60',True),('041c11f10800206000276660',True)):
+        assert published(body)==expected,body
+    # ADDS r1,#8; STR r1,[sp,#4]: a local object or spill of the address point.
+    assert published('08310191')
+    # STR r2,[r4,#12]; ADDS.W r0,r1,#8; STR r2,[r4,#16]; ADDS r5,r4,#4; STR r0,[r4|r5].
+    # Rewriting r0 or branching over the store removes the evidence.
     for tail,expected in (('2261251d2060',True),('2261201d2060',False),('226100e02060',False),
-                          ('2261251d2860',False),('6261251d2060',False),('2361251d2060',False)):
-        constructor=bytes.fromhex('41f20001c0f20001e26011f10800'+tail+'7047')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
-    for body in ('041c0025a56011f108002060','e3680831f0603160','041c11f1080020605ff0ff35a560',
-                 'e5600831256114f118002160','c4f890500831c4f8845014f18407c4f88010',
-                 'c4f8605214f51576c4f854520831c4f85012',
-                 '009e0831c4f89854301cc4f88c54c4f88814',
-                 'c4f8dc5611f10803029e3c31c4f8e85614f5de60c4f8d836'):
-        constructor=bytes.fromhex('41f20001c0f20001'+body+'7047')
-        for delta in (0,4):
-            data=bytearray(struct.pack('<4I',0,0,0x2009,0)+constructor)
-            data[-4]^=delta
-            caller=image(0x1000,0x1011,data,[(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-            psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-            assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(delta==0)
-    # MOVW r0; MOVS r1,#0; STR r1,[r7,#8]; MOVT r0; STR r1,[r7,#4]; ADDS r0,#8; STR r0,[r7].
-    # The member cleared before MOVT must use the same object and initializer.
-    for early,expected in (('0021b960',True),('002100bf',False),('0021ba60',False),('0021b160',False),('0021f960',False)):
-        constructor=bytes.fromhex('41f20000'+early+'c0f20000796008303860'+'704700bf00bf')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1019,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,early
-    # MOVW r0; MOVS.W r9,#1; STRB.W r9,[r8,#0x65]; MOVT r0; STRB.W r9,[r8,#0x64];
-    # MOVS.W r10,#0; STR.W r10,[r8,#0x68]; ADDS r0,#8; STR.W r0,[r8]. Reject another
-    # object, no word member, an unset initializer and loads.
-    for first,word,publish,expected in (('88f86490','c8f868a0','c8f80000',True),('88f86490','c8f868a0','c7f80000',False),
-            ('88f86490','88f868a0','c8f80000',False),('88f86490','c8f868b0','c8f80000',False),
-            ('98f86490','c8f868a0','c8f80000',False)):
-        constructor=bytes.fromhex('41f200005ff0010988f86590c0f20000'+first+'5ff0000a'+word+'0830'+publish+'704700bf00bf')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x101d,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,(first,word,publish)
-    # MOVW r0; MOVT r0; VSTR d18,[r4,#376]; ADDS r0,#8; STR r0,[r4]. Reject VLDR,
-    # a VSTR through the table register and publication through it.
-    for store,publish,expected in (('c4ed5e2b','2060',True),('d4ed5e2b','2060',False),
+                          ('2261251d2860',True),('6261251d2060',True),('2361251d2060',True)):
+        assert published('e26011f10800'+tail)==expected,tail
+    # Copy constructors and member subobjects. Retargeting the final store to
+    # another register keeps evidence only where it still stores the table.
+    for body,shifted in (('041c0025a56011f108002060',False),('e3680831f0603160',False),
+                         ('041c11f1080020605ff0ff35a560',True),('e5600831256114f118002160',False),
+                         ('c4f890500831c4f8845014f18407c4f88010',True),('c4f8605214f51576c4f854520831c4f85012',True),
+                         ('009e0831c4f89854301cc4f88c54c4f88814',True),
+                         ('c4f8dc5611f10803029e3c31c4f8e85614f5de60c4f8d836',True)):
+        for delta,expected in ((0,True),(4,shifted)):
+            data=bytearray.fromhex(body);data[-2]^=delta
+            assert published(data.hex())==expected,(body,delta)
+    # Members initialized between MOVW and MOVT are independent of r0; a MOVS
+    # into r0 there breaks the relocated pair.
+    for early,expected in (('0021b960',True),('002100bf',True),('0021ba60',True),('0021b160',True),
+                           ('0021f960',True),('0020b960',False)):
+        assert published('41f20000'+early+'c0f20000796008303860',prefix='',
+                         relocations=[(0x1011,0x1000,'code'),(0x1019,0x1000,'code'),(0x1008,0x2009,'data')])==expected,early
+    # Flag bytes and a cleared word member around MOVT; storing r1 publishes nothing.
+    for first,word,publish,expected in (('88f86490','c8f868a0','c8f80000',True),('88f86490','c8f868a0','c7f80000',True),
+            ('88f86490','88f868a0','c8f80000',True),('88f86490','c8f868b0','c8f80000',True),
+            ('98f86490','c8f868a0','c8f80000',True),('88f86490','c8f868a0','c8f80010',False)):
+        assert published('41f200005ff0010988f86590c0f20000'+first+'5ff0000a'+word+'0830'+publish,prefix='',
+                         relocations=[(0x1011,0x1000,'code'),(0x101d,0x1000,'code'),(0x1008,0x2009,'data')])==expected,(first,word,publish)
+    # VSTR/VLDR leave core registers intact. Code cannot store into its RX
+    # image, so a store through the table pointer contradicts the trace.
+    for store,publish,expected in (('c4ed5e2b','2060',True),('d4ed5e2b','2060',True),
                                    ('c0ed5e2b','2060',False),('c4ed5e2b','0060',False)):
-        constructor=bytes.fromhex('41f20000c0f20000'+store+'0830'+publish+'704700bf00bf')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,(store,publish)
-    # MOVW r0; MOVT r0; MOV r6,r10; ADDS r0,#8; STR.W r0,[r9]. Reject a copy into or
-    # from the table register and publication at a member offset.
+        assert published(store+'0830'+publish,prefix='41f20000c0f20000')==expected,(store,publish)
+    # A copy from the table register keeps it; a copy into it does not.
     for copy,publish,expected in (('5646','c9f80000',True),('5046','c9f80000',False),
-                                  ('0646','c9f80000',False),('5646','c9f80400',False)):
-        constructor=bytes.fromhex('41f20000c0f20000'+copy+'0830'+publish+'704700bf00bf')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,(copy,publish)
-    # The published subobject must match the computed address and next field store.
-    for member,next_field,expected in ((0x40,0x44,True),(0x44,0x44,False),(0x40,0x48,False)):
-        body=f'c4f8305011f10802c4f8345014f1{member:02x}03c4f8485014f15400c4f84c50c4f85050c4f84020c4f8{next_field:02x}50'
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+                                  ('0646','c9f80000',True),('5646','c9f80400',True)):
+        assert published(copy+'0830'+publish,prefix='41f20000c0f20000')==expected,(copy,publish)
+    # Subobjects and reused member-address registers publish at any member offset.
+    for member,next_field in ((0x40,0x44),(0x44,0x44),(0x40,0x48)):
+        assert published(f'c4f8305011f10802c4f8345014f1{member:02x}03c4f8485014f15400c4f84c50c4f85050c4f84020c4f8{next_field:02x}50')
+    for dest,field in ((1,0x44),(4,0x44),(5,0x44),(1,0x48)):
+        assert published(f'c4f850500831c4f8401014f154{dest:02x}c4f8{field:02x}50')
+    # High-register object base, STR.W of the vptr, MOVS.W zero and STRB.W.
+    for body in ('c9f800105ff0000a89f808a0','c9f804105ff0000a89f808a0','c9f800105ff0000989f80890',
+                 'c9f800105ff0000a88f808a0','c9f800105ff0000a89f808b0'):
+        assert published('0831'+body),body
+    # Vector immediates and lane shifts leave the scalar table pointer intact.
+    for init,expected in (('0023',True),('0021',False)):
+        assert published('c0ef1050'+init+'c0ef107080f8c1300831e0ffb04080f8b830e0efb165c0ef1000e0ffb2100160')==expected
+    # Multiple members share one base; a high-register MOV may not overwrite r3.
+    for move,expected in (('4146',True),('4346',False)):
+        assert published('256211f10803656204f13408a56214f5b876656314f13007a56314f14800e563'+move+'2564e56222636560a5602360')==expected
+    # Calls preserve only callee-saved registers (AAPCS): BL; STR r1|r5,[r4].
+    assert not published('083100f000f82160')
+    assert published('083500f000f82560',prefix='41f20005c0f20005')
+    # Paths are explored separately: BEQ skips the MOVS r1,#0 clobber.
+    assert published('083100d000212160') and not published('083100bf00212160')
+    # A secondary vptr matches offset-to-top -4 only at displacement 4.
+    secondary=struct.pack('<4I',0xfffffffc,0,0x2009,0)
+    for store,expected in (('6160',True),('a160',False),('2160',False)):
+        assert published('0831'+store,secondary)==expected,store
+    # Frame slots carry values: spill and reload into the secondary vptr,
+    # unless a store through an unknown pointer may have rewritten the slot.
+    assert published('08310191019a6260',secondary)
+    assert not published('083101912b60019a6260',secondary)
+    # Unmodeled instructions clobber exactly what their lowering writes.
+    assert not published('083151432160') and published('083153432160')
+    # ARM constructor: MOVW/MOVT r1; ADD r1,r1,#8|#4; STR r1,[r0]; BX lr.
+    for adjust,expected in ((0xe2811008,True),(0xe2811004,False)):
+        arm=image(0x1000,0x1010,header+struct.pack('<5I',0xe3011000,0xe3401000,adjust,0xe5801000,0xe12fff1e),
+                  [(0x1010,0x1000,'code'),(0x1014,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([arm,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
-    # Reusing the published register for a member address is safe, but
-    # clobbering the base or initializer before the final store is not.
-    for dest,field,expected in ((1,0x44,True),(4,0x44,False),(5,0x44,False),(1,0x48,False)):
-        body=f'c4f850500831c4f8401014f154{dest:02x}c4f8{field:02x}50'
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # LDR r1,[pc,#4] loads a relocated header pointer. Only a value derived
+    # from the header proves the table and admits its ARM slot; a literal
+    # naming the address point directly is an ordinary pointer.
+    for literal,adjust,expected in ((0x1000,'0831',True),(0x1008,'00bf',False)):
+        code=bytes.fromhex('0149'+adjust+'01607047')+struct.pack('<2I',literal,0)+struct.pack('<2I',0xe3e00000,0xe12fff1e)
+        caller=image(0x1000,0x1011,header[:8]+struct.pack('<2I',0x1020,0)+code,[(0x1018,literal,'data'),(0x1008,0x1020,'data')])
+        psvn.discover_entries([caller],{},[],folder,Path(sys.argv[1]))
+        assert (0x1020 in caller[1]['aot_discovery']['entries'])==expected
     # Sparse named descriptors have a gap before their callback fields.
     # No root, malformed names or missing relocations must not seed code.
     for omit,expected in (('none',True),('name',False),('slot',False),('root',False)):
@@ -172,17 +181,6 @@ with tempfile.TemporaryDirectory() as directory:
         assert (0x1069 in caller[1]['aot_discovery']['entries'])==expected
         assert 0x106d not in caller[1]['aot_discovery']['entries']
         assert 0x1070 not in caller[1]['aot_discovery']['entries']
-    # High-register object base, STR.W of the vptr, MOVS.W zero and STRB.W.
-    for body,expected in (('c9f800105ff0000a89f808a0',True),
-                          ('c9f804105ff0000a89f808a0',False),
-                          ('c9f800105ff0000989f80890',False),
-                          ('c9f800105ff0000a88f808a0',False),
-                          ('c9f800105ff0000a89f808b0',False)):
-        constructor=bytes.fromhex('41f20001c0f200010831'+body+'7047')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
     # A relocated shader in RX is not an inferred ARM function. Explicit
     # control-flow evidence still takes precedence over the data classification.
     shader=examples()[0]
@@ -190,19 +188,36 @@ with tempfile.TemporaryDirectory() as directory:
         caller=image(0x1000,0x1001,bytes.fromhex('0048704708100000')+shader,[(0x1004,0x1008,'data')])
         psvn.discover_entries([caller],{},extra,folder,Path(sys.argv[1]))
         assert (0x1008 in caller[1]['aot_discovery']['entries'])==bool(extra)
-    # Vector immediate and lane shifts leave the scalar table pointer intact.
-    for init,expected in (('0023',True),('0021',False)):
-        body='c0ef1050'+init+'c0ef107080f8c1300831e0ffb04080f8b830e0efb165c0ef1000e0ffb2100160'
-        constructor=bytes.fromhex('41f20001c0f20001'+body+'7047')
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
-    # Multiple initialized members share one base. A high-register MOV
-    # can prepare an argument but must preserve the pending table.
-    for move,expected in (('4146',True),('4346',False)):
-        body='256211f10803656204f13408a56214f5b876656314f13007a56314f14800e563'+move+'2564e56222636560a5602360'
-        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
-                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
-        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
-        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # D32 executable evidence. The module info's EHABI index ends the text at
+    # the module info and lists function starts. Relocated addresses in
+    # rodata or in the other ISA of their function are data, and direct flow
+    # into rodata or out of the module is not followed. Without the index only
+    # the Thumb bit admits a relocated address.
+    def movw(top,rd,imm):
+        return struct.pack('<2H',0xf240|top<<7|(imm>>11&1)<<10|imm>>12,(imm>>8&7)<<12|rd<<8|imm&255)
+    def bl(at,target):
+        delta=target-(at+4);s=delta>>24&1
+        return struct.pack('<2H',0xf000|s<<10|delta>>12&0x3ff,
+                           0xd000|(1-((delta>>23&1)^s))<<13|(1-((delta>>22&1)^s))<<11|delta>>1&0x7ff)
+    rodata,thumb,inside,arm,tail=0x1060,0x1031,0x1034,0x1038,0x1065
+    targets=(rodata,thumb,inside,arm,tail)
+    text=b''.join(movw(0,r,t&0xffff)+movw(1,r,t>>16) for r,t in enumerate(targets))
+    text+=bl(0x1028,0x9000)+bytes.fromhex('704700bf')
+    text+=struct.pack('<H',0xe000|(0x1068-0x1034)//2)+bytes.fromhex('704700bf00bf')
+    text=(text+struct.pack('<2I',0xe3e00000,0xe12fff1e)).ljust(0x60,b'\0')
+    data=text+b'STRINGS\0'+bytes.fromhex('00207047')+bytes(4)
+    for k,start in enumerate((0x1001,thumb,arm,rodata)):
+        data+=struct.pack('<2I',(start-(0x1070+8*k))&0x7fffffff,1)
+    relocations=[(0x1000+8*r+4*h|1,t,'code') for r,t in enumerate(targets) for h in (0,1)]
+    for indexed in (True,False):
+        module=image(0x1000,0x1001,data,relocations)
+        if indexed:
+            module[1]['segments'][0]['program_header']=0
+            module[1]['unwind']=dict(segment=0,module_info=0x60,exidx=[0x70,0x90])
+        psvn.discover_entries([module],{},[],folder,Path(sys.argv[1]))
+        found=set(module[1]['aot_discovery']['entries'])
+        report=(folder/'discovery_0.txt').read_text().split('\n')
+        sites={int(line.split()[1]) for line in report if line.startswith('code ')}
+        assert thumb in found and inside not in found and rodata not in found
+        assert (arm in found)==indexed and (tail in found)!=indexed
+        assert (0x1069 in sites)!=indexed and not any(line.startswith('edge ') for line in report)

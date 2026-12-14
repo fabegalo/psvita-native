@@ -1,5 +1,6 @@
 """Read-only Vita import and offline native preparation. No runtime compiler path."""
 import argparse
+import bisect
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -145,6 +146,7 @@ def inspect(data, inventory=False):
     exports = []
     name = 'ARM-ELF'
     tls = dict(address=0,filesz=0,size=0)
+    unwind = None
     if kind != 2:
         index, rel = entry>>30, entry & 0x3fffffff
         s=next((s for s in segments if s['program_header']==index),None)
@@ -160,6 +162,10 @@ def inspect(data, inventory=False):
         else:entry = s['address']+start
         tls = dict(address=u32(mi,0x38),filesz=u32(mi,0x3c),size=u32(mi,0x40))
         if tls['filesz']>tls['size']:raise ContentError('invalid TLS template size')
+        # Segment offsets of the module info and its ARM EHABI index table.
+        top,bottom=u32(mi,0x4c),u32(mi,0x50)
+        if top<=bottom<=s['filesz'] and not (bottom-top)%8:
+            unwind=dict(segment=index,module_info=rel,exidx=[top,bottom])
         if tls['size']:blockers.append('static module TLS template binding not implemented')
         p,end=u32(mi,0x24),u32(mi,0x28)
         if p>end or end>s['filesz']:raise ContentError('out-of-range export table')
@@ -214,7 +220,7 @@ def inspect(data, inventory=False):
             p+=size
     if entry is not None and not any(s['flags']&1 and s['address'] <= (entry&~1) < s['address']+s['filesz'] for s in segments):
         raise ContentError('entry is not executable')
-    return elf, dict(name=name,entry=entry,segments=segments,imports=imports,variable_imports=variable_imports,tls=tls,
+    return elf, dict(name=name,entry=entry,segments=segments,imports=imports,variable_imports=variable_imports,tls=tls,unwind=unwind,
                      import_libraries=libraries,exports=exports,relocations=relocations,execution_blockers=sorted(set(blockers)),
                      relocation_policy='retain linked virtual addresses; relocation to another base unsupported')
 
@@ -435,271 +441,29 @@ def bundle(elf,info,paths):
     return ordered,bindings
 
 
-def thumb_table_address(image,code,source,target,sites):
-    # A relocated MOVT followed by ADD(S) can point past a vtable header.
-    # Require the two zero header words and a reached +8 adjustment. An arbitrary
-    # field offset can lead into unrelated pointer runs in a mixed RX segment.
-    offset=(source&~1)-code['address']
-    header=target-code['address']
-    if (not source&1 or source+4 not in sites or not 0<=offset<=code['filesz']-8
-            or target&3 or not 0<=header<=code['filesz']-12
-            or struct.unpack_from('<Q',image,code['offset']+header)[0]):
-        return None
-    at=code['offset']+offset
-    movt,operand,add=struct.unpack_from('<3H',image,at)
-    reg=(operand>>8)&15
-    if (movt&0xfbf0)!=0xf2c0 or reg in (13,15):return None
-    if reg<8 and add==0x3008+(reg<<8):
-        store=at+6
-    elif offset+10<=code['filesz'] and (add&0xffef)==0xf100+reg:
-        imm=struct.unpack_from('<H',image,at+6)[0]
-        if imm&0xf0ff!=8:return None
-        reg=imm>>8
-        store=at+8
-    elif offset+16<=code['filesz'] and add&0xfff8==0x1c00:
-        # Save this before reusing r0 for the adjusted address point. Require
-        # initialization of a nearby member through the same live alias.
-        base=add&7
-        adjust,arg,publish=struct.unpack_from('<3H',image,at+6)
-        # A scalar member can be cleared before publishing the vptr.
-        if adjust&0xf8ff==0x2000 and offset+16<=code['filesz']:
-            init=adjust>>8&7
-            if not base or reg in (0,base,init) or init==base:return None
-            if arg-(base<<3)-init not in (0x6040,0x6080):return None
-            imm,store=struct.unpack_from('<2H',image,at+12)
-            if (publish&0xffef==0xf100+reg and imm==8 and store==0x6000+(base<<3)
-                    and all(source+i in sites for i in (6,8,10,14))):return target+8
-            return None
-        if (not base or reg in (0,base) or adjust&0xffef!=0xf100+reg
-                or arg!=8 or publish!=0x6000+(base<<3)
-                or source+6 not in sites or source+10 not in sites):return None
-        # A copy constructor can save an argument and load a source field
-        # after publishing the table. Only the object alias must survive.
-        for delta in (12,14,16):
-            if offset+delta+4>code['filesz'] or source+delta not in sites:return None
-            word,field=struct.unpack_from('<2H',image,at+delta)
-            # MOV(S).W Rd, #imm followed by STR Rd, [this, #4 or #8].
-            if word&0xfbef==0xf04f and not field&0x8800:
-                if offset+delta+6>code['filesz'] or source+delta+4 not in sites:return None
-                init=(field>>8)&7
-                store=struct.unpack_from('<H',image,at+delta+4)[0]
-                if init!=base and store-publish-init in (64,128):return target+8
-                return None
-            if word&0xf8ff==0x2000:
-                init=word>>8&7
-                if init!=base and field==publish+64+init and source+delta+2 in sites:return target+8
-                return None
-            if (word&0xffc0!=0x1c00 and word&0xf800!=0x6800) or word&7==base:return None
-        return None
-    elif add&0xf800==0x6800 and reg<8 and offset+12<=code['filesz']:
-        # Publish a derived vptr between copies of members from another
-        # object. The intervening load may not overwrite the table register.
-        adjust,member,publish=struct.unpack_from('<3H',image,at+6)
-        dest=publish>>3&7
-        if (add&7!=reg and adjust==0x3008+(reg<<8) and publish==0x6000+(dest<<3)+reg
-                and dest!=reg and member&0xf838==0x6000+(dest<<3) and member&0x7c0
-                and member&7!=reg and all(source+i in sites for i in (6,8,10))):
-            return target+8
-        return None
-    elif (add&0xffb8==0xef80 or add&0xff30==0xed00) and reg<8:
-        # SIMD constructors can initialize vector constants between MOVT,
-        # ADDS and publication. Only cross vector-only immediate operations
-        # and independent scalar field initialization on the reached path.
-        # VSTR of a D register to another base leaves core registers intact.
-        pos=at+4
-        adjusted=False
-        for _ in range(11):
-            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
-            word,arg=struct.unpack_from('<2H',image,pos)
-            if word&0xffc7==0x6000+reg:
-                if adjusted and (word>>3)&7!=reg:return target+8
-                return None
-            if word==0x3008+(reg<<8) and not adjusted:
-                adjusted=True
-                pos+=2
-            elif word&0xf800==0x2000 and (word>>8)&7!=reg:pos+=2
-            elif word&0xfff0==0xf880 and word&15<13 and arg>>12<13:pos+=4
-            elif word&0xffb8==0xef80 and arg&0x0ff0==0x10:pos+=4
-            elif word&0xff30==0xed00 and arg&0x0f00==0x0b00 and word&15 not in (reg,15):pos+=4
-            elif (word&0xff80,arg&0x0fd0) in ((0xff80,0x90),(0xef80,0x590)):pos+=4
-            else:return None
-        return None
-    elif add&0xfff0==0xf880:
-        # Flag bytes and a cleared word member can be initialized between
-        # MOVT and publication of the primary vptr. Follow one object through
-        # STRB.W/STR.W immediate stores and MOV(S).W immediates only.
-        pos=at+4
-        base=None
-        stored={}
-        live=set()
-        adjusted=False
-        for _ in range(9):
-            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
-            word,arg=struct.unpack_from('<2H',image,pos)
-            if word&0xffb0==0xf880:
-                rn,rt,disp=word&15,arg>>12,arg&4095
-                if rn>=13 or rn==reg or base not in (None,rn) or rt in (13,15):return None
-                base=rn
-                if rt==reg:
-                    if (word&0x40 and not disp and adjusted and 1 in stored.values()
-                            and 4 in stored.values()):return target+8
-                    return None
-                if rt==base or disp in stored:return None
-                stored[disp]=4 if word&0x40 else 1
-                if word&0x40 and (disp&3 or rt not in live):return None
-            elif word&0xfbef==0xf04f and not arg&0x8000:
-                dest=(arg>>8)&15
-                if dest in (reg,base,13,15):return None
-                live.add(dest)
-            elif word==0x3008+(reg<<8) and reg<8 and not adjusted:
-                adjusted=True
-                pos+=2
-                continue
-            else:return None
-            pos+=4
-        return None
-    elif add&0xfff0==0xf8c0 or add&0xf800==0x9800:
-        # Nested object initialization interleaves the two field stores
-        # with member address arithmetic and stack reloads. Track only a
-        # straight-line sequence ending in STR.W table,[object,#offset].
-        pos=at+4
-        base=initializer=None
-        fields=set()
-        members=set()
-        adjusted=False
-        for _ in range(9):
-            if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
-            word,arg=struct.unpack_from('<2H',image,pos)
-            if word&0xfff0==0xf8c0:
-                rn,rt,disp=word&15,arg>>12,arg&4095
-                if rn>=13 or disp&3 or rn==reg or base not in (None,rn):return None
-                if rt==reg:
-                    if adjusted and fields=={disp+4,disp+16}:return target+8
-                    if not adjusted or disp>4088 or disp in fields:return None
-                    # A member address can also precede publication, with
-                    # the first field initialized immediately afterwards.
-                    after=pos+4
-                    if after+4>code['offset']+code['filesz'] or source+after-at not in sites:return None
-                    if fields=={disp+16}:
-                        # After STR the table register is free for the next
-                        # member address. The object and initializer stay live.
-                        op,operand=struct.unpack_from('<2H',image,after)
-                        if op&0xfbef!=0xf100+rn or operand&0x8f00!=reg<<8:return None
-                        after+=4
-                        if after+4>code['offset']+code['filesz'] or source+after-at not in sites:return None
-                    elif disp not in members or not {disp+8,disp+12,disp+16}<=fields:return None
-                    if struct.unpack_from('<2H',image,after)==(word,(initializer<<12)+disp+4):return target+8
-                    return None
-                if initializer not in (None,rt) or rt==15:return None
-                base,initializer=rn,rt
-                fields.add(disp)
-                pos+=4
-                continue
-            if word&0xffef==0xf100+reg and arg&0xf0ff==8 and not adjusted:
-                reg=(arg>>8)&15
-                if reg in (13,15,base,initializer):return None
-                adjusted=True
-                pos+=4
-                continue
-            if word&0xf800==0x3000 or word&0xf800==0x9800:
-                dest=(word>>8)&7
-                if word==0x3008+(reg<<8) and not adjusted:
-                    adjusted=True
-                    pos+=2
-                    continue
-                pos+=2
-            elif word&0xfe00==0x1c00:
-                dest=word&7
-                pos+=2
-            elif word&0xfbe0==0xf100 and not arg&0x8000:
-                dest=(arg>>8)&15
-                if base is not None and word&0xffef==0xf100+base and not arg&0x7000:members.add(arg&255)
-                pos+=4
-            else:return None
-            if dest in (reg,base,initializer,13,15):return None
-        return None
-    elif offset+16<=code['filesz'] and add&0xf800==0x6000:
-        # Interleaved constructor. Follow a single initialized object
-        # through reached field stores and member address computations.
-        base,init=(add>>3)&7,add&7
-        if reg in (base,init) or base==init:return None
-        pos=at+6
-        adjust,arg=struct.unpack_from('<2H',image,pos)
-        if source+6 not in sites:return None
-        if reg<8 and adjust==0x3008+(reg<<8):
-            pos+=2
-        elif (adjust&0xffef)==0xf100+reg and arg&0xf0ff==8:
-            reg=arg>>8
-            pos+=4
-        else:return None
-        if reg>=8 or reg in (base,init):return None
-        # The compiler can clear a member through the same initializer
-        # between MOVW and MOVT. Count only reached narrow stores and
-        # immediate moves that walk back to MOVW of the table register.
-        before=set()
-        back=at
-        for _ in range(4):
-            if back-4<code['offset']:before=set();break
-            first,second=struct.unpack_from('<2H',image,back-4)
-            if source-(at-back+4) in sites and first&0xfbf0==0xf240 and (second>>8)&15==reg:break
-            back-=2
-            word=struct.unpack_from('<H',image,back)[0]
-            if source-(at-back) not in sites:before=set();break
-            if word&0xf838==0x6000+(base<<3) and word&7==init and word>>6&31:before.add(word>>6&31)
-            elif not (word&0xf800==0x2000 and (word>>8)&7 not in (reg,base)):before=set();break
-        else:before=set()
-        fields={add>>6&31}
-        for _ in range(20):
-            if pos+2>code['offset']+code['filesz'] or source+pos-at not in sites:return None
-            word=struct.unpack_from('<H',image,pos)[0]
-            pos+=2
-            if word&0xf838==0x6000+(base<<3):
-                slot=word>>6&31
-                if word&7==reg:
-                    if slot==0 and (fields=={3,4} or {1,2,8,9}<=fields or (before and fields|before=={1,2})):return target+8
-                    return None
-                if not slot:return None
-                if word&7==init:fields.add(slot)
-                else:fields.discard(slot);before.discard(slot)
-                continue
-            if word&0xfe38==0x1c00+(base<<3):dest=word&7
-            elif word&0xffc0==0x4640:dest=word&7
-            elif word&0xfbef==0xf100+base and pos+2<=code['offset']+code['filesz']:
-                arg=struct.unpack_from('<H',image,pos)[0]
-                if arg&0x8000:return None
-                dest=(arg>>8)&15
-                pos+=2
-            else:return None
-            if dest in (reg,base,init,13,15):return None
-        return None
-    elif add&0xff00==0x4600 and reg<8 and offset+12<=code['filesz']:
-        # A register copy for later member initialization can sit between
-        # MOVT and the +8 adjustment. It may neither read nor write the
-        # table register, and the vptr must go to offset 0 of an object.
-        rd,rm=(add&7)|((add>>4)&8),(add>>3)&15
-        adjust,word,arg=struct.unpack_from('<3H',image,at+6)
-        if (rd!=reg and rm!=reg and rd not in (13,15) and adjust==0x3008+(reg<<8)
-                and word&0xfff0==0xf8c0 and word&15 not in (reg,13,15) and arg==reg<<12
-                and all(source+i in sites for i in (6,8))):return target+8
-        return None
-    else:return None
-    # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
-    if reg<8 and source+(store-at) in sites:
-        insn=struct.unpack_from('<H',image,store)[0]
-        if insn&0xffc7==0x6000+reg or insn>>8==0x90+reg:return target+8
-        # A derived constructor can retain this in a high register across
-        # the base call. Require STR.W [this] followed by a zero-initialized
-        # member on the same live object before expanding the table.
-        rn=insn&15
-        if (insn&0xfff0==0xf8c0 and rn<13 and rn!=reg
-                and store+12<=code['offset']+code['filesz']
-                and all(source+store-at+n in sites for n in (4,8))):
-            value,mov,zero,write,member=struct.unpack_from('<5H',image,store+2)
-            init=zero>>8
-            if (value==reg<<12 and mov in (0xf04f,0xf05f) and zero&255==0
-                    and init<13 and init!=rn and write==0xf880+rn
-                    and member>>12==init and member&4095>=4):return target+8
-    return None
+def executable_text(image,metadata,code):
+    """Return the executable text end and ARM EHABI function starts, if indexed.
+
+    SCE modules record their .ARM.exidx extent in the module info. Entries are
+    sorted prel31 function starts; the closing EXIDX_CANTUNWIND sentinel sits
+    at the module info, where rodata begins. Bit 0 or 2-byte alignment proves
+    Thumb. Some Thumb assembly functions omit bit 0, so a word-aligned even
+    start admits either ISA.
+    """
+    unwind=metadata.get('unwind')
+    if not unwind or code.get('program_header')!=unwind['segment']:return None
+    top,bottom=unwind['exidx'];end=code['address']+unwind['module_info']
+    if not top<bottom<=code['filesz'] or not code['address']<end<=code['address']+code['filesz']:return None
+    starts=[]
+    for at in range(top,bottom,8):
+        word=struct.unpack_from('<I',image,code['offset']+at)[0]
+        if word>>31:return None
+        delta=(word&0x3fffffff)-(word&0x40000000)
+        start=(code['address']+at+delta)&0xffffffff
+        if not code['address']<=(start&~1)<=end:return None
+        if starts and (start&~1)<(starts[-1]&~1):return None
+        starts.append(start)
+    return end,[s&~1 for s in starts],starts
 
 
 def descriptor_callbacks(image,code,refs):
@@ -758,9 +522,19 @@ def discover_entries(modules,bindings,extra,folder,aot):
     def owner(pc):
         return next((i for i,s in enumerate(codes) if s['address']<=(pc&~1)<s['address']+s['filesz'] and (pc&1 or not pc&3)),None)
     entries=[set() for _ in modules]
+    layouts=[None]*len(modules)
     for i,(image,metadata) in enumerate(modules):
         code=codes[i]
         (folder/f'code_{i}.bin').write_bytes(span(image,code['offset'],code['filesz']))
+        # Relocated MOVW/MOVT sites and data slots inside this RX image seed
+        # the scanner's vtable publication tracking.
+        inside=lambda address:code['address']<=(address&~1)<code['address']+code['filesz']
+        layouts[i]=executable_text(image,metadata,code)
+        lines=[f'{kind} {source} {target}\n' for source,target,kind in sorted(set(metadata['relocation_entries'])) if inside(source)]
+        if layouts[i]:
+            lines.append(f'text {layouts[i][0]}\n')
+            lines.extend(f'function {start}\n' for start in layouts[i][2])
+        (folder/f'relocations_{i}.txt').write_text(''.join(lines),encoding='utf-8')
         if metadata['entry'] is not None:entries[i].add(metadata['entry'])
         entries[i].update(s['address'] for lib in metadata['exports'] if not lib['library'] for s in lib['symbols'] if s['kind']=='function')
     for pc in extra:
@@ -793,7 +567,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
             if 8<=delta<code['filesz'] and not struct.unpack_from('<Q',image,code['offset']+delta-8)[0]:
                 storage.add(slot-8)
     storage.update(callbacks)
-    expanded=set()
+    expanded=set();slotted=set()
     for iteration in range(128):
         for i,(_,metadata) in enumerate(modules):
             if scanned[i]==entries[i]:continue
@@ -801,8 +575,9 @@ def discover_entries(modules,bindings,extra,folder,aot):
             entry_file.write_text(''.join(f'{pc:#x}\n' for pc in sorted(entries[i])),encoding='utf-8')
             report=folder/f'discovery_{i}.txt'
             subprocess.run([str(aot),str(folder/f'code_{i}.bin'),hex(codes[i]['address']),
-                            '--scan',f'native_{i}',str(entry_file),str(report)],check=True,stdout=subprocess.PIPE,text=True)
-            reached={'code':set(),'data':set(),'edge':set()}
+                            '--scan',f'native_{i}',str(entry_file),str(report),str(folder/f'relocations_{i}.txt')],
+                           check=True,stdout=subprocess.PIPE,text=True)
+            reached={'code':set(),'data':set(),'edge':set(),'table':set()}
             for line in report.read_text(encoding='utf-8').splitlines():
                 kind,value=line.split();reached[kind].add(int(value))
             reports[i]=reached;scanned[i]=entries[i].copy()
@@ -811,16 +586,32 @@ def discover_entries(modules,bindings,extra,folder,aot):
             direct=set(reached['edge'])
             direct.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
             targets=direct.copy()
-            tables=set()
             for source,target,kind in metadata['relocation_entries']:
-                if source not in reached[kind]:continue
-                targets.add(target)
-                if kind=='code':
-                    table=thumb_table_address(modules[i][0],codes[i],source,target,reached['code'])
-                    if table in data_references:tables.add(table)
+                if source in reached[kind]:targets.add(target)
+            # The scanner traces vtable publication (D32); keep relocated tables.
+            tables={t for t in reached['table'] if t in data_references}
+            # A relocation only materializes an address. It is executable with
+            # direct control-flow evidence or, in an indexed module, inside the
+            # text and in the ISA of its EHABI function. Without an index only
+            # the Thumb interworking bit, which the linker sets for function
+            # symbols, qualifies; a traced vtable slot also admits ARM code.
+            def executable(pc,slot=False):
+                index=owner(pc)
+                if index is None or pc in storage:return False
+                if layouts[index] is None:return bool(pc&1) or slot
+                end,keys,starts=layouts[index]
+                at=bisect.bisect_right(keys,pc&~1)-1
+                return (pc&~1)<end and at>=0 and (bool(pc&1) or not starts[at]&3)
             for pc in targets:
                 index=owner(pc)
-                if index is not None and (pc in direct or pc not in storage):entries[index].add(pc)
+                if index is not None and (pc in direct or executable(pc)):entries[index].add(pc)
+            for table in tables-slotted:
+                slotted.add(table)
+                for slot in range(table,table+4096,4):
+                    pointers=data_references.get(slot)
+                    if not pointers:break
+                    for target in pointers:
+                        if executable(target,slot=True):entries[owner(target)].add(target)
             pending=list(targets|reached['data']|tables);queued=set(pending)
             while pending:
                 pc=pending.pop();queued.discard(pc)
@@ -836,8 +627,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
                         pointers=data_references.get(start+offset*4)
                         if not pointers:break
                         for target in pointers:
-                            index=owner(target)
-                            if index is not None and target not in storage:entries[index].add(target)
+                            if executable(target):entries[owner(target)].add(target)
                             if target in expanded or target in queued:continue
                             if len(pending)>=262144:raise ContentError('offline pointer discovery exceeds queue budget')
                             queued.add(target);pending.append(target)
@@ -1134,7 +924,10 @@ def prepare(args,elf,info):
             generated.extend(folder/f'{symbol}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
             sources.extend(path.stem for path in generated[1:])
         before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
-        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),symbol,str(entry_file)],check=True)
+        # Translation repeats discovery under the same executable-text evidence.
+        evidence=folder/f'relocations_{index}.txt'
+        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),symbol,str(entry_file)]+
+                       (['-',str(evidence)] if evidence.is_file() else []),check=True)
         for path,(digest,stamp) in before.items():
             if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')

@@ -763,6 +763,27 @@ Only PfsMgr creates buffer caches. A record whose word 6 is clear therefore
 returns 0x80010069 and writes nothing. A missing record or a nonzero word 6
 returns 0x80010016. Records shorter than 0x1c bytes and other commands stop.
 
+### D32 — Evidence-based vtable and executable-target discovery (approved 2026-12-14)
+
+Offline discovery replaces per-constructor peephole patterns with forward value
+tracking in the scanner. From each reached relocated MOVW/MOVT pair or literal
+near a table, it follows constants, relocated pointers, offsets, stack slots and
+copies through ARM and Thumb paths, conditional branches and AAPCS calls. A
+store is a vtable publication when the stored value derives from a reference to
+the table header and points at a relocated slot after offset-to-top 0 (or the
+store displacement) and a null type_info. Instructions it does not model clobber
+exactly the registers their native lowering writes; stores through unknown
+pointers or calls drop frame slots, and a store into RX ends the path.
+
+An SCE module's own EHABI index (module info `exidx_top/end`) ends its
+executable text at the module info and lists function starts. A relocated
+address becomes an entry only with direct control-flow evidence or inside that
+text and the ISA of its function (bit 0 or halfword alignment proves Thumb;
+a word-aligned even start admits either). Unindexed modules accept only the
+Thumb bit, plus ARM slots of traced vtables. Derived flow never enters rodata,
+the other ISA or another module, so the indexed text bounds the site budget;
+unindexed modules keep the fixed budget. No addresses, JIT or interpretation.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

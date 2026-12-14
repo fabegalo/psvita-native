@@ -410,3 +410,10 @@ insert_arm:
     vmls.f32 d4, d5, d4[1]
     vmls.f32 d6, d7, d8
     bx lr
+vext_arm:
+    vext.8 q9, q8, q9, #15
+    bx lr
+.thumb
+vext_thumb:
+    vext.32 d2, d2, d2, #1
+    bx lr

@@ -295,6 +295,13 @@ int main(){try{
     reachable_code(reached,matrix,5);
     if(matrix.v[2]!=1||matrix.v[3]!=2||matrix.v[4]!=2||matrix.v[5]!=1||matrix.sf(8)!=-1||matrix.sf(9)!=-6||
        matrix.v[12]||!(matrix.fpscr&16))throw Fault("full-width insert and separately rounded VMLS");
+    Cpu window;window.r[15]=0x142c;
+    for(unsigned j=0;j<8;j++)window.v[32+j]=0x03020100u+j*0x04040404u;
+    reachable_code(reached,window,1);
+    for(unsigned j=0;j<4;j++)if(window.v[36+j]!=0x1211100fu+j*0x04040404u)throw Fault("VEXT across overlapping Q registers");
+    window.r[15]=0x1435;window.v[4]=7;window.v[5]=11;
+    reachable_code(reached,window,1);
+    if(window.v[4]!=11||window.v[5]!=7)throw Fault("Thumb VEXT in-place rotation");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

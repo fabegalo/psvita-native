@@ -253,6 +253,20 @@ static std::string emit(const arm_insn& i) {
         const bool thumb=i.mode==ARM_T32;
         const unsigned d=((w>>12)&15)|((w>>18)&16),n=((w>>16)&15)|((w>>3)&16),m=(w&15)|((w>>1)&16);
         const unsigned lanes=w&64?4:2;
+        if((w&0xffb00010u)==(thumb?0xefb00000u:0xf2b00000u)){
+            unsigned offset=(w>>8)&15;
+            if(offset>=lanes*4||(lanes==4&&((d|n|m)&1)))throw std::runtime_error("invalid VEXT operands");
+            // Snapshot both inputs before writing an overlapping destination.
+            auto word=[&](unsigned index){return "c.v["+lit(2*(index<lanes?n:m)+index%lanes)+"]";};
+            std::string code="{uint32_t x[]={";
+            for(unsigned j=0;j<lanes;j++){
+                unsigned index=j+offset/4,shift=8*(offset%4);
+                code+=word(index);
+                if(shift)code+=">>"+lit(shift)+"|"+word(index+1)+"<<"+lit(32-shift);
+                code+=",";
+            }
+            return code+"};for(unsigned j=0;j<"+lit(lanes)+";j++)c.v["+lit(2*d)+"+j]=x[j];}";
+        }
         if((w&0xffb00f50u)==(thumb?0xff000d00u:0xf3000d00u))
             return "c.fp_binary(15,false,"+lit(2*d)+","+lit(2*n)+","+lit(2*m)+");";
         unsigned shift_form=w&0xff800f90u;

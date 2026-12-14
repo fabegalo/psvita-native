@@ -5,6 +5,7 @@
 
 namespace psvn {
 bool is_system_program(Machine&,Cpu&,uint32_t);
+void check_block_owner(Machine&,Cpu&,int);
 uint32_t gxm_program_service(Machine&,Cpu&,const Import&);
 uint32_t gxm_patcher_service(Machine&,Cpu&,const Import&);
 uint32_t gxm_scene_service(Machine&,Cpu&,const Import&);
@@ -350,12 +351,15 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(unsigned i=0;i<words.size();i++)m.write(c.r[0]+i*4,words[i],4);
         return 0;
     }
-    if(name=="sceGxmCreateRenderTarget"||name=="sceGxmGetRenderTargetMemSize") {
+    // 3.74 internal entry points 0x810147a0 and 0x810150f8 share size routine
+    // 0x810141d8 with the public API. Bits 2 and 3 are mutually exclusive.
+    const bool internal_target=name=="sceGxmCreateRenderTargetInternal"||name=="sceGxmGetRenderTargetMemSizeInternal";
+    if(internal_target||name=="sceGxmCreateRenderTarget"||name=="sceGxmGetRenderTargetMemSize") {
         if(!c.r[0])return 0x805b0004;
         uint32_t p=c.r[0];m.ptr(p,20);
         auto flags=m.read(p,4);
-        if(flags&~0xff13u)return 0x805b0003;
-        bool create=name=="sceGxmCreateRenderTarget";
+        if((flags&~(internal_target?0xff1fu:0xff13u))||(flags&12)==12)return 0x805b0003;
+        bool create=name=="sceGxmCreateRenderTarget"||name=="sceGxmCreateRenderTargetInternal";
         if(create&&!initialized)return 0x805b0000;
         auto width=m.read(p+4,2),height=m.read(p+6,2),scenes=m.read(p+8,2),msaa=m.read(p+10,2);
         if(!width||width>4096||!height||height>4096||!scenes||scenes>8||msaa>2)return 0x805b0003;
@@ -364,9 +368,18 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         uint32_t size=driver_memory_size(width,height,scenes,msaa);
         if(!create){m.write(c.r[1],size,4);return 0;}
         int uid=int32_t(m.read(p+16,4));
-        if(uid!=-1)stop("GXM caller-owned render target driver blocks are not implemented");
         m.ptr(c.r[1],4,true);
-        uint32_t base=m.allocate(size);
+        uint32_t base;
+        if(uid==-1)base=m.allocate(size);
+        else{
+            // 0x8101480c checks the supplied Sysmem block before registering it.
+            auto block=m.blocks.find(uid);
+            if(block==m.blocks.end()||block->second.second<size)return 0x805b0003;
+            check_block_owner(m,c,uid);
+            base=block->second.first;
+            if(pins(base,size))stop("GXM render target driver memory is already in use");
+            m.ptr(base,size,true);
+        }
         render_targets.emplace(base,RenderTarget{width,height,scenes,size,uid});
         m.write(c.r[1],base,4);
         return 0;
@@ -380,8 +393,10 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(auto& [base,context]:contexts)if(context.target==target->first)stop("GXM render target belongs to an active scene");
         for(auto& [base,mapping]:mappings)if(overlaps({base,mapping.size},{target->first,target->second.driver_size}))
             stop("GXM render target driver memory still has GPU mappings");
-        std::erase_if(m.memory,[&](const auto& region){return region.base==target->first;});
-        m.next_memory=std::min(m.next_memory,target->first);
+        if(target->second.driver_block==-1){
+            std::erase_if(m.memory,[&](const auto& region){return region.base==target->first;});
+            m.next_memory=std::min(m.next_memory,target->first);
+        }
         render_targets.erase(target);return 0;
     }
     // SceGxm 3.74 0x81019710..0x81019934. PAF publishes an existing

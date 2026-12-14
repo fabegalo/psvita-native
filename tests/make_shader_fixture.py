@@ -52,6 +52,13 @@ if __name__ == '__main__':
     else:
         programs = examples()
     programs.append(fixture(0x180001, 2, 4, 0, [0xfa44070000000000, 0x38800422c5000040]))
+    programs.append(fixture(0x190004, 4, 4, 8, [0xfa44070000000000, 0x38801521c3080000,
+                            0x08a5118590040001, 0x0883118190568001, 0xfb275000a0200000]))
+    varying = bytearray(fixture(0x1001, 4, 2, 0, [0xfa44070000000000, 0x40800d7ea0198002]))
+    struct.pack_into('<I', varying, 0x64, 0)
+    struct.pack_into('<II', varying, 0x9c+12, 1, 4)
+    struct.pack_into('<4I', varying, 0x9c+20, 0x0ed0a00f, 0, 0x30, 0)
+    programs.append(bytes(varying))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

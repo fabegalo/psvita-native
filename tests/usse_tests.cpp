@@ -6,7 +6,7 @@
 void register_test_programs(psvn::Gxm&);
 
 // Replay a two-triangle quad through the software draw path with a padded color surface.
-static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment){
+static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -23,6 +23,8 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     m.write(ctx+984,1,1);put(ctx+548,vp);put(ctx+68,fp);put(fp+100,1);
     put(vp+88,0x2200);put(vp+92,1);put(vp+96,0x2210);
     put(0x2204,0x0209);put(0x2210,8);put(ctx+640,0x5000);
+    put(ctx+636,0x6100);
+    put(0x6100,0x3f800000);put(0x6104,0x3f000000);put(0x6108,0);put(0x610c,0x3e800000);
     put(ctx+156,0x6000);
     put(0x6008,0x38003c00);put(0x600c,0x3c000000);
     for(unsigned i=0;i<4;i++){
@@ -35,7 +37,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
-        if(m.read(0x7000+i*4,4)!=(i%stride<width?0xff0080ffu:0u))throw Fault("packed draw color or padding");
+        if(m.read(0x7000+i*4,4)!=(i%stride<width?color:0u))throw Fault("packed draw color or padding");
 }
 
 int main() {
@@ -43,8 +45,9 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==5,"shader registration");
-        check_packed_draw(gxm.shaders[0],gxm.shaders[4]);
+        check(gxm.shaders.size()==7,"shader registration");
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
+        check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {
             std::array<uint32_t,8> pa{x,0xbf000000u,0x3e800000u,0,0,0x3f000000u,0x3f800000u,0x3e800000u},out{};
             std::array<uint32_t,4> sa{0x3f800000u,0,0x3f000000u,0x3e000000u};

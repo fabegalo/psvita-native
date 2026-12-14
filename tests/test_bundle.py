@@ -50,6 +50,24 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_gxp_relative_ranges_and_uniform_move(self):
+        words=[0xfa44070000000000,0x38801521c3080000,0xfb275000a0200000]
+        valid=fixture(0x190004,2,4,8,words)
+        self.assertEqual(usse.primary_program(valid)[1],[f'    out[{4+i}]=sa[{i}];' for i in range(4)])
+        with self.assertRaises(usse.ShaderError):usse.primary_program(fixture(0x190004,8,3,8,words))
+        with self.assertRaises(usse.ShaderError):usse.primary_program(fixture(0x190004,8,4,7,words))
+        for field in (0x24,0x2c,0x3c,0x40,0x44):
+            corrupt=bytearray(valid)
+            struct.pack_into('<I',corrupt,field,0xffffffff)
+            with self.assertRaises(usse.ShaderError):usse.validate_image(corrupt)
+        named=bytearray(valid)+bytearray(16)+b'name\0'
+        struct.pack_into('<I',named,8,len(named))
+        struct.pack_into('<II',named,0x24,1,len(valid)-0x28)
+        struct.pack_into('<i',named,len(valid),16)
+        usse.validate_image(named)
+        named[-1]=1
+        with self.assertRaises(usse.ShaderError):usse.validate_image(named)
+
     def test_packed_fragment_move_bounds_and_mask(self):
         def lower(word, pa=2, sa=4):
             return usse.primary_program(fixture(0x180001,pa,sa,0,[0xfa44070000000000,word]))[1]

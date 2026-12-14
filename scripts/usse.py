@@ -26,11 +26,12 @@ def module_program(modules, address):
     raise ShaderError(f'GXP address {address:#x} outside file-backed module segments')
 
 
-def vertex_move(word, primary, outputs):
-    fields = (3 << 44) | (15 << 24) | (63 << 18) | (63 << 6)
+def vertex_move(word, primary, secondary, outputs):
+    fields = (3 << 44) | (1 << 30) | (15 << 24) | (63 << 18) | (63 << 6)
     if word & ~fields != 0x3880052180000000:
         return None
-    # Unconditional F32 VMOV, output <- PA, identity swizzle.
+    # Unconditional F32 VMOV, output <- PA or SA, identity swizzle.
+    bank, limit = ('sa', secondary) if word & (1 << 30) else ('pa', primary)
     mask = (word >> 24) & 15
     if mask != 3:
         return None
@@ -38,9 +39,9 @@ def vertex_move(word, primary, outputs):
     dest = 2 * ((word >> 18) & 63)
     src = 2 * ((word >> 6) & 63)
     length = 2 * (repeat + 1)
-    if dest + length > outputs or src + length > primary:
+    if dest + length > outputs or src + length > limit:
         raise ShaderError('VMOV exceeds declared register file')
-    return [f'    out[{dest+i}]=pa[{src+i}];' for i in range(length)]
+    return [f'    out[{dest+i}]={bank}[{src+i}];' for i in range(length)]
 
 
 def vertex_mul(word, primary, outputs):
@@ -115,7 +116,7 @@ def fragment_pack(word, primary, secondary):
     return lines + ['        pa[0]=h0|(h1<<16);', '        pa[1]=h2|(h3<<16);', '    }']
 
 
-def primary_program(data):
+def validate_image(data):
     if len(data) < 0x98 or data[:5] != b'GXP\0\1' or data[5] not in (4, 5):
         raise ShaderError('expected GXP 1.4/1.5 header')
 
@@ -124,6 +125,28 @@ def primary_program(data):
 
     if u32(8) != len(data) or len(data) > 1024 * 1024:
         raise ShaderError('invalid GXP image size')
+    header = 0x98 if data[5] == 4 else 0x9c
+    # Offsets are relative to the offset field, including each parameter name.
+    for field, count, stride, label in ((0x28, u32(0x24), 16, 'parameters'),
+                                        (0x2c, 1, 32, 'varying descriptor'),
+                                        (0x40, u32(0x3c), 8, 'primary program'),
+                                        (0x48, u32(0x44), 8, 'secondary program')):
+        start = field + u32(field)
+        if count and not header <= start <= len(data) - count * stride:
+            raise ShaderError(f'invalid GXP {label} range')
+    for index in range(u32(0x24)):
+        param = 0x28 + u32(0x28) + index * 16
+        name = param + struct.unpack_from('<i', data, param)[0]
+        if not header <= name < len(data) or data.find(b'\0', name) < 0:
+            raise ShaderError('invalid GXP parameter name')
+
+
+def primary_program(data):
+    validate_image(data)
+
+    def u32(offset):
+        return struct.unpack_from('<I', data, offset)[0]
+
     fragment = bool(u32(0x14) & 1)
     if u32(0x14) not in (0x190004, 0x10000, 0x180001, 0x181001, 0x1001, 1):
         raise ShaderError('unsupported GXP stage flags')
@@ -133,17 +156,18 @@ def primary_program(data):
         raise ShaderError('secondary or multiple USSE phases require offline preparation')
     primary, secondary = struct.unpack_from('<HH', data, 0x30)
     varying = 0x2c + u32(0x2c)
-    if varying < 0x98 or varying + 20 > len(data):
-        raise ShaderError('invalid GXP varying descriptor')
     outputs = 0 if fragment else data[varying + 19]
     count = u32(0x3c)
     start = 0x40 + u32(0x40)
     if not 1 <= primary <= 128 or max(secondary, outputs) > 128 or not 2 <= count <= 4096:
         raise ShaderError('unsupported register count or instruction count')
-    if start % 4 or start < 0x98 or start + count * 8 > len(data):
-        raise ShaderError('primary USSE code outside GXP image')
+    if start % 4:
+        raise ShaderError('unaligned primary USSE code')
 
     lines = []
+    # Some fragment programs reserve SA space without a default buffer.
+    # Elide that input only if every operation is a PA-only pack.
+    pa_only = fragment and not u32(0x64)
     for index in range(count):
         word = struct.unpack_from('<Q', data, start + index * 8)[0]
         if index == 0 and word == 0xfa44070000000000:
@@ -154,16 +178,17 @@ def primary_program(data):
         if index > 0 and (fragment or index < count - 1):
             if fragment:
                 operations = fragment_pack(word, primary, secondary)
+                pa_only &= operations is not None and (word >> 28) & 15 == 0xa
                 if operations is None:
                     operations = fragment_move(word, primary, secondary)
             else:
                 operations = vertex_mul(word, primary, outputs)
                 if operations is None:
-                    operations = vertex_move(word, primary, outputs)
+                    operations = vertex_move(word, primary, secondary, outputs)
         if operations is None:
             raise ShaderError(f'unsupported USSE word {word:#018x} at primary[{index}] (GXP+{start + 8*index:#x})')
         lines.extend(operations)
-    return (primary, secondary, outputs), lines
+    return (primary, 0 if pa_only else secondary, outputs), lines
 
 
 def generate(data):

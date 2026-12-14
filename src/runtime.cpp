@@ -695,9 +695,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         KernelObjects::NamedBlock shared{};
         if(r[3]){
             // Sysmem 3.74 0x810085da copies the access mask and eight capability words.
-            // 0x8100aca4 selects sharing, 0x810292cc maps USER_MAIN_RW to 0x0cb0d060.
+            // 0x8100aca4 selects sharing. The 3.74 type table maps USER_MAIN_RW
+            // to 0x0cb0d060 at 0x810292cc and CDRAM to 0x09c08060 at 0x8102921c.
             auto opt=r[3];
-            if(r[1]!=0x0c20d060u||read(opt,4)!=64||!r[0])fault(r[15],opt,"unsupported memory block options");
+            if((!cdram&&r[1]!=0x0c20d060u)||read(opt,4)!=64||!r[0])fault(r[15],opt,"unsupported memory block options");
             ptr(opt,64);
             if(read(opt+4,4)!=0x4020||read(opt+60,4))fault(r[15],read(opt+4,4),"unsupported memory block attributes");
             shared.owner=process_id(*this,c);

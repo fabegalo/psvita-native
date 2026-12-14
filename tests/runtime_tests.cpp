@@ -269,6 +269,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto local=alloc(0);
         check(open(0x10)==0x8002450a&&!close(local),"a private label does not publish a named block");
         sys.write(0x1100,64,4);sys.write(0x1104,0x4020,4);sys.write(0x1114,0x10,4);
+        sys.write(0x1114,0x30,4);
+        auto surface=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x09408060,0xc0000,0x1100);
+        auto video=base(surface);
+        check(video>=0xa0000000&&video<=0xa8000000-0xc0000&&!(video&0x3ffff)&&
+              k.named_blocks.size()==1&&k.named_blocks.begin()->second.access==0x30,
+              "published graphics memory uses aligned CDRAM and preserves permissions");
+        sys.write(video+0xbfffc,0x12345678,4);
+        auto readonly=open(0x10);
+        check(sys.read(base(readonly)+0xbfffc,4)==0x12345678&&!close(readonly)&&!close(surface)&&
+              k.named_blocks.empty(),"CDRAM publication shares the last word and releases the name");
+        sys.write(0x1114,0x10,4);
         auto source=alloc(0x1100),address=base(source);
         check(open(0x30)==0x80024b0c&&sys.blocks.size()==1,"shared access mask denies writable opens without allocation");
         auto first=open(0x10),second=open(0x10),view=base(first);

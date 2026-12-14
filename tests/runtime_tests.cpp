@@ -656,6 +656,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         bool zero=true;for(unsigned j=16;j<32;j++)zero&=!ipc.read(0x1700+j,1);
         check(endpoint.r[0]==1&&ipc.read(0x1708,4)==(index?0x4c18u:0x4318u)&&ipc.read(0x170c,4)==0x80808080u&&zero,
               "Positive reports L/R while Positive2 reports raw L1/R1, both with zero pressure bytes");
+        ipc.kernel_objects->model_info=0x10100;ipc.write(0x1708,7,4);
+        auto peek=[&](uint32_t port,uint32_t buffer,uint32_t count){endpoint.r[15]=0x3218+index*4;endpoint.r[0]=port;endpoint.r[1]=buffer;endpoint.r[2]=count;ipc.service(endpoint);return endpoint.r[0];};
+        check(peek(1,0x1700,1)==0x80340001u&&peek(0,0,1)==0x80340001u&&peek(0,0x1700,0)==0x80340001u&&peek(0,0x1700,65)==0x80340001u&&
+              ipc.read(0x1708,4)==7,"PCH-1000 has no extra controller ports and rejects invalid buffers without sampling");
     }
     ipc.input_replay.clear();ipc.buttons=0;
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);

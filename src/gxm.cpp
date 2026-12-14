@@ -350,6 +350,15 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(unsigned i=0;i<texture.size();i++)m.write(c.r[0]+32+i*4,texture[i],4);
         return 0;
     }
+    if(name=="sceGxmColorSurfaceSetClip") {
+        // libgxm 3.74 0x81018fd0: no validation; the low 24 bits of words 5 and 6
+        // take (yMin<<12|xMin) and (yMax<<12|xMax), keeping the tile byte, and
+        // r0 is left at the surface + 0x14.
+        m.ptr(c.r[13],4);m.ptr(c.r[0]+20,8,true);
+        auto clip=[&](uint32_t at,uint32_t x,uint32_t y){m.write(at,(m.read(at,4)&0xff000000u)|((y<<12)&0xfff000u)|(x&0xfffu),4);};
+        clip(c.r[0]+20,c.r[1],c.r[2]);clip(c.r[0]+24,c.r[3],argument(4));
+        return c.r[0]+20;
+    }
     if(name=="sceGxmDepthStencilSurfaceInit"||name=="sceGxmDepthStencilSurfaceInitDisabled") {
         if(!c.r[0])return 0x805b0004;
         std::array<uint32_t,5> words={0,0,0,0x3f800000,0x300};

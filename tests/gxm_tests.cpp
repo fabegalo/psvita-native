@@ -138,6 +138,12 @@ int main(){try{
     check(m.read(0x1304,4)==0x10000&&m.read(0x1308,4)==0x10000&&m.read(0x130c,4)==15&&m.read(0x1318,4)==0xf01f,"PBE data, pitch and inclusive clip");
     check(m.read(0x1320,4)==0x03e00090&&m.read(0x1324,4)==0x6c01f00f&&m.read(0x1328,4)==0x10000&&m.read(0x132c,4)==0x80000000,"background texture uses aligned linear layout");
     check(call("sceGxmColorSurfaceInit",{0x1300,0,0,0,0,32,16,64,0x10000})==0&&m.read(0x1324,4)==0xcc01f00f,"background texture preserves explicit stride");
+    m.write(0x1314,0x5a000000u,4);
+    check(call("sceGxmColorSurfaceSetClip",{0x1300,0x1003,0x2004,0xfff,0x1abc})==0x1314&&m.read(0x1314,4)==0x5a004003u&&
+          m.read(0x1318,4)==0x00abcfffu,"clip keeps the tile byte and masks each bound to 12 bits");
+    check(call("sceGxmColorSurfaceSetClip",{0x1300,0,0,31,15})==0x1314&&m.read(0x1314,4)==0x5a000000u&&m.read(0x1318,4)==0xf01f,
+          "full clip restores the initial inclusive maximum");
+    m.write(0x1314,0,4);
     check(call("sceGxmDepthStencilSurfaceInit",{0x1340,0x1266000,0x11000,64,0x10000,0})==0&&m.read(0x1340,4)==0x1377008&&m.read(0x134c,4)==0x3f800000,"packed tiled S8D24 descriptor and default depth");
     check(call("sceGxmDepthStencilSurfaceInit",{0x1340,0x66000,0x11000,64,0x10000,0})==0x805b0003,"separate stencil storage is required");
     check(call("sceGxmDestroyRenderTarget",{target})==0&&call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0&&m.read(0x1220,4)==target,"released render target memory can be reused");

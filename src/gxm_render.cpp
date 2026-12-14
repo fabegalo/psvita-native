@@ -235,6 +235,8 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         (void)depth;
         m.ptr(color,48);
         if(m.read(color,4)!=4||m.read(color+4,4)!=0x10000)stop("GXM color surface format/layout is not implemented");
+        // Words 5/6 hold the inclusive clip; drawing is bounded by its maximum.
+        if(m.read(color+20,4)&0xffffffu)stop("GXM color surface clip origin is not implemented");
         const uint32_t size=m.read(color+24,4);
         context.color=m.read(color+8,4);context.stride=(m.read(color+12,4)+1)*2;
         context.width=(size&0xfff)+1;context.height=((size>>12)&0xfff)+1;

@@ -457,7 +457,7 @@ def thumb_table_address(image,code,source,target,sites):
         store=at+8
     elif offset+16<=code['filesz'] and add&0xfff8==0x1c00:
         # Save this before reusing r0 for the adjusted address point. Require
-        # initialization of the first member through the same live alias.
+        # initialization of a nearby member through the same live alias.
         base=add&7
         adjust,arg,publish=struct.unpack_from('<3H',image,at+6)
         if (not base or reg in (0,base) or adjust&0xffef!=0xf100+reg
@@ -468,6 +468,13 @@ def thumb_table_address(image,code,source,target,sites):
         for delta in (12,14,16):
             if offset+delta+4>code['filesz'] or source+delta not in sites:return None
             word,field=struct.unpack_from('<2H',image,at+delta)
+            # MOV(S).W Rd, #imm followed by STR Rd, [this, #4 or #8].
+            if word&0xfbef==0xf04f and not field&0x8800:
+                if offset+delta+6>code['filesz'] or source+delta+4 not in sites:return None
+                init=(field>>8)&7
+                store=struct.unpack_from('<H',image,at+delta+4)[0]
+                if init!=base and store-publish-init in (64,128):return target+8
+                return None
             if word&0xf8ff==0x2000:
                 init=word>>8&7
                 if init!=base and field==publish+64+init and source+delta+2 in sites:return target+8

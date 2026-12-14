@@ -67,3 +67,11 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    for body in ('e5600831256114f118002160','c4f890500831c4f8845014f18407c4f88010'):
+        constructor=bytes.fromhex('41f20001c0f20001'+body+'7047')
+        for delta in (0,4):
+            data=bytearray(struct.pack('<4I',0,0,0x2009,0)+constructor)
+            data[-4]^=delta
+            caller=image(0x1000,0x1011,data,[(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+            psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+            assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(delta==0)

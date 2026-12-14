@@ -451,13 +451,33 @@ def thumb_table_address(image,code,source,target,sites):
         if imm&0xf0ff!=8:return None
         reg=imm>>8
         store=at+8
+    elif offset+22<=code['filesz'] and add&0xfff0==0xf8c0:
+        # A nested object uses STR.W for all three fields. The incoming
+        # pointer is adjusted in place before publication at the object base.
+        if any(source+j not in sites for j in (8,10,14,18)):return None
+        first,adjust,second,field,member,operand,publish,slot=struct.unpack_from('<8H',image,at+6)
+        base=add&15
+        if (reg>=8 or base>=13 or reg==base or adjust!=0x3008+(reg<<8)
+                or second!=add or publish!=add or first>>12!=field>>12 or first>>12 in (reg,15)
+                or (member&0xffef)!=0xf100+base or operand&0xf000 or operand>>8 in (base,reg,13,15)
+                or slot>>12!=reg or slot&3 or (field&4095)!=(slot&4095)+4
+                or (first&4095)!=(slot&4095)+16):return None
+        return target+8
     elif offset+16<=code['filesz'] and add&0xf800==0x6000:
         # Interleaved constructor: STR field, ADD.W table,#8, STR next
         # field, ADDS member,base,#imm3, STR table,[base]. Require one
         # object base and consecutive stores of the same initializer.
-        if any(source+j not in sites for j in (6,10,12,14)):return None
+        if any(source+j not in sites for j in (6,10,14)):return None
         adjust,imm,field,member,publish=struct.unpack_from('<5H',image,at+6)
         base=(add>>3)&7
+        if reg<8 and adjust==0x3008+(reg<<8):
+            # Narrow table adjustment and wide member adjustment.
+            if (source+8 not in sites or imm!=add+64 or imm&0xf800!=0x6000
+                    or reg in (base,add&7) or (field&0xffef)!=0xf100+base
+                    or member&0xf000 or member>>8 in (reg,base,13,15)
+                    or publish!=0x6000+(base<<3)+reg):return None
+            return target+8
+        if source+12 not in sites:return None
         dest=imm>>8
         if ((adjust&0xffef)!=0xf100+reg or imm&0xf0ff!=8 or dest>=8
                 or field!=add+64 or field&0xf800!=0x6000

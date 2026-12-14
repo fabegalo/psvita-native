@@ -313,6 +313,12 @@ int main(){try{
     if(window.v[32]!=0x7fc12345||window.v[33]!=0x3f800000||window.fpscr)throw Fault("VABS preserves NaN payload");
     reachable_code(reached,window,1);
     if(window.v[34]||window.v[35]!=~0u||window.fpscr!=1)throw Fault("VCGT.F32 zero with unordered lane");
+    window.r[15]=0x1459;window.sf(9,2);window.sf(1,3);window.sf(10,4);
+    reachable_code(reached,window,1);if(window.sf(10)!=2)throw Fault("VNMLS subtracts old destination from product");
+    reachable_code(reached,window,1);if(window.sf(10)!=-8)throw Fault("VNMLA negates both terms");
+    reachable_code(reached,window,1);if(window.sf(10)!=-6)throw Fault("VNMUL ignores old destination");
+    window.r[15]=0x1468;window.df(17,2);window.df(18,5);
+    reachable_code(reached,window,1);if(window.df(17)!=8)throw Fault("ARM VNMLS with overlapping high D registers");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

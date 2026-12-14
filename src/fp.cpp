@@ -28,6 +28,7 @@ template<class T>T binary(unsigned op,T aa,T bb,T old){
     switch(op){case 0:v=a+b;break;case 1:v=a-b;break;case 2:v=a*b;break;case 3:v=a/b;break;
     case 4:v=std::sqrt(a);break;case 5:{volatile T product=a*b;v=supported(old)+product;break;}
     case 6:{volatile T product=a*b;v=supported(old)-product;break;}case 7:v=-(a*b);break;
+    case 25:case 26:{volatile T product=a*b;v=-supported(old)+(op==25?product:-product);break;}
     default:throw Fault("unsupported VFP arithmetic");}
     // With NaN inputs excluded, invalid arithmetic produces the ARM default
     // quiet NaN. The scoped FP environment also records IOC/DZC/OFC.

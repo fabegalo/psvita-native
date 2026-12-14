@@ -428,3 +428,12 @@ vext_thumb:
     vabs.f32 d16, d16
     vcgt.f32 d17, d16, #0
     bx lr
+.balign 4
+    vnmls.f32 s10,s9,s1
+    vnmla.f32 s10,s9,s1
+    vnmul.f32 s10,s9,s1
+    bx lr
+.balign 4
+.arm
+    vnmls.f64 d17,d17,d18
+    bx lr

@@ -199,6 +199,18 @@ static std::string emit(const arm_insn& i) {
     auto D=[&](int n,const std::string& v){return dst(n,v);};
     if(i.width==4){
         auto w=i.raw;unsigned h=w>>16,tail=w&65535;
+        // The pinned decoder conflates VNMLA with VNMUL and omits VNMLS.
+        // Decode these scalar forms before the generic VMUL lowering.
+        const auto product=w&0x0fb00e50u;
+        if((i.mode==ARM_T32?w>>28==14:w>>28!=15)&&
+           (product==0x0e100a00u||product==0x0e100a40u||product==0x0e200a40u)){
+            const bool dp=w&256;
+            auto index=[&](unsigned low,unsigned high){
+                return lit(dp?low|(high<<4):(low<<1)|high);
+            };
+            return "c.fp_binary("+lit(product==0x0e200a40u?7:(w&64?26:25))+","+lit(dp)+","+
+                index((w>>12)&15,(w>>22)&1)+","+index((w>>16)&15,(w>>7)&1)+","+index(w&15,(w>>5)&1)+");";
+        }
         // Cortex-A9 NEON MPE TRM 2.7.2. VMRS to APSR transfers NZCV only.
         if((i.mode==ARM_T32?h==0xeee1||h==0xeef1:(w>>28)!=15&&(h&0x0fef)==0x0ee1)&&(tail&0xfff)==0xa10){
             unsigned rt=tail>>12;

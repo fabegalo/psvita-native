@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <array>
 #include <cstddef>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -55,7 +56,9 @@ struct KernelObjects {
     // AppMgr 3.74 global copied by ksceAppMgrSystemParamDateTimeSetConf (zero-initialized BSS).
     std::array<uint8_t,20> appmgr_date_time_conf{};
     // D15 AppMgr 3.74: semantic fields of the 20 application slots and 20 running-list entries.
-    struct Application {uint32_t id,type;int pid;std::string name;std::map<uint32_t,std::string> user_drive_mounts;};
+    struct Application {uint32_t id,type;int pid;std::string name;std::map<uint32_t,std::string> user_drive_mounts;
+        uint32_t recommended_orientation_active=0;};
+    std::deque<std::array<uint32_t,16>> shell_events;
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;

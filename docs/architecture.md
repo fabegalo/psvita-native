@@ -707,6 +707,13 @@ The initial implementation covers activation of the default full active area
 and deactivation. Custom region definitions, sampling and event timing still
 require verification.
 
+### D26 — AppMgr Shell events (approved 2026-12-14)
+
+The shared application table owns orientation preferences. AppMgr maintains
+one Shell FIFO of up to 180 original 64-byte records. Orientation notifications
+coalesce, and the authenticated count query refreshes the existing watchdog.
+Other event producers and their side effects require separate verification.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

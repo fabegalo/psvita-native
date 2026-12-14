@@ -480,6 +480,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(apps.shell_watchdog->next_check==refreshed+45000000,"watchdog checks the 15-second cadence and permits exactly 30 seconds");
     blocked=false;try{check_shell_watchdog(ipc,refreshed+45000000);}catch(const Fault& e){blocked=std::string(e.what()).find("SceAppMgrShellWatchDog")!=std::string::npos;}
     check(blocked,"unrefreshed retail shell stops explicitly on watchdog expiry");
+    {
+        auto app_call=[&](uint32_t nid,uint32_t arg){
+            ipc.imports.insert_or_assign(0x3800,Import{0x3800,0x8af17416,nid,"SceAppMgr"});
+            endpoint.r[15]=0x3800;endpoint.r[0]=arg;ipc.service(endpoint);return endpoint.r[0];
+        };
+        constexpr uint32_t orientation=0x75876896,count=0xfb67babd,receive=0xe0dadf51;
+        check(!app_call(orientation,1)&&!app_call(orientation,3)&&shell.recommended_orientation_active==3&&
+              apps.shell_events.size()==1,"orientation stores raw value and coalesces notifications");
+        apps.shell_watchdog->refreshed=~uint64_t(0);
+        apps.processes.at(1).auth_id=0x2800000000000002ull;
+        check(app_call(count,0)==0x8080201f&&app_call(receive,0x1500)==0x8080201f&&
+              apps.shell_watchdog->refreshed==~uint64_t(0),"unauthorized listener cannot refresh or consume");
+        apps.processes.at(1).auth_id=0x2800000000000001ull;
+        check(app_call(count,0)==1&&apps.shell_watchdog->refreshed==ipc.microseconds,"event count refreshes watchdog");
+        std::memset(ipc.ptr(0x1500,65,true),0xaa,65);
+        check(app_call(receive,0)==0x80802016&&!app_call(receive,0x1500)&&ipc.read(0x1500,4)==0x11&&
+              ipc.read(0x153c,4)==0&&ipc.read(0x1540,1)==0xaa,"receive copies one full Shell event");
+        check(app_call(receive,0x1500)==0x80802015&&ipc.read(0x1500,4)==0,"empty queue copies cleared payload");
+    }
     apps.shell_watchdog.reset();
     ipc.imports.emplace(0x320c,Import{0x320c,1,1,"sceAppMgrSetDisplayMergeConf"});
     auto merge_conf=[&](uint32_t setting,uint32_t alpha){endpoint.r[15]=0x320c;endpoint.r[0]=setting;endpoint.r[1]=alpha;ipc.service(endpoint);return endpoint.r[0];};

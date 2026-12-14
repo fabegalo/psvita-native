@@ -406,6 +406,31 @@ int main(){try{
     narrow.fpscr=0;narrow.v[4]=7;narrow.v[5]=0;narrow.v[6]=0xfffffff0u;narrow.v[7]=~0u;narrow.r[15]=0x1510;
     reachable_code(reached,narrow,1);
     if(narrow.v[0]!=7||narrow.v[1]!=0xfffffff0u||narrow.fpscr)throw Fault("ARM VQMOVN.S64 in range");
+    // VACGT/VACGE compare flushed magnitudes; any NaN lane fails and raises IOC.
+    Cpu magnitude;magnitude.r[15]=0x151d;magnitude.fpscr=0;
+    magnitude.v[42]=0xc0400000u;magnitude.v[43]=0x7fc00000u;magnitude.v[32]=0x40000000u;magnitude.v[33]=0x3f800000u;
+    for(unsigned j=0;j<4;j++){
+        magnitude.v[8+j]=std::array<uint32_t,4>{0xc0000000u,0x3f800000u,1u,0xff800000u}[j];
+        magnitude.v[12+j]=std::array<uint32_t,4>{0x40000000u,0xc0000000u,0x80000000u,0x7f7fffffu}[j];
+    }
+    reachable_code(reached,magnitude,1);
+    if(magnitude.v[44]!=~0u||magnitude.v[45]||magnitude.fpscr!=1)throw Fault("Thumb VACGT.F32 magnitude with unordered lane");
+    magnitude.fpscr=0;reachable_code(reached,magnitude,1);
+    if(magnitude.v[4]!=~0u||magnitude.v[5]||magnitude.v[6]!=~0u||magnitude.v[7]!=~0u||magnitude.fpscr!=0x80)
+        throw Fault("Thumb VACGE.F32 quad flushes subnormal magnitudes");
+    Cpu difference;difference.r[15]=0x1529;difference.fpscr=0;
+    for(unsigned j=0;j<4;j++){
+        difference.v[8+j]=std::array<uint32_t,4>{5u,0u,0x80000000u,7u}[j];
+        difference.v[12+j]=std::array<uint32_t,4>{7u,1u,1u,7u}[j];
+    }
+    reachable_code(reached,difference,1);
+    if(difference.v[4]!=0xfffffffeu||difference.v[5]!=~0u||difference.v[6]!=0x7fffffffu||difference.v[7])throw Fault("Thumb VSUB.I32 quad wraps");
+    difference.v[42]=0x40000000u;difference.v[43]=0x7fc00000u;difference.v[32]=0x40000000u;difference.v[33]=0x3f800000u;
+    reachable_code(reached,difference,1);
+    if(difference.v[44]!=~0u||difference.v[45]||difference.fpscr!=1)throw Fault("Thumb VCGE.F32 equal and unordered lanes");
+    difference.r[15]=0x1534;difference.v[2]=3;difference.v[3]=0;difference.v[4]=5;difference.v[5]=1;
+    reachable_code(reached,difference,1);
+    if(difference.v[0]!=0xfffffffeu||difference.v[1]!=~0u)throw Fault("ARM VSUB.I32 wraps");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

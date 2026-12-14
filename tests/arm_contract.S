@@ -437,3 +437,15 @@ vext_thumb:
 .arm
     vnmls.f64 d17,d17,d18
     bx lr
+.thumb
+    vacgt.f32 d22, d21, d16
+    vacge.f32 q1, q2, q3
+    bx lr
+.balign 4
+    vsub.i32 q1, q2, q3
+    vcge.f32 d22, d21, d16
+    bx lr
+.balign 4
+.arm
+    vsub.i32 d0, d1, d2
+    bx lr

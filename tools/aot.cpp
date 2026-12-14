@@ -427,12 +427,13 @@ static std::string emit(const arm_insn& i) {
         }
         bool equal32=(w&0xffb00f10u)==(thumb?0xff200810u:0xf3200810u);
         bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);
+        bool sub32=(w&0xffb00f10u)==(thumb?0xff200800u:0xf3200800u);
         bool greater32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xff200300u:0xf3200300u);
-        if(add32||greater32||equal32){
+        if(add32||sub32||greater32||equal32){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if(words==4&&((dest|left|right)&1))throw std::runtime_error("invalid NEON integer quad group");
             return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t a=c.v["+lit(left*2)+"+j],b=c.v["+lit(right*2)+"+j];"
-                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":equal32?"a==b?0xffffffffu:0u":"a>b?0xffffffffu:0u")+";}}";
+                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":sub32?"a-b":equal32?"a==b?0xffffffffu:0u":"a>b?0xffffffffu:0u")+";}}";
         }
         bool reciprocal=i.mode==ARM_T32?(w&0xffbf0f90u)==0xffbb0500u:(w&0xffbf0f90u)==0xf3bb0500u;
         bool root=unary==(thumb?0xffbb0580u:0xf3bb0580u);
@@ -447,13 +448,15 @@ static std::string emit(const arm_insn& i) {
         bool extreme=(w&0xff900f10u)==(i.mode==ARM_T32?0xef000f00u:0xf2000f00u);
         bool root_step=(w&0xffb00f10u)==(thumb?0xef200f10u:0xf2200f10u);
         bool gt=(w&0xffb00f10u)==(thumb?0xff200e00u:0xf3200e00u);
+        bool ge=(w&0xffb00f10u)==(thumb?0xff000e00u:0xf3000e00u);
         bool eq=(w&0xffb00f10u)==(thumb?0xef000e00u:0xf2000e00u);
         bool accumulate=(w&0xff900f10u)==(thumb?0xef000d10u:0xf2000d10u);
-        if(vector_multiply||step||sum||extreme||root_step||gt||eq||accumulate){
+        bool magnitude_compare=(w&0xff900f10u)==(thumb?0xff000e10u:0xf3000e10u);
+        if(vector_multiply||step||sum||extreme||root_step||gt||eq||accumulate||magnitude_compare||ge){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if((w&(1u<<20))||(words==4&&((dest|left|right)&1)))throw std::runtime_error("invalid/unsupported NEON floating multiply encoding");
             bool alternate=w&(1u<<21);
-            unsigned op=accumulate?(alternate?23:22):sum?(alternate?12:11):extreme?(alternate?13:14):step?10:root_step?20:gt?16:eq?21:8;
+            unsigned op=magnitude_compare?(alternate?28:27):accumulate?(alternate?23:22):sum?(alternate?12:11):extreme?(alternate?13:14):step?10:root_step?20:gt?16:ge?29:eq?21:8;
             return "{for(unsigned j=0;j<"+lit(words)+";j++)c.fp_binary("+lit(op)+",false,"+lit(dest*2)+"+j,"+lit(left*2)+"+j,"+lit(right*2)+"+j);}";
         }
         bool reverse=i.mode==ARM_T32?(h&0xfff0)==0xfa90&&(tail&0xf0f0)==0xf0a0:

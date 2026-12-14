@@ -117,23 +117,25 @@ uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b,bool root){
 }
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
-    if(op>=8&&op<=24){
+    if((op>=8&&op<=24)||(op>=27&&op<=29)){
         if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
         if(op==15){ // VPADD.F32 reads both D registers before either result is written.
             auto x=neon_arithmetic(*this,11,v.at(vn),v.at(vn+1));
             auto y=neon_arithmetic(*this,11,v.at(vm),v.at(vm+1));
             v.at(vd)=x;v.at(vd+1)=y;
-        }else if((op>=16&&op<=18)||op==21||op==24){
+        }else if((op>=16&&op<=18)||op==21||op==24||(op>=27&&op<=29)){
             // VCEQ.F32 #0 uses the same quiet comparison with no Vm lane.
-            const bool has_rhs=op==16||(op==21&&vm!=~0u);
+            // VACGE/VACGT (27/28) compare FPAbs of both flushed operands; VCGE is 29.
+            const bool has_rhs=op==16||op>=27||(op==21&&vm!=~0u);
             auto a=neon_unpack(*this,v.at(vn)),b=has_rhs?neon_unpack(*this,v.at(vm)):0u;
+            if(op==27||op==28){a&=0x7fffffffu;b&=0x7fffffffu;}
             if((a&0x7fffffffu)>0x7f800000u||(b&0x7fffffffu)>0x7f800000u){
                 auto signaling=[](uint32_t x){return (x&0x7fffffffu)>0x7f800000u&&!(x&0x400000u);};
                 if(op!=21||signaling(a)||signaling(b))fpscr|=1;
                 v.at(vd)=0;
             }else{
                 float x=std::bit_cast<float>(a),y=std::bit_cast<float>(b);
-                bool pass=(op==16||op==24)?x>y:op==17?x<=0.f:op==18?x<0.f:x==y;
+                bool pass=(op==16||op==24||op==28)?x>y:(op==27||op==29)?x>=y:op==17?x<=0.f:op==18?x<0.f:x==y;
                 v.at(vd)=pass?0xffffffffu:0;
             }
         }else if(op==22||op==23){

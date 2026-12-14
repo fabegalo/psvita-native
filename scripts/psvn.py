@@ -672,6 +672,16 @@ def thumb_table_address(image,code,source,target,sites):
             else:return None
             if dest in (reg,base,init,13,15):return None
         return None
+    elif add&0xff00==0x4600 and reg<8 and offset+12<=code['filesz']:
+        # A register copy for later member initialization can sit between
+        # MOVT and the +8 adjustment. It may neither read nor write the
+        # table register, and the vptr must go to offset 0 of an object.
+        rd,rm=(add&7)|((add>>4)&8),(add>>3)&15
+        adjust,word,arg=struct.unpack_from('<3H',image,at+6)
+        if (rd!=reg and rm!=reg and rd not in (13,15) and adjust==0x3008+(reg<<8)
+                and word&0xfff0==0xf8c0 and word&15 not in (reg,13,15) and arg==reg<<12
+                and all(source+i in sites for i in (6,8))):return target+8
+        return None
     else:return None
     # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
     if reg<8 and source+(store-at) in sites:

@@ -6,6 +6,7 @@ import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
+from make_shader_fixture import examples
 
 
 def image(base,entry,data,edges=(),exports=()):
@@ -28,6 +29,12 @@ for i,address in enumerate((0x3000,0x4000)):
     modules[i][1]['segments'].append(dict(address=address,offset=64,filesz=len(modules[i][0])-64,size=len(modules[i][0])-64,flags=6))
 with tempfile.TemporaryDirectory() as directory:
     folder=Path(directory)
+    # BX LR is first scanned unconditionally, then inside IT EQ. Only the
+    # second visit can reach the following instruction. Keep both modes.
+    mixed=image(0x1000,0x1001,bytes.fromhex('08bf7047704700bf1eff2fe1'))
+    psvn.discover_entries([mixed],{},[0x1003,0x1008,0x1009],folder,Path(sys.argv[1]))
+    sites={int(line.split()[1]) for line in (folder/'discovery_0.txt').read_text().splitlines() if line.startswith('code ')}
+    assert {0x1001,0x1003,0x1005,0x1008,0x1009}<=sites
     psvn.discover_entries(modules,{0x1010:0x2001},[0x1031,0x2021],folder,Path(sys.argv[1]))
     reached=[{int(line.split()[1]) for line in (folder/f'discovery_{i}.txt').read_text().splitlines() if line.startswith('code ')} for i in range(2)]
     assert 0x1011 in reached[0] and 0x1010 not in reached[0]
@@ -54,6 +61,16 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(rn==14 and not header and not stored)
+    # ADDS r4,r0,#0; ADDS.W r0,r1,#8; STR r0,[r4]; MOVS r7,#0; STR r7,[r4,#4].
+    # Reject clobbering the table or the saved object, and unrelated stores.
+    for body,expected in (('041c11f10800206000276760',True),('011c11f10800206000276760',False),
+                          ('041c11f10800286000276760',False),('041c11f10800206000246460',False),
+                          ('041c11f10800206000276f60',False),('041c11f10800206000276660',False)):
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+        assert 0x1000 not in caller[1]['aot_discovery']['entries']
     # The narrow ADDS r1,#8 publishes the table to a stack slot.
     caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001083101917047'),
                  [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
@@ -78,6 +95,28 @@ with tempfile.TemporaryDirectory() as directory:
             caller=image(0x1000,0x1011,data,[(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
             psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
             assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(delta==0)
+    # The published subobject must match the computed address and next field store.
+    for member,next_field,expected in ((0x40,0x44,True),(0x44,0x44,False),(0x40,0x48,False)):
+        body=f'c4f8305011f10802c4f8345014f1{member:02x}03c4f8485014f15400c4f84c50c4f85050c4f84020c4f8{next_field:02x}50'
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # Reusing the published register for a member address is safe, but
+    # clobbering the base or initializer before the final store is not.
+    for dest,field,expected in ((1,0x44,True),(4,0x44,False),(5,0x44,False),(1,0x48,False)):
+        body=f'c4f850500831c4f8401014f154{dest:02x}c4f8{field:02x}50'
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # A relocated shader in RX is not an inferred ARM function. Explicit
+    # control-flow evidence still takes precedence over the data classification.
+    shader=examples()[0]
+    for extra in ([],[0x1008]):
+        caller=image(0x1000,0x1001,bytes.fromhex('0048704708100000')+shader,[(0x1004,0x1008,'data')])
+        psvn.discover_entries([caller],{},extra,folder,Path(sys.argv[1]))
+        assert (0x1008 in caller[1]['aot_discovery']['entries'])==bool(extra)
     # Vector immediate and lane shifts leave the scalar table pointer intact.
     for init,expected in (('0023',True),('0021',False)):
         body='c0ef1050'+init+'c0ef107080f8c1300831e0ffb04080f8b830e0efb165c0ef1000e0ffb2100160'

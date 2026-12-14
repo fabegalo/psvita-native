@@ -40,23 +40,43 @@ static bool decode_instruction(const std::vector<uint8_t>& bytes,uint32_t base,u
     }
     return true;
 }
-static std::set<uint32_t> discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external) {
+struct Reachability {
+    // The mode bit separates ARM and Thumb at the same address. Low bits
+    // mark scheduled IT depths 0..4. Only successful decodes set bit 7.
+    std::vector<uint8_t> state;
+    size_t sites=0;
+    bool decoded(size_t offset) const {return (state[offset]&0x80)!=0;}
+};
+static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external) {
     std::ifstream seeds(entries);if(!seeds)throw std::runtime_error("AOT entry manifest missing");
     std::vector<std::pair<uint32_t,unsigned>> pending;
-    std::set<std::pair<uint32_t,unsigned>> visited,queued;std::set<uint32_t> sites;
-    auto push=[&](uint32_t pc,unsigned it){auto address=pc&~1u;if(address>=base&&uint64_t(address)<uint64_t(base)+bytes.size()&&((pc&1)||!(pc&3))&&!visited.contains({pc,it})&&queued.emplace(pc,it).second){
-        if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");pending.emplace_back(pc,it);
-        }else if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size())external.insert(pc);};
+    Reachability reached;
+    reached.state.resize(bytes.size()+1); // Last byte may carry the Thumb bit.
+    size_t visited=0;
+    auto push=[&](uint32_t pc,unsigned it){
+        auto address=pc&~1u;
+        if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){external.insert(pc);return;}
+        if(!(pc&1)&&(pc&3))return;
+        auto& state=reached.state[pc-base];
+        if(state&(1u<<it))return;
+        if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");
+        state|=uint8_t(1u<<it);
+        pending.emplace_back(pc,it);
+    };
     std::string value;while(seeds>>value){size_t used;auto pc=std::stoull(value,&used,0);
         if(used!=value.size()||pc>0xffffffffull||(pc&~1ull)<base||(pc&~1ull)>=uint64_t(base)+bytes.size()||(!(pc&1)&&(pc&3)))throw std::runtime_error("invalid AOT entry/mode");
         push(uint32_t(pc),0);if(pending.size()>262144)throw std::runtime_error("AOT entry manifest exceeds budget");}
     if(!seeds.eof())throw std::runtime_error("invalid AOT entry manifest");
     while(!pending.empty()) {
-        auto [pc,it]=pending.back();pending.pop_back();queued.erase({pc,it});if(!visited.emplace(pc,it).second)continue;
-        if(visited.size()>3000000||sites.size()>1500000)throw std::runtime_error("offline reachability exceeds site budget");
+        auto [pc,it]=pending.back();pending.pop_back();
+        if(++visited>3000000)throw std::runtime_error("offline reachability exceeds site budget");
         auto mode=pc&1?ARM_T32:ARM_A32;arm_insn instruction;
         if(!decode_instruction(bytes,base,pc&~1u,mode,instruction))continue;
-        sites.insert(pc);bool conditional=mode==ARM_T32?it!=0:((instruction.raw>>28)!=14&&(instruction.raw>>28)!=15);
+        if(!reached.decoded(pc-base)){
+            if(++reached.sites>1500000)throw std::runtime_error("offline reachability exceeds site budget");
+            reached.state[pc-base]|=0x80;
+        }
+        bool conditional=mode==ARM_T32?it!=0:((instruction.raw>>28)!=14&&(instruction.raw>>28)!=15);
         unsigned next_it=it?it-1:0;
         if(mode==ARM_T32&&instruction.op==OP_IT&&instruction.it_mask)next_it=4-std::countr_zero(unsigned(instruction.it_mask));
         std::string native;
@@ -89,7 +109,7 @@ static std::set<uint32_t> discover(const std::vector<uint8_t>& bytes,uint32_t ba
         conditional=conditional||instruction.conditional;
         if(!writes_pc||call||conditional)push((instruction.addr+instruction.width)|(pc&1),next_it);
     }
-    return sites;
+    return reached;
 }
 
 static std::string lit(uint32_t v) {return std::to_string(v)+"u";}
@@ -737,9 +757,15 @@ int main(int argc,char** argv) {
         uint32_t base=uint32_t(std::stoul(argv[2],nullptr,0));
         if(uint64_t(base)+bytes.size()>0x100000000ull)throw std::runtime_error("code address overflow");
         std::set<uint32_t> reads,external;
-        auto sites=argc>=6?discover(bytes,base,argv[5],reads,external):std::set<uint32_t>{};
-        if(argc==7){std::ofstream report(argv[6]);for(auto pc:sites)report<<"code "<<pc<<"\n";for(auto address:reads)report<<"data "<<address<<"\n";for(auto pc:external)report<<"edge "<<pc<<"\n";if(!report)throw std::runtime_error("cannot write offline discovery report");}
-        if(std::string(argv[3])=="--scan"){if(argc!=7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<sites.size()<<"\n";return 0;}
+        auto reached=argc>=6?discover(bytes,base,argv[5],reads,external):Reachability{};
+        if(argc==7){
+            std::ofstream report(argv[6]);
+            for(size_t i=0;i<reached.state.size();i++)if(reached.decoded(i))report<<"code "<<base+i<<"\n";
+            for(auto address:reads)report<<"data "<<address<<"\n";
+            for(auto pc:external)report<<"edge "<<pc<<"\n";
+            if(!report)throw std::runtime_error("cannot write offline discovery report");
+        }
+        if(std::string(argv[3])=="--scan"){if(argc!=7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<reached.sites<<"\n";return 0;}
         std::ofstream main_out(argv[3]);if(!main_out)throw std::runtime_error("cannot create AOT output");
         main_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
         bool split=bytes.size()>262144;std::ofstream part_out;
@@ -756,7 +782,7 @@ int main(int argc,char** argv) {
             out<<(split?"void ":"static void ")<<name<<"(Machine&m,Cpu&c){auto&r=c.r;switch(r[15]){\n";
             for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(auto mode:{ARM_T32,ARM_A32}) {
                 if(mode==ARM_A32&&(off&3))continue;
-                if(argc>=6&&!sites.contains((base+off)|(mode==ARM_T32?1u:0u)))continue;
+                if(argc>=6&&!reached.decoded(((base+off)|(mode==ARM_T32?1u:0u))-base))continue;
                 arm_insn i;
                 if(!decode_instruction(bytes,base,base+off,mode,i))continue;
                 out<<"case "<<lit((base+off)|(mode==ARM_T32?1:0))<<": {";

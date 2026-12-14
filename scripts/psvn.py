@@ -451,6 +451,18 @@ def thumb_table_address(image,code,source,target,sites):
         if imm&0xf0ff!=8:return None
         reg=imm>>8
         store=at+8
+    elif offset+16<=code['filesz'] and add&0xfff8==0x1c00:
+        # Save this before reusing r0 for the adjusted address point. Require
+        # initialization of the first member through the same live alias.
+        base=add&7
+        adjust,arg,publish,zero,field=struct.unpack_from('<5H',image,at+6)
+        init=zero>>8&7
+        if (base and reg not in (0,base) and adjust&0xffef==0xf100+reg
+                and arg==8 and publish==0x6000+(base<<3)
+                and zero&0xf8ff==0x2000 and init!=base and field==publish+64+init
+                and all(source+n in sites for n in (6,10,12,14))):
+            return target+8
+        return None
     elif add&0xffb8==0xef80 and reg<8:
         # SIMD constructors can initialize vector constants between MOVT,
         # ADDS and publication. Only cross vector-only immediate operations
@@ -479,8 +491,9 @@ def thumb_table_address(image,code,source,target,sites):
         pos=at+4
         base=initializer=None
         fields=set()
+        members=set()
         adjusted=False
-        for _ in range(7):
+        for _ in range(9):
             if pos+4>code['offset']+code['filesz'] or source+pos-at not in sites:return None
             word,arg=struct.unpack_from('<2H',image,pos)
             if word&0xfff0==0xf8c0:
@@ -488,6 +501,20 @@ def thumb_table_address(image,code,source,target,sites):
                 if rn>=13 or disp&3 or rn==reg or base not in (None,rn):return None
                 if rt==reg:
                     if adjusted and fields=={disp+4,disp+16}:return target+8
+                    if not adjusted or disp>4088 or disp in fields:return None
+                    # A member address can also precede publication, with
+                    # the first field initialized immediately afterwards.
+                    after=pos+4
+                    if after+4>code['offset']+code['filesz'] or source+after-at not in sites:return None
+                    if fields=={disp+16}:
+                        # After STR the table register is free for the next
+                        # member address. The object and initializer stay live.
+                        op,operand=struct.unpack_from('<2H',image,after)
+                        if op&0xfbef!=0xf100+rn or operand&0x8f00!=reg<<8:return None
+                        after+=4
+                        if after+4>code['offset']+code['filesz'] or source+after-at not in sites:return None
+                    elif disp not in members or not {disp+8,disp+12,disp+16}<=fields:return None
+                    if struct.unpack_from('<2H',image,after)==(word,(initializer<<12)+disp+4):return target+8
                     return None
                 if initializer not in (None,rt) or rt==15:return None
                 base,initializer=rn,rt
@@ -512,6 +539,7 @@ def thumb_table_address(image,code,source,target,sites):
                 pos+=2
             elif word&0xfbe0==0xf100 and not arg&0x8000:
                 dest=(arg>>8)&15
+                if base is not None and word&0xffef==0xf100+base and not arg&0x7000:members.add(arg&255)
                 pos+=4
             else:return None
             if dest in (reg,base,initializer,13,15):return None
@@ -582,6 +610,24 @@ def discover_entries(modules,bindings,extra,folder,aot):
     for _,metadata in modules:
         for source,target,kind in metadata['relocation_entries']:
             if kind=='data':data_references.setdefault(source,set()).add(target)
+    # RX also contains literal pools and tables. A relocation to their storage
+    # is a data edge, even if the address happens to satisfy ARM alignment.
+    storage=set(data_references)
+    for (image,_),code in zip(modules,codes):
+        start=code['offset']
+        end=start+code['filesz']
+        for match in re.finditer(b'GXP\0',memoryview(image)[start:end]):
+            at=start+match.start()
+            if match.start()%4 or at+12>end:continue
+            size=struct.unpack_from('<I',image,at+8)[0]
+            if size>1024*1024 or at+size>end:continue
+            try:usse.validate_image(image[at:at+size])
+            except usse.ShaderError:continue
+            storage.add(code['address']+match.start())
+        for slot in data_references:
+            delta=slot-code['address']
+            if 8<=delta<code['filesz'] and not struct.unpack_from('<Q',image,code['offset']+delta-8)[0]:
+                storage.add(slot-8)
     expanded=set()
     for iteration in range(128):
         for i,(_,metadata) in enumerate(modules):
@@ -597,9 +643,10 @@ def discover_entries(modules,bindings,extra,folder,aot):
             reports[i]=reached;scanned[i]=entries[i].copy()
         for i,(_,metadata) in enumerate(modules):
             reached=reports[i]
-            targets=set(reached['edge'])
+            direct=set(reached['edge'])
+            direct.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
+            targets=direct.copy()
             tables=set()
-            targets.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
             for source,target,kind in metadata['relocation_entries']:
                 if source not in reached[kind]:continue
                 targets.add(target)
@@ -608,7 +655,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
                     if table in data_references:tables.add(table)
             for pc in targets:
                 index=owner(pc)
-                if index is not None:entries[index].add(pc)
+                if index is not None and (pc in direct or pc not in storage):entries[index].add(pc)
             pending=list(targets|reached['data']|tables);queued=set(pending)
             while pending:
                 pc=pending.pop();queued.discard(pc)
@@ -622,7 +669,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
                         if not pointers:break
                         for target in pointers:
                             index=owner(target)
-                            if index is not None:entries[index].add(target)
+                            if index is not None and target not in storage:entries[index].add(target)
                             if target in expanded or target in queued:continue
                             if len(pending)>=262144:raise ContentError('offline pointer discovery exceeds queue budget')
                             queued.add(target);pending.append(target)
@@ -818,10 +865,10 @@ def prepare(args,elf,info):
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
     identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()).hexdigest()
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256'),**({'system_id':m['system_id']} if 'system_id' in m else {})) for _,m in modules[1:]]
-    identity.update(discovery='offline-reachability-v1',extra_entries=extra)
+    identity.update(discovery='offline-reachability-v1',extra_entries=extra,
+                    shader_preparer_sha256=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest())
     if shaders:
         identity['shaders']=[record for _,record in shaders]
-        identity['shader_preparer_sha256']=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest()
     if registry:identity.update(registry_defaults=registry['sha256'],registry_product_code=registry['product_code'])
     if process:identity['process_metadata']=process
     identity['nid_database_sha256']=hashlib.sha256(b''.join(

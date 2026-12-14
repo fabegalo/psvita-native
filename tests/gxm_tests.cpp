@@ -335,6 +335,25 @@ int main(){try{
             check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher,object})==0&&p.read(record+16,4)==0&&p.read(patcher+0x8c,4)==0,"last release unlinks and restores accounting");
             check(std::find(frees.begin(),frees.end(),object)!=frees.end(),"last release frees the host object");
             check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher+4,object})==0x805b0003,"foreign patcher release");
+            {
+                // Fragment variant: no inputs, so 24-byte PDS + 15 + 4*32 host bytes.
+                p.write(0x1614,1,4);p.write(0x1900,0x0154000f,4);p.write(patcher+0x80,0x04000020,4);
+                p.write(0x1800,0x1900,4);p.write(0x1804,0,4);p.write(0x1808,0x1508,4);allocs.clear();
+                // The fragment USSE block splits the heap node.
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,2})==0&&allocs==std::vector<uint32_t>{167,12},"fragment program with a no-op blend");
+                const uint32_t fragment=p.read(0x1508,4);
+                check(!p.read(fragment+104,4)&&!p.read(fragment+108,4)&&p.read(fragment+112,4)==1,"no-op blend info is dropped like a null one");
+                p.write(0x1800,0,4);allocs.clear();
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0})==0&&allocs.empty()&&p.read(0x1508,4)==fragment&&
+                      p.read(fragment+112,4)==2,"null blend shares the no-op blend variant");
+                p.write(0x1900,0x0154010f,4);p.write(0x1800,0x1900,4);
+                bool blocked=false;try{guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0});}catch(const Fault&){blocked=true;}
+                check(blocked&&p.read(fragment+112,4)==2,"real blending still stops");
+                p.guest_frames.clear();
+                check(guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&
+                      guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&p.read(record+20,4)==0,"fragment releases unlink the variant");
+                p.write(0x1614,0,4);p.write(patcher+0x80,0x20,4);
+            }
             p.process_param=0;
         }
         p.write(record+16,1,4);

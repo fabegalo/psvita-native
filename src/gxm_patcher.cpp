@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
@@ -346,7 +347,14 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     if(!(flags&1))return 0x805b0003;
     if(!(sdk_compatibility(m)&0x2000)&&(format>8||msaa>2))return 0x805b0003;
     if(flags&0x10040)m.fault(c.r[15],flags,"GXP fragment program variants with flags 0x10040 are not audited");
-    if(blend)m.fault(c.r[15],blend,"GXM fragment blending is not implemented");
+    // SceGxm 3.74 0x81017058/0x810174bc/0x81017670: colorFunc and alphaFunc NONE with
+    // the full color mask drop the blend info and take the path of a null one.
+    if(blend&&m.read(blend+1,1)==0&&m.read(blend,1)==0x0f)blend=0;
+    if(blend){
+        char reason[96];
+        std::snprintf(reason,sizeof reason,"GXM fragment blending is not implemented (blend info 0x%08x, output format %u)",m.read(blend,4),format);
+        m.fault(c.r[15],blend,reason);
+    }
     if(sdk_compatibility(m)&0x40)m.fault(c.r[15],0,"GXM legacy varying routing is not audited");
     // Varying routing (10 bytes) from the supplied program's word at varyings+20.
     std::array<uint8_t,10> routing{0,1,2,3,4,5,6,7,8,9};

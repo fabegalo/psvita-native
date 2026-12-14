@@ -359,6 +359,17 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         clip(c.r[0]+20,c.r[1],c.r[2]);clip(c.r[0]+24,c.r[3],argument(4));
         return c.r[0]+20;
     }
+    if(name=="sceGxmSetYuvProfile") {
+        // libgxm 3.74 0x81008b50: immediate context (word 0 = 0), index 0..1,
+        // then a profile range check that SDK compatibility bit 0x2000 skips,
+        // then refusal inside a scene (+0x3d8); the slot is +0x54c + 4*index.
+        if(!c.r[0])return 0x805b0004;
+        if(m.read(c.r[0],4)||c.r[1]>1)return 0x805b0003;
+        if(c.r[2]>3)stop("GXM YUV profile range depends on the SDK compatibility flags");
+        if(m.read(c.r[0]+0x3d8,1))return 0x805b0007;
+        m.write(c.r[0]+0x54c+c.r[1]*4,c.r[2],4);
+        return 0;
+    }
     if(name=="sceGxmDepthStencilSurfaceInit"||name=="sceGxmDepthStencilSurfaceInitDisabled") {
         if(!c.r[0])return 0x805b0004;
         std::array<uint32_t,5> words={0,0,0,0x3f800000,0x300};

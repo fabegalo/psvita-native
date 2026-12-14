@@ -129,6 +129,15 @@ int main(){try{
     check(call("sceGxmUnmapFragmentUsseMemory",{0x41000})==0&&call("sceGxmMapFragmentUsseMemory",{0x41000,4096,0x1214})==0&&m.read(0x1214,4)==0x04000000,"idle fragment ring may be unmapped and remapped");
     check(call("sceGxmSetVertexStream",{0x44000,15,0x10040})==0&&m.read(0x442bc,4)==0x10040,"vertex stream retains guest address");
     check(call("sceGxmSetVertexStream",{0x44000,16,0x10040})==0x805b0003,"stream index limit");
+    check(call("sceGxmSetYuvProfile",{0,0,0})==0x805b0004&&call("sceGxmSetYuvProfile",{0x44000,2,0})==0x805b0003,"YUV profile context and index checks");
+    check(!call("sceGxmSetYuvProfile",{0x44000,1,3})&&m.read(0x44550,4)==3&&!m.read(0x4454c,4),"YUV profile stores the indexed slot");
+    m.write(0x443d8,1,1);
+    check(call("sceGxmSetYuvProfile",{0x44000,0,2})==0x805b0007&&!m.read(0x4454c,4),"YUV profile is refused inside a scene");
+    m.write(0x443d8,0,1);
+    m.write(0x44000,1,4);check(call("sceGxmSetYuvProfile",{0x44000,0,0})==0x805b0003,"YUV profile requires an immediate context");m.write(0x44000,0,4);
+    {bool stopped=false;try{call("sceGxmSetYuvProfile",{0x44000,0,4});}catch(const Fault&){stopped=true;}
+     check(stopped&&!m.read(0x4454c,4),"out-of-range YUV profiles stop on the unmodelled SDK compatibility flags");}
+    check(!call("sceGxmSetYuvProfile",{0x44000,1,0}),"restore YUV profile");
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");

@@ -668,6 +668,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               apps.shell_events.size()==1,"orientation changes coalesce with activation");
         check(app_call(get_orientation,0)==0x80802016&&!app_call(get_orientation,0x1500)&&
               ipc.read(0x1500,4)==1,"global orientation is independent of activation");
+        constexpr uint32_t app_mgr_state=0x55c60d20;
+        std::memset(ipc.ptr(0x1500,0x81,true),0xaa,0x81);
+        check(app_call(app_mgr_state,0)==0x80802016&&ipc.read(0x1500,4)==0xaaaaaaaa,"AppMgr state rejects null before privilege");
+        check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1500,4)==0&&ipc.read(0x1504,4)==0&&ipc.read(0x1508,4)==~0u&&
+              ipc.read(0x150c,4)==0&&ipc.read(0x1510,4)==1&&ipc.read(0x1514,4)==0&&ipc.read(0x157c,4)==0&&ipc.read(0x1580,1)==0xaa,
+              "sole-shell AppMgr state: module-init block with shared orientation and audio routing 0");
+        apps.recommended_orientation=2;
+        check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1510,4)==2,"AppMgr state reads the shared recommended orientation");
+        apps.recommended_orientation=1;
+        apps.running_applications[1]=KernelObjects::RunningApplication{0x1003,2,"other",0};blocked=false;
+        try{app_call(app_mgr_state,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("audio routing")!=std::string::npos;}
+        check(blocked,"AppMgr state with another application stops on unaudited routing");
+        apps.running_applications[1].reset();
+        (*capability)[0]=0;std::memset(ipc.ptr(0x1500,0x80,true),0xaa,0x80);
+        check(app_call(app_mgr_state,0x1500)==0x8080201f&&ipc.read(0x1508,4)==0&&ipc.read(0x157c,4)==0,"AppMgr state denial still copies the zeroed temporary");
         capability=saved;
         apps.shell_watchdog->refreshed=~uint64_t(0);
         apps.processes.at(1).auth_id=0x2800000000000002ull;

@@ -1509,6 +1509,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(!r[0])result=0x80802016u;
         if(r[0])write(r[0],result?0:kernel_objects->recommended_orientation,4);
     }
+    else if(im.library==0x8af17416u&&im.nid==0x55c60d20u){
+        // AppMgr 3.74 0x8103585c/0x81008cdc: null fails first; otherwise the
+        // zeroed 0x80-byte temporary is copied out even on a permission denial.
+        if(!r[0])result=0x80802016u;
+        else{
+            std::array<uint32_t,32> state{};
+            if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
+            else{
+                const auto& k=*kernel_objects;
+                // Foreground update 0x81005ef8 stores audio routing 0 when no
+                // application exists or the sole shell is foreground.
+                if(std::any_of(k.applications.begin()+1,k.applications.end(),[](auto& app){return app.has_value();})||
+                   std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](auto& app){return app.has_value();}))
+                    fault(r[15],im.nid,"AppMgr audio routing state with other applications is not audited");
+                // Module init 0x81008992: block 0x8107dee4 is zeroed, +8 is -1 and
+                // orientation +0x10 starts at 1. Prioritized chat (+0) and both
+                // impose states (+4, +0x14) change only through setters not implemented here.
+                state[2]=0xffffffffu;state[4]=k.recommended_orientation;
+            }
+            std::memcpy(ptr(r[0],sizeof(state),true),state.data(),sizeof(state));
+        }
+    }
     else if(im.library==0x8af17416u&&(im.nid==0x75876896u||im.nid==0x10e23253u)){
         // AppMgr 3.74 0x81011760 and 0x810119d4 share the notification
         // at 0x81014920. Only +0x23f8 requires a privileged enum value.

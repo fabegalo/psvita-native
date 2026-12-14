@@ -19,6 +19,28 @@ int main(){try{
           !call("sceGxmProgramIsSpriteCoordUsed",{0x1a00})&&call("sceGxmProgramIsNativeColorUsed",{0x1a00})==1&&!call("sceGxmProgramIsFragColorUsed",{0x1a00}),
           "program usage queries read single header bits");
     m.write(0x1a14,0,4);
+    {
+        // F16 uniforms: four components pack halves; one component keeps a word per value.
+        m.write(0x1a44,0x411,4);m.write(0x1a48,2,4);m.write(0x1a4c,1,4);
+        for(uint32_t i=0;i<16;i++)m.write(0x1b00+4*i,0xaaaaaaaau,4);
+        for(auto [at,value]:{std::pair{0x1a80u,0x3f800000u},{0x1a84u,0xc0000000u},{0x1a88u,0x477fe000u},{0x1a8cu,0x3eaaaaabu}})m.write(at,value,4);
+        cpu.fpscr=0;
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,1,4,0x1a80})==0&&m.read(0x1b04,2)==0xaaaa&&m.read(0x1b06,2)==0x3c00&&
+              m.read(0x1b08,2)==0xc000&&m.read(0x1b0a,2)==0x7bff&&m.read(0x1b0c,2)==0x3555&&m.read(0x1b0e,2)==0xaaaa&&cpu.fpscr==0x10,
+              "F16 vectors pack halves after the element offset");
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,5,4,0x1a80})==0x805b0003,"F16 uniform range covers elements times components");
+        m.write(0x1a44,0x111,4);m.write(0x1a48,4,4);m.write(0x1a4c,0,4);
+        m.write(0x1a80,0x4788b800u,4);m.write(0x1a84,0x358637bdu,4);cpu.fpscr=0;
+        for(uint32_t i=0;i<16;i++)m.write(0x1b00+4*i,0xaaaaaaaau,4);
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,2,2,0x1a80})==0&&m.read(0x1b08,4)==0xaaaa7c00u&&m.read(0x1b0c,4)==0xaaaa0011u&&
+              cpu.fpscr==0x1c,"F16 scalars keep one word each; overflow and underflow raise their flags");
+        cpu.fpscr=3u<<22;
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,2,1,0x1a80})==0&&m.read(0x1b08,2)==0x7bff,"F16 overflow toward zero keeps the largest finite value");
+        cpu.fpscr=0x01000000u;bool stopped=false;
+        try{call("sceGxmSetUniformDataF",{0x1b00,0x1a40,0,1,0x1a80});}catch(const Fault&){stopped=true;}
+        check(stopped,"F16 uniform conversion stops on unimplemented FPSCR control modes");
+        cpu.fpscr=0;
+    }
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {
         constexpr uint32_t t=0x1900;

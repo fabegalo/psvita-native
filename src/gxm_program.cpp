@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
@@ -22,8 +23,26 @@ uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
         if(!p||!source)return 0x805b0004;
         const unsigned components=(format>>8)&15u;
         if((format&15)!=1||uint64_t(offset)+count>uint64_t(elements)*components)return 0x805b0003;
-        if(((format>>4)&15)!=0||components<1||components>4||components==3)
-            fail("unsupported GXM uniform scalar type or vector packing");
+        const uint32_t type=(format>>4)&15u;
+        // libgxm 3.74 0x8101c560: F16 converts each value with VCVTB.F16.F32 under the
+        // caller's FPSCR. One component keeps a 32-bit slot per value (low half,
+        // 0x8101c580); four components pack halves tightly (0x8101d9cc).
+        if(type==1&&(components==1||components==4)){
+            if(!count)return 0;
+            const uint32_t stride=components==1?4:2;
+            const uint64_t first=p+4*uint64_t(index)+uint64_t(stride)*offset,end=first+uint64_t(count-1)*stride+2;
+            if(end>0x100000000ull||uint64_t(source)+4ull*count>0x100000000ull)fail("GXM uniform address overflow");
+            if(uint64_t(source)<end&&first<uint64_t(source)+4ull*count)fail("overlapping GXM uniform source and destination");
+            m.ptr(source,4*count);m.ptr(uint32_t(first),uint32_t(end-first),true);
+            for(uint32_t i=0;i<count;i++)m.write(uint32_t(first)+stride*i,c.fp_to_half(m.read(source+4*i,4)),2);
+            return 0;
+        }
+        if(type!=0||components<1||components>4||components==3){
+            char reason[112];
+            std::snprintf(reason,sizeof reason,"unsupported GXM uniform scalar type or vector packing (type %u, %u components, offset %u, count %u)",
+                (format>>4)&15u,components,offset,count);
+            fail(reason);
+        }
         if(!count)return 0;
         const uint64_t dest=p+4*(uint64_t(index)+offset),bytes=uint64_t(count)*4;
         if(dest+bytes>0x100000000ull||uint64_t(source)+bytes>0x100000000ull||bytes>UINT32_MAX)

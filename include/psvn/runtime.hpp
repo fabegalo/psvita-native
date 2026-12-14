@@ -34,6 +34,7 @@ struct Cpu {
     void fp_from_int(bool dp,bool is_unsigned,unsigned vd,unsigned vm);
     void fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned vm);
     void neon_convert(unsigned op,unsigned vd,unsigned vm);
+    uint16_t fp_to_half(uint32_t bits);
 };
 struct Region {uint32_t base,size,flags;std::vector<uint8_t> data;};
 struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant} state=ready;uint64_t wake=0;

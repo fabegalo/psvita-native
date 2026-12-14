@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include <algorithm>
 #include <cfenv>
 #include <cmath>
 #include <limits>
@@ -169,6 +170,35 @@ void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned 
     if(integral<minimum){v.at(vd)=is_unsigned?0:0x80000000u;fpscr|=1;}
     else if(integral>maximum){v.at(vd)=is_unsigned?0xffffffffu:0x7fffffffu;fpscr|=1;}
     else{v.at(vd)=is_unsigned?uint32_t(integral):uint32_t(int32_t(integral));if(integral!=value)fpscr|=16;}
+}
+// VCVTB/VCVTT.F16.F32 with IEEE half precision (ARM ARM FPConvert/FPRound, N=16):
+// FPSCR rounding; tininess before rounding raises UFC when inexact; overflow gives
+// infinity or the largest finite value by rounding mode with OFC and IXC. Control
+// modes (FZ, DN, AHP, traps) and NaN or subnormal inputs stop as elsewhere.
+uint16_t Cpu::fp_to_half(uint32_t bits){
+    if(fpscr&0x07371f00u)throw Fault("VFP control mode/traps require further implementation");
+    const uint16_t sign=uint16_t((bits>>16)&0x8000u);
+    const uint32_t magnitude=bits&0x7fffffffu;
+    if(magnitude>0x7f800000u||(magnitude&&magnitude<0x00800000u))
+        throw Fault("VFP NaN input or subnormal semantics not implemented; execution stopped");
+    if(magnitude==0x7f800000u)return sign|0x7c00u;
+    if(!magnitude)return sign;
+    const unsigned mode=(fpscr>>22)&3;
+    const int exponent=int(magnitude>>23)-112;
+    const uint64_t mantissa=(magnitude&0x7fffffu)|0x800000u;
+    const unsigned shift=exponent>=1?13u:unsigned(std::min(14-exponent,40));
+    uint64_t q=mantissa>>shift;
+    const uint64_t rest=mantissa&((1ull<<shift)-1),halfway=1ull<<(shift-1);
+    const bool up=mode==0?rest>halfway||(rest==halfway&&(q&1)):mode==1?rest&&!sign:mode==2?rest&&sign:false;
+    q+=up;
+    if(rest){fpscr|=16;if(exponent<1)fpscr|=8;}
+    const uint64_t value=exponent>=1?(uint64_t(exponent)<<10)+q-0x400u:q;
+    if(value>=0x7c00u){
+        fpscr|=0x14;
+        const bool infinite=mode==0||(mode==1&&!sign)||(mode==2&&sign);
+        return uint16_t(sign|(infinite?0x7c00u:0x7bffu));
+    }
+    return uint16_t(sign|value);
 }
 // Advanced SIMD VCVT between F32 and 32-bit integers (op: F32.S32, F32.U32,
 // S32.F32, U32.F32) uses the standard FPSCR value: integers round to nearest

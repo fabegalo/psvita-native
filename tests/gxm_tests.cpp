@@ -324,6 +324,7 @@ int main(){try{
             check(guest("sceGxmShaderPatcherCreateVertexProgram",{patcher,record,0,0})==0&&!allocs.empty()&&allocs.front()==159,"vertex program host object");
             const uint32_t object=p.read(0x1508,4);
             check(p.read(object,4)==0x1600&&p.read(object+28,4)==0x700&&p.read(object+76,4)==159&&p.read(object+80,4)==0x61000&&p.read(object+84,4)==176,"vertex program fields and 16-byte USSE block");
+            check(guest("sceGxmVertexProgramGetProgram",{object})==0x1600,"vertex program reports its GXP");
             check(p.read(object+104,4)==1&&p.read(object+108,4)==patcher&&p.read(object+112,4)==record&&p.read(record+16,4)==object,"vertex program linked to its record");
             check(p.read(patcher+0x8c,4)==176,"vertex USSE accounting");
             allocs.clear();p.write(0x1508,0,4);

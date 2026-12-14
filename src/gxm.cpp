@@ -383,6 +383,8 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             return c.r[0];
         }
     }
+    // libgxm 3.74 0x8101f9e0/0x8100c230: word 0 of a patched program is its GXP.
+    if(name=="sceGxmVertexProgramGetProgram"||name=="sceGxmFragmentProgramGetProgram")return m.read(c.r[0],4);
     if(name=="sceGxmSetRegionClip") {
         // libgxm 3.74 0x8100ab04: bounds become 32-pixel tiles; an immediate context
         // clamps yMax to the scene's valid-region yMax (+0x4b4) when yMin lies at or

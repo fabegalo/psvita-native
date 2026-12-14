@@ -327,6 +327,15 @@ int main(){try{
     window.r[15]=0x1478;window.v[4]=0x7f800001;window.v[5]=0x3f800000;
     reachable_code(reached,window,1);
     if(window.v[0]||window.v[1]||window.fpscr!=0x91)throw Fault("ARM VCEQ.F32 zero signaling NaN");
+    Cpu hint;hint.r[15]=0x1481;hint.r[2]=0xe0000000;hint.r[6]=7;hint.cpsr=0xa0000000;
+    reachable_code(reached,hint,2);
+    if(hint.r[15]!=0x1489||hint.r[2]!=0xe0000000||hint.r[6]!=7||hint.cpsr!=0xa0000000)
+        throw Fault("Thumb PLD register hint must not access unmapped data or change flags");
+    for(auto pc:{0x148du,0x1491u}){
+        hint.r[15]=pc;stopped=false;
+        try{reachable_code(reached,hint,1);}catch(const Fault&){stopped=true;}
+        if(!stopped)throw Fault("Thumb PLD register rejects SP and PC offsets");
+    }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

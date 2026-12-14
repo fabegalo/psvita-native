@@ -537,6 +537,9 @@ static std::string emit(const arm_insn& i) {
         }
         // PLD is an optional architectural cache hint, with no guest memory access.
         if((h&0xfff0)==0xf890&&(tail&0xf000)==0xf000)return "";
+        // Thumb PLD [Rn, Rm, LSL #imm2]. Rn=PC selects the literal form.
+        if((h&0xfff0)==0xf810&&(h&15)!=15&&(tail&0xffc0)==0xf000&&
+           (tail&15)!=13&&(tail&15)!=15)return "";
         if((h&0xfe00)==0xf800&&(!(h&256)||(h&16))){
             unsigned size=(h>>5)&3,base=h&15,target=tail>>12;bool load=h&16,sign=h&256,pre=true,wb=false,up=true;
             if(size>2||(!load&&target==15)||(target==15&&size!=2))throw std::runtime_error("unsupported load/store or hint form");

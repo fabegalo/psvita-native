@@ -690,6 +690,15 @@ backing, GXM synchronization and Display/IFTU output as both GPU paths.
 The initial system-owner path covers creation, initial info and deletion.
 Client opens, rendering updates and begin/end synchronization remain explicit gaps.
 
+### D24 — Read-only touch panel queries (approved 2026-12-13)
+
+SceTouch HLE reads the shared model profile. For the initial PCH-1000 Wi-Fi
+profile, 3.74 Touch at 0x81001662 stores 0x418c51ec for both densities read
+at 0x810034e8. The [Syscon board table](https://github.com/DrinkingSubset/PS-Vita-Recovery-Menu-Project/blob/main/source/compat.c)
+places IRS boards outside the 0x30/0x31 branch. No raw Syscon word is synthesized.
+The four-value query depends on the rear sensor revision. Touch events and
+other models remain unverified.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

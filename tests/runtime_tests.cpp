@@ -126,6 +126,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
     {
+        Machine touch;Cpu cpu;touch.map(0x1000,4096,6);
+        touch.imports.emplace(0x2000,Import{0x2000,0x3e4f4a81,0xf0704cf3,"sceTouchGetPixelDensity"});
+        auto density=[&](uint32_t a,uint32_t b){
+            cpu.r[15]=0x2000;cpu.r[0]=a;cpu.r[1]=b;touch.service(cpu);return cpu.r[0];
+        };
+        touch.write(0x1000,42,4);
+        check(density(0x1000,0)==0x80350001&&density(0,0x1000)==0x80350001&&touch.read(0x1000,4)==42,"touch validates both destinations first");
+        check(!density(0x1000,0x1004)&&touch.read(0x1000,4)==0x418c51ec&&touch.read(0x1004,4)==0x418c51ec,"PCH-1000 density bits");
+        touch.kernel_objects->panel_hardware_flags=1;
+        bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
+        check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");
+    }
+    {
         Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
         sys.map(0x1000,4096,6);
         auto call=[&](uint32_t nid,uint32_t arg,uint32_t buffer=0){

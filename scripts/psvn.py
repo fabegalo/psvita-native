@@ -441,35 +441,34 @@ def thumb_table_address(image,code,source,target,sites):
             or struct.unpack_from('<Q',image,code['offset']+header)[0]):
         return None
     at=code['offset']+offset
-    movt,operand=struct.unpack_from('<2H',image,at)
+    movt,operand,add=struct.unpack_from('<3H',image,at)
     reg=(operand>>8)&15
     if (movt&0xfbf0)!=0xf2c0 or reg in (13,15):return None
-    # Constructors can interleave field initialization with the table address.
-    # Cross only reached narrow stores and ADDS Rd,Rn,#imm3 preserving the
-    # tracked register. Never scan across a branch or an unknown instruction.
-    def next_use(pos,tracked):
-        for _ in range(3):
-            if pos+2>code['offset']+code['filesz'] or source+(pos-at) not in sites:return None
-            word=struct.unpack_from('<H',image,pos)[0]
-            if word&0xf800==0x6000:
-                if word&7==tracked:return pos,word
-            elif word&0xfe00!=0x1c00 or word&7==tracked:return pos,word
-            pos+=2
-        return None
-    use=next_use(at+4,reg)
-    if not use:return None
-    pos,add=use
     if reg<8 and add==0x3008+(reg<<8):
-        store=pos+2
-    elif pos+4<=code['offset']+code['filesz'] and (add&0xffef)==0xf100+reg:
-        imm=struct.unpack_from('<H',image,pos+2)[0]
+        store=at+6
+    elif offset+10<=code['filesz'] and (add&0xffef)==0xf100+reg:
+        imm=struct.unpack_from('<H',image,at+6)[0]
         if imm&0xf0ff!=8:return None
         reg=imm>>8
-        store=pos+4
+        store=at+8
+    elif offset+16<=code['filesz'] and add&0xf800==0x6000:
+        # Interleaved constructor: STR field, ADD.W table,#8, STR next
+        # field, ADDS member,base,#imm3, STR table,[base]. Require one
+        # object base and consecutive stores of the same initializer.
+        if any(source+j not in sites for j in (6,10,12,14)):return None
+        adjust,imm,field,member,publish=struct.unpack_from('<5H',image,at+6)
+        base=(add>>3)&7
+        dest=imm>>8
+        if ((adjust&0xffef)!=0xf100+reg or imm&0xf0ff!=8 or dest>=8
+                or field!=add+64 or field&0xf800!=0x6000
+                or member&0xfe38!=0x1c00+(base<<3) or member&7 in (base,dest)
+                or dest in (base,field&7) or reg==base
+                or publish!=0x6000+(base<<3)+dest):return None
+        return target+8
     else:return None
-    use=next_use(store,reg)
-    if reg<8 and use:
-        _,insn=use
+    # Require publication of the adjusted pointer via STR Rt,[Rn] or STR Rt,[SP,#imm].
+    if reg<8 and source+(store-at) in sites:
+        insn=struct.unpack_from('<H',image,store)[0]
         if insn&0xffc7==0x6000+reg or insn>>8==0x90+reg:return target+8
     return None
 

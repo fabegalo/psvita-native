@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original PVF and FreeType execute, sa0 reads reach 2,525,048 bytes and PAF configures texture filters and addressing. No UI pixels | At 329a5a0 the nine-module session passed the PAF color loop (also tested with 1,024 isolated cases) and stopped at sceGxmGetNotificationRegion, NID 0x8bde825a, PC 0x822b1f48. SceGxm 3.74 requests 0x820 bytes via libgpu_es4 at 0x8100cd34 and returns the allocation base + 0x20 at 0x8100f038. The device allocation contract remains open. Shared-sync lifecycle and merge/CSC composition also remain unsupported |
+| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original PVF and FreeType execute, sa0 reads reach 2,525,048 bytes and PAF configures texture filters and addressing. No UI pixels | The nine-module direct-entry session at a16ad1f passed sceGxmGetNotificationRegion (D21) and reached the first unaudited timer callback expiry (UID 0x69) with GXM initialized, zero fills, copies and pixels. Offline ScePaf coverage reached 930,670 native sites and 3,452 explicit unsupported sites. A separate isolated check of the 49-instruction PAF matrix routine at 0x8205a819 matched all 16 outputs on 128 inputs. Shared-sync lifecycle and merge/CSC composition also remain unsupported |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -477,10 +477,8 @@ detection setup:
   unmounted.
 - `vshIoCreateErrorEvent(0x200, 1, info)`.
 
-The main thread then calls `_sceAppMgrDeclareShellProcess2`. That call needs the
-AppMgr application table, running-application list and shell watchdog, which are
-not modelled, so the run stops there and D15 is proposed in docs/architecture.md. GXM is still not
-initialized and there are no LiveArea pixels.
+The main thread now passes `_sceAppMgrDeclareShellProcess2` under D15.
+The application table records the shell and the watchdog is armed.
 
 Extractor/converter are separate preparation tools. Vita3K code is not linked,
 bundled or used as a second execution runtime. Firmware, key data, generated

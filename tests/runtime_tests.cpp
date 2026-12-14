@@ -1022,6 +1022,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x2000,0x4000))==0x8002000eu,"thread affinity and attributes are checked");
         check(timer_call(0x3170,0x63f0,0x1001,0x10000200,thread_params(0x2000,0))==0x80028023u&&timer_call(0x3170,0x63f0,0x1001,40,thread_params(0x2000,0))==0x80028023u&&
             timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0,0))==0x80028024u,"thread priority and stack size are checked");
+        const auto bare=timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82000000));
+        const auto& bare_thread=model_query.threads.at(int(bare));
+        check(bare_thread.priority==0x47&&bare_thread.state==Thread::dormant&&
+              bare_thread.cpu.tpidruro==bare_thread.cpu.tls+0x800&&model_query.read(bare_thread.cpu.tls+4,4)==bare&&
+              !model_query.read(bare_thread.cpu.tpidruro,4)&&!model_query.read(bare_thread.cpu.tls+4092,4),
+              "bit 25 keeps thread metadata and skips the module TLS template");
+        check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82004000))==0x8002000e,
+              "bit 25 does not relax invalid attribute checks");
         const uint32_t worker=timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x1800,0));
         check(int32_t(worker)>0&&model_query.threads.at(int(worker)).priority==0x6a&&model_query.threads.at(int(worker)).stack_size==0x2000&&
             model_query.threads.at(int(worker)).state==Thread::dormant,"a non-game relative priority is based on 96 and the thread is created dormant");

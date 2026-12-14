@@ -905,7 +905,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(affinity&~0xf0000u)result=0x80028025u;
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
         else if(attributes&0x05785fffu)result=0x8002000eu;
-        else if(attributes&0x7a87a000u)fault(r[15],attributes,"thread attributes beyond the user marker are not audited");
+        // ThreadMgr 3.74 0x81006bc6 and 0x81006ed6: bit 25 selects the
+        // existing 4 KiB TLS layout, skipping the module template copy.
+        else if(attributes&0x7887a000u)fault(r[15],attributes,"unsupported user thread attributes");
         else if(!priority)fault(r[15],im.nid,"inherited thread priority is not implemented");
         else if(process_budget==ProcessBudget::unspecified&&(priority&0x10000000u||priority>191))fault(r[15],im.nid,"current process budget descriptor is unspecified");
         else{

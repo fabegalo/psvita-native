@@ -1054,15 +1054,23 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         uint32_t category=uint32_t(*auth>>32)&0xfff00000u;
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
-    else if(im.library==0x3e4f4a81u&&im.nid==0xf0704cf3u){
+    else if(im.library==0x3e4f4a81u&&(im.nid==0xf0704cf3u||im.nid==0x10a2ca25u)){
+        const bool density=im.nid==0xf0704cf3u;
         // Touch 3.74 0x81004d7c validates both pointers before the two ordered copies.
-        if(!r[0]||!r[1])result=0x80350001u;
+        if(!r[1]||(density?!r[0]:r[0]>1))result=0x80350001u;
         else{
             const auto& k=*kernel_objects;
             if(k.model_info!=0x10100||k.panel_hardware_flags||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
-                fault(r[15],im.nid,"touch density is only verified for the retail PCH-1000 Wi-Fi panel");
-            // 0x81001662..168a, 0x810034e8: front and rear horizontal density, F32 bits.
-            write(r[0],0x418c51ec,4);write(r[1],0x418c51ec,4);
+                fault(r[15],im.nid,"touch queries are only verified for the retail PCH-1000 Wi-Fi panel");
+            if(density){
+                // 0x81001662..168a, 0x810034e8: front and rear horizontal density, F32 bits.
+                write(r[0],0x418c51ec,4);write(r[1],0x418c51ec,4);
+            }else{
+                // 0x810015de..1648, 0x8100349c: rear active Y is narrower than display Y.
+                std::array<uint16_t,24> panel{0,0,1919,1087,0,0,1919,1087,0x8001};
+                if(r[0]){panel[1]=108;panel[3]=889;}
+                std::memcpy(ptr(r[1],48,true),panel.data(),48);
+            }
         }
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;

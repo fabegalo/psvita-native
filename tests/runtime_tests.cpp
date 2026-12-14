@@ -134,6 +134,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         touch.write(0x1000,42,4);
         check(density(0x1000,0)==0x80350001&&density(0,0x1000)==0x80350001&&touch.read(0x1000,4)==42,"touch validates both destinations first");
         check(!density(0x1000,0x1004)&&touch.read(0x1000,4)==0x418c51ec&&touch.read(0x1004,4)==0x418c51ec,"PCH-1000 density bits");
+        touch.imports.emplace(0x2004,Import{0x2004,0x3e4f4a81,0x10a2ca25,"sceTouchGetPanelInfo"});
+        auto panel=[&](uint32_t port,uint32_t dest){
+            cpu.r[15]=0x2004;cpu.r[0]=port;cpu.r[1]=dest;touch.service(cpu);return cpu.r[0];
+        };
+        std::memset(touch.ptr(0x1100,49,true),0xaa,49);
+        check(panel(2,0x1100)==0x80350001&&panel(0,0)==0x80350001&&touch.read(0x1100,1)==0xaa,"bad panel query leaves output untouched");
+        check(!panel(0,0x1100)&&touch.read(0x1100,4)==0&&touch.read(0x1104,2)==1919&&touch.read(0x1106,2)==1087&&
+              touch.read(0x1110,2)==0x8001&&touch.read(0x112c,4)==0&&touch.read(0x1130,1)==0xaa,"front panel geometry and copy extent");
+        check(!panel(1,0x1100)&&touch.read(0x1102,2)==108&&touch.read(0x1106,2)==889&&touch.read(0x110e,2)==1087,"rear active and display bounds differ");
         touch.kernel_objects->panel_hardware_flags=1;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
         check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");

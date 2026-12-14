@@ -359,6 +359,17 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         clip(c.r[0]+20,c.r[1],c.r[2]);clip(c.r[0]+24,c.r[3],argument(4));
         return c.r[0]+20;
     }
+    if(name=="sceGxmSetViewport") {
+        // libgxm 3.74 0x8100aa2c (hard-float): x/y/z offset and scale from s0-s5
+        // replace +0x1f0..+0x204 when any raw word differs, marking +0x1c0 bit 0x100.
+        bool changed=false;
+        for(unsigned i=0;i<6;i++)changed|=m.read(c.r[0]+0x1f0+i*4,4)!=c.v[i];
+        if(changed){
+            for(unsigned i=0;i<6;i++)m.write(c.r[0]+0x1f0+i*4,c.v[i],4);
+            m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|0x100u,4);
+        }
+        return c.r[0];
+    }
     if(name=="sceGxmSetCullMode"||name=="sceGxmSetViewportEnable") {
         // libgxm 3.74 0x8100ab98/0x8100abc0: replace the cull bits (3) or the
         // viewport-disable bit (0x10000) of +0x214; a change marks +0x1c0 bit 0x1000.

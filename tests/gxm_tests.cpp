@@ -143,6 +143,13 @@ int main(){try{
     check(call("sceGxmSetCullMode",{0x44000,6})==0x44000&&m.read(0x44214,4)==0x10002,"cull mode keeps two bits and the viewport bit");
     check(call("sceGxmSetCullMode",{0x44000,0})==0x44000&&call("sceGxmSetViewportEnable",{0x44000,0})==0x44000&&!m.read(0x44214,4),"restore viewport and culling");
     m.write(0x441c0,0,4);
+    for(unsigned i=0;i<6;i++)cpu.v[i]=0;
+    check(call("sceGxmSetViewport",{0x44000})==0x44000&&!m.read(0x441c0,4),"identical viewport stays clean");
+    for(unsigned i=0;i<6;i++)cpu.sf(i,float(i+1)*0.5f);cpu.v[3]=0x80000000u;
+    check(call("sceGxmSetViewport",{0x44000})==0x44000&&m.read(0x441f0,4)==0x3f000000u&&m.read(0x441fc,4)==0x80000000u&&
+          m.read(0x44204,4)==0x40400000u&&m.read(0x441c0,4)==0x100,"viewport stores raw s0-s5 words and marks state dirty");
+    for(unsigned i=0;i<6;i++){cpu.v[i]=0;m.write(0x441f0+i*4,0,4);}
+    m.write(0x441c0,0,4);
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");

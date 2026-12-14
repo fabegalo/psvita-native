@@ -126,6 +126,28 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
     {
+        Machine power;Cpu cpu;auto& k=*power.kernel_objects;
+        power.imports.emplace(0x2000,Import{0x2000,0x1082da7f,0x04b7766e,"scePowerRegisterCallback"});
+        power.imports.emplace(0x2004,Import{0x2004,0x1082da7f,0xdfa8baf8,"scePowerUnregisterCallback"});
+        auto call=[&](bool enable,int uid){
+            cpu.r[15]=enable?0x2000:0x2004;cpu.r[0]=uint32_t(uid);power.service(cpu);return cpu.r[0];
+        };
+        auto& capability=k.processes.at(1).capability.emplace();
+        k.callbacks.emplace(12,KernelObjects::Callback{"power",0x3001,0,power.current});
+        auto& cb=k.callbacks.at(12);
+        check(call(true,0)==0xc00280a1&&call(false,12)==0x802b0002,"power UID and missing registration");
+        bool missing=false;try{call(true,12);}catch(const Fault&){missing=true;}
+        check(missing&&!cb.notify_count&&!cb.power_mask,"missing power state must not subscribe or notify");
+        k.power_callback_state=~0u;
+        check(!call(true,12)&&cb.notify_argument==0x00361180&&cb.notify_id==~0u&&
+              call(true,12)==0x802b0001&&cb.notify_count==1,"normal power notification mask and duplicate");
+        check(!call(false,12)&&!cb.power_mask&&cb.notify_count==1,"removal preserves pending notifications");
+        capability[0]=0x40;
+        check(!call(true,12)&&cb.notify_argument==0xfcf71f80&&cb.notify_count==2,"system power mask");
+        k.power_callback_state=0;
+        check(!call(false,12)&&!call(true,12)&&!cb.notify_argument&&cb.notify_count==3,"observed zero differs from missing");
+    }
+    {
         Machine hid;Cpu cpu;hid.map(0x1000,4096,6);
         auto& k=*hid.kernel_objects;
         auto call=[&](uint32_t nid,uint32_t arg,uint32_t count=0){

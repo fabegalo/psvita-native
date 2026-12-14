@@ -729,6 +729,16 @@ callbacks and their owning processes. Host keys mapped to Vita controls
 do not attach a guest HID keyboard. The initial bus has no keyboards.
 Physical attachment and reports remain unimplemented.
 
+### D29 — Power notifications (approved 2026-12-14)
+
+Shared ScePower registrations notify the owning thread immediately with
+the process-filtered state. The initial word depends on live Syscon inputs
+(3.74 ScePower 0x81000264–0x8100028c). For a measured startup snapshot,
+`run --power-callback-state` accepts the observed 32-bit status AND global
+enable mask before process filtering. It is run-local and has no default.
+The direct-entry wakeup factor cannot supply this value. Later physical
+power transitions and battery telemetry remain unimplemented.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

@@ -256,6 +256,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
+    if(kernel.power_callback_state)out<<" power_callback_state=0x"<<std::hex<<*kernel.power_callback_state<<std::dec;
     out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<" idstorage_leaves=";
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
@@ -1072,6 +1073,25 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             std::memcpy(ptr(r[1]+8,uint32_t(flag.name.size()),true),flag.name.data(),flag.name.size());
             write(r[1]+40,flag.attributes,4);write(r[1]+44,flag.initial,4);write(r[1]+48,flag.pattern,4);
             write(r[1]+52,uint32_t(flag.waiting.size()),4);
+        }
+    }
+    else if(im.library==0x1082da7fu&&(im.nid==0x04b7766eu||im.nid==0xdfa8baf8u)){
+        // Power 3.74 0x81000900/09ac translate the caller's UID and check
+        // callback class before registration, removal or notification.
+        auto& k=*kernel_objects;
+        auto cb=k.callbacks.find(int(r[0]));
+        const int pid=int(process_id(*this,c));
+        if(cb==k.callbacks.end()||!k.thread_process.contains(cb->second.thread)||
+           k.thread_process.at(cb->second.thread)!=pid)result=0xc00280a1u;
+        else if(im.nid==0xdfa8baf8u){
+            if(!cb->second.power_mask)result=0x802b0002u;
+            else cb->second.power_mask=0;
+        }else if(cb->second.power_mask)result=0x802b0001u;
+        else{
+            const auto mask=is_system_program(*this,c,im.nid)?0xfcf71f80u:0x00361180u;
+            if(!k.power_callback_state)fault(r[15],im.nid,"missing measured ScePower startup notification state (--power-callback-state)");
+            notify_callback(*this,cb->second,*k.power_callback_state&mask);
+            cb->second.power_mask=mask;
         }
     }
     else if(im.library==0xe23fad62u&&im.nid==0x34bdfaceu){
@@ -1972,7 +1992,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>12)throw Fault("unexpected runtime arguments");
+    if(argc>13)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -1981,6 +2001,12 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>9&&argv[9][0])load_declarations(m.kernel_objects->emmc_absent,argv[9],"psvn-emmc","absent");
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
     if(argc>11&&argv[11][0])load_sa0(*m.kernel_objects,argv[11]);
+    if(argc>12){
+        std::string word=argv[12];
+        if(word.empty()||word.size()>10||word.find_first_not_of("0123456789")!=std::string::npos||
+           std::stoull(word)>0xffffffffu)throw Fault("invalid ScePower startup notification state");
+        m.kernel_objects->power_callback_state=uint32_t(std::stoull(word));
+    }
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

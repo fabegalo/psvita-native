@@ -43,6 +43,7 @@ struct KernelObjects {
     std::map<int,uint32_t> io_thread_priorities;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
+    std::optional<uint32_t> power_callback_state;
     std::optional<uint32_t> wakeup_factor;
     // ScePower 3.74 clears all eight slots at initialization; callback configuration is unsupported.
     std::array<std::optional<uint64_t>,8> pending_idle_activity;
@@ -152,7 +153,8 @@ struct KernelObjects {
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; CB semaphore waits deliver notifications.
     struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0,notify_argument=0,notify_id=0xffffffffu;
-        bool keyboard_enum_hint=false,keyboard_read_hint=false;};
+        bool keyboard_enum_hint=false,keyboard_read_hint=false;
+        uint32_t power_mask=0;};
     // Hid 3.74 0x81003480 scans at most eight slots. No host HID attached.
     std::array<std::optional<uint32_t>,8> keyboards{};
     std::map<int,Callback> callbacks;

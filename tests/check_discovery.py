@@ -117,6 +117,15 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x101d,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,(first,word,publish)
+    # MOVW r0; MOVT r0; VSTR d18,[r4,#376]; ADDS r0,#8; STR r0,[r4]. Reject VLDR,
+    # a VSTR through the table register and publication through it.
+    for store,publish,expected in (('c4ed5e2b','2060',True),('d4ed5e2b','2060',False),
+                                   ('c0ed5e2b','2060',False),('c4ed5e2b','0060',False)):
+        constructor=bytes.fromhex('41f20000c0f20000'+store+'0830'+publish+'704700bf00bf')
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,(store,publish)
     # The published subobject must match the computed address and next field store.
     for member,next_field,expected in ((0x40,0x44,True),(0x44,0x44,False),(0x40,0x48,False)):
         body=f'c4f8305011f10802c4f8345014f1{member:02x}03c4f8485014f15400c4f84c50c4f85050c4f84020c4f8{next_field:02x}50'

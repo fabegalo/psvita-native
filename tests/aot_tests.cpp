@@ -319,6 +319,14 @@ int main(){try{
     reachable_code(reached,window,1);if(window.sf(10)!=-6)throw Fault("VNMUL ignores old destination");
     window.r[15]=0x1468;window.df(17,2);window.df(18,5);
     reachable_code(reached,window,1);if(window.df(17)!=8)throw Fault("ARM VNMLS with overlapping high D registers");
+    window.r[15]=0x1471;window.fpscr=0x10;
+    window.v[36]=0;window.v[37]=0x80000000;window.v[38]=1;window.v[39]=0x7fc00001;
+    reachable_code(reached,window,1);
+    if(window.v[36]!=~0u||window.v[37]!=~0u||window.v[38]!=~0u||window.v[39]||window.fpscr!=0x90)
+        throw Fault("Thumb VCEQ.F32 zero in place with signed zero, denormal and quiet NaN");
+    window.r[15]=0x1478;window.v[4]=0x7f800001;window.v[5]=0x3f800000;
+    reachable_code(reached,window,1);
+    if(window.v[0]||window.v[1]||window.fpscr!=0x91)throw Fault("ARM VCEQ.F32 zero signaling NaN");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

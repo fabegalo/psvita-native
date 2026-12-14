@@ -124,7 +124,9 @@ void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
             auto y=neon_arithmetic(*this,11,v.at(vm),v.at(vm+1));
             v.at(vd)=x;v.at(vd+1)=y;
         }else if((op>=16&&op<=18)||op==21||op==24){
-            auto a=neon_unpack(*this,v.at(vn)),b=(op==16||op==21)?neon_unpack(*this,v.at(vm)):0u;
+            // VCEQ.F32 #0 uses the same quiet comparison with no Vm lane.
+            const bool has_rhs=op==16||(op==21&&vm!=~0u);
+            auto a=neon_unpack(*this,v.at(vn)),b=has_rhs?neon_unpack(*this,v.at(vm)):0u;
             if((a&0x7fffffffu)>0x7f800000u||(b&0x7fffffffu)>0x7f800000u){
                 auto signaling=[](uint32_t x){return (x&0x7fffffffu)>0x7f800000u&&!(x&0x400000u);};
                 if(op!=21||signaling(a)||signaling(b))fpscr|=1;

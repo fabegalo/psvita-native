@@ -595,6 +595,18 @@ def thumb_table_address(image,code,source,target,sites):
     if reg<8 and source+(store-at) in sites:
         insn=struct.unpack_from('<H',image,store)[0]
         if insn&0xffc7==0x6000+reg or insn>>8==0x90+reg:return target+8
+        # A derived constructor can retain this in a high register across
+        # the base call. Require STR.W [this] followed by a zero-initialized
+        # member on the same live object before expanding the table.
+        rn=insn&15
+        if (insn&0xfff0==0xf8c0 and rn<13 and rn!=reg
+                and store+12<=code['offset']+code['filesz']
+                and all(source+store-at+n in sites for n in (4,8))):
+            value,mov,zero,write,member=struct.unpack_from('<5H',image,store+2)
+            init=zero>>8
+            if (value==reg<<12 and mov in (0xf04f,0xf05f) and zero&255==0
+                    and init<13 and init!=rn and write==0xf880+rn
+                    and member>>12==init and member&4095>=4):return target+8
     return None
 
 

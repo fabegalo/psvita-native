@@ -112,6 +112,17 @@ with tempfile.TemporaryDirectory() as directory:
                      [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
         psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
         assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
+    # High-register object base, STR.W of the vptr, MOVS.W zero and STRB.W.
+    for body,expected in (('c9f800105ff0000a89f808a0',True),
+                          ('c9f804105ff0000a89f808a0',False),
+                          ('c9f800105ff0000989f80890',False),
+                          ('c9f800105ff0000a88f808a0',False),
+                          ('c9f800105ff0000a89f808b0',False)):
+        constructor=bytes.fromhex('41f20001c0f200010831'+body+'7047')
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
+                     [(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected
     # A relocated shader in RX is not an inferred ARM function. Explicit
     # control-flow evidence still takes precedence over the data classification.
     shader=examples()[0]

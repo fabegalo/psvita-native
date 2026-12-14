@@ -64,6 +64,8 @@ with tempfile.TemporaryDirectory() as directory:
     # ADDS r4,r0,#0; ADDS.W r0,r1,#8; STR r0,[r4]; MOVS r7,#0; STR r7,[r4,#4].
     # Reject clobbering the table or the saved object, and unrelated stores.
     for body,expected in (('041c11f10800206000276760',True),('011c11f10800206000276760',False),
+                          ('041c11f1080020600f1c786800236360',True),('041c11f1080020600f1c7c6800236360',False),
+                          ('041c11f1080020600c1c786800236360',False),('041c11f10800206000e0786800236360',False),
                           ('041c11f10800286000276760',False),('041c11f10800206000246460',False),
                           ('041c11f10800206000276f60',False),('041c11f10800206000276660',False)):
         caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+bytes.fromhex('41f20001c0f20001'+body+'7047'),

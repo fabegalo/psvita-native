@@ -455,13 +455,20 @@ def thumb_table_address(image,code,source,target,sites):
         # Save this before reusing r0 for the adjusted address point. Require
         # initialization of the first member through the same live alias.
         base=add&7
-        adjust,arg,publish,zero,field=struct.unpack_from('<5H',image,at+6)
-        init=zero>>8&7
-        if (base and reg not in (0,base) and adjust&0xffef==0xf100+reg
-                and arg==8 and publish==0x6000+(base<<3)
-                and zero&0xf8ff==0x2000 and init!=base and field==publish+64+init
-                and all(source+n in sites for n in (6,10,12,14))):
-            return target+8
+        adjust,arg,publish=struct.unpack_from('<3H',image,at+6)
+        if (not base or reg in (0,base) or adjust&0xffef!=0xf100+reg
+                or arg!=8 or publish!=0x6000+(base<<3)
+                or source+6 not in sites or source+10 not in sites):return None
+        # A copy constructor can save an argument and load a source field
+        # after publishing the table. Only the object alias must survive.
+        for delta in (12,14,16):
+            if offset+delta+4>code['filesz'] or source+delta not in sites:return None
+            word,field=struct.unpack_from('<2H',image,at+delta)
+            if word&0xf8ff==0x2000:
+                init=word>>8&7
+                if init!=base and field==publish+64+init and source+delta+2 in sites:return target+8
+                return None
+            if (word&0xffc0!=0x1c00 and word&0xf800!=0x6800) or word&7==base:return None
         return None
     elif add&0xffb8==0xef80 and reg<8:
         # SIMD constructors can initialize vector constants between MOVT,

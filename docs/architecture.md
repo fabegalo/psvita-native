@@ -699,6 +699,14 @@ places IRS boards outside the 0x30/0x31 branch. No raw Syscon word is synthesize
 The four-value query depends on the rear sensor revision. Touch events and
 other models remain unverified.
 
+### D25 — Per-process touch state (approved 2026-12-14)
+
+Selective SceTouch HLE keeps regions and sampling in the shared kernel process
+state. Only real host input may supply contacts through the host adapter.
+The initial implementation covers activation of the default full active area
+and deactivation. Custom region definitions, sampling and event timing still
+require verification.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

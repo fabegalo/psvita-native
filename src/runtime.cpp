@@ -1054,15 +1054,23 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         uint32_t category=uint32_t(*auth>>32)&0xfff00000u;
         result=n=="sceAppMgrIsGameProgram"?(category==0x21000000u||*auth==0x2f00000000000001ull):category==0x2f000000u;
     }
-    else if(im.library==0x3e4f4a81u&&(im.nid==0xf0704cf3u||im.nid==0x10a2ca25u)){
+    else if(im.library==0x3e4f4a81u&&(im.nid==0xf0704cf3u||im.nid==0x10a2ca25u||im.nid==0xbd59d652u)){
         const bool density=im.nid==0xf0704cf3u;
+        const bool activate=im.nid==0xbd59d652u;
         // Touch 3.74 0x81004d7c validates both pointers before the two ordered copies.
-        if(!r[1]||(density?!r[0]:r[0]>1))result=0x80350001u;
+        if(activate?(r[0]>1||r[1]>7||r[2]>1):(!r[1]||(density?!r[0]:r[0]>1)))result=0x80350001u;
         else{
-            const auto& k=*kernel_objects;
+            auto& k=*kernel_objects;
             if(k.model_info!=0x10100||k.panel_hardware_flags||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
-                fault(r[15],im.nid,"touch queries are only verified for the retail PCH-1000 Wi-Fi panel");
-            if(density){
+                fault(r[15],im.nid,"touch is only verified for the retail PCH-1000 Wi-Fi panel");
+            if(activate){
+                // 0x81003198..32a6: disabling needs no rectangle. Only the
+                // default rectangle has verified bounds until DefineRegion.
+                auto& mask=k.processes.at(int(process_id(*this,c))).active_touch_regions[r[0]];
+                if(!r[2])mask&=uint8_t(~(1u<<r[1]));
+                else if(!r[1])mask|=1;
+                else fault(r[15],r[1],"custom touch region bounds are not implemented");
+            }else if(density){
                 // 0x81001662..168a, 0x810034e8: front and rear horizontal density, F32 bits.
                 write(r[0],0x418c51ec,4);write(r[1],0x418c51ec,4);
             }else{

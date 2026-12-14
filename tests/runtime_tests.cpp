@@ -143,6 +143,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!panel(0,0x1100)&&touch.read(0x1100,4)==0&&touch.read(0x1104,2)==1919&&touch.read(0x1106,2)==1087&&
               touch.read(0x1110,2)==0x8001&&touch.read(0x112c,4)==0&&touch.read(0x1130,1)==0xaa,"front panel geometry and copy extent");
         check(!panel(1,0x1100)&&touch.read(0x1102,2)==108&&touch.read(0x1106,2)==889&&touch.read(0x110e,2)==1087,"rear active and display bounds differ");
+        touch.imports.emplace(0x2008,Import{0x2008,0x3e4f4a81,0xbd59d652,"sceTouchActivateRegion"});
+        auto activate=[&](uint32_t port,uint32_t region,uint32_t enable){
+            cpu.r[15]=0x2008;cpu.r[0]=port;cpu.r[1]=region;cpu.r[2]=enable;touch.service(cpu);return cpu.r[0];
+        };
+        auto& k=*touch.kernel_objects;
+        auto& mask=k.processes.at(1).active_touch_regions;
+        check(activate(2,0,1)==0x80350001&&activate(0,8,1)==0x80350001&&activate(0,0,2)==0x80350001&&
+              mask==std::array<uint8_t,2>{1,1},"invalid region arguments preserve initial state");
+        check(!activate(1,0,0)&&mask[0]==1&&!mask[1],"independent rear region");
+        k.processes.emplace(2,KernelObjects::Process{});k.thread_process[touch.current]=2;
+        check(k.processes.at(2).active_touch_regions[1]&&!activate(0,0,0)&&mask[0],"touch enable masks are process-local");
+        k.thread_process[touch.current]=1;
+        check(!activate(1,0,1)&&!activate(1,0,1)&&mask[1]==1,"default region activation is idempotent");
         touch.kernel_objects->panel_hardware_flags=1;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
         check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");

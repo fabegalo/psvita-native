@@ -128,6 +128,36 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     {
         Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
         sys.map(0x1000,4096,6);
+        auto call=[&](uint32_t nid,uint32_t arg,uint32_t buffer=0){
+            sys.imports.insert_or_assign(0x2000,Import{0x2000,0x32a0442e,nid,"SceSharedFb"});
+            cpu.r[15]=0x2000;cpu.r[0]=arg;cpu.r[1]=buffer;
+            sys.service(cpu);return cpu.r[0];
+        };
+        constexpr uint32_t create=0xd6c643b5,info=0x819954fb,remove=0xbe5a1a81;
+        k.processes.at(1).capability.emplace();
+        check(call(create,1)==0x80010058u,"shared framebuffer creation requires system capability");
+        (*k.processes.at(1).capability)[0]=0x40;
+        check(call(create,~0u)==0x80200007u,"negative framebuffer index precedes input copy");
+        bool failed=false;
+        try{call(create,1,0x1fec);}catch(const Fault&){failed=true;}
+        check(failed&&sys.blocks.empty(),"short framebuffer parameters cannot allocate");
+        sys.write(0x1000,0x40000,4);
+        auto first=call(create,1,0x1000),second=call(create,2,0x1000);
+        check(first!=second&&call(create,3,0x1000)==0x80200002u&&sys.blocks.size()==2,"two shared framebuffer slots");
+        std::memset(sys.ptr(0x1100,0x59,true),0xaa,0x59);
+        check(!call(info,first,0x1100)&&sys.read(0x1100,4)==sys.blocks.at(int(first)).first&&
+              sys.read(0x1104,4)==0x40000&&sys.read(0x1154,4)==0&&sys.read(0x1158,1)==0xaa,"initial framebuffer info extent");
+        k.processes.emplace(2,KernelObjects::Process{});k.thread_process[sys.current]=2;
+        failed=false;try{call(remove,first);}catch(const Fault&){failed=true;}
+        check(failed&&sys.blocks.size()==2,"foreign UID cannot destroy the owner's framebuffer");
+        k.thread_process[sys.current]=1;
+        check(!call(remove,first)&&!call(remove,second)&&sys.blocks.empty(),"owner releases both framebuffer blocks");
+        auto reused=call(create,1,0x1000);
+        check(sys.blocks.at(int(reused)).first==sys.read(0x1100,4)&&!call(remove,reused),"released CDRAM can be reused");
+    }
+    {
+        Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
+        sys.map(0x1000,4096,6);
         std::memcpy(sys.ptr(0x1000,7,true),"shared",7);
         auto call=[&](const char* name,uint32_t nid,uint32_t a,uint32_t b=0,uint32_t size=0,uint32_t opt=0){
             sys.imports.insert_or_assign(0x2000,Import{0x2000,0x37fe725a,nid,name});

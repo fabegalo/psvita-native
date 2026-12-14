@@ -682,6 +682,14 @@ display queue ordering. No second driver or libgpu_es4 execution is required.
 Rejecting conflicting publications and destruction with outstanding references
 is a compatibility choice pending verification of driver failure paths.
 
+### D23 — Shared framebuffers (approved 2026-12-13)
+
+Selective SceSharedFb HLE in AppMgr owns the framebuffer slots and process
+access, exchange and release lifecycle. Original Paf uses the same Sysmem
+backing, GXM synchronization and Display/IFTU output as both GPU paths.
+The initial system-owner path covers creation, initial info and deletion.
+Client opens, rendering updates and begin/end synchronization remain explicit gaps.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

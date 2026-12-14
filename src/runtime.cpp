@@ -454,6 +454,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
         evidence<<"module_sha256="<<module.identity<<" entry=0x"<<module.entry<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" instructions="<<std::dec<<instructions<<std::hex<<"\n";
     }
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
+    evidence<<"gxm_scenes="<<gxm.scenes<<" gxm_draws="<<gxm.draws<<" gxm_vertices="<<gxm.vertices<<" gxm_fragments="<<gxm.fragments<<" gxm_displayed="<<gxm.displayed<<"\n";
     if(auto thread=threads.find(current);thread!=threads.end())evidence<<"thread="<<current<<" priority=0x"<<std::hex<<thread->second.priority<<" lr=0x"<<thread->second.cpu.r[14]<<" r0=0x"<<thread->second.cpu.r[0]<<" r1=0x"<<thread->second.cpu.r[1]<<" r2=0x"<<thread->second.cpu.r[2]<<" r3=0x"<<thread->second.cpu.r[3]<<" sp=0x"<<thread->second.cpu.r[13]<<std::dec<<" threads="<<threads.size()<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     record_startup(evidence,*kernel_objects);
@@ -525,8 +526,10 @@ void Machine::present(){auto h=static_cast<Host*>(host);
 #endif
     frames++;
 }
-static void check_block_owner(Machine& m,Cpu& cpu,int uid){
+void check_block_owner(Machine& m,Cpu& cpu,int uid){
     auto& k=*m.kernel_objects;
+    for(const auto& fb:k.shared_fb)if(fb&&fb->block==uid&&fb->owner!=process_id(m,cpu))
+        m.fault(cpu.r[15],uid,"foreign shared framebuffer UID");
     auto view=k.block_views.find(uid);
     if(view!=k.block_views.end()&&view->second.process!=process_id(m,cpu))
         m.fault(cpu.r[15],uid,"foreign memory block view");
@@ -636,6 +639,41 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
         module_list_queries++;module_list_type=type;module_list_matches=uint32_t(ids.size());module_list_returned=count;
     }
+    else if(im.library==0x32a0442eu&&im.nid==0xd6c643b5u){
+        // AppMgr 3.74 0x81037b80: system caller, 24-byte parameters, two slots.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(int32_t(r[0])<0)result=0x80200007u;
+        else{
+            ptr(r[1],24);
+            const uint32_t size=read(r[1],4),owner=process_id(*this,c);
+            if(read(r[1]+4,4))fault(r[15],im.nid,"shared framebuffer creation flags are not audited");
+            auto& slots=kernel_objects->shared_fb;
+            auto slot=std::find(slots.begin(),slots.end(),std::nullopt);
+            if(slot==slots.end())result=0x80200002u;
+            else{
+                const auto base=allocate_cdram(size);
+                const int uid=next_id++;
+                blocks.emplace(uid,std::pair{base,size});
+                *slot=KernelObjects::SharedFb{r[0],owner,uid};
+                result=uid;
+            }
+        }
+    }
+    else if(im.library==0x32a0442eu&&im.nid==0x819954fbu){
+        // AppMgr 0x81038750 copies the slot's 0x58 bytes. Only base and size
+        // have been published before the first rendering update.
+        const auto uid=int(r[0]);
+        if(!blocks.contains(uid))fault(r[15],r[0],"unknown shared framebuffer UID");
+        check_block_owner(*this,c,uid);
+        if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"shared framebuffer client access is not audited");
+        auto& slots=kernel_objects->shared_fb;
+        if(std::none_of(slots.begin(),slots.end(),[&](const auto& fb){return fb&&fb->block==uid;}))result=0x80200004u;
+        else{
+            const auto [base,size]=blocks.at(uid);
+            std::memset(ptr(r[1],0x58,true),0,0x58);
+            write(r[1],base,4);write(r[1]+4,size,4);
+        }
+    }
     else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
         bool main_rw=r[1]==0x0c20d060u||r[1]==0x0c208060u;
@@ -671,16 +709,27 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         write(r[1],b->second.first,4);
     }
     // sceKernelCloseMemBlock (0x81009d94) calls the same routine as FreeMemBlock.
-    else if(n=="sceKernelFreeMemBlock"||(im.library==0x37fe725au&&im.nid==0xb680e3a0u)){
+    else if(n=="sceKernelFreeMemBlock"||(im.library==0x37fe725au&&im.nid==0xb680e3a0u)||
+            (im.library==0x32a0442eu&&im.nid==0xbe5a1a81u)){
         auto b=blocks.find(int(r[0]));if(b==blocks.end())fault(r[15],im.nid,"unknown memory block");auto a=b->second.first;
         check_block_owner(*this,c,b->first);
-        if(gxm.pins(a,b->second.second))fault(r[15],im.nid,"memory block is still used by GXM");
         auto& k=*kernel_objects;
-        for(auto& [id,v]:k.block_views)if(v.source==b->first)fault(r[15],r[0],"named block still has open views");
-        k.block_views.erase(b->first);
-        std::erase_if(k.named_blocks,[&](const auto& entry){return entry.second.source==b->first;});
-        memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);
-        if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);}
+        auto fb=std::find_if(k.shared_fb.begin(),k.shared_fb.end(),[&](const auto& item){return item&&item->block==b->first;});
+        if(im.library==0x32a0442eu){
+            // AppMgr 0x81037de8: only the creating system process can delete.
+            if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+            else if(fb==k.shared_fb.end())result=0x80200004u;
+        }else if(fb!=k.shared_fb.end())fault(r[15],r[0],"shared framebuffer requires AppMgr deletion");
+        if(!result){
+            if(gxm.pins(a,b->second.second))fault(r[15],im.nid,"memory block is still used by GXM");
+            for(auto& [id,v]:k.block_views)if(v.source==b->first)fault(r[15],r[0],"named block still has open views");
+            if(fb!=k.shared_fb.end())fb->reset();
+            k.block_views.erase(b->first);
+            std::erase_if(k.named_blocks,[&](const auto& entry){return entry.second.source==b->first;});
+            memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);
+            if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);
+        }
+    }
     else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
     else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
     else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}

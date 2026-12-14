@@ -14,7 +14,7 @@ milestone stays open until original LiveArea pixels exist.
 | VitaSDK samples gxm/triangle velf (CC0 source) | Same offline AOT; its four GXP primary programs prepared offline | Clear and color triangle drawn by its original USSE programs; frame matches an independent reference; replayed Start exits with status 0 | Depth, blending, clipping, textures, other formats and generated patcher code |
 | Project-owned GXM transfer homebrew | Same offline AOT and original LibKernel provider | GXM fill/copy into shared CDRAM, 960×544 display and replayed Right changing colors; all pixels checked | Contexts/scenes/USSE, async synchronization, other formats/layouts and physical input |
 | Original 3.74 SceLibKernel | SELF converted; SCE relocations applied offline; initializer and exports executed in the shared runtime | Both unchanged homebrews retain pixels and replay input; audio produces nonzero PCM | Broader services, thread scheduling and firmware lifecycle |
-| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original PVF and FreeType execute, sa0 reads reach 2,525,048 bytes and PAF configures texture filters and addressing. No UI pixels | The nine-module Windows x64 PCH-1000 direct-entry run at d9605aa passed the timer expiry and initialized a linear U8_1RRR texture. The next stop is a ScePaf Thumb indirect call at 0x820ecb7c through slot +0x1c (0x8233f8f0) to 0x8211d04d. Test that verified target with --entry. Generalizing discovery to saved object pointers exceeded the 1,500,000-site limit and was discarded. GXM reported zero fills, copies and pixels. Offline GXP inspection accepted 7 of 113 embedded candidates across SceShell and ScePaf. Actual first-frame shaders and navigation are unverified. A separate isolated check of the 49-instruction PAF matrix routine at 0x8205a819 matched all 16 outputs on 128 inputs. Shared synchronization and sole-overlay RGB scanout have synthetic coverage only |
+| Original 3.74 SceShell/LiveArea | Original Paf and SceShell execute offline in the shared runtime; original 3.74 build identification printed | D9 direct entry; D10 UC2 persistent registry including regional utility IDs; D11 clock; D12 explicitly absent optional leaves 0x118/0x11b; D13 empty slots and D14 partition map; D15 registered shell/application ownership and watchdog; D16 retained merge/CSC settings; D17 mode-0 display-on request; D18 960×544 limit; GXM VSH flags 6 create one shared CDRAM parameter buffer; original PVF and FreeType execute, sa0 reads reach 2,525,048 bytes and PAF configures texture filters and addressing. No UI pixels | The Windows x64 PCH-1000 direct-entry run uses nine modules and the existing 392 explicit entries. Five Paf targets (0x8211d04d, 0x8226d2dd, 0x8226d31d, 0x820ddd5b, 0x82283079) now resolve automatically. Shell reaches 1,497,835 sites and Paf 958,017 without increasing the limit. Relocation analysis no longer seeds 94 GXP headers as ARM code. Linear traversal still reaches 20 Paf headers (7 ARM, 14 Thumb, one in both modes) with 3,684 sites inside embedded GXP ranges. D23 shared framebuffer creation and initial query, internal GXM target allocation, D24 density and panel queries, D25 region activation and sampling state, and D26 orientation operations pass. At 997ff78, Paf executes VCEQ.F32 against zero and stops at vshMotionNoiseFilterIsAvailable (0x822b28c8, NID 0x334e9fd3) before any GXM scene, draw, fragment or presentation. A separate isolated check of the 49-instruction PAF matrix routine at 0x8205a819 matched all 16 outputs on 128 inputs. Shared synchronization and sole-overlay RGB scanout have synthetic coverage only |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,
@@ -177,6 +177,41 @@ Fidelity limits:
 
 The ctrl, audio and transfer regressions still exit with status 0, and the
 Right/neutral transfer hashes above are unchanged.
+
+### Offline discovery in firmware 3.74
+
+An unrestricted register-copy heuristic exceeded the Shell site budget.
+Track aliases through member initialization and use relocated table slots
+to recover Thumb targets. With identical entries and matching code, data
+and edge sets, dense mode/IT tracking reduced a single Shell scan from
+4.397 to 2.864 s and Paf from 3.059 to 1.691 s before the last alias fix.
+These are individual Windows x64 scans.
+
+[Ghidra](https://github.com/NationalSecurityAgency/ghidra) cross-references
+could independently check constructor stores. [angr CFGFast and CFGEmulated](https://docs.angr.io/en/latest/analyses/cfg.html)
+could compare static edges and selected unresolved calls respectively.
+Neither tool was run. Compare on relocated bytes with identical entry modes
+and distinguish inferred edges from observed calls.
+
+### Embedded shaders in firmware 3.74
+
+All 16 SceShell and 97 ScePaf signatures passed GXP 1.5 extent, table and name
+checks (44 vertex, 69 fragment). No structural false positive or unknown version
+was observed. By first failing check, 91 have unsupported flags, 5 require
+texture/buffer/scratch state, 3 require secondary or multiple phases, 2 exceed
+register/count support and 4 reach unsupported USSE words. Eight lower offline.
+These are candidate counts, not a first-frame trace.
+
+The [MIT open-shacccg inspector](https://github.com/frangarcj/open-shacccg/blob/26da8ebc44717147d002c60d4a80cd6604aace7f/tools/gxp_info.py)
+corroborates field-relative ranges. Its [backend coverage](https://github.com/frangarcj/open-shacccg/blob/26da8ebc44717147d002c60d4a80cd6604aace7f/research/BACKEND_COVERAGE.md)
+describes compiler output, which cannot establish execution support here.
+No upstream implementation was incorporated. Preserve the 0x98 start of 1.4 descriptors
+seen in libvita2d. Its seven compiled samples include one supported color
+fragment, two texture fragments stopped at flags, three vertex programs stopped
+at USSE and one clear fragment stopped at phase handling. A test quad pairing
+the Paf vertex at 0x823324d8 with libvita2d color_f produced 128 pixels of
+0x400080ff with untouched stride padding on the software GPU. This exercises
+uniform transfer and alpha output, without blending or a Shell-issued draw.
 
 ## Original shutdown execution
 

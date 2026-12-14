@@ -597,6 +597,21 @@ def thumb_table_address(image,code,source,target,sites):
             pos+=4
         else:return None
         if reg>=8 or reg in (base,init):return None
+        # The compiler can clear a member through the same initializer
+        # between MOVW and MOVT. Count only reached narrow stores and
+        # immediate moves that walk back to MOVW of the table register.
+        before=set()
+        back=at
+        for _ in range(4):
+            if back-4<code['offset']:before=set();break
+            first,second=struct.unpack_from('<2H',image,back-4)
+            if source-(at-back+4) in sites and first&0xfbf0==0xf240 and (second>>8)&15==reg:break
+            back-=2
+            word=struct.unpack_from('<H',image,back)[0]
+            if source-(at-back) not in sites:before=set();break
+            if word&0xf838==0x6000+(base<<3) and word&7==init and word>>6&31:before.add(word>>6&31)
+            elif not (word&0xf800==0x2000 and (word>>8)&7 not in (reg,base)):before=set();break
+        else:before=set()
         fields={add>>6&31}
         for _ in range(20):
             if pos+2>code['offset']+code['filesz'] or source+pos-at not in sites:return None
@@ -605,11 +620,11 @@ def thumb_table_address(image,code,source,target,sites):
             if word&0xf838==0x6000+(base<<3):
                 slot=word>>6&31
                 if word&7==reg:
-                    if slot==0 and (fields=={3,4} or {1,2,8,9}<=fields):return target+8
+                    if slot==0 and (fields=={3,4} or {1,2,8,9}<=fields or (before and fields|before=={1,2})):return target+8
                     return None
                 if not slot:return None
                 if word&7==init:fields.add(slot)
-                else:fields.discard(slot)
+                else:fields.discard(slot);before.discard(slot)
                 continue
             if word&0xfe38==0x1c00+(base<<3):dest=word&7
             elif word&0xffc0==0x4640:dest=word&7

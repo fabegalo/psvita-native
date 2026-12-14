@@ -98,6 +98,14 @@ with tempfile.TemporaryDirectory() as directory:
             caller=image(0x1000,0x1011,data,[(0x1015,0x1000,'code'),(0x1008,0x2009,'data')])
             psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
             assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==(delta==0)
+    # MOVW r0; MOVS r1,#0; STR r1,[r7,#8]; MOVT r0; STR r1,[r7,#4]; ADDS r0,#8; STR r0,[r7].
+    # The member cleared before MOVT must use the same object and initializer.
+    for early,expected in (('0021b960',True),('002100bf',False),('0021ba60',False),('0021b160',False),('0021f960',False)):
+        constructor=bytes.fromhex('41f20000'+early+'c0f20000796008303860'+'704700bf00bf')
+        caller=image(0x1000,0x1011,struct.pack('<4I',0,0,0x2009,0)+constructor,
+                     [(0x1019,0x1000,'code'),(0x1008,0x2009,'data')])
+        psvn.discover_entries([caller,modules[1]],{},[],folder,Path(sys.argv[1]))
+        assert (0x2009 in modules[1][1]['aot_discovery']['entries'])==expected,early
     # The published subobject must match the computed address and next field store.
     for member,next_field,expected in ((0x40,0x44,True),(0x44,0x44,False),(0x40,0x48,False)):
         body=f'c4f8305011f10802c4f8345014f1{member:02x}03c4f8485014f15400c4f84c50c4f85050c4f84020c4f8{next_field:02x}50'

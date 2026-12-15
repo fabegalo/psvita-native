@@ -864,25 +864,47 @@ and `ur0:shell/tabpaper` (0x8140b828).
 
 The maintainer approved alternative (a): one `ur0:` per logical console, shared by
 SceShell, applications, games and every other authorized process of that console.
+A follow-up approval extends it to the generic file operations.
 - It lives in ignored local storage. `run --ur0` defaults to
-  `.local/consoles/pch-1000/ur0/`, and its `ur0.entries` sits beside it.
-- A console with no previous data gets an empty root on its first start. The
-  firmware creates every directory itself.
+  `.local/consoles/pch-1000/ur0/`, with `ur0.entries` (and, during a mutation,
+  `ur0.journal`) beside it.
+- A console with no previous data starts with an empty partition. The firmware
+  creates every directory and file itself.
 - Data persists across restarts, rebuilds, title changes and firmware updates,
   because the location belongs to the console, not to a revision or artifact.
 - `ur0:` stays separate from `ux0:` (D13), `sa0:` (D19) and `vs0:` (D30), and those
   mounts stay read-only.
 - If the console map declares the `user` partition absent, run refuses `ur0:`.
 
-The host directory holds only the partition tree. exFAT metadata with no faithful
-host form is kept in `ur0.entries`: the SCE attribute that ACMgr derives from the
-mode, and the creation and modification ticks. Every start checks that tree and
-metadata agree in names, case and types. Links, special files, non-ASCII names
-and any disagreement stop. A partition is never repaired, recreated or reformatted
-automatically. A later import of a real `ur0:` would supply both parts.
+**Layout.** The namespace lives only in `ur0.entries`, never in host names, so
+partition names do not meet host rules such as reserved device names, trailing
+dots or host case folding. Each record holds the original name path, type, the
+ACMgr attribute and the creation and modification ticks. File records also hold
+an object number, size and host write time. The `ur0/` directory holds one host
+file per partition file, named by its 16-digit hexadecimal object number.
+Directories have no host form. The storage type (`WritableMount`) takes the
+partition's name-equivalence rule as a parameter, so later writable partitions
+can reuse it with their own decisions. A later import of a real `ur0:` would
+supply both parts.
 
-The service extends the D19 IoFileMgr HLE with the generic path parse of
-0x81004718:
+**Transactions.** Every mutation (mkdir, create, write, truncate) is one
+transaction:
+1. An undo journal is written beside the manifest and made durable. It holds the
+   previous manifest plus, for each touched object, either "remove" or the
+   previous size, host write time and overwritten bytes.
+2. The object is changed and committed to disk.
+3. The new manifest replaces the old one.
+4. The journal is removed.
+
+The next open rolls back an interrupted transaction: it applies the journal in
+reverse, restores the previous manifest and removes the journal. Any other
+disagreement is an external change and stops, with nothing repaired, recreated
+or reformatted. Disagreements include an unlisted host entry, a missing object, an
+object whose size or host write time differs from its record, and damaged
+metadata.
+
+**Paths.** The service extends the D19 IoFileMgr HLE with the generic path parse
+of 0x81004718:
 - Leading spaces are skipped.
 - UTF-8 is validated within 0x400 bytes (0x810116d0). An invalid sequence is
   0x80010016. No terminator within 0x400 bytes, more than 0x104 characters after
@@ -892,11 +914,29 @@ The service extends the D19 IoFileMgr HLE with the generic path parse of
   components, and lets `..` remove the previous component without ever climbing
   above the mount root. Three or more dots form an ordinary name. More than 16
   components is 0x80010016.
+- The device is then looked up among mounts (0x81009e94). An unmounted device is
+  0x80010013 (0x81004a30), which covers `ux0:` and `gro0:` while their D13 slot is
+  declared empty.
 
-No path can therefore leave the partition. Host names are reached only through
-the normalised components, and exFAT lookups ignore ASCII case.
+No path can therefore leave the partition.
 
-`_sceIoMkdir` (0x81001da1, ksceIoMkdir 0x81000ad5 → 0x810090b5) behaves as follows:
+**Names.** exFAT 3.74 converts each component to UTF-16 (0x81000e34) and
+validates it (0x810014d0). It compares names through the volume's own up-case
+table, read at mount (0x8100b724). Mount requires the table's first 128 entries to
+be ASCII toupper, and stored names keep their case. Non-ASCII names are
+supported:
+- ASCII letters compare without case.
+- A D34 partition carries no up-case table, so a lookup or creation whose result
+  would depend on how a non-ASCII unit folds stops instead of being guessed.
+
+These names stop, because the exFAT rewrites and the IoFileMgr walk in front of
+them (0x8100fff4) are not audited for them:
+- Non-standard UTF-8 (exFAT silently truncates it).
+- The characters `" : < > | * ? \` and controls other than U+0005.
+- Trailing dots or spaces, and names made only of dots or spaces.
+- Names over 255 UTF-16 units, and partition paths over 259 units.
+
+**mkdir.** `_sceIoMkdir` (0x81001da1, ksceIoMkdir 0x81000ad5 → 0x810090b5):
 - The copy is limited to 0x400 bytes; an unterminated path is 0x8002710b.
 - Modes need a bit of 0x00f101ff and none of 0xff0efe00 (0x80010016).
 - A path with no components returns 0.
@@ -904,16 +944,69 @@ the normalised components, and exFAT lookups ignore ASCII case.
 - An existing name in any case is 0x80010011, including one reached through `..`.
 - exFAT 0x8100a4c1 converts the mode with ksceSblACMgrConvertModeToFsAttribute
   (0x8100021d → 0x81001350). The table depends on the thread access level that
-  Sysroot reports (ThreadMgr 0x810008bd, TPIDRPRW+0x2c). Levels 0x40 and 0x80 use
-  0x810027c4, levels 0x10 and 0x20 use 0x81002854, and a mode missing from its
-  table is 0x80010016.
-- The new directory records that attribute and the D11 console clock.
+  Sysroot reports (ThreadMgr 0x810008bd, TPIDRPRW+0x2c).
+  - Every user syscall resets that level to the thread's base (IntrMgr
+    0x81000f78). Thread creation copies the base from process+0xa0 (ThreadMgr
+    0x81006668), and ProcessMgr 0x81001a6c takes it from the first word of the
+    SELF capability field. SceShell's word is 0x40.
+  - Levels 0x40 and 0x80 use 0x810027c4, levels 0x10 and 0x20 use 0x81002854, and
+    a mode missing from its table is 0x80010016.
 
-Stops: devices other than `ur0`, sa0/vs0 mkdir, names outside `[A-Za-z0-9._-]`
-(the exFAT name conversion is not audited), names over 255 bytes or ending in
-`.`, mkdir below a regular file, the ACMgr application-level permission check and
-mode 0x1000000. Other file operations on `ur0:` remain stops until each one is
-audited.
+**open.** `_sceIoOpen` (0x81001b29 → ksceIoOpen 0x810004a5 → vfsOpen 0x81008b35)
+never reads r3:
+- Flags lose their top nibble.
+- Parents follow the mkdir walk. The parent ACMgr check (0x8100c794) only marks
+  the parent not writable.
+- Then, in order:
+  - APPEND with TRUNC is 0x80010016.
+  - A missing file without CREAT is 0x80010002.
+  - CREAT under a non-writable parent is 0x8001000d.
+  - Access mode 0 is 0x80010016.
+  - RDONLY with APPEND or TRUNC is 0x80010016.
+- An existing directory is 0x80010015, and CREAT|EXCL on an existing file is
+  0x80010011.
+- An existing file passes the ACMgr open check by access mask; TRUNC is a chstat
+  to size 0.
+- A missing file passes the mkdir mode check, then exFAT create (0x8100a69d) with
+  the ACMgr attribute, size 0, followed by the open check.
+- `RDWR|CREAT` therefore opens an existing file with its contents.
+- The SceVfsFile keeps flags & 0x4103 and position 0. Its descriptor comes from
+  the shared kernel handle namespace.
+
+**File I/O.**
+- Read (vfsRead 0x81005f1d) and write (vfsWrite 0x81006019): zero bytes return 0,
+  and a missing access bit is 0x8001000d.
+- A read at or after the end returns 0.
+- O_APPEND writes at the end through pwrite and keeps the position. Other writes
+  advance it.
+- A write past the end zero-fills the gap (exFAT 0x81007668).
+- Lseek (ksceVopLseek 0x8100e939) takes SET/CUR/END. Any other whence, a negative
+  result or INT64_MAX is 0x80010016. Seeking past the end is allowed, and exFAT
+  subtype 2 has no 4 GiB limit. sceIoLseek32 returns the low 32 bits.
+- Close releases the descriptor; exFAT close changes no timestamp.
+- sceIoSyncByFd with flag 0 returns 0, since every transaction is already
+  durable.
+
+**Timestamps.** Creation sets all three exFAT times and writes set the
+modification time. Their source, the function pointer at 0x8101d008, has no static
+writer, so it is not established. The metadata records the console clock tick of
+each change as an observation, and any operation that would present exFAT times
+stops. That currently means getstat on `ur0:` files.
+
+**Other stops:**
+- Devices other than `ur0`, `ux0` and `gro0`.
+- sa0/vs0 mkdir and writable opens.
+- Opens in the partition root, whose attribute is not audited.
+- Open flag bits other than access, APPEND, CREAT, TRUNC and EXCL, including
+  0x4000 and 0x10000.
+- Operations below a regular file.
+- ACMgr access pairs other than level 0x40 with attribute 6.
+- pread/pwrite, ioctl and getstat-by-fd on `ur0:` descriptors.
+- Other sync flags, mode 0x1000000, and the ACMgr application-level permission
+  check.
+- Remove, rename and directory listing, which are not audited yet.
+- The partition's capacity (ENOSPC) and descriptor limits, which are not
+  modelled.
 
 Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
 needs a dump and an exFAT image implementation); (c) keep the stop.

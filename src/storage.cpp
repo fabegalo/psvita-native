@@ -3,10 +3,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <utility>
 #include <fstream>
 #include <set>
 #include <sstream>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace psvn {
 
@@ -68,112 +76,335 @@ uint32_t parse_vfs_path(const std::string& input,VfsPath& out){
     return 0;
 }
 
-std::string storage_key(const std::vector<std::string>& components){
-    std::string key;
-    for(const auto& component:components){
-        if(!key.empty())key+='/';
-        for(char c:component)key+=c>='a'&&c<='z'?char(c-32):c;
-    }
+std::string fold_ascii(const std::string& name){
+    std::string key=name;
+    for(auto& c:key)if(c>='a'&&c<='z')c=char(c-32);
     return key;
 }
 
+namespace fs=std::filesystem;
+
+static std::FILE* open_host(const fs::path& path,const char* mode){
+#ifdef _WIN32
+    std::wstring wide(mode,mode+std::strlen(mode));
+    return _wfopen(path.c_str(),wide.c_str());
+#else
+    return std::fopen(path.c_str(),mode);
+#endif
+}
+
+struct HostFile {
+    std::FILE* file=nullptr;
+    HostFile(const fs::path& path,const char* mode):file(open_host(path,mode)){
+        if(!file)throw Fault(("writable partition host file cannot be opened: "+path.filename().string()).c_str());
+    }
+    ~HostFile(){if(file)std::fclose(file);}
+    void seek(uint64_t offset){
+#ifdef _WIN32
+        if(_fseeki64(file,int64_t(offset),SEEK_SET))throw Fault("writable partition host seek failed");
+#else
+        if(fseeko(file,off_t(offset),SEEK_SET))throw Fault("writable partition host seek failed");
+#endif
+    }
+    void put(const void* data,std::size_t size){if(size&&std::fwrite(data,1,size,file)!=size)throw Fault("writable partition host write failed");}
+    // Data reaches the device before the transaction moves on.
+    void durable(){
+        if(std::fflush(file))throw Fault("writable partition host flush failed");
+#ifdef _WIN32
+        if(_commit(_fileno(file)))throw Fault("writable partition host commit failed");
+#else
+        if(fsync(fileno(file)))throw Fault("writable partition host commit failed");
+#endif
+    }
+    void close(){if(std::fclose(std::exchange(file,nullptr)))throw Fault("writable partition host close failed");}
+};
+
+static int64_t host_time(const fs::path& path){return fs::last_write_time(path).time_since_epoch().count();}
+
+// Writes a whole file beside its final name, makes it durable, then swaps it in.
+static void replace_durable(const fs::path& target,const std::string& bytes){
+    auto temporary=target;temporary+=".tmp";
+    {HostFile output(temporary,"wb");output.put(bytes.data(),bytes.size());output.durable();output.close();}
+    std::error_code error;
+    // Windows scanners briefly hold freshly written files: retry the swap, never skip it.
+    for(int attempt=0;attempt<=50;attempt++){
+        fs::rename(temporary,target,error);
+        if(!error)return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw Fault(("writable partition metadata replace failed: "+error.message()).c_str());
+}
+
+static std::string read_all(const fs::path& path){
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw Fault(("writable partition metadata cannot be read: "+path.filename().string()).c_str());
+    return std::string(std::istreambuf_iterator<char>(input),{});
+}
+
 static std::vector<std::string> split(const std::string& path){
-    std::vector<std::string> parts;std::stringstream stream(path);std::string part;
-    while(std::getline(stream,part,'/'))parts.push_back(part);
+    std::vector<std::string> parts;std::size_t at=0;
+    for(;;){auto next=path.find('/',at);parts.push_back(path.substr(at,next-at));if(next==std::string::npos)break;at=next+1;}
     return parts;
 }
 
-WritableMount WritableMount::open(const std::filesystem::path& root){
-    namespace fs=std::filesystem;
-    WritableMount mount;
-    mount.root=root;mount.manifest=root.parent_path()/(root.filename().string()+".entries");
-    std::error_code error;
-    const auto status=fs::symlink_status(root,error);
-    if(error||!fs::is_directory(status))throw Fault("writable partition root is missing or not a directory; it is never recreated here");
-    std::ifstream input(mount.manifest,std::ios::binary);
-    std::string magic;unsigned version=0;
-    if(!input||!(input>>magic>>version)||magic!="psvn-exfat-entries"||version!=1)
-        throw Fault("writable partition metadata is missing or unsupported; the partition is left untouched");
-    std::string line;std::getline(input,line);
-    while(std::getline(input,line)){
-        if(line.empty())continue;
-        std::istringstream fields(line);Entry entry;char type=0;std::string attribute;
-        if(!(fields>>type>>attribute>>entry.created>>entry.modified)||(type!='d'&&type!='f'))
-            throw Fault("writable partition metadata record is invalid");
-        fields.get();std::getline(fields,entry.path);
-        entry.directory=type=='d';entry.attribute=uint32_t(std::stoul(attribute,nullptr,16));
-        for(char c:entry.path)if(uint8_t(c)>=0x80||c=='\\')throw Fault("writable partition name outside the audited ASCII set");
-        const auto parts=split(entry.path);
-        if(entry.path.empty()||std::any_of(parts.begin(),parts.end(),[](const std::string& p){return p.empty()||p=="."||p=="..";}))
-            throw Fault("writable partition metadata path is invalid");
-        if(!mount.entries.emplace(storage_key(parts),entry).second)throw Fault("writable partition metadata names one entry twice");
-    }
-    if(input.bad())throw Fault("writable partition metadata read failed");
-    // Every host entry must be listed with the same case and type, and vice versa.
-    std::set<std::string> seen;
-    for(fs::recursive_directory_iterator it(root,fs::directory_options::none,error),end;!error&&it!=end;it.increment(error)){
-        const auto entry_status=it->symlink_status();
-        if(fs::is_symlink(entry_status)||(!fs::is_directory(entry_status)&&!fs::is_regular_file(entry_status)))
-            throw Fault("writable partition holds a link or special file");
-        const auto relative=fs::relative(it->path(),root).generic_string();
-        auto found=mount.entries.find(storage_key(split(relative)));
-        if(found==mount.entries.end()||found->second.path!=relative||found->second.directory!=fs::is_directory(entry_status))
-            throw Fault(("writable partition tree and metadata disagree at "+relative).c_str());
-        seen.insert(found->first);
-    }
-    if(error)throw Fault("writable partition tree cannot be read; it is left untouched");
-    if(seen.size()!=mount.entries.size())throw Fault("writable partition metadata lists entries missing from the tree");
-    for(const auto& [key,entry]:mount.entries){
-        const auto parent=key.rfind('/');
-        if(parent!=std::string::npos){
-            auto owner=mount.entries.find(key.substr(0,parent));
-            if(owner==mount.entries.end()||!owner->second.directory)throw Fault("writable partition metadata parent is not a directory");
-        }
-    }
-    return mount;
+static bool valid_name(const std::string& name){
+    return !name.empty()&&name!="."&&name!=".."&&std::none_of(name.begin(),name.end(),[](char c){return uint8_t(c)<0x20||c=='/';});
+}
+
+std::string WritableMount::key(const std::vector<std::string>& components) const{
+    std::string joined;
+    for(const auto& component:components){if(!joined.empty())joined+='/';joined+=fold(component);}
+    return joined;
 }
 
 const WritableMount::Entry* WritableMount::find(const std::vector<std::string>& components) const{
-    auto found=entries.find(storage_key(components));
+    auto found=entries.find(key(components));
     return found==entries.end()?nullptr:&found->second;
 }
 
+fs::path WritableMount::object_path(uint64_t object) const{
+    char name[17];std::snprintf(name,sizeof name,"%016llx",static_cast<unsigned long long>(object));
+    return root/name;
+}
+
+std::string WritableMount::serialize() const{
+    std::ostringstream output;
+    output<<"psvn-exfat-entries 2\nnext "<<next_object<<'\n';
+    for(const auto& [k,entry]:entries){
+        char attribute[16];std::snprintf(attribute,sizeof attribute,"%x",entry.attribute);
+        if(entry.directory)output<<"d "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.path<<'\n';
+        else output<<"f "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.object<<' '<<entry.size<<' '<<entry.host_time<<' '<<entry.path<<'\n';
+    }
+    return output.str();
+}
+
+// Journal: the manifest before the transaction and, per touched object, how to undo it.
+void WritableMount::begin(const std::vector<Undo>& undo) const{
+    std::ostringstream output;
+    const auto previous=serialize();
+    output<<"psvn-exfat-journal 1\nmanifest "<<previous.size()<<'\n'<<previous;
+    for(const auto& step:undo){
+        if(step.remove)output<<"remove "<<step.object<<'\n';
+        else output<<"restore "<<step.object<<' '<<step.size<<' '<<step.host_time<<' '<<step.offset<<' '<<step.bytes.size()<<'\n'<<step.bytes;
+    }
+    output<<"end\n";
+    replace_durable(journal,output.str());
+    if(checkpoint)checkpoint(1);
+}
+
+void WritableMount::commit() const{
+    if(checkpoint)checkpoint(2);
+    replace_durable(manifest,serialize());
+    if(checkpoint)checkpoint(3);
+    std::error_code error;
+    if(!fs::remove(journal,error)||error)throw Fault("writable partition journal cannot be retired");
+}
+
+void WritableMount::recover(){
+    const auto text=read_all(journal);
+    std::istringstream input(text);
+    std::string word;unsigned version=0;std::size_t length=0;
+    auto broken=[]{throw Fault("writable partition journal is damaged; the partition is left untouched");};
+    if(!(input>>word>>version)||word!="psvn-exfat-journal"||version!=1)broken();
+    if(!(input>>word>>length)||word!="manifest"||input.get()!='\n')broken();
+    std::string previous(length,'\0');
+    if(!input.read(previous.data(),std::streamsize(length)))broken();
+    std::vector<Undo> undo;
+    for(;;){
+        if(!(input>>word))broken();
+        if(word=="end")break;
+        Undo step{};
+        if(word=="remove"){step.remove=true;if(!(input>>step.object))broken();}
+        else if(word=="restore"){
+            if(!(input>>step.object>>step.size>>step.host_time>>step.offset>>length)||input.get()!='\n')broken();
+            step.bytes.resize(length);
+            if(!input.read(step.bytes.data(),std::streamsize(length)))broken();
+        }else broken();
+        undo.push_back(std::move(step));
+    }
+    for(auto step=undo.rbegin();step!=undo.rend();++step){
+        const auto path=object_path(step->object);
+        std::error_code error;
+        if(step->remove){fs::remove(path,error);if(error)throw Fault("writable partition rollback cannot remove a created object");continue;}
+        if(!fs::is_regular_file(path))throw Fault("writable partition rollback finds its object missing");
+        fs::resize_file(path,step->size,error);
+        if(error)throw Fault("writable partition rollback cannot restore an object size");
+        {HostFile file(path,"r+b");file.seek(step->offset);file.put(step->bytes.data(),step->bytes.size());file.durable();file.close();}
+        fs::last_write_time(path,fs::file_time_type(fs::file_time_type::duration(step->host_time)),error);
+        if(error)throw Fault("writable partition rollback cannot restore an object time");
+    }
+    replace_durable(manifest,previous);
+    std::error_code error;
+    if(!fs::remove(journal,error)||error)throw Fault("writable partition journal cannot be retired");
+}
+
+WritableMount WritableMount::open(const fs::path& root,Fold fold){
+    WritableMount mount;
+    mount.root=root;mount.fold=fold;
+    mount.manifest=root.parent_path()/(root.filename().string()+".entries");
+    mount.journal=root.parent_path()/(root.filename().string()+".journal");
+    std::error_code error;
+    const auto status=fs::symlink_status(root,error);
+    if(error||!fs::is_directory(status))throw Fault("writable partition root is missing or not a directory; it is never recreated here");
+    // A swap that never happened leaves only its own temporary file behind.
+    for(auto path:{mount.manifest,mount.journal}){path+=".tmp";fs::remove(path,error);}
+    if(fs::exists(mount.journal))mount.recover();
+    const auto text=[&]{
+        if(!fs::is_regular_file(mount.manifest))throw Fault("writable partition metadata is missing; the partition is left untouched");
+        return read_all(mount.manifest);
+    }();
+    std::istringstream input(text);
+    std::string magic,word;unsigned version=0;
+    if(!(input>>magic>>version)||magic!="psvn-exfat-entries"||version!=2||!(input>>word>>mount.next_object)||word!="next")
+        throw Fault("writable partition metadata is missing or unsupported; the partition is left untouched");
+    std::string line;std::getline(input,line);
+    std::set<uint64_t> objects;
+    while(std::getline(input,line)){
+        std::istringstream fields(line);Entry entry;char type=0;std::string attribute;
+        if(!(fields>>type>>attribute>>entry.created>>entry.modified)||(type!='d'&&type!='f'))
+            throw Fault("writable partition metadata record is invalid");
+        entry.directory=type=='d';entry.attribute=uint32_t(std::stoul(attribute,nullptr,16));
+        if(!entry.directory&&(!(fields>>entry.object>>entry.size>>entry.host_time)||!entry.object||entry.object>=mount.next_object||!objects.insert(entry.object).second))
+            throw Fault("writable partition metadata file record is invalid");
+        if(fields.get()!=' ')throw Fault("writable partition metadata record is invalid");
+        std::getline(fields,entry.path);
+        const auto parts=split(entry.path);
+        if(!std::all_of(parts.begin(),parts.end(),valid_name))throw Fault("writable partition metadata path is invalid");
+        if(!mount.entries.emplace(mount.key(parts),entry).second)throw Fault("writable partition metadata names one entry twice");
+    }
+    for(const auto& [k,entry]:mount.entries){
+        const auto parent=k.rfind('/');
+        if(parent==std::string::npos)continue;
+        auto owner=mount.entries.find(k.substr(0,parent));
+        if(owner==mount.entries.end()||!owner->second.directory)throw Fault("writable partition metadata parent is not a directory");
+    }
+    mount.verify();
+    return mount;
+}
+
+// The directory must hold exactly the listed objects, each as the last transaction left it.
+void WritableMount::verify() const{
+    std::map<uint64_t,const Entry*> files;
+    for(const auto& [k,entry]:entries)if(!entry.directory)files.emplace(entry.object,&entry);
+    std::error_code error;std::size_t seen=0;
+    for(fs::directory_iterator it(root,error),end;!error&&it!=end;it.increment(error)){
+        const auto name=it->path().filename().string();
+        const auto status=it->symlink_status();
+        uint64_t object=0;
+        const bool numeric=name.size()==16&&std::all_of(name.begin(),name.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+        if(numeric)object=std::stoull(name,nullptr,16);
+        auto found=numeric?files.find(object):files.end();
+        if(!fs::is_regular_file(status)||fs::is_symlink(status)||found==files.end())
+            throw Fault(("writable partition directory holds an entry its metadata does not list: "+name).c_str());
+        if(fs::file_size(it->path())!=found->second->size||host_time(it->path())!=found->second->host_time)
+            throw Fault(("writable partition file was changed outside the runtime: "+found->second->path).c_str());
+        ++seen;
+    }
+    if(error)throw Fault("writable partition directory cannot be read; it is left untouched");
+    if(seen!=files.size())throw Fault("writable partition metadata lists files missing from the directory");
+}
+
+WritableMount::Entry& WritableMount::entry(const Entry& file){
+    auto found=entries.find(key(split(file.path)));
+    if(found==entries.end()||&found->second!=&file||file.directory)throw Fault("writable partition file handle is stale");
+    return found->second;
+}
+
 void WritableMount::make_directory(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick){
-    namespace fs=std::filesystem;
-    if(components.empty()||find(components))throw Fault("writable partition directory creation precondition failed");
-    std::vector<std::string> parent(components.begin(),components.end()-1);
+    if(components.empty()||find(components)||!std::all_of(components.begin(),components.end(),valid_name))
+        throw Fault("writable partition directory creation precondition failed");
     std::string path;
-    if(!parent.empty()){
-        const auto* owner=find(parent);
+    if(components.size()>1){
+        const auto* owner=find({components.begin(),components.end()-1});
         if(!owner||!owner->directory)throw Fault("writable partition directory creation precondition failed");
         path=owner->path+'/';
     }
     path+=components.back();
-    std::error_code error;
-    if(!fs::create_directory(root/fs::path(path),error)||error)throw Fault(("writable partition host directory creation failed: "+path).c_str());
-    entries.emplace(storage_key(components),Entry{path,true,attribute,tick,tick});
-    persist();
+    begin({});
+    entries.emplace(key(components),Entry{path,true,attribute,tick,tick});
+    commit();
 }
 
-void WritableMount::persist() const{
-    auto temporary=manifest;temporary+=".tmp";
+const WritableMount::Entry& WritableMount::create_file(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick){
+    if(components.empty()||find(components)||!std::all_of(components.begin(),components.end(),valid_name))
+        throw Fault("writable partition file creation precondition failed");
+    std::string path;
+    if(components.size()>1){
+        const auto* owner=find({components.begin(),components.end()-1});
+        if(!owner||!owner->directory)throw Fault("writable partition file creation precondition failed");
+        path=owner->path+'/';
+    }
+    path+=components.back();
+    const auto object=next_object;
+    begin({Undo{object,true}});
+    const auto host=object_path(object);
+    if(fs::exists(host))throw Fault("writable partition object id is already in use");
+    {HostFile file(host,"wb");file.durable();file.close();}
+    ++next_object;
+    auto& created=entries.emplace(key(components),Entry{path,false,attribute,tick,tick,object,0,host_time(host)}).first->second;
+    commit();
+    return created;
+}
+
+uint64_t WritableMount::read(const Entry& file,uint64_t offset,void* buffer,uint64_t length) const{
+    if(offset>=file.size||!length)return 0;
+    length=std::min(length,file.size-offset);
+    HostFile host(object_path(file.object),"rb");
+    host.seek(offset);
+    if(std::fread(buffer,1,std::size_t(length),host.file)!=length)throw Fault("writable partition host read failed");
+    return length;
+}
+
+void WritableMount::write(const Entry& file,uint64_t offset,const void* data,uint64_t length,const uint64_t* modified){
+    auto& target=entry(file);
+    std::string previous;
+    if(offset<target.size){previous.resize(std::size_t(std::min(length,target.size-offset)));read(target,offset,previous.data(),previous.size());}
+    begin({Undo{target.object,false,target.size,target.host_time,offset,std::move(previous)}});
+    const auto host=object_path(target.object);
     {
-        std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
-        output<<"psvn-exfat-entries 1\n";
-        for(const auto& [key,entry]:entries){
-            char attribute[16];std::snprintf(attribute,sizeof attribute,"%x",entry.attribute);
-            output<<(entry.directory?'d':'f')<<' '<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.path<<'\n';
+        HostFile output(host,"r+b");
+        if(offset>target.size){
+            output.seek(target.size);
+            const std::string zeros(std::size_t(std::min<uint64_t>(offset-target.size,1<<20)),'\0');
+            for(uint64_t left=offset-target.size;left;){const auto step=std::min<uint64_t>(left,zeros.size());output.put(zeros.data(),std::size_t(step));left-=step;}
         }
-        if(!output.flush())throw Fault("writable partition metadata write failed");
+        output.seek(offset);output.put(data,std::size_t(length));output.durable();output.close();
     }
+    target.size=std::max(target.size,offset+length);
+    target.host_time=host_time(host);
+    if(modified)target.modified=*modified;
+    commit();
+}
+
+void WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* modified){
+    auto& target=entry(file);
+    std::string previous;
+    if(size<target.size){previous.resize(std::size_t(target.size-size));read(target,size,previous.data(),previous.size());}
+    begin({Undo{target.object,false,target.size,target.host_time,size,std::move(previous)}});
+    const auto host=object_path(target.object);
     std::error_code error;
-    // Windows scanners briefly hold freshly written files: retry the whole-file swap, never skip it.
-    for(int attempt=0;attempt<=50;attempt++){
-        std::filesystem::rename(temporary,manifest,error);
-        if(!error)break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if(size>target.size){
+        // Growing writes zeroes explicitly so the host never supplies the new bytes.
+        HostFile output(host,"r+b");output.seek(target.size);
+        const std::string zeros(std::size_t(std::min<uint64_t>(size-target.size,1<<20)),'\0');
+        for(uint64_t left=size-target.size;left;){const auto step=std::min<uint64_t>(left,zeros.size());output.put(zeros.data(),std::size_t(step));left-=step;}
+        output.durable();output.close();
+    }else if(size<target.size){
+        fs::resize_file(host,size,error);
+        if(error)throw Fault("writable partition host truncate failed");
+        HostFile output(host,"r+b");output.durable();output.close();
     }
-    if(error)throw Fault(("writable partition metadata replace failed: "+error.message()).c_str());
+    target.size=size;
+    target.host_time=host_time(host);
+    if(modified)target.modified=*modified;
+    commit();
+}
+
+void WritableMount::set_modified(const Entry& file,uint64_t tick){
+    auto& target=entry(file);
+    begin({});
+    target.modified=tick;
+    commit();
 }
 
 }

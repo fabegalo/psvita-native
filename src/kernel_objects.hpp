@@ -165,6 +165,10 @@ struct KernelObjects {
     std::optional<std::set<std::string>> emmc_absent;
     // D34 writable internal user partition (ur0:), shared by every process of this console.
     std::optional<WritableMount> ur0;
+    // IoFileMgr 3.74 SceVfsFile objects on ur0: the entry key, file->flags (open flags & 0x4103)
+    // and the file position. Descriptors share the kernel handle namespace.
+    struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;};
+    std::map<int,WritableHandle> writable_handles;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};
     std::map<int,MountEvent> mount_events;

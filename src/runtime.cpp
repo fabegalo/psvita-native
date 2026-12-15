@@ -169,6 +169,74 @@ static uint32_t fs_attribute(Machine& m,Cpu& c,uint32_t nid,uint32_t mode,uint32
     if(level==0x10||level==0x20)m.fault(c.r[15],nid,"application-level attribute permission check 0x8100131c is not audited");
     return 0x80010016u;
 }
+// exFAT 3.74 names (0x81000e34 UTF-8 -> UTF-16, 0x810014d0 validation). Only standard UTF-8 is
+// modelled: exFAT silently truncates the other sequences IoFileMgr accepts.
+static bool exfat_units(const std::string& name,std::u16string& out){
+    for(std::size_t i=0;i<name.size();){
+        const auto lead=uint8_t(name[i]);uint32_t point;std::size_t length;
+        if(lead<0x80){point=lead;length=1;}
+        else if(lead>=0xc2&&lead<=0xdf){point=lead&0x1fu;length=2;}
+        else if(lead>=0xe0&&lead<=0xef){point=lead&0x0fu;length=3;}
+        else if(lead>=0xf0&&lead<=0xf4){point=lead&0x07u;length=4;}
+        else return false;
+        if(i+length>name.size())return false;
+        for(std::size_t k=1;k<length;k++){const auto next=uint8_t(name[i+k]);if((next&0xc0)!=0x80)return false;point=point<<6|(next&0x3fu);}
+        if((length==3&&point<0x800)||(length==4&&(point<0x10000||point>0x10ffff))||(point>=0xd800&&point<=0xdfff))return false;
+        if(point>=0x10000){point-=0x10000;out+=char16_t(0xd800+(point>>10));out+=char16_t(0xdc00+(point&0x3ff));}
+        else out+=char16_t(point);
+        i+=length;
+    }
+    return true;
+}
+// Components that exFAT stores unchanged. Everything that 0x810014d0 rewrites or rejects stops
+// here, because the IoFileMgr walk (0x8100fff4) in front of it is not audited for those names.
+static void exfat_check_path(Machine& m,Cpu& c,uint32_t nid,const std::vector<std::string>& components){
+    std::size_t total=1;
+    for(const auto& name:components){
+        std::u16string units;
+        if(!exfat_units(name,units))m.fault(c.r[15],nid,("exFAT truncation of a non-standard UTF-8 name is not modelled: "+name).c_str());
+        const bool forbidden=std::any_of(units.begin(),units.end(),[](char16_t u){
+            return (u<0x20&&u!=5)||u=='"'||u==':'||u=='<'||u=='>'||u=='|'||u=='*'||u=='?'||u=='\\';});
+        if(forbidden)m.fault(c.r[15],nid,("exFAT forbidden or separator character: IoFileMgr handling is not audited: "+name).c_str());
+        if(units.back()=='.'||units.back()==' '||std::all_of(units.begin(),units.end(),[](char16_t u){return u=='.'||u==' ';}))
+            m.fault(c.r[15],nid,("exFAT trailing dot/space rewrite or rejection is not audited here: "+name).c_str());
+        // 0x810012e2: 255 UTF-16 units per name; 0x81001610: the partition path stays below 0x104 units.
+        if(units.size()>255)m.fault(c.r[15],nid,"exFAT name over 255 UTF-16 units: IoFileMgr handling is not audited");
+        total+=units.size()+(&name!=&components.front());
+    }
+    if(total>=0x104)m.fault(c.r[15],nid,"exFAT partition path over 259 UTF-16 units: IoFileMgr handling is not audited");
+}
+// exFAT compares names after the volume's own up-case table (0x8100b724, 0x8100bc38); mount
+// requires its first 128 entries to be ASCII toupper. A D34 partition carries no table, so a
+// result that could depend on how non-ASCII units fold stops instead of being guessed.
+static const WritableMount::Entry* exfat_find(Machine& m,Cpu& c,uint32_t nid,const WritableMount& mount,const std::vector<std::string>& components){
+    if(const auto* exact=mount.find(components))return exact;
+    std::u16string wanted;exfat_units(components.back(),wanted);
+    const std::vector<std::string> parent(components.begin(),components.end()-1);
+    const auto prefix=parent.empty()?std::string():mount.key(parent)+'/';
+    for(const auto& [key,entry]:mount.entries){
+        if(key.compare(0,prefix.size(),prefix)||key.find('/',prefix.size())!=std::string::npos)continue;
+        std::u16string other;exfat_units(entry.path.substr(entry.path.rfind('/')+1),other);
+        if(other.size()!=wanted.size())continue;
+        bool same=true;
+        for(std::size_t i=0;i<other.size()&&same;i++){
+            auto a=other[i],b=wanted[i];
+            if(a<0x80&&b<0x80)same=(a>='a'&&a<='z'?a-32:a)==(b>='a'&&b<='z'?b-32:b);
+        }
+        if(same)m.fault(c.r[15],nid,("exFAT name comparison depends on the volume up-case table, which this partition does not carry: "+components.back()).c_str());
+    }
+    return nullptr;
+}
+// The generic parse 0x81004718 looks the device up among mounts (0x81009e94) and fails with
+// 0x80010013 at 0x81004a30 when none matches. ux0 and gro0 are mounted only from a present card
+// (D13); a slot declared empty leaves them unmounted.
+static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,const std::string& device){
+    const char* slot=device=="ux0"?"mcd":device=="gro0"?"gcd":nullptr;
+    if(!slot)return std::nullopt;
+    const auto& empty=m.kernel_objects->media_empty;
+    if(!empty||!empty->contains(slot))m.fault(c.r[15],nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
+    return 0x80010013u;
+}
 // IoFileMgr 3.74 ksceIoMkdir (0x81000ad5 -> 0x810090b5) on the D34 writable partition.
 static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
@@ -177,30 +245,87 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     if(!(mode&0x00f101ffu)||(mode&0xff0efe00u))return 0x80010016u;
     VfsPath target;
     if(auto error=parse_vfs_path(path,target))return error;
+    if(auto error=unmounted_media(m,c,nid,target.device))return *error;
     if(target.components.empty())return 0; // 0x81009102: nothing to create, the parse result is returned
     auto& k=*m.kernel_objects;
     if(target.device!="ur0")m.fault(c.r[15],nid,("mkdir on this device is not audited: "+target.device).c_str());
     if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
     auto& mount=*k.ur0;
+    exfat_check_path(m,c,nid,target.components);
     // 0x81004bb8 walks the parent; exFAT lookup misses are 0x80010002.
     for(std::size_t depth=1;depth<target.components.size();depth++){
-        const auto* entry=mount.find({target.components.begin(),target.components.begin()+depth});
+        const auto* entry=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
         if(!entry)return 0x80010002u;
         if(!entry->directory)m.fault(c.r[15],nid,"mkdir below a regular file is not audited");
     }
-    // 0x81004340 finds an existing name in any case: 0x80010011 (0x8100a5ea in exFAT agrees).
-    if(mount.find(target.components))return 0x80010011u;
-    // ksceVopMkdir 0x8100eab4: ur0 is mounted writable, so 0x8001001e does not apply.
-    const auto& name=target.components.back();
-    if(name.size()>255||name.back()=='.'||!std::all_of(name.begin(),name.end(),[](char ch){
-        return (ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='_'||ch=='-'||ch=='.';}))
-        m.fault(c.r[15],nid,("exFAT name validation for this name is not audited: "+name).c_str());
+    // exFAT 0x8100a5ea finds an existing name in any case: 0x80010011. ksceVopMkdir 0x8100eab4:
+    // ur0 is mounted writable, so 0x8001001e does not apply.
+    if(exfat_find(m,c,nid,mount,target.components))return 0x80010011u;
     // exFAT 0x8100a4c1 converts the mode before the directory lookup.
     uint32_t attribute=0;
     if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
     if(!k.rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
     mount.make_directory(target.components,attribute,*k.rtc_base_tick+m.microseconds);
     return 0;
+}
+// ACMgr access checks used by IoFileMgr (parent 0x8100c794, open 0x8100c924, read 0x8100c7f8,
+// write 0x8100c85c): at level 0x40 attribute 6 grants mask 0xb. Other pairs are not audited.
+static bool acmgr_allows(Machine& m,Cpu& c,uint32_t nid,uint32_t attribute,uint32_t mask){
+    if(syscall_access_level(m,c,nid)!=0x40||attribute!=6)m.fault(c.r[15],nid,"ACMgr access table for this attribute or access level is not audited");
+    return (0xbu&mask)==mask;
+}
+static uint64_t console_tick(Machine& m,Cpu& c,uint32_t nid){
+    if(!m.kernel_objects->rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
+    return *m.kernel_objects->rtc_base_tick+m.microseconds;
+}
+// IoFileMgr 3.74 ksceIoOpen (0x810004a5) -> vfsOpen 0x81008b35 on the D34 writable partition.
+static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t flags,uint32_t mode){
+    // 0x81011ee8: without a device separator the path must start with '/'.
+    if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
+    flags&=~0xf0000000u; // 0x81008b4c drops the top nibble silently
+    // 0x4000 (buffering), 0x10000 and the other bits reach unaudited mount and cache rules.
+    if(flags&~0x0f03u)m.fault(c.r[15],nid,"open flag bits beyond access, APPEND, CREAT, TRUNC and EXCL are not audited");
+    VfsPath target;
+    if(auto error=parse_vfs_path(path,target))return error;
+    if(auto error=unmounted_media(m,c,nid,target.device))return *error;
+    auto& k=*m.kernel_objects;
+    if(target.device!="ur0")m.fault(c.r[15],nid,("writable open on this device is not audited: "+target.device).c_str());
+    if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
+    if(target.components.size()<2)m.fault(c.r[15],nid,"open in the partition root needs its root attribute, which is not audited");
+    auto& mount=*k.ur0;
+    exfat_check_path(m,c,nid,target.components);
+    const WritableMount::Entry* parent=nullptr;
+    for(std::size_t depth=1;depth<target.components.size();depth++){
+        parent=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
+        if(!parent)return 0x80010002u;
+        if(!parent->directory)m.fault(c.r[15],nid,"open below a regular file is not audited (0x81004bb8)");
+    }
+    // 0x8100c794: a refused parent only marks it not writable.
+    const bool parent_writable=acmgr_allows(m,c,nid,parent->attribute,3);
+    const auto* existing=exfat_find(m,c,nid,mount,target.components);
+    const uint32_t access=flags&3;
+    if((flags&0x500)==0x500)return 0x80010016u;
+    if(!existing&&!(flags&0x200))return 0x80010002u;
+    if(!existing&&!parent_writable)return 0x8001000du;
+    if(!access)return 0x80010016u;
+    if(access==1&&(flags&0x500))return 0x80010016u;
+    if(existing){
+        if(existing->directory)return 0x80010015u;
+        if((flags&0xa00)==0xa00)return 0x80010011u; // 0x810090ac
+        if(!acmgr_allows(m,c,nid,existing->attribute,access))return 0x8001000du;
+        // 0x81009000: O_TRUNC is a chstat to size 0. ur0 is writable, so EROFS does not apply.
+        if(flags&0x400){const auto tick=console_tick(m,c,nid);mount.resize(*existing,0,&tick);}
+    }else{
+        // 0x81008e4a: the same mode mask as mkdir, then ksceVopCreate -> exFAT 0x8100a69d.
+        if(!(mode&0x00f101ffu)||(mode&0xff0efe00u))return 0x80010016u;
+        uint32_t attribute=0;
+        if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
+        existing=&mount.create_file(target.components,attribute,console_tick(m,c,nid));
+        if(!acmgr_allows(m,c,nid,existing->attribute,access))return 0x8001000du;
+    }
+    const int fd=m.next_id++;
+    k.writable_handles.emplace(fd,KernelObjects::WritableHandle{mount.key(target.components),flags&0x4103u,0,process_id(m,c)});
+    return uint32_t(fd);
 }
 bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
     const auto& capability=machine.kernel_objects->processes.at(int(process_id(machine,cpu))).capability;
@@ -2018,6 +2143,72 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // No FIOS overlay is ever added in this runtime, so ksceFiosKernelOverlayResolveSync keeps the path.
         result=terminated?vfs_mkdir(*this,c,im.nid,path,r[1]):0x8002710bu;
     }
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&r[0]&&[&]{VfsPath target;return !parse_vfs_path(string(r[0]),target)&&(target.device=="ur0"||target.device=="ux0"||target.device=="gro0");}()){
+        // IoFileMgr 3.74 _sceIoOpen 0x81001b29: the path copy is limited to 0x400 bytes; r3 is never read.
+        std::string path;bool terminated=false;
+        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        result=terminated?vfs_open(*this,c,im.nid,path,r[1],r[2]):0x8002710bu;
+    }
+    else if((n=="sceIoRead"||n=="sceIoWrite"||n=="_sceIoPread"||n=="_sceIoPwrite"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"
+             ||n=="sceIoSyncByFd"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")&&kernel_objects->writable_handles.contains(int(r[0]))){
+        auto& handles=kernel_objects->writable_handles;
+        auto& handle=handles.at(int(r[0]));
+        auto& mount=*kernel_objects->ur0;
+        auto found=mount.entries.find(handle.key);
+        if(found==mount.entries.end())fault(r[15],im.nid,"writable descriptor names a missing entry");
+        const auto& file=found->second;
+        if(n=="sceIoRead"){
+            // vfsRead 0x81005f1d: zero bytes return 0; no read bit is EACCES; at or after the end returns 0.
+            if(!r[2])result=0;
+            else if(!(handle.flags&1))result=0x8001000du;
+            else if(!acmgr_allows(*this,c,im.nid,file.attribute,1))result=0x8001000du;
+            else if(handle.position>=file.size)result=0;
+            else{
+                const auto count=std::min<uint64_t>(r[2],file.size-handle.position);
+                result=uint32_t(mount.read(file,handle.position,ptr(r[1],uint32_t(count),true),count));
+                handle.position+=result;
+            }
+        }
+        else if(n=="sceIoWrite"){
+            // vfsWrite 0x81006019: O_APPEND writes at the end through pwrite and keeps the position;
+            // exFAT 0x81007668 zero-fills a gap before the data, and the write sets mtime.
+            if(!r[2])result=0;
+            else if(!r[1])fault(r[15],im.nid,"null write buffer mapping is not audited");
+            else if(!(handle.flags&2))result=0x8001000du;
+            else if(!acmgr_allows(*this,c,im.nid,file.attribute,2))result=0x8001000du;
+            else{
+                const bool append=handle.flags&0x100;
+                const auto at=append?file.size:handle.position;
+                const auto tick=console_tick(*this,c,im.nid);
+                mount.write(file,at,ptr(r[1],r[2]),r[2],&tick);
+                if(!append)handle.position+=r[2];
+                result=r[2];
+            }
+        }
+        else if(n=="_sceIoLseek"||n=="sceIoLseek32"){
+            // ksceVopLseek 0x8100e939: SET/CUR/END; a negative or INT64_MAX result is EINVAL. exFAT
+            // subtype 2 has no 4 GiB limit, and seeking past the end is allowed.
+            const bool wide=n=="_sceIoLseek";
+            int64_t delta=int32_t(r[1]);
+            if(wide)std::memcpy(&delta,ptr(r[1],12),8);
+            const uint32_t whence=wide?read(r[1]+8,4):r[2];
+            const int64_t base=whence==0?0:whence==1?int64_t(handle.position):int64_t(file.size);
+            const bool overflow=delta>0&&base>INT64_MAX-delta;
+            const int64_t next=overflow?-1:base+delta;
+            if(whence>2||next<0||next==INT64_MAX){result=0x80010016u;if(wide)r[1]=0xffffffffu;}
+            else{handle.position=uint64_t(next);result=uint32_t(next);if(wide)r[1]=uint32_t(uint64_t(next)>>32);}
+        }
+        else if(n=="sceIoClose"){
+            // vfsClose 0x8100643d: no pending operation exists here; the exFAT close writes nothing new.
+            handles.erase(int(r[0]));result=0;
+        }
+        else if(n=="sceIoSyncByFd"){
+            // Every D34 transaction is already durable; the exFAT sync flag (0x81005a84) is not audited.
+            if(r[1])fault(r[15],r[1],"sceIoSyncByFd flag on ur0 is not audited");
+            result=0;
+        }
+        else fault(r[15],im.nid,"this descriptor operation on ur0 is not audited (pread/pwrite internals, exFAT time source 0x8101d008, ioctl)");
+    }
     else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")
             &&kernel_objects->asset_handles.contains(int(r[0]))){
         auto& handles=kernel_objects->asset_handles;
@@ -2447,7 +2638,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
     if(argc>11&&argv[11][0])load_assets(m.kernel_objects->sa0,argv[11],false);
     if(argc>12&&argv[12][0])load_assets(m.kernel_objects->vs0,argv[12],true);
-    if(argc>13&&argv[13][0])m.kernel_objects->ur0=WritableMount::open(argv[13]);
+    if(argc>13&&argv[13][0])m.kernel_objects->ur0=WritableMount::open(argv[13],fold_ascii);
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

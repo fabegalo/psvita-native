@@ -42,29 +42,73 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               parsed("ur0:"+std::string(0x104,'a'),0,"ur0",{std::string(0x104,'a')}),"device and character limits");
         check(parsed("ur0:\x80",0x80010016,"",{})&&parsed("ur0:\xc3",0x80010016,"",{})&&parsed("ur0:\xfe",0x80010016,"",{})&&
               parsed("ur0:\xc3\xa9",0,"ur0",{"\xc3\xa9"}),"UTF-8 validation");
-        // D34 persistent mount: first boot, second boot, isolation, refusal to repair.
+        // D34 persistent mount: first boot, second boot, isolation, transactions, refusal to repair.
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-d34-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 1\n";return root;};
+        auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";return root;};
         auto first=make_console("first"),second=make_console("second");
+        auto contents=[](WritableMount& mount,std::vector<std::string> path){
+            const auto* file=mount.find(path);std::string bytes(file?file->size:0,'\0');
+            if(file)mount.read(*file,0,bytes.data(),bytes.size());return bytes;
+        };
         {
-            auto mount=WritableMount::open(first);
-            check(mount.entries.empty(),"a new console starts with an empty partition");
+            auto mount=WritableMount::open(first,fold_ascii);
+            check(mount.entries.empty()&&fs::is_empty(first),"a new console starts with an empty partition");
             mount.make_directory({"app"},6,100);mount.make_directory({"shell"},6,101);mount.make_directory({"shell","tabpaper"},6,102);
+            mount.make_directory({"CON"},6,103);mount.make_directory({"name. "},6,104);mount.make_directory({"\xc3\xa9t\xc3\xa9"},6,105);
+            const auto& data=mount.create_file({"shell","r.dat"},6,106);
+            mount.write(data,0,"hello",5,nullptr);
+            const uint64_t later=107;mount.write(data,8,"tail",4,&later);
+            check(data.size==12&&data.modified==107&&contents(mount,{"shell","r.dat"})==std::string("hello\0\0\0tail",12),"writes past the end zero the gap");
         }
         {
-            auto again=WritableMount::open(first);
+            auto again=WritableMount::open(first,fold_ascii);
             const auto* tab=again.find({"SHELL","TabPaper"});
-            check(again.entries.size()==3&&tab&&tab->directory&&tab->path=="shell/tabpaper"&&tab->attribute==6&&tab->created==102&&fs::is_directory(first/"shell"/"tabpaper"),
-                  "a second boot keeps the tree, metadata and case-insensitive lookup");
-            check(WritableMount::open(second).entries.empty()&&!fs::exists(second/"app"),"consoles do not share ur0 data");
+            check(again.entries.size()==7&&tab&&tab->directory&&tab->path=="shell/tabpaper"&&tab->attribute==6&&tab->created==102,
+                  "a second boot keeps the namespace, metadata and case-insensitive lookup");
+            check(again.find({"con"})&&again.find({"name. "})&&again.find({"\xc3\xa9t\xc3\xa9"})&&contents(again,{"SHELL","R.DAT"})==std::string("hello\0\0\0tail",12),
+                  "names the host could not hold and file contents persist");
+            check(WritableMount::open(second,fold_ascii).entries.empty()&&fs::is_empty(second),"consoles do not share ur0 data");
         }
-        fs::create_directory(first/"stray");bool refused=false;
-        try{WritableMount::open(first);}catch(const Fault&){refused=true;}
-        check(refused&&fs::exists(first/"stray")&&fs::exists(first/"app"),"a tree that disagrees with its metadata stops and is left untouched");
+        // Abrupt termination at each transaction stage rolls back to the state before it.
+        for(int stage=1;stage<=3;stage++){
+            WritableMount::checkpoint=nullptr;
+            auto mount=WritableMount::open(first,fold_ascii);
+            static int crash_at;crash_at=stage;
+            WritableMount::checkpoint=[](int at){if(at==crash_at)throw Fault("simulated termination");};
+            bool interrupted=false;
+            try{const uint64_t tick=200;mount.write(*mount.find({"shell","r.dat"}),2,"XYZWVUTSRQ",10,&tick);}catch(const Fault&){interrupted=true;}
+            WritableMount::checkpoint=nullptr;
+            auto after=WritableMount::open(first,fold_ascii);
+            check(interrupted&&contents(after,{"shell","r.dat"})==std::string("hello\0\0\0tail",12)&&after.find({"shell","r.dat"})->modified==107,
+                  "an interrupted write is rolled back on the next open");
+            WritableMount::checkpoint=[](int at){if(at==crash_at)throw Fault("simulated termination");};
+            interrupted=false;
+            try{after.create_file({"new.bin"},6,201);}catch(const Fault&){interrupted=true;}
+            WritableMount::checkpoint=nullptr;
+            auto created=WritableMount::open(first,fold_ascii);
+            check(interrupted&&!created.find({"new.bin"})&&created.next_object==2&&!fs::exists(first/"0000000000000002"),"an interrupted create leaves no file");
+            check(!fs::exists(base/"first"/"ur0.journal")&&created.entries.size()==7,"recovery retires its journal");
+        }
+        {
+            auto mount=WritableMount::open(first,fold_ascii);
+            mount.resize(*mount.find({"shell","r.dat"}),3,nullptr);
+            check(contents(mount,{"shell","r.dat"})=="hel","truncation keeps the leading bytes");
+            mount.resize(*mount.find({"shell","r.dat"}),5,nullptr);
+            check(contents(mount,{"shell","r.dat"})==std::string("hel\0\0",5),"growth reads as zeroes");
+        }
+        // External changes are not transactions: they stop and nothing is touched.
+        const auto object=first/"0000000000000001";
+        {std::ofstream(object,std::ios::app)<<"x";}
+        bool refused=false;
+        try{WritableMount::open(first,fold_ascii);}catch(const Fault&){refused=true;}
+        check(refused&&fs::file_size(object)==6,"a file changed outside the runtime stops and is left untouched");
+        fs::resize_file(object,5);fs::create_directory(first/"stray");refused=false;
+        try{WritableMount::open(first,fold_ascii);}catch(const Fault&){refused=true;}
+        check(refused&&fs::exists(first/"stray"),"an unlisted host entry stops and is left untouched");
         fs::remove(first/"stray");fs::remove(base/"first"/"ur0.entries");refused=false;
-        try{WritableMount::open(first);}catch(const Fault&){refused=true;}
-        check(refused&&fs::exists(first/"shell"/"tabpaper"),"missing metadata is never recreated over existing data");
+        try{WritableMount::open(first,fold_ascii);}catch(const Fault&){refused=true;}
+        check(refused&&fs::exists(object),"missing metadata is never recreated over existing data");
         fs::remove_all(base);
     }
     Cpu c;
@@ -693,8 +737,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         // D34 _sceIoMkdir on the console's writable ur0 (IoFileMgr 3.74 0x81001da1 -> 0x810090b5).
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-d34-mkdir-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 1\n";
-        auto& k=*ipc.kernel_objects;k.ur0=WritableMount::open(base/"ur0");
+        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";
+        auto& k=*ipc.kernel_objects;k.ur0=WritableMount::open(base/"ur0",fold_ascii);
         k.ur0->make_directory({"shell"},6,1);ipc.map(0x30000,4096,6);
         ipc.imports.emplace(0x3a10,Import{0x3a10,0xf2ff276e,0x8f1acc32,"_sceIoMkdir"});
         auto mkdir=[&](const char* path,uint32_t mode){
@@ -705,20 +749,69 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(mkdir("ur0:new",0)==0x80010016u&&mkdir("ur0:new",0x206)==0x80010016u&&mkdir("app",6)==0x80010016u,"mode mask and device-less paths are EINVAL");
         check(mkdir("ur0:",6)==0&&mkdir("ur0:a/..",6)==0&&k.ur0->entries.size()==1,"a path without components succeeds without creating anything");
         check(mkdir("ur0:missing/child",6)==0x80010002u,"a missing parent is ENOENT");
+        k.media_empty=std::set<std::string>{"mcd","gcd"};
+        check(mkdir("ux0:data",6)==0x80010013u&&mkdir("gro0:",6)==0x80010013u,"an empty card slot leaves ux0 and gro0 unmounted");
+        k.media_empty.reset();
         check(mkdir("ur0:SHELL",6)==0x80010011u&&mkdir("ur0:../shell",6)==0x80010011u,"an existing name in any case is EEXIST, also through '..'");
         bool stopped=false;try{mkdir("sa0:data",6);}catch(const Fault&){stopped=true;}
         check(stopped&&!fs::exists(base/"data"),"read-only and unaudited devices are never written");
-        stopped=false;try{mkdir("ur0:a\\b",6);}catch(const Fault&){stopped=true;}
-        check(stopped&&k.ur0->entries.size()==1,"unaudited exFAT names stop before any change");
+        for(const char* name:{"ur0:a\\b","ur0:a.","ur0:a ","ur0:a?b","ur0:\xed\xa0\x80","ur0:\xf5\x80\x80\x80"}){
+            stopped=false;try{mkdir(name,6);}catch(const Fault&){stopped=true;}
+            check(stopped&&k.ur0->entries.size()==1,"exFAT names it rewrites or rejects stop before any change");
+        }
         auto& capability=k.processes.at(1).capability;const auto saved=capability;
         capability.emplace();(*capability)[0]=0x40;k.rtc_base_tick=1000;
-        check(mkdir("ur0:app",6)==0&&mkdir("ur0:shell/tabpaper",6)==0&&fs::is_directory(base/"ur0"/"shell"/"tabpaper"),"system-level mkdir creates host directories");
+        check(mkdir("ur0:app",6)==0&&mkdir("ur0:shell/tabpaper",6)==0&&k.ur0->find({"shell","tabpaper"})&&fs::is_empty(base/"ur0"),"system-level mkdir creates directories in the metadata only");
         const auto* tab=k.ur0->find({"shell","tabpaper"});
         check(tab&&tab->attribute==6&&tab->created>=1000&&mkdir("ur0:APP",6)==0x80010011u,"mode 6 maps to SCE attribute 6 with the console clock");
         check(mkdir("ur0:mode",0x1)==0x80010016u&&!k.ur0->find({"mode"}),"a system-level mode missing from the ACMgr table is EINVAL");
+        check(mkdir("ur0:\xc3\xa9t\xc3\xa9",6)==0&&mkdir("ur0:CON",6)==0&&mkdir("ur0:con",6)==0x80010011u&&mkdir("ur0:\xc3\xa9t\xc3\xa9/x",6)==0,
+              "non-ASCII and host-reserved names are created; ASCII case variants exist");
+        stopped=false;try{mkdir("ur0:\xc3\x89T\xc3\x89",6);}catch(const Fault&){stopped=true;}
+        check(stopped&&!k.ur0->find({"\xc3\x89T\xc3\x89"}),"a non-ASCII case comparison without the volume up-case table stops");
         (*capability)[0]=0x01;
         check(mkdir("ur0:level",6)==0x80010016u,"other access levels are EINVAL");
-        check(WritableMount::open(base/"ur0").entries.size()==3,"created directories persist with their metadata");
+        check(WritableMount::open(base/"ur0",fold_ascii).entries.size()==6,"created directories persist with their metadata");
+        // D34 file I/O (IoFileMgr 3.74 vfsOpen 0x81008b35, vfsRead/vfsWrite, ksceVopLseek, vfsClose).
+        (*capability)[0]=0x40;
+        unsigned at=0x3a14;
+        auto call=[&](const char* name,std::initializer_list<uint32_t> args){
+            if(!ipc.imports.contains(at))ipc.imports.emplace(at,Import{at,1,1,name});
+            unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
+            endpoint.r[15]=at;ipc.service(endpoint);at+=4;return endpoint.r[0];
+        };
+        auto open=[&](const char* path,uint32_t flags,uint32_t mode=6){
+            std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);return call("_sceIoOpen",{0x30000,flags,mode,0});
+        };
+        auto data=[&](const char* text){auto size=uint32_t(std::strlen(text));std::memcpy(ipc.ptr(0x30800,size,true),text,size);return size;};
+        check(open("ur0:shell/missing/r.dat",0x203)==0x80010002u&&open("ur0:shell/r.dat",0x3)==0x80010002u,"a missing parent or file without CREAT is ENOENT");
+        check(open("ur0:shell/r.dat",0x200)==0x80010016u&&!k.ur0->find({"shell","r.dat"}),"access mode 0 is EINVAL before creation");
+        check(open("ur0:shell/r.dat",0x203,0x1)==0x80010016u&&open("ur0:shell/r.dat",0x703)==0x80010016u&&open("ur0:shell/r.dat",0x601)==0x80010016u,
+              "invalid modes, APPEND with TRUNC and RDONLY with TRUNC are EINVAL");
+        check(open("ur0:shell/tabpaper",0x1)==0x80010015u,"opening a directory is EISDIR");
+        const auto fd=open("ur0:shell/r.dat",0x203);
+        const auto* created=k.ur0->find({"SHELL","R.DAT"});
+        check(int(fd)>0&&created&&!created->directory&&created->attribute==6&&created->size==0,"RDWR|CREAT creates an empty file with the ACMgr attribute");
+        check(call("sceIoWrite",{fd,0x30800,data("hello")})==5&&call("sceIoLseek32",{fd,0,1})==5,"writes advance the position");
+        check(call("sceIoLseek32",{fd,uint32_t(-3),1})==2&&call("sceIoRead",{fd,0x30900,16})==3&&std::memcmp(ipc.ptr(0x30900,3),"llo",3)==0,"reads from the position up to the end");
+        check(call("sceIoRead",{fd,0x30900,16})==0&&call("sceIoLseek32",{fd,uint32_t(-1),0})==0x80010016u,"reads at the end return 0; a negative position is EINVAL");
+        check(call("sceIoLseek32",{fd,8,0})==8&&call("sceIoWrite",{fd,0x30800,data("XY")})==2&&created->size==10,"a write after a seek past the end grows the file");
+        std::string bytes(10,'\0');k.ur0->read(*created,0,bytes.data(),10);
+        check(bytes==std::string("hello\0\0\0XY",10),"the gap reads as zeroes");
+        check(call("sceIoSyncByFd",{fd,0})==0&&call("sceIoClose",{fd})==0&&!k.writable_handles.contains(int(fd)),"sync and close release the descriptor");
+        check(open("ur0:shell/r.dat",0xa03)==0x80010011u,"CREAT|EXCL on an existing file is EEXIST");
+        const auto again=open("ur0:SHELL/R.DAT",0x203);
+        check(int(again)>0&&created->size==10,"RDWR|CREAT on an existing file keeps its contents");
+        check(call("sceIoRead",{again,0x30900,5})==5&&std::memcmp(ipc.ptr(0x30900,5),"hello",5)==0,"a new descriptor starts at position 0");
+        call("sceIoClose",{again});
+        const auto reader=open("ur0:shell/r.dat",0x1),appender=open("ur0:shell/r.dat",0x102);
+        check(call("sceIoWrite",{reader,0x30800,data("z")})==0x8001000du&&call("sceIoRead",{appender,0x30900,1})==0x8001000du,"access bits gate read and write");
+        check(call("sceIoWrite",{appender,0x30800,data("!")})==1&&created->size==11&&call("sceIoLseek32",{appender,0,1})==0,"O_APPEND writes at the end and keeps the position");
+        call("sceIoClose",{reader});call("sceIoClose",{appender});
+        const auto truncating=open("ur0:shell/r.dat",0x402);
+        check(int(truncating)>0&&created->size==0,"O_TRUNC empties an existing file");
+        call("sceIoClose",{truncating});
+        check(WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"})->size==0,"file state persists across a reopen");
         capability=saved;k.rtc_base_tick.reset();
         k.ur0.reset();fs::remove_all(base);
     }

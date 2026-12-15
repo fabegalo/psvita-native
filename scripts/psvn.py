@@ -901,7 +901,7 @@ def console_ur0(directory,emmc):
     manifest=directory.parent/(directory.name+'.entries')
     if not directory.exists() and not manifest.exists():
         directory.mkdir(parents=True)
-        manifest.write_bytes(b'psvn-exfat-entries 1\n')
+        manifest.write_bytes(b'psvn-exfat-entries 2\nnext 1\n')
     elif directory.is_symlink() or not directory.is_dir() or not manifest.is_file():
         raise ContentError('existing ur0 is incomplete; it is never reinitialised automatically')
     return str(directory)

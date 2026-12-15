@@ -852,6 +852,68 @@ yet loaded. The lifecycle state is private runtime state registered by the
 generated loader, so the public ABI, and with it the native object cache, is
 unchanged.
 
+### D34 — Persistent writable ur0 per logical console (approved 2026-12-15)
+
+IoFileMgr 3.74 mounts `ur0:` as exFAT (`exfatur0`) on `sdstor0:int-lp-ign-user`.
+After its module loop, SceShell calls `_sceIoMkdir` on `ur0:app`, `ur0:shell`
+and `ur0:shell/tabpaper` (0x8140b828).
+
+The maintainer approved alternative (a): one `ur0:` per logical console, shared by
+SceShell, applications, games and every other authorized process of that console.
+- It lives in ignored local storage. `run --ur0` defaults to
+  `.local/consoles/pch-1000/ur0/`, and its `ur0.entries` sits beside it.
+- A console with no previous data gets an empty root on its first start. The
+  firmware creates every directory itself.
+- Data persists across restarts, rebuilds, title changes and firmware updates,
+  because the location belongs to the console, not to a revision or artifact.
+- `ur0:` stays separate from `ux0:` (D13), `sa0:` (D19) and `vs0:` (D30), and those
+  mounts stay read-only.
+- If the console map declares the `user` partition absent, run refuses `ur0:`.
+
+The host directory holds only the partition tree. exFAT metadata with no faithful
+host form is kept in `ur0.entries`: the SCE attribute that ACMgr derives from the
+mode, and the creation and modification ticks. Every start checks that tree and
+metadata agree in names, case and types. Links, special files, non-ASCII names
+and any disagreement stop. A partition is never repaired, recreated or reformatted
+automatically. A later import of a real `ur0:` would supply both parts.
+
+The service extends the D19 IoFileMgr HLE with the generic path parse of
+0x81004718:
+- Leading spaces are skipped.
+- UTF-8 is validated within 0x400 bytes (0x810116d0). An invalid sequence is
+  0x80010016. No terminator within 0x400 bytes, more than 0x104 characters after
+  the first `:`, or a device name over 0x1e bytes is 0x8001005b.
+- A path with no device is EINVAL, and one starting with `/` stops.
+- The component splitter (0x8100464c) drops a leading `/`, skips empty and `.`
+  components, and lets `..` remove the previous component without ever climbing
+  above the mount root. Three or more dots form an ordinary name. More than 16
+  components is 0x80010016.
+
+No path can therefore leave the partition. Host names are reached only through
+the normalised components, and exFAT lookups ignore ASCII case.
+
+`_sceIoMkdir` (0x81001da1, ksceIoMkdir 0x81000ad5 → 0x810090b5) behaves as follows:
+- The copy is limited to 0x400 bytes; an unterminated path is 0x8002710b.
+- Modes need a bit of 0x00f101ff and none of 0xff0efe00 (0x80010016).
+- A path with no components returns 0.
+- A missing parent is 0x80010002.
+- An existing name in any case is 0x80010011, including one reached through `..`.
+- exFAT 0x8100a4c1 converts the mode with ksceSblACMgrConvertModeToFsAttribute
+  (0x8100021d → 0x81001350). The table depends on the thread access level that
+  Sysroot reports (ThreadMgr 0x810008bd, TPIDRPRW+0x2c). Levels 0x40 and 0x80 use
+  0x810027c4, levels 0x10 and 0x20 use 0x81002854, and a mode missing from its
+  table is 0x80010016.
+- The new directory records that attribute and the D11 console clock.
+
+Stops: devices other than `ur0`, sa0/vs0 mkdir, names outside `[A-Za-z0-9._-]`
+(the exFAT name conversion is not audited), names over 255 bytes or ending in
+`.`, mkdir below a regular file, the ACMgr application-level permission check and
+mode 0x1000000. Other file operations on `ur0:` remain stops until each one is
+audited.
+
+Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
+needs a dump and an exFAT image implementation); (c) keep the stop.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

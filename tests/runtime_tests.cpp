@@ -8,6 +8,7 @@
 #include <iterator>
 #include <chrono>
 #include <thread>
+#include <filesystem>
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
@@ -24,6 +25,48 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     bool accounting_stop=false;try{accounted.dispatch(accounted_cpu,5);}catch(const Fault&){accounting_stop=true;}
     std::ifstream accounting_file("aot-stop.txt");std::string accounting_text((std::istreambuf_iterator<char>(accounting_file)),{});
     check(accounting_stop&&accounting_text.find("instructions=5")!=std::string::npos&&counted_module.instructions==5&&!accounted.kernel_objects->native_batch,"fault evidence and final module counter include the interrupted native batch exactly once");
+    {
+        // D34 generic VFS path parse (IoFileMgr 3.74 0x81004718/0x8100464c/0x810116d0).
+        auto parsed=[](const std::string& path,uint32_t expected,std::string device,std::vector<std::string> components){
+            VfsPath out;auto error=parse_vfs_path(path,out);
+            return error==expected&&(error||(out.device==device&&out.components==components));
+        };
+        check(parsed("ur0:app",0,"ur0",{"app"})&&parsed("  ur0:/shell//tabpaper/",0,"ur0",{"shell","tabpaper"}),"device, leading spaces, slashes");
+        check(parsed("ur0:a/./b/../c",0,"ur0",{"a","c"})&&parsed("ur0:../../escape",0,"ur0",{"escape"})&&parsed("ur0:a/..",0,"ur0",{}),
+              "dot components normalise and never climb above the mount root");
+        check(parsed("ur0:.../x",0,"ur0",{"...","x"})&&parsed("ur0:",0,"ur0",{}),"three dots are a name; an empty path has no component");
+        std::string sixteen,seventeen;for(int i=0;i<16;i++)sixteen+="/d";seventeen=sixteen+"/d";
+        check(parsed("ur0:"+sixteen,0,"ur0",std::vector<std::string>(16,"d"))&&parsed("ur0:"+sixteen+"/",0x80010016,"",{})&&parsed("ur0:"+seventeen,0x80010016,"",{}),
+              "sixteen components only when the last ends the path");
+        check(parsed("app",0x80010016,"",{})&&parsed(std::string(0x1f,'x')+":a",0x8001005b,"",{})&&parsed("ur0:"+std::string(0x105,'a'),0x8001005b,"",{})&&
+              parsed("ur0:"+std::string(0x104,'a'),0,"ur0",{std::string(0x104,'a')}),"device and character limits");
+        check(parsed("ur0:\x80",0x80010016,"",{})&&parsed("ur0:\xc3",0x80010016,"",{})&&parsed("ur0:\xfe",0x80010016,"",{})&&
+              parsed("ur0:\xc3\xa9",0,"ur0",{"\xc3\xa9"}),"UTF-8 validation");
+        // D34 persistent mount: first boot, second boot, isolation, refusal to repair.
+        namespace fs=std::filesystem;
+        const auto base=fs::temp_directory_path()/("psvn-d34-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 1\n";return root;};
+        auto first=make_console("first"),second=make_console("second");
+        {
+            auto mount=WritableMount::open(first);
+            check(mount.entries.empty(),"a new console starts with an empty partition");
+            mount.make_directory({"app"},6,100);mount.make_directory({"shell"},6,101);mount.make_directory({"shell","tabpaper"},6,102);
+        }
+        {
+            auto again=WritableMount::open(first);
+            const auto* tab=again.find({"SHELL","TabPaper"});
+            check(again.entries.size()==3&&tab&&tab->directory&&tab->path=="shell/tabpaper"&&tab->attribute==6&&tab->created==102&&fs::is_directory(first/"shell"/"tabpaper"),
+                  "a second boot keeps the tree, metadata and case-insensitive lookup");
+            check(WritableMount::open(second).entries.empty()&&!fs::exists(second/"app"),"consoles do not share ur0 data");
+        }
+        fs::create_directory(first/"stray");bool refused=false;
+        try{WritableMount::open(first);}catch(const Fault&){refused=true;}
+        check(refused&&fs::exists(first/"stray")&&fs::exists(first/"app"),"a tree that disagrees with its metadata stops and is left untouched");
+        fs::remove(first/"stray");fs::remove(base/"first"/"ur0.entries");refused=false;
+        try{WritableMount::open(first);}catch(const Fault&){refused=true;}
+        check(refused&&fs::exists(first/"shell"/"tabpaper"),"missing metadata is never recreated over existing data");
+        fs::remove_all(base);
+    }
     Cpu c;
     check(c.add(0xffffffffu,0,1,true)==0,"ADC wraps");
     check(c.cond(0)&&c.cond(2)&&!c.cond(6),"ADC carry/zero without overflow");
@@ -646,6 +689,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.kernel_objects->applications[1].reset();ipc.kernel_objects->thread_process[1]=99;blocked=false;
     try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"status lookup requires an actual current process owner");
     ipc.kernel_objects->thread_process[1]=1;
+    {
+        // D34 _sceIoMkdir on the console's writable ur0 (IoFileMgr 3.74 0x81001da1 -> 0x810090b5).
+        namespace fs=std::filesystem;
+        const auto base=fs::temp_directory_path()/("psvn-d34-mkdir-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 1\n";
+        auto& k=*ipc.kernel_objects;k.ur0=WritableMount::open(base/"ur0");
+        k.ur0->make_directory({"shell"},6,1);ipc.map(0x30000,4096,6);
+        ipc.imports.emplace(0x3a10,Import{0x3a10,0xf2ff276e,0x8f1acc32,"_sceIoMkdir"});
+        auto mkdir=[&](const char* path,uint32_t mode){
+            std::memset(ipc.ptr(0x30000,0x400,true),'x',0x400);if(path)std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);
+            endpoint.r[15]=0x3a10;endpoint.r[0]=0x30000;endpoint.r[1]=mode;ipc.service(endpoint);return endpoint.r[0];
+        };
+        check(mkdir(nullptr,6)==0x8002710bu,"an unterminated path fails its 0x400-byte copy");
+        check(mkdir("ur0:new",0)==0x80010016u&&mkdir("ur0:new",0x206)==0x80010016u&&mkdir("app",6)==0x80010016u,"mode mask and device-less paths are EINVAL");
+        check(mkdir("ur0:",6)==0&&mkdir("ur0:a/..",6)==0&&k.ur0->entries.size()==1,"a path without components succeeds without creating anything");
+        check(mkdir("ur0:missing/child",6)==0x80010002u,"a missing parent is ENOENT");
+        check(mkdir("ur0:SHELL",6)==0x80010011u&&mkdir("ur0:../shell",6)==0x80010011u,"an existing name in any case is EEXIST, also through '..'");
+        bool stopped=false;try{mkdir("sa0:data",6);}catch(const Fault&){stopped=true;}
+        check(stopped&&!fs::exists(base/"data"),"read-only and unaudited devices are never written");
+        stopped=false;try{mkdir("ur0:a\\b",6);}catch(const Fault&){stopped=true;}
+        check(stopped&&k.ur0->entries.size()==1,"unaudited exFAT names stop before any change");
+        auto& capability=k.processes.at(1).capability;const auto saved=capability;
+        capability.emplace();(*capability)[0]=0x40;k.rtc_base_tick=1000;
+        check(mkdir("ur0:app",6)==0&&mkdir("ur0:shell/tabpaper",6)==0&&fs::is_directory(base/"ur0"/"shell"/"tabpaper"),"system-level mkdir creates host directories");
+        const auto* tab=k.ur0->find({"shell","tabpaper"});
+        check(tab&&tab->attribute==6&&tab->created>=1000&&mkdir("ur0:APP",6)==0x80010011u,"mode 6 maps to SCE attribute 6 with the console clock");
+        check(mkdir("ur0:mode",0x1)==0x80010016u&&!k.ur0->find({"mode"}),"a system-level mode missing from the ACMgr table is EINVAL");
+        (*capability)[0]=0x01;
+        check(mkdir("ur0:level",6)==0x80010016u,"other access levels are EINVAL");
+        check(WritableMount::open(base/"ur0").entries.size()==3,"created directories persist with their metadata");
+        capability=saved;k.rtc_base_tick.reset();
+        k.ur0.reset();fs::remove_all(base);
+    }
     ipc.imports.emplace(0x3208,Import{0x3208,1,1,"_sceAppMgrDeclareShellProcess2"});
     auto declare_shell=[&](uint32_t name=0x1600,uint32_t option=0x1200){endpoint.r[15]=0x3208;endpoint.r[0]=name;endpoint.r[1]=option;ipc.service(endpoint);return endpoint.r[0];};
     auto& apps=*ipc.kernel_objects;

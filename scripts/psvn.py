@@ -243,6 +243,7 @@ def main():
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
+    parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
     parser.add_argument('--vs0',type=Path,help='read-only vs0 RCO resources from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
@@ -861,12 +862,12 @@ def console_idstorage(directory,output):
 EMMC_PARTITIONS={'idstor','sloader','os','vsh','vshdata','vtrm','user','userext','gamero','gamerw','updater','sysdata','mediaid','pidata'}
 
 
-def console_emmc(directory,output):
-    """D14: internal partitions the maintainer declares absent; no master boot record is imported yet."""
+def declared_absent(directory):
+    """D14 partition names declared absent, or None when the console has no partition map."""
     directory=directory.resolve()
     if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('console partition map must remain in ignored local storage')
     manifest=directory/'partitions.txt'
-    if not manifest.is_file():return ''
+    if not manifest.is_file():return None
     if manifest.stat().st_size>4096:raise ContentError('partition map manifest outside budget')
     lines=manifest.read_bytes().decode('ascii').splitlines()
     if not lines or lines[0].split()!=['psvn-emmc-partitions','1']:raise ContentError('unsupported partition map manifest')
@@ -877,8 +878,33 @@ def console_emmc(directory,output):
         if len(fields)!=2 or fields[0] not in EMMC_PARTITIONS or fields[1]!='absent' or fields[0] in absent:
             raise ContentError(f'invalid partition map line (only unique SdStor partitions declared absent): {line}')
         absent.add(fields[0])
+    return absent
+
+
+def console_emmc(directory,output):
+    """D14: internal partitions the maintainer declares absent; no master boot record is imported yet."""
+    absent=declared_absent(directory)
+    if absent is None:return ''
     output.write_bytes(('psvn-emmc 1\n'+''.join(f'{name} absent\n' for name in sorted(absent))).encode('ascii'))
     return str(output)
+
+
+def console_ur0(directory,emmc):
+    """D34: the console's writable ur0 partition (exFAT on SdStor `user`).
+
+    A console without previous data starts with an empty root and an empty metadata manifest.
+    An existing partition is used as it is: an incomplete one stops and is never reinitialised.
+    """
+    directory=directory.resolve()
+    if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('ur0 must remain in ignored local storage')
+    if 'user' in (declared_absent(emmc) or ()):raise ContentError('ur0 needs the internal user partition, which the console map declares absent')
+    manifest=directory.parent/(directory.name+'.entries')
+    if not directory.exists() and not manifest.exists():
+        directory.mkdir(parents=True)
+        manifest.write_bytes(b'psvn-exfat-entries 1\n')
+    elif directory.is_symlink() or not directory.is_dir() or not manifest.is_file():
+        raise ContentError('existing ur0 is incomplete; it is never reinitialised automatically')
+    return str(directory)
 
 
 def console_vs0(directory,inventory):
@@ -1002,8 +1028,9 @@ def prepare(args,elf,info):
         store=str(registry_store(args.registry_store,registry)) if registry else ''
         attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
-        if args.sa0 or args.vs0:command.append(console_sa0(args.sa0) if args.sa0 else '')
-        if args.vs0:command.append(console_vs0(args.vs0,args.firmware_inventory))
+        command.append(console_sa0(args.sa0) if args.sa0 else '')
+        command.append(console_vs0(args.vs0,args.firmware_inventory) if args.vs0 else '')
+        command.append(console_ur0(args.ur0,args.emmc))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

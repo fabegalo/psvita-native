@@ -143,6 +143,65 @@ static uint32_t process_id(Machine& m,Cpu& c){
     if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
     return uint32_t(owner->second);
 }
+// Thread permission that SceSysroot reports (ThreadMgr 0x810008bd reads TPIDRPRW+0x2c) during a user syscall.
+// The SVC entry (IntrMgr 0x81000f78) resets +0x2c to the thread's base +0x28, which thread creation
+// (ThreadMgr 0x81006668) copies from process+0xa0. ProcessMgr 0x81001a6c stores there the first word
+// of the SELF capability field (auth info +0x10).
+static uint32_t syscall_access_level(Machine& m,Cpu& c,uint32_t nid){
+    const auto& capability=m.kernel_objects->processes.at(int(process_id(m,c))).capability;
+    if(!capability)m.fault(c.r[15],nid,"process has no prepared original SELF capabilities");
+    uint32_t level;std::memcpy(&level,capability->data(),4);
+    return level;
+}
+// ACMgr 3.74 ksceSblACMgrConvertModeToFsAttribute (0x8100021d) for exFAT mount classes 2 and 3 (0x81001350).
+static uint32_t fs_attribute(Machine& m,Cpu& c,uint32_t nid,uint32_t mode,uint32_t& attribute){
+    if(mode==0x1000000u)m.fault(c.r[15],nid,"ACMgr mode 0x1000000 attribute conversion is not audited");
+    const auto level=syscall_access_level(m,c,nid);
+    // 0x810027c4 (levels 0x40/0x80) and 0x81002854 (levels 0x10/0x20): exact matches only.
+    static constexpr std::array<std::pair<uint32_t,uint32_t>,10> system{{{0x10186,0},{0x186,0},{0x10106,1},{0x106,4},
+        {0x10104,5},{0x104,5},{0x10006,6},{0x6,6},{0x10004,7},{0x4,7}}};
+    static constexpr std::array<std::pair<uint32_t,uint32_t>,2> application{{{0x180,0},{0x100,1}}};
+    auto lookup=[&](auto& table,uint32_t key){
+        for(auto [bits,value]:table)if(bits==key){attribute=value;return 0u;}
+        return 0x80010016u;
+    };
+    if(level==0x40||level==0x80)return lookup(system,mode&0x10186u); // 0x8100131c cannot refuse these levels
+    if(level==0x10||level==0x20)m.fault(c.r[15],nid,"application-level attribute permission check 0x8100131c is not audited");
+    return 0x80010016u;
+}
+// IoFileMgr 3.74 ksceIoMkdir (0x81000ad5 -> 0x810090b5) on the D34 writable partition.
+static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t mode){
+    // 0x81011ee8: without a device separator the path must start with '/'.
+    if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
+    // 0x810090ca: some bit of 0x00f101ff and none of 0xff0efe00.
+    if(!(mode&0x00f101ffu)||(mode&0xff0efe00u))return 0x80010016u;
+    VfsPath target;
+    if(auto error=parse_vfs_path(path,target))return error;
+    if(target.components.empty())return 0; // 0x81009102: nothing to create, the parse result is returned
+    auto& k=*m.kernel_objects;
+    if(target.device!="ur0")m.fault(c.r[15],nid,("mkdir on this device is not audited: "+target.device).c_str());
+    if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
+    auto& mount=*k.ur0;
+    // 0x81004bb8 walks the parent; exFAT lookup misses are 0x80010002.
+    for(std::size_t depth=1;depth<target.components.size();depth++){
+        const auto* entry=mount.find({target.components.begin(),target.components.begin()+depth});
+        if(!entry)return 0x80010002u;
+        if(!entry->directory)m.fault(c.r[15],nid,"mkdir below a regular file is not audited");
+    }
+    // 0x81004340 finds an existing name in any case: 0x80010011 (0x8100a5ea in exFAT agrees).
+    if(mount.find(target.components))return 0x80010011u;
+    // ksceVopMkdir 0x8100eab4: ur0 is mounted writable, so 0x8001001e does not apply.
+    const auto& name=target.components.back();
+    if(name.size()>255||name.back()=='.'||!std::all_of(name.begin(),name.end(),[](char ch){
+        return (ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='_'||ch=='-'||ch=='.';}))
+        m.fault(c.r[15],nid,("exFAT name validation for this name is not audited: "+name).c_str());
+    // exFAT 0x8100a4c1 converts the mode before the directory lookup.
+    uint32_t attribute=0;
+    if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
+    if(!k.rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
+    mount.make_directory(target.components,attribute,*k.rtc_base_tick+m.microseconds);
+    return 0;
+}
 bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
     const auto& capability=machine.kernel_objects->processes.at(int(process_id(machine,cpu))).capability;
     if(!capability)machine.fault(cpu.r[15],nid,"process has no prepared original SELF capabilities");
@@ -290,7 +349,8 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
     else out<<"none";
-    out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")<<"\n";
+    out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")
+        <<" ur0_entries="<<(kernel.ur0?std::to_string(kernel.ur0->entries.size()):"none")<<"\n";
     if(!kernel.vs0.empty())out<<"vs0_files="<<kernel.vs0.size()<<" vs0_bytes_read="<<kernel.vs0_bytes_read<<"\n";
     if(!kernel.sa0.empty())out<<"sa0_files="<<kernel.sa0.size()<<" asset_handles="<<kernel.asset_handles.size()<<" sa0_bytes_read="<<kernel.sa0_bytes_read<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
@@ -1942,6 +2002,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
+    else if(n=="_sceIoMkdir"){
+        // IoFileMgr 3.74 0x81001da1 copies at most 0x400 bytes; an unterminated path is 0x8002710b.
+        if(!r[0])fault(r[15],im.nid,"null mkdir path is not audited");
+        std::string path;bool terminated=false;
+        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        // No FIOS overlay is ever added in this runtime, so ksceFiosKernelOverlayResolveSync keeps the path.
+        result=terminated?vfs_mkdir(*this,c,im.nid,path,r[1]):0x8002710bu;
+    }
     else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")
             &&kernel_objects->asset_handles.contains(int(r[0]))){
         auto& handles=kernel_objects->asset_handles;
@@ -2361,7 +2429,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>13)throw Fault("unexpected runtime arguments");
+    if(argc>14)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -2371,6 +2439,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
     if(argc>11&&argv[11][0])load_assets(m.kernel_objects->sa0,argv[11],false);
     if(argc>12&&argv[12][0])load_assets(m.kernel_objects->vs0,argv[12],true);
+    if(argc>13&&argv[13][0])m.kernel_objects->ur0=WritableMount::open(argv[13]);
     if(argc>6&&argv[6][0]){std::string tick=argv[6];
         if(tick.size()>20||!std::all_of(tick.begin(),tick.end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);}

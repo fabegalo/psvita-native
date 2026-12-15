@@ -95,6 +95,26 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'invalid partition map'):psvn.console_emmc(store,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_emmc(Path(directory).parents[2]/'emmc',output)
 
+    def test_console_ur0_starts_empty_once_and_is_never_reinitialised(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            base=Path(directory);emmc=base/'emmc';first,second=base/'a'/'ur0',base/'b'/'ur0'
+            self.assertEqual(psvn.console_ur0(first,emmc),str(first.resolve()))
+            self.assertEqual((base/'a'/'ur0.entries').read_bytes(),b'psvn-exfat-entries 1\n')
+            self.assertEqual(list(first.iterdir()),[])
+            (first/'app').mkdir();(base/'a'/'ur0.entries').write_bytes(b'psvn-exfat-entries 1\nd 6 1 1 app\n')
+            self.assertEqual(psvn.console_ur0(first,emmc),str(first.resolve()))
+            self.assertTrue((first/'app').is_dir())
+            self.assertIn(b'app',(base/'a'/'ur0.entries').read_bytes())
+            psvn.console_ur0(second,emmc)
+            self.assertEqual(list(second.iterdir()),[])
+            (base/'a'/'ur0.entries').unlink()
+            with self.assertRaisesRegex(ValueError,'never reinitialised'):psvn.console_ur0(first,emmc)
+            self.assertTrue((first/'app').is_dir())
+            emmc.mkdir();(emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\nuser absent\n')
+            with self.assertRaisesRegex(ValueError,'declares absent'):psvn.console_ur0(second,emmc)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_ur0(Path(directory).parents[2]/'ur0',emmc)
+
     def test_sa0_is_bound_to_one_installed_revision(self):
         with tempfile.TemporaryDirectory() as directory:
             original=psvn.ROOT

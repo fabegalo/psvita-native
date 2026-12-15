@@ -479,6 +479,14 @@ the same guest state, close, return, save/reload and repeated cycles. Record whi
 threads/services run during suspension and verify clocks/audio/graphics at matched
 boundaries. A newly started app after returning to shell is a failed resume test.
 
+Console `ur0:` (D34): `run --ur0` (default `.local/consoles/pch-1000/ur0/`)
+creates an empty root and `ur0.entries` only when both are absent. It refuses an
+incomplete partition and never repairs one. Own regressions cover the IoFileMgr
+path parse (spaces, slashes, `.`/`..` never above the root, 16 components,
+UTF-8, length limits). They also cover first and second start, isolation of two
+consoles, refusal of a tree/metadata mismatch, and mkdir error codes. They do not
+certify exFAT on-disk compatibility.
+
 The offline inventory also reads the `sceKernelBootimageEntries` export from the
 converted bootimage and validates its directory, bounded embedded ELFs, canonical
 device paths and nonoverlapping payloads. It never discovers modules by scanning

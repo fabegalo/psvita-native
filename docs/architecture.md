@@ -939,7 +939,9 @@ VSH sync publication and lookup use D22. Parameter-buffer open, LPDDR and extend
 still stop; no private-handle fallback substitutes for shared resources. The observed transfer path completes
 synchronously, and TransferFinish fences completed work. Scenes are also synchronous:
 each Draw runs the offline-prepared original USSE programs and writes the guest color
-surface before returning, so sync objects never wait. The display queue runs as a
+surface before returning. Because of that, a scene whose fragment sync object
+is still named by a pending display queue entry (old or new buffer) holds the caller in
+BeginScene until that entry flips, in place of the GPU-side wait. The display queue runs as a
 guest-scheduled driver thread (priority 64, 4096-byte stack) that calls the guest
 callback and holds the caller when all slots are busy. Asynchronous transfer sync,
 notifications, depth/stencil, blending, clipping, culling and other formats stop.

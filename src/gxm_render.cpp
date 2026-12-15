@@ -432,6 +432,12 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
             item.first<=ring.base&&uint64_t(ring.base)+ring.size<=uint64_t(item.first)+item.second.size;}))
             stop("GXM context fragment USSE ring lacks a fragment USSE mapping");
         if(stack(1)&&!m.kernel_objects->can_use_sync(m.current,stack(1)))stop("GXM fragment sync object does not exist");
+        // The fragment sync object holds the color surface while a display queue entry names
+        // it as its old or new buffer; the GPU starts the scene only after that entry flips.
+        // Draws execute at call time here, so the calling thread waits for the flip and
+        // repeats the call.
+        if(stack(1)&&std::any_of(gxm.display_queue.begin(),gxm.display_queue.end(),[&](const auto& entry){return entry.old_sync==stack(1)||entry.new_sync==stack(1);}))
+            return block();
         (void)depth;
         m.ptr(color,48);
         if(m.read(color,4)!=4||m.read(color+4,4)!=0x10000)stop("GXM color surface format/layout is not implemented");

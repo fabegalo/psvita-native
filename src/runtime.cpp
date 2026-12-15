@@ -389,8 +389,10 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
     flags&=~0xf0000000u; // 0x81008b4c drops the top nibble silently
-    // 0x4000 (buffering), 0x10000 and the other bits reach unaudited mount and cache rules.
-    if(flags&~0x0f03u)m.fault(c.r[15],nid,"open flag bits beyond access, APPEND, CREAT, TRUNC and EXCL are not audited");
+    // 0x10000 (vfsOpen 0x81008dee) only clears the file's survive-suspend bit for system and root programs. That bit is
+    // consulted by the sysevent 0x401 and process-stop handlers, which this runtime never raises, so it changes nothing.
+    // 0x4000 (buffering) and the other bits reach unaudited mount and cache rules.
+    if(flags&~0x10f03u)m.fault(c.r[15],nid,"open flag bits beyond access, APPEND, CREAT, TRUNC, EXCL and 0x10000 are not audited");
     VfsPath target;
     if(auto error=parse_vfs_path(path,target))return error;
     if(auto error=unmounted_media(m,c,nid,target.device))return *error;

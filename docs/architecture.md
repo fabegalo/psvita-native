@@ -1043,8 +1043,11 @@ never reads r3:
 - Devices other than `ur0`, `ux0` and `gro0`.
 - sa0/vs0 mkdir and writable opens.
 - Opens in the partition root, whose attribute is not audited.
-- Open flag bits other than access, APPEND, CREAT, TRUNC and EXCL, including
-  0x4000 and 0x10000.
+- Open flag bits other than access, APPEND, CREAT, TRUNC, EXCL and 0x10000,
+  including 0x4000. For system and root programs, 0x10000 (vfsOpen 0x81008dee)
+  clears the file's survive-suspend bit. That bit is read only by the sysevent
+  0x401 and process-stop handlers, which this runtime never raises, so the flag
+  changes nothing visible.
 - Operations below a regular file.
 - ACMgr access pairs other than level 0x40 with attribute 6.
 - pread/pwrite, ioctl and getstat-by-fd on `ur0:` descriptors.

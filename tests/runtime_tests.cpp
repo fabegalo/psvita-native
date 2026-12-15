@@ -1063,7 +1063,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(open("ur0:shell/r.dat",0x203,0x1)==0x80010016u&&open("ur0:shell/r.dat",0x703)==0x80010016u&&open("ur0:shell/r.dat",0x601)==0x80010016u,
               "invalid modes, APPEND with TRUNC and RDONLY with TRUNC are EINVAL");
         check(open("ur0:shell/tabpaper",0x1)==0x80010015u,"opening a directory is EISDIR");
-        const auto fd=open("ur0:shell/r.dat",0x203);
+        stopped=false;try{open("ur0:shell/r.dat",0x4203);}catch(const Fault&){stopped=true;}
+        check(stopped&&!k.ur0->find({"shell","r.dat"}),"NOBUF opens stop before any change");
+        const auto fd=open("ur0:shell/r.dat",0x10203); // SQLite's survive-suspend bit changes nothing without suspend events
         const auto* created=k.ur0->find({"SHELL","R.DAT"});
         check(int(fd)>0&&created&&!created->directory&&created->attribute==6&&created->size==0,"RDWR|CREAT creates an empty file with the ACMgr attribute");
         check(call("sceIoWrite",{fd,0x30800,data("hello")})==5&&call("sceIoLseek32",{fd,0,1})==5,"writes advance the position");

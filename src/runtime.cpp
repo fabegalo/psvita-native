@@ -238,6 +238,20 @@ static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,co
     return 0x80010013u;
 }
 // IoFileMgr 3.74 ksceIoMkdir (0x81000ad5 -> 0x810090b5) on the D34 writable partition.
+// SceDateTime {u16 year, month, day, hour, minute, second; u32 microsecond} for an SceRtc tick
+// (microseconds since 0001-01-01): H. Hinnant's civil-date algorithm with March-based years.
+static std::array<uint8_t,16> sce_datetime(uint64_t tick){
+    const uint64_t us=tick%86400000000ull;const int64_t z=int64_t(tick/86400000000ull)-719162+719468;
+    const int64_t era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153;
+    const uint16_t day=uint16_t(doy-(153*mp+2)/5+1),month=uint16_t(mp<10?mp+3:mp-9),year=uint16_t(yoe+era*400+(month<=2));
+    const uint16_t fields[6]={year,month,day,uint16_t(us/3600000000ull),uint16_t(us/60000000ull%60),uint16_t(us/1000000%60)};
+    const uint32_t micro=uint32_t(us%1000000);
+    std::array<uint8_t,16> out{};std::memcpy(out.data(),fields,12);std::memcpy(out.data()+12,&micro,4);
+    return out;
+}
+// exFAT 3.74 time source 0x810129e8 calls the hook at 0x8101d008, which nothing installs (no store, relocation,
+// export or variable import reaches it), so every time exfatfs generates itself is 2000-01-01 00:00:00.
+static constexpr uint64_t exfat_generated_tick=63082281600000000ull;
 // ACMgr access checks used by IoFileMgr (walk 0x81004bb8, parent 0x8100c794, open 0x8100c924, read
 // 0x8100c7f8, write 0x8100c85c) reach ACMgr 0x810014e8 with the exFAT entry attribute: the permission for
 // attribute&7 comes from table 0x81002864 (levels 0x40/0x80) or 0x81002834 (levels 0x10/0x20); any other
@@ -277,13 +291,8 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     // exFAT 0x8100a4c1 converts the mode before the directory lookup.
     uint32_t attribute=0;
     if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
-    if(!k.rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
-    mount.make_directory(target.components,attribute,*k.rtc_base_tick+m.microseconds);
+    mount.make_directory(target.components,attribute,exfat_generated_tick);
     return 0;
-}
-static uint64_t console_tick(Machine& m,Cpu& c,uint32_t nid){
-    if(!m.kernel_objects->rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
-    return *m.kernel_objects->rtc_base_tick+m.microseconds;
 }
 // IoFileMgr 3.74 ksceIoOpen (0x810004a5) -> vfsOpen 0x81008b35 on the D34 writable partition.
 // IoFileMgr 3.74 remove worker 0x81006a58 on ur0: parse, walk (a missing or read-refused directory is ENOENT, a
@@ -352,13 +361,13 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
         if((flags&0xa00)==0xa00)return 0x80010011u; // 0x810090ac
         if(!acmgr_allows(m,c,nid,existing->attribute,access))return 0x8001000du;
         // 0x81009000: O_TRUNC is a chstat to size 0. ur0 is writable, so EROFS does not apply.
-        if(flags&0x400){const auto tick=console_tick(m,c,nid);mount.resize(*existing,0,&tick);}
+        if(flags&0x400){const auto tick=exfat_generated_tick;mount.resize(*existing,0,&tick);}
     }else{
         // 0x81008e4a: the same mode mask as mkdir, then ksceVopCreate -> exFAT 0x8100a69d.
         if(!(mode&0x00f101ffu)||(mode&0xff0efe00u))return 0x80010016u;
         uint32_t attribute=0;
         if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
-        existing=&mount.create_file(target.components,attribute,console_tick(m,c,nid));
+        existing=&mount.create_file(target.components,attribute,exfat_generated_tick);
         if(!acmgr_allows(m,c,nid,existing->attribute,access))return 0x8001000du;
     }
     const int fd=m.next_id++;
@@ -1458,12 +1467,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{
             if(!kernel_objects->rtc_base_tick)fault(r[15],im.nid,"console RTC has no base tick; D11 clock state is required");
             uint64_t tick=*kernel_objects->rtc_base_tick+microseconds+uint64_t(int64_t(kernel_objects->rtc_time_zone_minutes+kernel_objects->rtc_dst_minutes)*60000000);
-            // Days since 0001-01-01 to the civil date (H. Hinnant's algorithm, March-based years).
-            uint64_t us=tick%86400000000ull;int64_t z=int64_t(tick/86400000000ull)-719162+719468;
-            int64_t era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153;
-            uint32_t day=uint32_t(doy-(153*mp+2)/5+1),month=uint32_t(mp<10?mp+3:mp-9),year=uint32_t(yoe+era*400+(month<=2));
-            uint32_t fields[6]={year,month,day,uint32_t(us/3600000000ull),uint32_t(us/60000000ull%60),uint32_t(us/1000000%60)};
-            ptr(r[0],16,true);for(int i=0;i<6;i++)write(r[0]+2*i,fields[i],2);write(r[0]+12,uint32_t(us%1000000),4);
+            const auto date=sce_datetime(tick);std::memcpy(ptr(r[0],16,true),date.data(),16);
         }
     }
     else if(n=="sceKernelCreateCallback"){
@@ -2602,7 +2606,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else{
                 const bool append=handle.flags&0x100;
                 const auto at=append?file.size:handle.position;
-                const auto tick=console_tick(*this,c,im.nid);
+                const auto tick=exfat_generated_tick;
                 mount.write(file,at,ptr(r[1],r[2]),r[2],&tick);
                 if(!append)handle.position+=r[2];
                 result=r[2];
@@ -2699,19 +2703,34 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         const auto path=string(r[0]);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
         VfsPath target;
         if(!slot&&!parse_vfs_path(path,target)&&target.device=="ur0"&&!target.components.empty()){
-            // D34: the exFAT walk (as for mkdir and open) reports a missing parent or name as 0x80010002 with the
-            // zeroed stat. A found entry needs exFAT timestamps, whose source (0x8101d008) is not audited.
+            // D34: worker 0x81006874 walks every component (0x81004bb8 flag 3): a missing or read-refused entry is
+            // 0x80010002, a file used as a directory 0x80010014. The zeroed stat is copied out on every result.
+            // exFAT vop [14] 0x81009ead then fills st_mode from ACMgr table 0x81002814 (attr&7) with 0x1000 for a
+            // directory or 0x2000 for a file, st_size from the stream, and the times in whole seconds (the
+            // in-memory node keeps no sub-second part): ctime Create, atime LastAccessed (only set at creation),
+            // mtime LastModified. The user path (flag 0) clears st_attr (0x81006936); st_private stays zero.
             auto& k=*kernel_objects;if(!k.ur0)fault(r[15],im.nid,"console has no writable ur0 partition (D34)");
             exfat_check_path(*this,c,im.nid,target.components);
-            if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
-            bool missing=false;
-            for(std::size_t depth=1;depth<=target.components.size()&&!missing;depth++){
-                const auto* entry=exfat_find(*this,c,im.nid,*k.ur0,{target.components.begin(),target.components.begin()+depth});
-                if(!entry)missing=true;
-                else if(depth<target.components.size()&&!entry->directory){missing=true;result=0x80010014u;} // exFAT 0x810033b8: ENOTDIR
+            std::array<uint8_t,0x58> stat{};
+            const WritableMount::Entry* entry=nullptr;
+            for(std::size_t depth=1;depth<=target.components.size()&&!result;depth++){
+                entry=exfat_find(*this,c,im.nid,*k.ur0,{target.components.begin(),target.components.begin()+depth});
+                if(!entry)result=0x80010002u;
+                else if(depth<target.components.size()&&!entry->directory)result=0x80010014u; // exFAT 0x810033b8: ENOTDIR
+                else if(!acmgr_allows(*this,c,im.nid,entry->attribute,1))result=0x80010002u;
             }
-            if(!missing)fault(r[15],im.nid,("getstat of an existing ur0 entry needs the unaudited exFAT timestamps: "+path).c_str());
-            if(!result)result=0x80010002u;
+            if(!result){
+                if(entry->directory)fault(r[15],im.nid,("directory size is the exFAT DataLength, which depends on the undecided ur0 cluster size: "+path).c_str());
+                static constexpr std::array<uint32_t,8> modes{0x186,0x106,0x186,0x106,0x106,0x104,0x006,0x004};
+                const uint32_t mode=modes[entry->attribute&7]|(entry->directory?0x1000u:0x2000u);
+                const uint64_t size=entry->size;
+                auto seconds=[](uint64_t tick){return tick-tick%1000000;};
+                std::memcpy(stat.data(),&mode,4);std::memcpy(stat.data()+8,&size,8);
+                for(auto [offset,tick]:{std::pair{0x10,entry->created},std::pair{0x20,entry->created},std::pair{0x30,entry->modified}}){
+                    const auto date=sce_datetime(seconds(tick));std::memcpy(stat.data()+offset,date.data(),16);
+                }
+            }
+            if(r[1])std::memcpy(ptr(r[1],0x58,true),stat.data(),0x58);
         }
         else if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
         else{

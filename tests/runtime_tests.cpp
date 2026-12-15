@@ -933,7 +933,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability.emplace();(*capability)[0]=0x40;k.rtc_base_tick=1000;
         check(mkdir("ur0:app",6)==0&&mkdir("ur0:shell/tabpaper",6)==0&&k.ur0->find({"shell","tabpaper"})&&fs::is_empty(base/"ur0"),"system-level mkdir creates directories in the metadata only");
         const auto* tab=k.ur0->find({"shell","tabpaper"});
-        check(tab&&tab->attribute==6&&tab->created>=1000&&mkdir("ur0:APP",6)==0x80010011u,"mode 6 maps to SCE attribute 6 with the console clock");
+        check(tab&&tab->attribute==6&&tab->created==63082281600000000ull&&tab->modified==tab->created&&mkdir("ur0:APP",6)==0x80010011u,
+              "mode 6 maps to SCE attribute 6, dated 2000-01-01 by the uninstalled exFAT time hook");
         check(mkdir("ur0:mode",0x1)==0x80010016u&&!k.ur0->find({"mode"}),"a system-level mode missing from the ACMgr table is EINVAL");
         check(mkdir("ur0:\xc3\xa9t\xc3\xa9",6)==0&&mkdir("ur0:CON",6)==0&&mkdir("ur0:con",6)==0x80010011u&&mkdir("ur0:\xc3\xa9t\xc3\xa9/x",6)==0,
               "non-ASCII and host-reserved names are created; ASCII case variants exist");
@@ -961,7 +962,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 endpoint.r[15]=0x3f50;endpoint.r[0]=0x30000;endpoint.r[1]=0x30300;ipc.service(endpoint);return endpoint.r[0];};
             check(getstat("ur0:user/03/missing/friends.db")==0x80010002u&&getstat("ur0:user/03/x")==0x80010002u&&!ipc.read(0x30300,4)&&!ipc.read(0x30354,4),
                   "getstat of a missing ur0 entry is ENOENT with a zeroed stat");
-            stopped=false;try{getstat("ur0:user/03");}catch(const Fault&){stopped=true;}check(stopped,"getstat of an existing ur0 entry stops until exFAT timestamps are audited");
+            stopped=false;try{getstat("ur0:user/03");}catch(const Fault&){stopped=true;}check(stopped,"getstat of a directory stops until the ur0 cluster size is decided");
             k.media_empty.reset();k.registry.erase("/CONFIG/NP2/current_account2");k.appmgr_user_digits.reset();
         }
         // D34 file I/O (IoFileMgr 3.74 vfsOpen 0x81008b35, vfsRead/vfsWrite, ksceVopLseek, vfsClose).
@@ -1008,6 +1009,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(int(truncating)>0&&created->size==0,"O_TRUNC empties an existing file");
         call("sceIoClose",{truncating});
         check(WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"})->size==0,"file state persists across a reopen");
+        {
+            // Getstat worker 0x81006874 and exFAT vop [14] 0x81009ead on an existing file.
+            k.ur0->create_file({"shell","stat.bin"},5,63082281612345678ull);
+            const auto& dated=*k.ur0->find({"shell","stat.bin"});const uint64_t later=63082368061999999ull;k.ur0->write(dated,0,"abc",3,&later);
+            std::memcpy(ipc.ptr(0x30000,20,true),"ur0:SHELL/stat.bin",19);std::memset(ipc.ptr(0x30300,0x58,true),0xaa,0x58);
+            check(call("_sceIoGetstat",{0x30000,0x30300})==0,"getstat finds an existing file");
+            auto u16=[&](uint32_t a){return uint32_t(ipc.read(a,2));};
+            check(ipc.read(0x30300,4)==0x2104&&ipc.read(0x30304,4)==0&&ipc.read(0x30308,4)==3&&ipc.read(0x3030c,4)==0,"a file's mode comes from the ACMgr table, st_attr is cleared");
+            check(u16(0x30310)==2000&&u16(0x30312)==1&&u16(0x30314)==1&&u16(0x3031a)==12&&ipc.read(0x3031c,4)==0&&u16(0x3032a)==12,"ctime and atime are the creation time in whole seconds");
+            check(u16(0x30330)==2000&&u16(0x30334)==2&&u16(0x30336)==0&&u16(0x30338)==1&&u16(0x3033a)==1&&ipc.read(0x3033c,4)==0,"mtime is the last modification in whole seconds");
+            bool clear=true;for(uint32_t a=0x30340;a<0x30358;a+=4)clear&=ipc.read(a,4)==0;check(clear,"st_private is zero");
+            (*capability)[0]=0x20;std::memset(ipc.ptr(0x30300,0x58,true),0xaa,0x58);
+            check(call("_sceIoGetstat",{0x30000,0x30300})==0x80010002u&&!ipc.read(0x30300,4),"a read-refused directory hides the file at user level");
+            (*capability)[0]=0x40;k.ur0->remove_file(dated);
+        }
         // IoFileMgr 3.74 remove worker 0x81006a58.
         check(remove("ur0:shell/missing.db-journal")==0x80010002u&&remove("ur0:nope/x")==0x80010002u&&remove("ur0:shell/r.dat/x")==0x80010014u,
               "a missing target or parent is ENOENT and a file used as a directory ENOTDIR");

@@ -1070,9 +1070,26 @@ anything:
 - Errors: a null buffer or a size below 0x20 is 0x80801000; any other device is
   0x80800001. An error copies out one NUL byte.
 
-**Getstat.** On ur0, getstat walks like mkdir and open: a missing parent or
-name is 0x80010002, with the zeroed stat. An existing entry stops, because the
-exFAT timestamp source is not audited.
+**Times.** exFAT's time source 0x810129e8 calls a hook at 0x8101d008 and falls
+back to 2000-01-01 00:00:00 when the hook is NULL. Nothing in 3.74 installs it:
+there is no store, relocation, export or variable import, and its SceRtc imports
+are never called. So mkdir, create, write and truncate date entries 2000-01-01.
+Only chstat can set other times. Entries that earlier runs dated from the console
+clock keep those dates.
+
+**Getstat.** Worker 0x81006874 walks every component, the target included. A
+missing or read-refused entry is 0x80010002, and a file used as a directory is
+0x80010014. The zeroed 0x58-byte stat is copied out whatever the result. For an
+existing file, exFAT vop [14] 0x81009ead fills:
+- st_mode: `attr & 7` through ACMgr table 0x81002814 (186 106 186 106 106 104
+  006 004), with 0x2000 added for a file or 0x1000 for a directory;
+- st_size;
+- ctime and atime from the creation time, mtime from the last modification,
+  all in whole seconds.
+
+The user path clears st_attr, and st_private stays zero. A directory's size is
+its exFAT DataLength, which depends on ur0's cluster size. That size is not
+decided yet, so a directory getstat stops.
 
 **Remove.** `_sceIoRemove` follows worker 0x81006a58:
 1. Path copy and parse.

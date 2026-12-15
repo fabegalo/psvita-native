@@ -62,7 +62,7 @@ struct Machine {
     bool development_mode=false;
     ProcessBudget process_budget=ProcessBudget::unspecified;
     std::map<int,std::pair<uint32_t,uint32_t>> blocks;
-    struct Mutex {int owner=0,count=0;bool recursive=false;};
+    struct Mutex {int owner=0,count=0;bool recursive=false;std::string name{};uint32_t attributes=0,process=0,opens=0;};
     std::map<int,Mutex> mutexes;
     struct Semaphore {std::string name;uint32_t attributes;int initial,count,maximum;uint32_t opens=0;};
     std::map<int,Semaphore> semaphores;

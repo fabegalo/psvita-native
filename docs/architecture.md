@@ -1062,8 +1062,19 @@ The name copy (0x8102c478) reads at most 32 bytes:
 - no terminator within 32 bytes is 0xc0024002;
 - an absent or unpublished name is 0x8002450a.
 
-`sceKernelOpenMutex` (0x8102d670) has the semaphore shape. Mutex creation
-does not accept attribute 0x80 yet, so no mutex can be found by name.
+`_sceKernelCreateMutex` (0x8102a8c4, core 0x8100e018) checks, in order:
+1. the 8-byte option copy `{size, ceiling}`;
+2. the name, using the raw attributes (0x80020006; 0xc0024002 for a published
+   name with no terminator in 32 bytes);
+3. the user attribute mask 0x2086 (0x8002000e);
+4. the option size, at most 8 (0x8002000b);
+5. a ceiling without options (0x80020005);
+6. the initial count (0x8002000f);
+7. the per-process limits, 256 published and 2048 others (0xc002450d).
+
+Attribute 0x80 publishes the name. Priority-ceiling mutexes stop.
+`sceKernelOpenMutex` (0x8102d670) and `sceKernelCloseMutex` (0x8102c350) have
+the semaphore shape.
 
 `sceKernelOpenMsgPipe` (0x81016340), `sceKernelOpenSema` (0x8102d468) and
 `sceKernelOpenEventFlag` (0x8102d1a8) check:

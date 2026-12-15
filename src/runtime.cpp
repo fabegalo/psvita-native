@@ -487,12 +487,17 @@ static KernelName kernel_name(Machine& m,uint32_t address){
     for(unsigned i=0;address&&i<0x20;i++){auto byte=m.read(address+i,1);if(!byte){name.terminated=true;break;}name.text+=char(byte);}
     return name;
 }
-enum class PublishedClass {none,semaphore,message_pipe,event_flag};
+enum class PublishedClass {none,semaphore,message_pipe,event_flag,mutex};
 static std::pair<PublishedClass,int> find_published(Machine& m,const std::string& name){
     for(auto& [uid,object]:m.semaphores)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::semaphore,uid};
     for(auto& [uid,object]:m.kernel_objects->message_pipes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::message_pipe,uid};
     for(auto& [uid,object]:m.kernel_objects->event_flags)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::event_flag,uid};
+    for(auto& [uid,object]:m.mutexes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::mutex,uid};
     return {PublishedClass::none,0};
+}
+static int mutex_uid(Machine& m,uint32_t handle){
+    auto opened=m.kernel_objects->mutex_handles.find(int(handle));
+    return opened==m.kernel_objects->mutex_handles.end()?int(handle):opened->second;
 }
 static int event_flag_uid(Machine& m,uint32_t handle){
     auto opened=m.kernel_objects->event_flag_handles.find(int(handle));
@@ -1102,10 +1107,31 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);
         }
     }
-    else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){if((r[1]&~0x2002u)||r[2]>0x7fffffffu||(!(r[1]&2)&&r[2]>1)||r[3])fault(r[15],im.nid,"mutex attributes/count unsupported");auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid mutex name");int id=next_id++;mutexes[id]={r[2]?current:0,int(r[2]),bool(r[1]&2)};result=id;}
-    else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(int(r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
-    else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(int(r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
-    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");mutexes.erase(found);}
+    else if(n=="sceKernelCreateMutex"||n=="_sceKernelCreateMutex"){
+        // ThreadMgr 3.74 _sceKernelCreateMutex 0x8102a8c4: 8 option bytes {size, ceiling} are copied first, then
+        // the name (0x8102c478 with the raw attributes); core 0x8100e018 checks the user attribute mask 0x2086
+        // (0x8002000e), option size <= 8 (0x8002000b), a ceiling without options (0x80020005), the initial count
+        // (0x8002000f) and the per-process limits (256 openable, 2048 others: 0xc002450d). Attribute 0x80
+        // publishes the name; a positive initial count makes the creating thread the owner.
+        uint32_t option_size=0;if(r[3]){ptr(r[3],8);option_size=read(r[3],4);}
+        auto name=kernel_name(*this,r[0]);const uint32_t pid=process_id(*this,c);
+        const auto owned=std::count_if(mutexes.begin(),mutexes.end(),[&](auto& m){return m.second.process==pid&&((m.second.attributes&0x80)==(r[1]&0x80));});
+        if(name.null)result=0x80020006u;
+        else if((r[1]&0x80)&&!name.terminated)result=0xc0024002u;
+        else if(r[1]&~0x2086u)result=0x8002000eu;
+        else if(r[3]&&option_size>8)result=0x8002000bu;
+        else if((r[1]&4)&&!r[3])result=0x80020005u;
+        else if(int32_t(r[2])<0||(!(r[1]&2)&&r[2]>1))result=0x8002000fu;
+        else if(r[1]&4)fault(r[15],im.nid,"priority-ceiling mutexes are not implemented");
+        else if(owned>=((r[1]&0x80)?256:2048))result=0xc002450du;
+        else{
+            if((r[1]&0x80)&&find_published(*this,name.text).first!=PublishedClass::none)fault(r[15],im.nid,"duplicate published mutex name requires namespace lifetime support");
+            int id=next_id++;Mutex mutex{r[2]?current:0,int(r[2]),bool(r[1]&2),name.text,r[1],pid};mutexes[id]=mutex;result=uint32_t(id);
+        }
+    }
+    else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(mutex_uid(*this,r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
+    else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(mutex_uid(*this,r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
+    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");mutexes.erase(found);}
     else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
         uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
         if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||option||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count/options unsupported");
@@ -1158,24 +1184,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
         int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
     }
-    else if(n=="sceKernelOpenMutex"){
-        // ThreadMgr 3.74 0x8102d670 has the sceKernelOpenSema shape with the mutex class (+0x233c). Mutex
-        // creation does not accept the published attribute 0x80 yet, so no mutex can be found by name.
-        auto name=kernel_name(*this,r[0]);auto kind=find_published(*this,name.text).first;
-        if(name.null)result=0x80020006u;
-        else if(!name.terminated)result=0xc0024002u;
-        else if(kind==PublishedClass::none)result=0x8002450au;
-        else result=0x80028002u;
-    }
-    else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"){
+    else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"||n=="sceKernelOpenMutex"){
         // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 and sceKernelOpenSema 0x8102d468 over the SysMem
         // published lookup: null 0x80020006, no terminator in 32 bytes 0xc0024002, absent or unpublished
         // 0x8002450a, another class 0x80024508 (pipe) or 0x80028002 (semaphore; sceKernelOpenEventFlag 0x8102d1a8
-        // has the same shape), open count 0x8002450c from
+        // and sceKernelOpenMutex 0x8102d670 have the same shape), open count 0x8002450c from
         // 0xf0 without a creator limit, otherwise a new handle (PUID flag 0x80000) of the same object in any process.
-        const bool pipe=n=="sceKernelOpenMsgPipe",flag=n=="sceKernelOpenEventFlag";
+        const bool pipe=n=="sceKernelOpenMsgPipe",flag=n=="sceKernelOpenEventFlag",mutex=n=="sceKernelOpenMutex";
         auto name=kernel_name(*this,r[0]);auto [kind,uid]=find_published(*this,name.text);
-        const auto wanted=pipe?PublishedClass::message_pipe:flag?PublishedClass::event_flag:PublishedClass::semaphore;
+        const auto wanted=pipe?PublishedClass::message_pipe:flag?PublishedClass::event_flag:mutex?PublishedClass::mutex:PublishedClass::semaphore;
         if(name.null)result=0x80020006u;
         else if(!name.terminated)result=0xc0024002u;
         else if(kind==PublishedClass::none)result=0x8002450au;
@@ -1183,23 +1200,24 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{
             // Creation accepts no options, so neither the creator's open limit nor the pipe's ACMgr
             // requirement (obj+0x68 bit 0) is set. The pipe open notification 0x8101df14 has no observer.
-            uint32_t& opens=pipe?kernel_objects->message_pipes.at(uid).opens:flag?kernel_objects->event_flags.at(uid).opens:semaphores.at(uid).opens;
+            uint32_t& opens=pipe?kernel_objects->message_pipes.at(uid).opens:flag?kernel_objects->event_flags.at(uid).opens:mutex?mutexes.at(uid).opens:semaphores.at(uid).opens;
             if(opens>=0xf0)result=0x8002450cu;
             else{
                 const int handle=next_id++;++opens;result=uint32_t(handle);
-                (pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:kernel_objects->semaphore_handles).emplace(handle,uid);
+                (pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:mutex?kernel_objects->mutex_handles:kernel_objects->semaphore_handles).emplace(handle,uid);
             }
         }
     }
-    else if(n=="sceKernelCloseMsgPipe"||n=="sceKernelCloseSema"||n=="sceKernelCloseEventFlag"){
-        // ThreadMgr 3.74 0x8102bfe0 / 0x8102c2bc / 0x8102c228: a handle carrying PUID flag 0x80000 (from an
+    else if(n=="sceKernelCloseMsgPipe"||n=="sceKernelCloseSema"||n=="sceKernelCloseEventFlag"||n=="sceKernelCloseMutex"){
+        // ThreadMgr 3.74 0x8102bfe0 / 0x8102c2bc / 0x8102c228 / 0x8102c350: a handle carrying PUID flag 0x80000 (from an
         // open) is released through kscePUIDClose, which drops the object's open count.
-        const bool pipe=n=="sceKernelCloseMsgPipe",flag=n=="sceKernelCloseEventFlag";
-        auto& handles=pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:kernel_objects->semaphore_handles;
+        const bool pipe=n=="sceKernelCloseMsgPipe",flag=n=="sceKernelCloseEventFlag",mutex=n=="sceKernelCloseMutex";
+        auto& handles=pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:mutex?kernel_objects->mutex_handles:kernel_objects->semaphore_handles;
         auto opened=handles.find(int(r[0]));
         if(opened==handles.end())fault(r[15],im.nid,"closing a handle that was not opened by name is not audited");
         if(pipe)--kernel_objects->message_pipes.at(opened->second).opens;
         else if(flag)--kernel_objects->event_flags.at(opened->second).opens;
+        else if(mutex)--mutexes.at(opened->second).opens;
         else --semaphores.at(opened->second).opens;
         handles.erase(opened);
     }

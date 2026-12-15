@@ -763,6 +763,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.imports.emplace(0x3ef0,Import{0x3ef0,0x859a24b1,0x52e17182,"sceKernelOpenMutex"});
         endpoint.r[15]=0x3ef0;endpoint.r[0]=0x1000;ipc.service(endpoint);check(endpoint.r[0]==0x80028002u,"a published event flag name opened as a mutex is a class mismatch");
         std::memcpy(ipc.ptr(0x1e00,8,true),"nomutex",8);endpoint.r[15]=0x3ef0;endpoint.r[0]=0x1e00;ipc.service(endpoint);check(endpoint.r[0]==0x8002450au,"an absent mutex name is not found");
+        // ThreadMgr 3.74 _sceKernelCreateMutex 0x8102a8c4 / core 0x8100e018 and sceKernelCloseMutex 0x8102c350.
+        ipc.imports.emplace(0x3f00,Import{0x3f00,0x859a24b1,0x92667ae5,"_sceKernelCreateMutex"});
+        ipc.imports.emplace(0x3f10,Import{0x3f10,0x859a24b1,0x2ac1d9a2,"sceKernelCloseMutex"});
+        ipc.imports.emplace(0x3f20,Import{0x3f20,0x859a24b1,0x1d8d7945,"sceKernelLockMutex"});
+        ipc.imports.emplace(0x3f30,Import{0x3f30,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
+        auto create_mutex=[&](uint32_t name,uint32_t attributes,uint32_t count,uint32_t size){ipc.write(0x1e40,size,4);ipc.write(0x1e44,0,4);
+            endpoint.r[15]=0x3f00;endpoint.r[0]=name;endpoint.r[1]=attributes;endpoint.r[2]=count;endpoint.r[3]=size==0xffffffffu?0:0x1e40;ipc.service(endpoint);return endpoint.r[0];};
+        std::memcpy(ipc.ptr(0x1e00,22,true),"SceDbsl_AVContent.db",21);
+        check(create_mutex(0,0x2080,0,8)==0x80020006u&&create_mutex(0x1e00,0x2088,0,8)==0x8002000eu&&create_mutex(0x1e00,0x2080,0,9)==0x8002000bu&&
+              create_mutex(0x1e00,0x2084,0,0xffffffffu)==0x80020005u&&create_mutex(0x1e00,0x2080,2,8)==0x8002000fu&&create_mutex(0x1e00,0x2082,0xffffffffu,8)==0x8002000fu,
+              "mutex name, attributes, option size, ceiling and count checks");
+        const auto created=create_mutex(0x1e00,0x2080,0,8);
+        check(int(created)>0&&ipc.mutexes.at(int(created)).name=="SceDbsl_AVContent.db"&&!ipc.mutexes.at(int(created)).owner,"an 8-byte option block creates an unowned published mutex");
+        endpoint.r[15]=0x3ef0;endpoint.r[0]=0x1e00;ipc.service(endpoint);const auto opened_mutex=endpoint.r[0];
+        check(int(opened_mutex)>0&&opened_mutex!=created&&ipc.mutexes.at(int(created)).opens==1,"the published mutex opens by name");
+        endpoint.r[15]=0x3f20;endpoint.r[0]=opened_mutex;endpoint.r[1]=1;ipc.service(endpoint);
+        check(!endpoint.r[0]&&ipc.mutexes.at(int(created)).owner==ipc.current,"locking through the opened handle owns the same mutex");
+        endpoint.r[15]=0x3f30;endpoint.r[0]=created;endpoint.r[1]=1;ipc.service(endpoint);
+        endpoint.r[15]=0x3f10;endpoint.r[0]=opened_mutex;ipc.service(endpoint);
+        check(!endpoint.r[0]&&!ipc.mutexes.at(int(created)).owner&&!ipc.mutexes.at(int(created)).opens&&ipc.kernel_objects->mutex_handles.empty(),"unlock through the creator handle and close the opened one");
+        ipc.mutexes.erase(int(created));
         endpoint.r[15]=0x3e80;endpoint.r[0]=0x1000;ipc.service(endpoint);const auto opened=endpoint.r[0];
         check(int(opened)>0&&opened!=flag_uid&&ipc.kernel_objects->event_flag_handles.at(int(opened))==int(flag_uid)&&ipc.kernel_objects->event_flags.at(int(flag_uid)).opens==1,"a published event flag opens as a new handle");
         endpoint.r[15]=0x3110;endpoint.r[0]=opened;endpoint.r[1]=2;ipc.service(endpoint);

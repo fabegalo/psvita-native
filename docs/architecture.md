@@ -1121,6 +1121,13 @@ with its contents, and open descriptors follow the entry. When the insert finds
 no space, 3.74 leaves the source deleted with its clusters still allocated; that
 case stops here.
 
+**Sync.** `_sceIoSync` (0x81002145, worker 0x810075c8) copies the device path
+and applies the 0x81011ee8 check: NULL is 0x8001000e, and a path with neither
+`:` nor a leading `/` is 0x80010016. The worker then returns the parse result
+before any walk when the path has no component, so `sceIoSync("ur0:", 0)`
+returns 0. A path below the mount would walk with flag 0x50 and call
+ksceVopSync, which is not audited, so it stops.
+
 **Access checks.** Every ACMgr check (walk, parent, open, read, write) goes
 through ACMgr 0x810014e8 with the entry's exFAT attribute. The permission for
 `attribute & 7` comes from table 0x81002864 at levels 0x40/0x80

@@ -2394,6 +2394,20 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(auto error=parse_vfs_path(path,target))result=error;
         else result=vfs_remove(*this,c,im.nid,path);
     }
+    else if(n=="_sceIoSync"){
+        // IoFileMgr 3.74 0x81002145: 0x400-byte device copy (unterminated: 0x8002710b), user core 0x81016a70 (process
+        // gate, FIOS identity), ksceIoSync 0x81000ea1 with the 0x81011ee8 check (NULL 0x8001000e, neither ':' nor a
+        // leading '/' 0x80010016), worker 0x810075c8: the parse result is returned when the path has no component.
+        std::string path;bool terminated=!r[0];
+        if(r[0])for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        VfsPath target;
+        if(!terminated)result=0x8002710bu;
+        else if(!r[0])result=0x8001000eu;
+        else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
+        else if(auto error=parse_vfs_path(path,target))result=error;
+        else if(target.components.empty())result=0;
+        else fault(r[15],r[1],("sync of a path below a mount (walk flag 0x50, ksceVopSync) is not audited: "+path).c_str());
+    }
     else if(n=="_sceIoRename"){
         // IoFileMgr 3.74 0x81001c98 copies the old path, then the new one (0x400 bytes each, unterminated: 0x8002710b),
         // resolves both through FIOS (identity without overlays), and ksceIoRename 0x81000cf0 pre-checks only the old

@@ -1114,6 +1114,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(reopened.find({"app","tp2","inner"})&&reopened.find({"shell","f.db"})&&reopened.find({"shell","f.db"})->size==3,"renames persist");
             stopped=false;try{rename("ur0:app/tp2","ur0:app/tp2/inner/x");}catch(const Fault&){stopped=true;}
             check(stopped&&k.ur0->find({"app","tp2"}),"moving a directory into itself stops");
+            // IoFileMgr 3.74 _sceIoSync 0x81002145 -> worker 0x810075c8.
+            auto sync=[&](const char* path){std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);return call("_sceIoSync",{0x30000,0});};
+            check(sync("ur0:")==0&&sync("ur0:a/..")==0&&sync("tty")==0x80010016u&&sync("ur0:\x80")==0x80010016u,"a path without components syncs nothing; bad paths are EINVAL");
+            check(call("_sceIoSync",{0,0})==0x8001000eu,"a null device is EFAULT");
+            stopped=false;try{sync("ur0:shell/f.db");}catch(const Fault&){stopped=true;}check(stopped,"syncing an entry below the mount stops");
         }
         // ACMgr 0x810014e8 tables 0x81002864 (levels 0x40/0x80) and 0x81002834 (levels 0x10/0x20).
         check(mkdir("ur0:locked",0x104)==0&&k.ur0->find({"locked"})->attribute==5&&mkdir("ur0:friends",0x106)==0&&k.ur0->find({"friends"})->attribute==4,

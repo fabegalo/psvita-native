@@ -380,6 +380,8 @@ static uint32_t vfs_rename(Machine& m,Cpu& c,uint32_t nid,const std::string& fro
         return 0x80010011u;
     }
     const auto old_key=mount.key(source.components),new_key=mount.key(target);
+    for(const auto& [key,lock]:k.file_locks)
+        if(key==old_key||key.starts_with(old_key+'/'))m.fault(c.r[15],nid,"renaming a file with a flock record (0x81003a2c/0x81003b88) is not audited");
     mount.rename(source.components,target);
     for(auto& [fd,handle]:k.writable_handles)
         if(handle.key==old_key||handle.key.starts_with(old_key+'/'))handle.key=new_key+handle.key.substr(old_key.size());
@@ -2748,7 +2750,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         result=terminated?vfs_open(*this,c,im.nid,path,r[1],r[2]):0x8002710bu;
     }
     else if((n=="sceIoRead"||n=="sceIoWrite"||n=="_sceIoPread"||n=="_sceIoPwrite"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"
-             ||n=="sceIoSyncByFd"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")&&kernel_objects->writable_handles.contains(int(r[0]))){
+             ||n=="sceIoSyncByFd"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl"||n=="sceIoFlockForSystem")&&kernel_objects->writable_handles.contains(int(r[0]))){
         auto& handles=kernel_objects->writable_handles;
         auto& handle=handles.at(int(r[0]));
         auto& mount=*kernel_objects->ur0;
@@ -2823,8 +2825,40 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else{handle.position=uint64_t(next);result=uint32_t(next);if(wide)r[1]=uint32_t(uint64_t(next)>>32);}
         }
         else if(n=="sceIoClose"){
-            // vfsClose 0x8100643d: no pending operation exists here; the exFAT close writes nothing new.
+            // vfsClose 0x8100643d: no pending operation exists here; the exFAT close writes nothing new. Flock cleanup
+            // (0x810064c0/0x810065d4): the file's last close drops its lock record; an earlier close of a registered
+            // descriptor whose last lock call succeeded releases the owner's lock.
+            auto& locks=kernel_objects->file_locks;
+            if(const auto lock=locks.find(handle.key);lock!=locks.end()){
+                const bool last=std::count_if(handles.begin(),handles.end(),[&](const auto& other){return other.second.key==handle.key;})==1;
+                if(last)locks.erase(lock);
+                else if(handle.registered){
+                    if(!handle.locked)fault(r[15],im.nid,"closing a descriptor whose first flock failed depends on the unaudited initial file[0x26]");
+                    if(*handle.locked)lock->second.level=0;
+                }
+            }
             handles.erase(int(r[0]));result=0;
+        }
+        else if(n=="sceIoFlockForSystem"){
+            // IoFileMgr 3.74 0x8101825d -> ksceIoFlock 0x810015dd -> worker 0x810080dc -> core 0x81003214. Only r0 and r1
+            // are read and nothing is copied. No access, directory or exFAT check. The record keyed by the file identity
+            // is created and the descriptor registered before the operation (mode & 0x1f) is validated; 0x100 only means
+            // "do not wait", which cannot matter while a single owner holds the record.
+            auto& locks=kernel_objects->file_locks;
+            auto& lock=locks.try_emplace(handle.key,KernelObjects::FileLock{handle.owner}).first->second;
+            if(lock.owner!=handle.owner)fault(r[15],im.nid,"flock contention between processes (event flag waits, 0x8002a005) is not audited");
+            handle.registered=true;
+            const uint32_t op=r[1]&0x1f;
+            if(r[1]&~0x11fu)fault(r[15],r[1],"flock mode bits other than the operation and 0x100 are not audited");
+            if(op!=1&&op!=2&&op!=4&&op!=0x10)result=0x80010016u;
+            else if(op==0x10){
+                // 0x810034f6: unlocking with no lock is EINVAL; otherwise the event flag call's result (0) is returned.
+                if(!lock.level)result=0x80010016u;
+                else{lock.level=0;handle.locked=false;result=0;}
+            }
+            else if(op==4&&lock.level==2)result=0x80010010u; // RESERVED never waits: EBUSY even for its own holder
+            else if(op==4&&lock.level==3)fault(r[15],im.nid,"RESERVED while holding EXCLUSIVE leaves the record mutex locked (0x810038c6)");
+            else{lock.level=op==1?1:op==4?2:3;handle.locked=true;result=0;}
         }
         else if(n=="sceIoSyncByFd"){
             // Every D34 transaction is already durable; the exFAT sync flag (0x81005a84) is not audited.

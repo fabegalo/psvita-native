@@ -172,8 +172,13 @@ struct KernelObjects {
     std::optional<WritableMount> ur0;
     // IoFileMgr 3.74 SceVfsFile objects on ur0: the entry key, file->flags (open flags & 0x4103)
     // and the file position. Descriptors share the kernel handle namespace.
-    struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;};
+    // registered/locked mirror file[0x27]/file[0x26] of the flock core 0x81003214; locked stays unknown until a lock call succeeds.
+    struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};};
     std::map<int,WritableHandle> writable_handles;
+    // IoFileMgr 3.74 flock records, one per file identity: the single owner process and its level
+    // (0 none, 1 shared, 2 reserved, 3 exclusive). The last close of the file drops the record.
+    struct FileLock {uint32_t owner;int level=0;};
+    std::map<std::string,FileLock> file_locks;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};
     std::map<int,MountEvent> mount_events;

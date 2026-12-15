@@ -1103,7 +1103,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(call("_sceIoPwrite",{fd,0x30800,data("x"),at(int64_t(41)*512)})==0x8001001cu&&created->size==14,"pwrite beyond the heap is ENOSPC before any change");
             k.ur0->resize(*created,10,nullptr);
         }
-        check(call("sceIoSyncByFd",{fd,0})==0&&call("sceIoClose",{fd})==0&&!k.writable_handles.contains(int(fd)),"sync and close release the descriptor");
+        {
+            // sceIoFlockForSystem 0x8101825d -> core 0x81003214: SQLite's levels for one owner process.
+            auto flock=[&](uint32_t descriptor,uint32_t mode){return call("sceIoFlockForSystem",{descriptor,mode,0x12345678,0});};
+            check(flock(fd,0x110)==0x80010016u&&k.file_locks.at(k.writable_handles.at(int(fd)).key).level==0&&k.writable_handles.at(int(fd)).registered,
+                  "unlocking without a lock is EINVAL after the descriptor is registered");
+            check(flock(fd,0x101)==0&&flock(fd,0x104)==0&&flock(fd,0x104)==0x80010010u&&flock(fd,0x102)==0&&flock(fd,0x101)==0&&flock(fd,0x110)==0,
+                  "shared, reserved, exclusive and unlock succeed for one owner; reserved twice is EBUSY");
+            check(flock(fd,0x103)==0x80010016u&&flock(fd,0x8)==0x80010016u,"other operations are EINVAL");
+            const auto reader=open("ur0:shell/r.dat",0x1);
+            check(flock(reader,0x102)==0&&call("sceIoClose",{reader})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).key).level==0,
+                  "closing a locking descriptor that is not the last releases the owner's lock, also on a read-only descriptor");
+            bool stopped=false;try{flock(fd,0x102);flock(fd,0x104);}catch(const Fault&){stopped=true;}
+            check(stopped,"reserved while exclusive stops");
+            flock(fd,0x110);
+            std::memcpy(ipc.ptr(0x30000,16,true),"ur0:shell/r.dat",16);std::memcpy(ipc.ptr(0x30100,16,true),"ur0:shell/q.dat",16);
+            stopped=false;try{call("_sceIoRename",{0x30000,0x30100});}catch(const Fault&){stopped=true;}
+            check(stopped&&k.ur0->find({"shell","r.dat"}),"renaming a file with a lock record stops");
+        }
+        check(call("sceIoSyncByFd",{fd,0})==0&&call("sceIoClose",{fd})==0&&!k.writable_handles.contains(int(fd))&&k.file_locks.empty(),"sync and close release the descriptor and the last close drops the lock record");
         check(open("ur0:shell/r.dat",0xa03)==0x80010011u,"CREAT|EXCL on an existing file is EEXIST");
         const auto again=open("ur0:SHELL/R.DAT",0x203);
         check(int(again)>0&&created->size==10,"RDWR|CREAT on an existing file keeps its contents");

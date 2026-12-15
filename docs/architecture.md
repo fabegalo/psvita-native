@@ -1064,6 +1064,28 @@ ignores O_APPEND, writes at the offset with the ENOSPC pre-check and zero-fills
 any gap. It returns the full count. Neither call moves the position, because the
 exFAT cores 0x810038f4/0x81003a4c save and restore it.
 
+**File locks.** `sceIoFlockForSystem` (0x8101825d, ksceIoFlock 0x810015dd,
+core 0x81003214) reads only the descriptor and the mode, copies nothing, and
+never reaches exFAT:
+- One record per file identity holds the owner process and its level. Locks
+  belong to the process, not to the descriptor.
+- The descriptor is registered before the operation `mode & 0x1f` is checked.
+  Anything other than 1 (shared), 2 (exclusive), 4 (reserved) or 0x10 (unlock)
+  is 0x80010016.
+- With one owner, 0x100 ("do not wait") changes nothing:
+  - Shared and exclusive always succeed.
+  - Reserved is 0x80010010 when reserved is already held.
+  - Unlock with no lock is 0x80010016.
+- The file's last close drops the record. An earlier close of a registered
+  descriptor whose last lock call succeeded releases the owner's lock.
+- Stops:
+  - a second owner process, whose contention waits on an event flag;
+  - reserved while exclusive, which leaves the record mutex locked
+    (0x810038c6);
+  - renaming a locked file;
+  - closing a registered descriptor that never locked successfully, whose
+    file[0x26] starts unaudited.
+
 **Buffer cache ioctl.** vfsIoctl (0x810083b9, 0x81008184) handles 0x1001
 itself; exFAT never sees it. ksceVopOpen gives every ur0 file vnode a cache,
 because the mount flags 0x50002 have no NOBUF and the open flags miss

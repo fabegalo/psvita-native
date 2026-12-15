@@ -238,6 +238,18 @@ static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,co
     return 0x80010013u;
 }
 // IoFileMgr 3.74 ksceIoMkdir (0x81000ad5 -> 0x810090b5) on the D34 writable partition.
+// ACMgr access checks used by IoFileMgr (walk 0x81004bb8, parent 0x8100c794, open 0x8100c924, read
+// 0x8100c7f8, write 0x8100c85c) reach ACMgr 0x810014e8 with the exFAT entry attribute: the permission for
+// attribute&7 comes from table 0x81002864 (levels 0x40/0x80) or 0x81002834 (levels 0x10/0x20); any other
+// level is refused. The check passes when every mask bit is granted.
+static bool acmgr_allows(Machine& m,Cpu& c,uint32_t nid,uint32_t attribute,uint32_t mask){
+    static constexpr std::array<uint8_t,8> system{0xb,0xb,0xb,0xb,0xb,0x9,0xb,0x9},user{0xb,0x9,0xb,0x9,0x1,0x1,0x0,0x0};
+    const auto level=syscall_access_level(m,c,nid);
+    uint32_t granted=0;
+    if(level==0x40||level==0x80)granted=system[attribute&7];
+    else if(level==0x10||level==0x20)granted=user[attribute&7];
+    return (granted&mask)==mask;
+}
 static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
@@ -257,6 +269,7 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
         const auto* entry=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
         if(!entry)return 0x80010002u;
         if(!entry->directory)return 0x80010014u; // exFAT 0x810033b8: ENOTDIR
+        if(!acmgr_allows(m,c,nid,entry->attribute,1))return 0x80010002u; // a refused read hides the directory
     }
     // exFAT 0x8100a5ea finds an existing name in any case: 0x80010011. ksceVopMkdir 0x8100eab4:
     // ur0 is mounted writable, so 0x8001001e does not apply.
@@ -267,12 +280,6 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     if(!k.rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
     mount.make_directory(target.components,attribute,*k.rtc_base_tick+m.microseconds);
     return 0;
-}
-// ACMgr access checks used by IoFileMgr (parent 0x8100c794, open 0x8100c924, read 0x8100c7f8,
-// write 0x8100c85c): at level 0x40 attribute 6 grants mask 0xb. Other pairs are not audited.
-static bool acmgr_allows(Machine& m,Cpu& c,uint32_t nid,uint32_t attribute,uint32_t mask){
-    if(syscall_access_level(m,c,nid)!=0x40||attribute!=6)m.fault(c.r[15],nid,"ACMgr access table for this attribute or access level is not audited");
-    return (0xbu&mask)==mask;
 }
 static uint64_t console_tick(Machine& m,Cpu& c,uint32_t nid){
     if(!m.kernel_objects->rtc_base_tick)m.fault(c.r[15],nid,"console RTC has no base tick; D11 clock state is required");
@@ -329,6 +336,7 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
         parent=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
         if(!parent)return 0x80010002u;
         if(!parent->directory)return 0x80010014u; // exFAT 0x810033b8: ENOTDIR
+        if(!acmgr_allows(m,c,nid,parent->attribute,1))return 0x80010002u;
     }
     // 0x8100c794: a refused parent only marks it not writable.
     const bool parent_writable=acmgr_allows(m,c,nid,parent->attribute,3);

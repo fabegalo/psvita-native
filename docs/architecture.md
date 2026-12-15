@@ -1087,6 +1087,13 @@ exFAT timestamp source is not audited.
 Removing a file that is still open renames it to `SCEDEL~…` and deletes it on
 the last close. That path is not implemented and stops.
 
+**Access checks.** Every ACMgr check (walk, parent, open, read, write) goes
+through ACMgr 0x810014e8 with the entry's exFAT attribute. The permission for
+`attribute & 7` comes from table 0x81002864 at levels 0x40/0x80
+(b b b b b 9 b 9) or table 0x81002834 at levels 0x10/0x20 (b 9 b 9 1 1 0 0).
+Any other level is refused. A check passes when every requested bit is granted:
+1 read, 2 write, 8 execute.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary

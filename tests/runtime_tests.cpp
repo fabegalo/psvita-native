@@ -1020,6 +1020,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(remove("ur0:SHELL/R.DAT")==0&&!k.ur0->find({"shell","r.dat"})&&!WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"}),
               "a closed file is removed in any case and the removal persists");
         check(remove("ur0:shell/r.dat")==0x80010002u,"a removed file is gone");
+        // ACMgr 0x810014e8 tables 0x81002864 (levels 0x40/0x80) and 0x81002834 (levels 0x10/0x20).
+        check(mkdir("ur0:locked",0x104)==0&&k.ur0->find({"locked"})->attribute==5&&mkdir("ur0:friends",0x106)==0&&k.ur0->find({"friends"})->attribute==4,
+              "system modes 0x104 and 0x106 map to attributes 5 and 4");
+        k.ur0->create_file({"locked","kept"},6,1);
+        check(open("ur0:locked/new",0x203)==0x8001000du&&remove("ur0:locked/kept")==0x8001000du&&k.ur0->find({"locked","kept"}),
+              "a directory with attribute 5 refuses creation and removal at system level");
+        call("sceIoClose",{open("ur0:friends/db-journal",0x203)});
+        (*capability)[0]=0x20;
+        check(remove("ur0:friends/db-journal")==0x8001000du&&remove("ur0:shell/x")==0x80010002u,"at user level attribute 4 is read-only and attribute 6 hidden");
+        (*capability)[0]=0x01;
+        check(remove("ur0:friends/db-journal")==0x80010002u,"other access levels are refused");
+        (*capability)[0]=0x80;
+        check(remove("ur0:friends/db-journal")==0&&!k.ur0->find({"friends","db-journal"}),"level 0x80 shares the system table");
         capability=saved;k.rtc_base_tick.reset();
         k.ur0.reset();fs::remove_all(base);
     }

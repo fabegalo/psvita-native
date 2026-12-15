@@ -1005,6 +1005,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         bool partial=false;try{viewport(0,0,0x7f000000,12);}catch(const Fault&){partial=true;}
         check(partial,"a partial configuration copy stops");
     }
+    {
+        Machine clocks;Cpu clock_cpu;
+        auto clock=[&](const char* name){clocks.imports.insert_or_assign(0x3000,Import{0x3000,0x1082da7f,1,name});clock_cpu.r[15]=0x3000;clocks.service(clock_cpu);return clock_cpu.r[0];};
+        bool stopped=false;try{clock("scePowerGetGpuClockFrequency");}catch(const Fault&){stopped=true;}
+        check(stopped,"process clock requests need the original AuthID");
+        initialize_process_auth(clocks,0x2800000000000001ull);
+        check(clock("scePowerGetBusClockFrequency")==222&&clock("scePowerGetArmClockFrequency")==333&&
+              clock("scePowerGetGpuXbarClockFrequency")==111&&clock("scePowerGetGpuClockFrequency")==0,"a non-game program requests no GPU clock");
+        clocks.kernel_objects->processes.at(1).power_clocks.reset();clocks.kernel_objects->processes.at(1).auth_id=0x2100000000000123ull;
+        check(clock("scePowerGetGpuClockFrequency")==111,"a game program requests the 111 MHz GPU clock");
+    }
     Machine av_query(StartupContext::direct_entry);Cpu av_cpu;
     initialize_process_auth(av_query,0x2800000000000001ull);initialize_process_capability(av_query,capability);
     av_query.imports.emplace(0x3000,Import{0x3000,1,1,"sceAVConfigDisplayOn"});

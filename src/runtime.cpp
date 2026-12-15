@@ -1296,6 +1296,18 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
+    else if(n=="scePowerGetBusClockFrequency"||n=="scePowerGetArmClockFrequency"||n=="scePowerGetGpuXbarClockFrequency"||n=="scePowerGetGpuClockFrequency"){
+        // Power 3.74 returns the caller's process-local request (+0x28 bus, +0x2c ARM, +0x30 GPU
+        // crossbar, +0x34 GPU). 0x81004b80 sets 222/333/111 MHz at process creation, plus GPU 111
+        // for a game program (ACMgr 3.74 0x81000738); other programs request no GPU clock.
+        auto& process=kernel_objects->processes.at(process_id(*this,c));
+        if(!process.power_clocks){
+            if(!process.auth_id)fault(r[15],im.nid,"process has no verified original SELF metadata");
+            const bool game=(*process.auth_id>>52)==0x210u||*process.auth_id==0x2f00000000000001ull;
+            process.power_clocks=std::array<uint32_t,4>{222,333,111,game?111u:0u};
+        }
+        result=(*process.power_clocks)[n=="scePowerGetBusClockFrequency"?0:n=="scePowerGetArmClockFrequency"?1:n=="scePowerGetGpuXbarClockFrequency"?2:3];
+    }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
     else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;

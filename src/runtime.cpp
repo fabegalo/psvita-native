@@ -936,6 +936,17 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             uint64_t tick=*kernel_objects->rtc_base_tick+microseconds;ptr(r[0],8,true);write(r[0],uint32_t(tick),4);write(r[0]+4,uint32_t(tick>>32),4);
         }
     }
+    else if(n=="_sceRtcConvertLocalTimeToUtc"){
+        // RTC 3.74 0x81006c00 -> 0x810025cc -> 0x81004400: utc = local - (time zone + DST)
+        // minutes in ticks. A null pointer fails with 0x80251001; the zeroed result is
+        // still copied out when only the local tick is null.
+        const uint64_t offset=uint64_t(int64_t(kernel_objects->rtc_time_zone_minutes+kernel_objects->rtc_dst_minutes)*60000000);
+        uint64_t tick=0;
+        if(r[0]){ptr(r[0],8);tick=uint64_t(read(r[0],4))|uint64_t(read(r[0]+4,4))<<32;}
+        result=r[0]&&r[1]?0u:0x80251001u;
+        if(!result)tick-=offset;else tick=0;
+        if(r[1]){ptr(r[1],8,true);write(r[1],uint32_t(tick),4);write(r[1]+4,uint32_t(tick>>32),4);}
+    }
     else if(n=="_sceRtcGetCurrentClockLocalTime"){
         // RTC 3.74: base tick + system time + (time zone + DST) minutes, copied out as a 16-byte SceDateTime.
         if(!r[0])result=0x80251001u;

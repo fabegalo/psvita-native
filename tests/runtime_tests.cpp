@@ -1168,6 +1168,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(!model_cpu.r[0]&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==63932416496789012ull,"current tick is the UTC console tick");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
+    model_query.imports.emplace(0x30bc,Import{0x30bc,0x3503487e,0x0fc8ac41,"_sceRtcConvertLocalTimeToUtc"});
+    auto to_utc=[&](uint32_t local,uint32_t utc){model_cpu.r[15]=0x30bc;model_cpu.r[0]=local;model_cpu.r[1]=utc;model_query.service(model_cpu);return model_cpu.r[0];};
+    auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};
+    model_query.write(0x6220,0x89abcdefu,4);model_query.write(0x6224,0x00e32289u,4);model_query.write(0x6228,1,4);model_query.write(0x622c,1,4);
+    check(to_utc(0x6220,0x6228)==0&&tick_at(0x6228)==0x00e3228989abcdefull+120ull*60000000ull,"local time converts to UTC by subtracting time zone and DST minutes");
+    model_query.write(0x6228,1,4);
+    check(to_utc(0x6220,0)==0x80251001u&&to_utc(0,0x6228)==0x80251001u&&!tick_at(0x6228),"null conversion pointers fail and a null local tick copies out zero");
     {
         model_query.imports.emplace(0x30d0,Import{0x30d0,0x35c5acd4,0xba0385a2,"_vshAppMgrSystemParamDateTimeSetConf"});
         auto set_conf=[&](uint32_t conf){model_cpu.r[15]=0x30d0;model_cpu.r[0]=conf;model_query.service(model_cpu);return model_cpu.r[0];};

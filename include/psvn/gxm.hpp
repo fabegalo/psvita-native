@@ -49,6 +49,9 @@ struct Gxm {
 };
 uint16_t usse_pack_f16(uint32_t bits);
 uint32_t usse_mul_one(uint32_t bits);
+uint32_t usse_fmad_f32(uint32_t a,uint32_t b,uint32_t c);
+uint32_t usse_move_f32(uint32_t bits);
+uint32_t usse_unpack_f16(uint32_t half);
 double usse_f16(uint16_t half);
 uint32_t usse_pack_u8n_f16(uint32_t low,uint32_t high);
 }

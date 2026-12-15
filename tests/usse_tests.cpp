@@ -1,6 +1,7 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 
 void register_test_programs(psvn::Gxm&);
@@ -45,7 +46,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==7,"shader registration");
+        check(gxm.shaders.size()==9,"shader registration");
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
         check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {
@@ -81,6 +82,42 @@ int main() {
         std::vector<uint8_t> changed(gxp.begin(),gxp.end());
         changed[12]^=1;
         check(stopped([&]{gxm.run_shader_primary(changed,pa,{},{});}),"changed GXP must miss");
+        // Differential: decoded VPCK/VMAD transform against host single-rounding arithmetic.
+        auto f=[](uint32_t bits){return std::bit_cast<float>(bits);};
+        auto u=[](float value){return std::bit_cast<uint32_t>(value);};
+        uint32_t seed=0x2545f491u;
+        auto next=[&]{seed=seed*1664525u+1013904223u;return float(int32_t(seed>>8)%8001-4000)/1000.f;};
+        for(unsigned round=0;round<64;round++){
+            std::array<uint32_t,4> pa{};std::array<uint32_t,16> sa{};std::array<uint32_t,4> out{};
+            for(auto& value:pa)value=u(next());
+            for(auto& value:sa)value=u(next());
+            gxm.run_shader_primary(gxm.shaders.at(7).gxp,pa,sa,out);
+            for(unsigned lane=0;lane<4;lane++){
+                float sum=f(sa[12+lane]);
+                sum=std::fma(f(pa[2]),f(sa[8+lane]),sum);
+                sum=std::fma(f(pa[1]),f(sa[4+lane]),sum);
+                sum=std::fma(f(pa[0]),f(sa[lane]),sum);
+                check(out[lane]==u(sum),"VMAD transform matches fused host arithmetic");
+            }
+        }
+        {
+            std::array<uint32_t,4> pa{u(1.5f),u(-2.f),u(0.25f),u(3.f)},out{0,0,0x12345678u,0};
+            std::array<uint32_t,8> sa{u(-0.5f),u(4.f),u(1.f),u(-8.f),u(-2.f),u(0.75f),u(0.5f),u(-1.f)};
+            gxm.run_shader_primary(gxm.shaders.at(8).gxp,pa,sa,out);
+            // Negated GPI, absolute SA and GPI operands.
+            check(out[0]==u(std::fma(-1.5f,2.f,0.5f))&&out[1]==u(std::fma(2.f,0.75f,4.f)),"VMAD operand modifiers");
+            // i2.w = 3*1.0 + (-8); r1 = i2.w * sa7 + sa1 exercises the constant lane.
+            const float r0=std::fma(std::fma(3.f,0.5f,1.f),0.5f,-0.5f),r1=std::fma(std::fma(3.f,1.f,-8.f),-1.f,4.f);
+            check(out[2]==(psvn::usse_pack_f16(u(r0))|(uint32_t(psvn::usse_pack_f16(u(r1)))<<16)),"VPCK F16 half merges");
+            check(out[3]==u(r1),"VPCK F16 to F32 of an exact half");
+            pa[0]=0x00000001u;
+            check(stopped([&]{gxm.run_shader_primary(gxm.shaders.at(8).gxp,pa,sa,out);}),"denormal VPCK input stops");
+        }
+        check(psvn::usse_fmad_f32(u(2.f),u(3.f),u(-6.f))==0,"exact cancellation gives +0");
+        check(stopped([&]{psvn::usse_fmad_f32(u(3e38f),u(2.f),0);}),"F32 multiply-add overflow stops");
+        check(stopped([&]{psvn::usse_fmad_f32(u(1e-30f),u(1e-10f),0);}),"F32 multiply-add denormal result stops");
+        check(stopped([&]{psvn::usse_fmad_f32(0x7fc00000u,0,0);}),"F32 multiply-add NaN operand stops");
+        check(psvn::usse_unpack_f16(0x0001u)==u(0x1p-24f)&&psvn::usse_unpack_f16(0xc000u)==u(-2.f),"F16 to F32 is exact");
         std::puts("Offline-compiled GXP primary programs passed position, varying and packed color checks.");
         return 0;
     } catch(const std::exception& error) {

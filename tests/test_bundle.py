@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
 import usse
-from make_shader_fixture import fixture
+from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, transform, vmad, vpck
 
 
 def module(library=0,nid=1,imports=None):
@@ -93,6 +93,50 @@ class BundleChecks(unittest.TestCase):
         with self.assertRaises(usse.ShaderError):lower(0x38800422c5000040,sa=3)
         with self.assertRaises(usse.ShaderError):lower(0x38800422c5000040,pa=1)
         with self.assertRaises(usse.ShaderError):lower(0x38800422c7000040)
+
+    def test_usse_vmad_vpck_decode_and_stops(self):
+        temp, out, pa, sa = 0, 1, 2, 3
+        registers, lines = usse.primary_program(fixture(0x190000, 4, 16, 4, transform()))
+        self.assertEqual(registers, (4, 16, 4))
+        self.assertIn('        const uint32_t v2=psvn::usse_fmad_f32(fi[2],sa[10],fi[6]);', lines)
+        self.assertIn('        const uint32_t v1=psvn::usse_fmad_f32(fi[0],sa[3],fi[7]);', lines)
+        self.assertEqual(lines[0], '    uint32_t fi[16]{};')
+
+        def lower(*words, flags=0x190000, primary=4, secondary=8):
+            return usse.primary_program(fixture(flags, primary, secondary, 4, [PHASE, *words, EMIT]))[1]
+
+        load = vpck(6, 6, (temp, 124), (pa, 0), (pa, 1), 0b1111, (0, 1, 2, 3))
+        stops = {
+            'undefined internal register i0.x': [vmad((out, 0), (sa, 0), 0b0011)],
+            'predicate 1': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, p=1)],
+            'repeat count 2': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, t=1)],
+            'three-component VMAD': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, o=0)],
+            'Z/W of a unified-store': [load, vmad((out, 0), (sa, 0), 0b0111, gpi1=0)],
+            r'sa\[8\] exceeds': [load, vmad((out, 0), (sa, 4), 0b0011, gpi1=0)],
+            'special source bank': [load, vmad((out, 0), (1, 0), 0b0011, gpi1=0, r=1)],
+            'unwritten output register o2': [vpck(6, 6, (out, 0), (out, 1), (out, 1), 0b0001, (0, 0, 0, 0))],
+            'one repeated source': [vpck(6, 6, (temp, 124), (pa, 0), (pa, 0), 0b0111, (0, 1, 2, 0))],
+            'F16 internal-register': [vpck(6, 5, (temp, 124), (pa, 0), (pa, 1), 0b0011, (0, 1, 0, 0))],
+            'U8 to F32': [vpck(0, 6, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0))],
+            'VPCK scale': [vpck(6, 5, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0), h=1)],
+            'VDP 0x18': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0) & ~(1 << 53)],
+            'leading single phase': [PHASE],
+        }
+        for reason, words in stops.items():
+            with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
+                lower(*words)
+        with self.assertRaisesRegex(usse.ShaderError, 'flags: discard, buffer store'):
+            lower(flags=0x190000 | 8 | 0x4000)
+        # NOPs lower to nothing; PA-only programs without a default buffer drop SA space.
+        program = fixture(0x1001, 4, 2, 0, [PHASE, NOP, vpck(6, 5, (pa, 0), (pa, 0), (pa, 1), 0b1111, (0, 1, 2, 3))])
+        program = program[:0x64] + bytes(4) + program[0x68:]
+        registers, lines = usse.primary_program(program)
+        self.assertEqual(registers, (4, 0, 0))
+        self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
+        # Mask bit 1 alone writes the high half and keeps the low half.
+        lines = lower(vpck(6, 5, (pa, 1), (pa, 0), (pa, 1), 0b0010, (0, 1, 0, 0)))
+        self.assertIn('        pa[1]=(pa[1]&0xffffu)|(v0<<16);', lines)
+        self.assertEqual(len(usse.primary_program(fixture(0x190000, 4, 8, 4, modifiers()))[1]), 56)
 
     def test_audited_velf_bit_27_preserves_original_flags_and_relocations(self):
         data,info=self.root(imports=(0x123,3));dependency=bytearray(module(0x123,3))

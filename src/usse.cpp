@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace psvn {
@@ -45,6 +46,35 @@ uint32_t usse_mul_one(uint32_t bits) {
     if((magnitude&&magnitude<0x00800000u)||magnitude>=0x7f800000u)
         throw Fault("USSE VMUL requires unverified denormal or special-value handling");
     return bits;
+}
+
+namespace {
+bool unverified_f32(uint32_t bits) {
+    const uint32_t magnitude=bits&0x7fffffffu;
+    return (magnitude&&magnitude<0x00800000u)||magnitude>=0x7f800000u;
+}
+}
+
+// VMAD lane: a*b+c with one rounding to nearest even.
+// shortcut: SGX fused rounding is not hardware-verified; denormal, infinite and NaN
+// operands, overflow and denormal results stop.
+uint32_t usse_fmad_f32(uint32_t a,uint32_t b,uint32_t c) {
+    if(unverified_f32(a)||unverified_f32(b)||unverified_f32(c))
+        throw Fault("USSE F32 multiply-add of denormal, infinite or NaN operands is unverified");
+    const uint32_t result=std::bit_cast<uint32_t>(std::fma(std::bit_cast<float>(a),std::bit_cast<float>(b),std::bit_cast<float>(c)));
+    if(unverified_f32(result))throw Fault("USSE F32 multiply-add overflow or denormal result is unverified");
+    return result;
+}
+
+// VPCK F32 to F32 keeps the value. shortcut: denormal, infinite and NaN handling is unverified.
+uint32_t usse_move_f32(uint32_t bits) {
+    if(unverified_f32(bits))throw Fault("USSE VPCK F32 move of denormal, infinite or NaN values is unverified");
+    return bits;
+}
+
+// VPCK F16 to F32 is exact for finite halves; infinities and NaNs stop.
+uint32_t usse_unpack_f16(uint32_t half) {
+    return std::bit_cast<uint32_t>(float(usse_f16(uint16_t(half))));
 }
 
 const Gxm::ShaderPrimary& Gxm::prepared(std::span<const uint8_t> gxp) const {

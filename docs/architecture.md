@@ -943,6 +943,18 @@ surface before returning, so sync objects never wait. The display queue runs as 
 guest-scheduled driver thread (priority 64, 4096-byte stack) that calls the guest
 callback and holds the caller when all slots are busy. Asynchronous transfer sync,
 notifications, depth/stencil, blending, clipping, culling and other formats stop.
+Offline USSE preparation (`scripts/usse.py`) decodes each primary word into its
+fields, then lowers the program to straight-line C++ over the PA, SA and output
+register files, four 4xF32 internal registers and temporaries. VMAD (vec4) and
+VPCK between F16 and F32 are decoded generically: register banks, double-register
+numbering, vec4 swizzles with constant lanes, write masks, abs/negate modifiers
+and F16 half merges that preserve unwritten components. Each instruction reads all
+operands before writing. VMAD lanes round once (fused). PHAS (one leading phase),
+NOP and the final vertex EMIT lower to nothing. Reading an internal register,
+temporary or output before it is written stops preparation. Predicates, repeats,
+three-component VMAD, internal VPCK sources, Z/W writes to unified-store F32
+destinations, other formats, banks and opcodes also stop and name the word and field.
+Denormal, infinite and NaN operands and overflowing or denormal results stop at run time.
 An HLE service may call a guest function on the calling thread, such as the shader
 patcher's allocator callbacks. The service resumes when the function returns to a
 reserved return address. Nested callbacks stop. Patcher objects, records and heap

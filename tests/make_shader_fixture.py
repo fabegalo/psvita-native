@@ -26,6 +26,78 @@ def fixture(flags, primary, secondary, outputs, words):
     return bytes(data)
 
 
+# USSE field layouts, most significant bit first; letters name fields.
+VMAD = '00011pppsg1oderaaittnwwwwcbfhzkkjjllmmmmmmqqqquuuuvvxyAAAABBBBBB'
+VPCK = '01000pppsnuydercaaaaffftttmmmmbbkkllgggggggoohiijjqqqqqqvwwwwwwx'
+PHASE, EMIT, NOP = 0xfa44070000000000, 0xfb275000a0200000, 0xf800014000000000
+
+
+def encode(pattern, **fields):
+    word = 0
+    for position, letter in enumerate(pattern):
+        bit = 63 - position
+        if letter in '01':
+            word |= int(letter) << bit
+            continue
+        width = pattern.count(letter)
+        last = pattern.rindex(letter)
+        value = fields.get(letter, 0)
+        if value >> width:
+            raise ValueError(f'field {letter} does not fit {width} bits')
+        word |= (value >> (last - position) & 1) << bit
+    return word
+
+
+def vmad(dest, src1, mask, gpi0=0, gpi1=1, swizzle0=4, swizzle1=4, swizzle2=4, **fields):
+    """dest/src1 are (bank select, 6-bit pair number); banks as in usse.py."""
+    fields = {'o': 1, 's': 1, **fields}
+    return encode(VMAD, k=dest[0], m=dest[1], j=src1[0], B=src1[1], w=mask,
+                  l=gpi0, v=gpi1, q=swizzle0, A=swizzle1, u=swizzle2, **fields)
+
+
+def vpck(source, target, dest, src1, src2, mask, selectors, **fields):
+    """dest is (bank select, 7-bit register); sources are (bank select, pair number).
+    An F16 source has no src2: its number field carries selector 0 bit 1."""
+    first = {'v': selectors[0] >> 1} if source == 6 else {}
+    fields = {'s': 1, **fields}
+    return encode(VPCK, f=source, t=target, b=dest[0], g=dest[1], k=src1[0], q=src1[1], l=src2[0],
+                  w=selectors[0] >> 1 if source == 5 else src2[1], x=selectors[0] & 1, i=selectors[1],
+                  j=selectors[2], o=selectors[3], m=mask, **first, **fields)
+
+
+def transform():
+    """o = M * (x, y, z, 1) with column-major M in SA0-15, position in PA0-2."""
+    temp, out, pa, sa = 0, 1, 2, 3
+    return [PHASE, NOP,
+            vpck(6, 6, (temp, 124), (pa, 0), (pa, 1), 0b0111, (0, 1, 2, 0)),
+            vpck(6, 6, (temp, 125), (sa, 6), (sa, 7), 0b1111, (0, 1, 2, 3)),
+            vmad((temp, 61), (sa, 4), 0b1111, swizzle0=2),
+            vmad((temp, 61), (sa, 2), 0b1111, swizzle0=1),
+            vmad((out, 0), (sa, 0), 0b0011, swizzle0=0),
+            vmad((out, 1), (sa, 1), 0b0011, swizzle0=0, swizzle2=11),
+            EMIT]
+
+
+def modifiers():
+    """Operand modifiers, a constant swizzle lane, temporaries, F16 halves and merges."""
+    temp, out, pa, sa = 0, 1, 2, 3
+    return [PHASE,
+            vpck(6, 6, (temp, 124), (pa, 0), (pa, 1), 0b1111, (0, 1, 2, 3)),
+            vpck(6, 6, (temp, 125), (sa, 0), (sa, 1), 0b1111, (0, 1, 2, 3)),
+            # o0.xy = -i0.xy * |sa4.xy| + |i1.xy|
+            vmad((out, 0), (sa, 2), 0b0011, x=1, b=1, h=1),
+            # i2 = i0.wwww * (sa4, sa5, sa6, 1.0) + i1: swizzle XYZ1 supplies the constant
+            vmad((temp, 62), (sa, 2), 0b1111, swizzle0=3, swizzle1=15),
+            # r0, r1 = i2.zw * sa6.xy + i1.xy
+            vmad((temp, 0), (sa, 3), 0b0011, gpi0=2, swizzle0=11),
+            # o2 low half <- f16(r0), then high half <- f16(r1), preserving the other half
+            vpck(6, 5, (out, 2), (temp, 0), (temp, 0), 0b0001, (0, 0, 0, 0)),
+            vpck(6, 5, (out, 2), (temp, 0), (temp, 0), 0b0010, (0, 1, 0, 0)),
+            # o3 <- f32(o2 high half)
+            vpck(5, 6, (out, 3), (out, 1), (out, 1), 0b0001, (1, 0, 0, 0)),
+            EMIT]
+
+
 def examples():
     phase, emit = 0xfa44070000000000, 0xfb275000a0200000
     xy, zw = 0x08a5118590040001, 0x0883118190568001
@@ -59,6 +131,8 @@ if __name__ == '__main__':
     struct.pack_into('<II', varying, 0x9c+12, 1, 4)
     struct.pack_into('<4I', varying, 0x9c+20, 0x0ed0a00f, 0, 0x30, 0)
     programs.append(bytes(varying))
+    programs.append(fixture(0x190000, 4, 16, 4, transform()))
+    programs.append(fixture(0x190000, 4, 8, 4, modifiers()))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

@@ -998,6 +998,33 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   "the current user's directory is created and its path copied with the terminator only");
             k.registry["/CONFIG/NP2/current_account2"]=5;
             check(!user_dir(1,0x30100,0x20)&&ipc.string(0x30100)=="ur0:user/03","the user digits are cached once");
+            {
+                // AppMgr 3.74 _sceAppMgrGetRawPath 0x810344fc -> FIOS ksceFiosKernelOverlayResolveSync, no overlays.
+                ipc.imports.emplace(0x3f48,Import{0x3f48,0x8af17416,0x9fb3e2c8,"_sceAppMgrGetRawPath"});
+                auto& process=k.processes.at(1);const auto auth=process.auth_id;const auto attribute=process.attribute;
+                process.auth_id=0x2800000000000001ull;process.attribute.emplace();
+                auto raw=[&](const char* path,uint32_t out,uint32_t size){
+                    if(path)std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);
+                    std::memset(ipc.ptr(0x30100,0x130,true),'x',0x130);
+                    endpoint.r[15]=0x3f48;endpoint.r[0]=path?0x30000:0;endpoint.r[1]=out;endpoint.r[2]=size;endpoint.r[3]=0x30200;ipc.service(endpoint);return endpoint.r[0];};
+                check(!raw("ur0:user/00/psnfriend/database/friends.db",0x30100,0x101)&&ipc.string(0x30100)=="ur0:/user/00/psnfriend/database/friends.db"&&ipc.read(0x3012b,1)=='x',
+                      "FIOS inserts the root separator and copies the terminator only");
+                check(!raw("ux0:\\a//b/",0x30100,0x101)&&ipc.string(0x30100)=="ux0:/a/b","separators collapse without checking the mount");
+                check(raw("ur0:a",0,0x101)==0x80820006u&&raw(nullptr,0x30100,0x101)==0x80820006u&&!ipc.read(0x30100,1)&&ipc.read(0x30101,1)=='x',"a null path or buffer is 0x80820006");
+                check(raw("ur0:abc",0x30100,7)==0x80820018u&&!ipc.read(0x30100,1)&&raw("ur0:abc",0x30100,0)==0x80820018u,"an input that does not fit is 0x80820018 with one NUL byte");
+                check(raw("ur0:abc",0x30100,8)==0x80820005u&&ipc.string(0x30100)=="ur0:abc","a normalised path that does not fit is 0x80820005 with the raw input");
+                std::memset(ipc.ptr(0x30000,0x130,true),'a',0x130);
+                endpoint.r[15]=0x3f48;endpoint.r[0]=0x30000;endpoint.r[1]=0x30100;endpoint.r[2]=0x101;endpoint.r[3]=0x30200;ipc.service(endpoint);
+                check(endpoint.r[0]==0x8002710bu,"an unterminated path fails its 0x124-byte copy");
+                for(const char* path:{"ur0:a/./b","ur0:.x","app","ur0:","ur0:/","host0:x"}){
+                    bool stopped=false;try{raw(path,0x30100,0x101);}catch(const Fault&){stopped=true;}
+                    check(stopped,"untraced FIOS normalisation stops");
+                }
+                (*process.attribute)[0x10]=0x40;
+                bool stopped=false;try{raw("ur0:a",0x30100,0x101);}catch(const Fault&){stopped=true;}
+                check(stopped,"a process that receives device restriction overlays stops");
+                process.auth_id=auth;process.attribute=attribute;
+            }
             k.media_empty=std::set<std::string>{"mcd","gcd"};
             check(!user_dir(2,0x30100,0x20)&&ipc.string(0x30100)=="ux0:user/03","an unmounted ux0 leaves the ignored mkdir results");
             ipc.imports.emplace(0x3f50,Import{0x3f50,0xf2ff276e,0x75c96d25,"_sceIoGetstat"});

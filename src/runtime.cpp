@@ -2482,6 +2482,64 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
         if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
     }
+    else if(n=="_sceAppMgrGetRawPath"){
+        // AppMgr 3.74 syscall 0x810344fc: copies 16 unused bytes from r3, the path (at most 0x124 bytes,
+        // unterminated is 0x8002710b), then core 0x810222a0 returns ksceFiosKernelOverlayResolveSync(pid, 0,
+        // path, kbuf, min(size, 0x124)) unchanged. The wrapper always copies min(strnlen(kbuf)+1, 0x124) bytes out.
+        result=[&]()->uint32_t{
+            if(!r[3])fault(r[15],im.nid,"_sceAppMgrGetRawPath copy-in error codes are not audited");
+            for(unsigned i=0;i<16;i++)read(r[3]+i,1);
+            std::optional<std::string> path;
+            if(r[0]){
+                std::string copied;bool terminated=false;
+                for(unsigned i=0;i<0x124;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}copied+=char(byte);}
+                if(!terminated)return 0x8002710bu;
+                path=copied;
+            }
+            if(!r[1])return 0x80820006u;
+            uint32_t status;
+            {
+                const uint32_t max=std::min<uint32_t>(r[2],0x124);
+                std::string out;
+                if(!path)status=0x80820006u;
+                else if(!max||path->size()>=max)status=0x80820018u;
+                else{
+                    out=*path;
+                    // FIOS 0x8100135c: a system program reaches normalisation and the overlay list.
+                    if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"FIOS overlay resolution for a non-system program is not audited");
+                    // AppMgr process setup 0x8101f7ac adds "dev: -> invalid:" overlays unless ACMgr 0x5f9af49c
+                    // returns 1 at 0x81000182: auth id class neither 0x2f nor 0x21 and attribute byte 0x10 bit 6 clear.
+                    // This runtime adds no other FIOS overlay.
+                    const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
+                    const auto cls=uint32_t(process.auth_id.value_or(0)>>32)&0xfff00000u;
+                    if(!process.auth_id||!process.attribute||cls==0x2f000000u||cls==0x21000000u||((*process.attribute)[0x10]&0x40))
+                        fault(r[15],im.nid,"FIOS device restriction overlays for this process are not audited");
+                    // Normaliser 0x8100014c mode 2, traced for "dev:" followed by plain components only.
+                    const auto colon=path->find(':');
+                    if(colon==std::string::npos||colon==0||colon>=0x10||colon==5||colon+1==path->size()||
+                       !std::all_of(path->begin(),path->begin()+colon,[](char ch){return std::isalnum(uint8_t(ch));}))
+                        fault(r[15],im.nid,("FIOS path normalisation is not audited: "+*path).c_str());
+                    std::string normal=path->substr(0,colon+1);
+                    bool separator=true; // a virtual separator follows the colon
+                    for(size_t i=colon+1;i<=path->size();i++){
+                        const char ch=i<path->size()?(*path)[i]:'\0';
+                        if(ch=='/'||ch=='\\'){separator=true;continue;}
+                        if(separator&&ch=='.')fault(r[15],im.nid,("FIOS dot component normalisation is not audited: "+*path).c_str());
+                        if(!ch)break;
+                        if(separator){normal+='/';separator=false;}
+                        normal+=ch;
+                    }
+                    if(normal.size()==colon+1)fault(r[15],im.nid,("FIOS normalisation of a device root is not audited: "+*path).c_str());
+                    if(normal.size()>=max)status=0x80820005u;
+                    else{out=normal;status=0;}
+                }
+                const auto count=std::min<size_t>(out.size()+1,0x124);
+                auto destination=ptr(r[1],uint32_t(count),true);
+                std::memcpy(destination,out.c_str(),count);
+            }
+            return status;
+        }();
+    }
     else if(n=="_sceAppMgrGetUserDirPath"){
         // AppMgr 3.74 0x81034994: copies 8 ignored bytes from r3, then core 0x81020be8 with the current user.
         // Null buffer or size < 0x20: 0x80801000; device other than 1 (ur0) or 2 (ux0): 0x80800001. The path

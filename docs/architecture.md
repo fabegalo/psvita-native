@@ -1069,6 +1069,27 @@ anything:
 - Errors: a null buffer or a size below 0x20 is 0x80801000; any other device is
   0x80800001. An error copies out one NUL byte.
 
+**Raw path.** `_sceAppMgrGetRawPath` (AppMgr 0x810344fc, core 0x810222a0) does
+not use AppMgr's mount table. It returns
+`ksceFiosKernelOverlayResolveSync(pid, 0, path, kbuf, min(size, 0x124))`
+unchanged and always copies `min(strnlen(kbuf)+1, 0x124)` bytes out:
+- r3 is read for 16 unused bytes. A path unterminated within 0x124 bytes is
+  0x8002710b, and a null buffer is 0x80820006; neither writes anything.
+- A null path is 0x80820006, and an input that does not fit is 0x80820018.
+  Both write one NUL byte.
+- A normalised path that does not fit is 0x80820005, with the raw input
+  written.
+- The FIOS normaliser (0x8100014c, mode 2) keeps `dev:`, inserts `/`, folds
+  `\` to `/`, collapses runs of separators and drops a trailing one, so
+  `ur0:user/00/x.db` becomes `ur0:/user/00/x.db`. Nothing checks the file or
+  the mount.
+- Every overlay comes from AppMgr process setup (0x8101f7ac): `dev: ->
+  invalid:` for ten devices, unless ACMgr 0x5f9af49c returns 1. It does for an
+  auth id class other than 0x2f/0x21 with attribute byte 0x10 bit 6 clear, which
+  is SceShell's case.
+- Stops: other processes, `.` components, `host0:`, device-less or
+  device-root paths, and any other untraced normaliser branch.
+
 **Times.** exFAT's time source 0x810129e8 calls a hook at 0x8101d008 and falls
 back to 2000-01-01 00:00:00 when the hook is NULL. Nothing in 3.74 installs it:
 there is no store, relocation, export or variable import, and its SceRtc imports

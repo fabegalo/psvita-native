@@ -1931,8 +1931,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         const auto pid=int(process_id(*this,c));
         if(head>1||r[1]!=1||k.display_owner[head][1]!=pid||k.display_owner[head][0]!=-1)
             fault(r[15],head,"unsupported internal display head, plane or ownership");
-        if(!a||!opt||read(opt,4)!=1||read(opt+4,4)!=24||read(a,4)!=24||read(a+12,4)!=0)
-            fault(r[15],a,"unsupported internal framebuffer format or timing");
+        // Display 3.74 0x810041b8 accepts 24- and 28-byte descriptors; a 24-byte one
+        // uses scanout word 0x100000, which a 28-byte one carries at +0x18 (0x81004542).
+        const auto size=a?read(a,4):0;
+        if(!a||!opt||read(opt,4)!=1||(size!=24&&size!=28)||read(opt+4,4)!=size||read(a+12,4)!=0||(size==28&&read(a+24,4)!=0x100000u)){
+            char reason[176];
+            std::snprintf(reason,sizeof reason,"unsupported internal framebuffer format or timing (option %08x %08x, size %u, format %08x, scanout %08x)",
+                          opt?read(opt,4):0,opt?read(opt+4,4):0,size,a?read(a+12,4):0,size==28?read(a+24,4):0x100000u);
+            fault(r[15],a,reason);
+        }
         const auto base=read(a+4,4),stride=read(a+8,4),w=read(a+16,4),h=read(a+20,4);
         if(!base||!w||!h||w>960||h>544||stride<w||stride>2048)
             fault(r[15],a,"invalid internal framebuffer geometry");

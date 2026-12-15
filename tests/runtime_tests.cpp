@@ -749,6 +749,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(apps.active_overlay[1]->base==0x1940&&ipc.scanout==std::vector<uint8_t>{1,2,3,64,128,255},"panel uses live RGB with pitch and full plane alpha independently of HDMI");
     apps.display_color_configured=true;apps.display_invert[0]=1;compose_panel(ipc);
     check(ipc.scanout==std::vector<uint8_t>{254,253,252,191,127,0}&&ipc.read(0x1900,4)==0xff030201,"CSC inversion preserves original pixels");
+    ipc.write(0x1800,28,4);ipc.write(0x1824,28,4);ipc.write(0x1818,0x110000,4);blocked=false;
+    try{submit(1,0x1940);}catch(const Fault& e){blocked=std::string(e.what()).find("scanout 00110000")!=std::string::npos;}
+    check(blocked&&!apps.pending_overlay[1],"a 28-byte descriptor with another scanout word stops before submission");
+    ipc.write(0x1818,0x100000,4);
+    check(!submit(1,0x1940)&&apps.pending_overlay[1]&&apps.pending_overlay[1]->base==0x1940,"a 28-byte descriptor carrying the default scanout word matches the 24-byte form");
+    ipc.write(0x1800,24,4);ipc.write(0x1824,24,4);
     apps.display_owner[0][0]=2;blocked=false;try{compose_panel(ipc);}catch(const Fault&){blocked=true;}
     check(blocked,"a second owned plane cannot be dropped");apps.display_owner[0][0]=-1;
     ipc.imports.emplace(0x320e,Import{0x320e,1,1,"sceCtrlSetButtonRemappingInfo"});

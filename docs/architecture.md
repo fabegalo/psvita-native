@@ -1050,8 +1050,19 @@ never reads r3:
   changes nothing visible.
 - Operations below a regular file.
 - ACMgr access pairs other than level 0x40 with attribute 6.
-- pread/pwrite, getstat-by-fd and ioctls other than 0x1001 on `ur0:`
-  descriptors.
+- getstat-by-fd and ioctls other than 0x1001 on `ur0:` descriptors.
+
+**Positioned I/O.** `_sceIoPread`/`_sceIoPwrite` (0x81002b2a, 0x81002b32)
+copy 16 bytes from r3 and take the s64 offset at +0. With zero bytes they
+return 0, whatever the checks would say (0x81017d32, 0x81017e2a). Otherwise the
+checks run in this order:
+1. The descriptor's own access bit, then ACMgr. A refusal is 0x8001000d.
+2. A negative offset is 0x80010016.
+
+pread at or past the end returns 0; otherwise it returns up to the end. pwrite
+ignores O_APPEND, writes at the offset with the ENOSPC pre-check and zero-fills
+any gap. It returns the full count. Neither call moves the position, because the
+exFAT cores 0x810038f4/0x81003a4c save and restore it.
 
 **Buffer cache ioctl.** vfsIoctl (0x810083b9, 0x81008184) handles 0x1001
 itself; exFAT never sees it. ksceVopOpen gives every ur0 file vnode a cache,

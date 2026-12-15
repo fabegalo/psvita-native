@@ -2783,6 +2783,32 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 if(!result){if(!append)handle.position+=r[2];result=r[2];}
             }
         }
+        else if(n=="_sceIoPread"||n=="_sceIoPwrite"){
+            // IoFileMgr 3.74 0x81002b2a/0x81002b32 copy 16 bytes from r3 and take the s64 offset at +0. With zero bytes the
+            // syscall returns max(result, 0) (0x81017d32/0x81017e2a), so it is 0 whatever the checks say. vfsPread/vfsPwrite
+            // test only their access bit (pwrite ignores O_APPEND), ksceVopPread/Pwrite refuse a negative offset with
+            // EINVAL, and the exFAT cores 0x810038f4/0x81003a4c save and restore the handle position.
+            const bool reading=n=="_sceIoPread";
+            int64_t offset;std::memcpy(&offset,ptr(r[3],16),8);
+            if(!r[2])result=0;
+            else if(!r[1])fault(r[15],im.nid,"null pread/pwrite buffer mapping is not audited");
+            else if(!(handle.flags&(reading?1:2)))result=0x8001000du;
+            else if(!acmgr_allows(*this,c,im.nid,file.attribute,reading?1:2))result=0x8001000du;
+            else if(offset<0)result=0x80010016u;
+            else if(reading){
+                if(uint64_t(offset)>=file.size)result=0;
+                else{
+                    const auto count=std::min<uint64_t>(r[2],file.size-uint64_t(offset));
+                    result=uint32_t(mount.read(file,uint64_t(offset),ptr(r[1],uint32_t(count),true),count));
+                }
+            }
+            else{
+                const auto tick=exfat_generated_tick;
+                // D35: the same ENOSPC pre-check as sceIoWrite; a gap before the data reads as zeroes.
+                result=mount.write(file,uint64_t(offset),ptr(r[1],r[2]),r[2],&tick);
+                if(!result)result=r[2];
+            }
+        }
         else if(n=="_sceIoLseek"||n=="sceIoLseek32"){
             // ksceVopLseek 0x8100e939: SET/CUR/END; a negative or INT64_MAX result is EINVAL. exFAT
             // subtype 2 has no 4 GiB limit, and seeking past the end is allowed.
@@ -2826,7 +2852,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 else fault(r[15],unit,"a buffer cache unit above the mount limit without writers is not audited");
             }
         }
-        else fault(r[15],im.nid,"this descriptor operation on ur0 is not audited (pread/pwrite internals, exFAT time source 0x8101d008, ioctl)");
+        else fault(r[15],im.nid,"this descriptor operation on ur0 is not audited (getstat by descriptor, other ioctls)");
     }
     else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")
             &&kernel_objects->asset_handles.contains(int(r[0]))){

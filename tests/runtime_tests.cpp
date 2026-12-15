@@ -1087,6 +1087,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(call("_sceIoIoctl",{fd,0x1001,0,0x30a40})==0x80010016u,"a null argument is EINVAL");
             for(uint32_t mask:{1u,0xfu}){bool stopped=false;try{ioctl(fd,0x200,mask);}catch(const Fault&){stopped=true;}check(stopped,"other geometry fields stop");}
         }
+        {
+            // _sceIoPread/_sceIoPwrite 0x81002b2a/0x81002b32: s64 offset at +0 of a 16-byte record; the position stays.
+            auto at=[&](int64_t offset){std::memcpy(ipc.ptr(0x30a80,16,true),&offset,8);return 0x30a80u;};
+            const auto position=call("sceIoLseek32",{fd,0,1});
+            check(call("_sceIoPread",{fd,0x30900,4,at(1)})==4&&std::memcmp(ipc.ptr(0x30900,4),"ello",4)==0&&call("_sceIoPread",{fd,0x30900,16,at(8)})==2
+                  &&call("_sceIoPread",{fd,0x30900,16,at(10)})==0&&call("_sceIoPread",{fd,0x30900,16,at(-1)})==0x80010016u&&call("_sceIoPread",{fd,0x30900,0,at(-1)})==0,
+                  "pread clamps at the end; a negative offset is EINVAL unless no byte is asked");
+            check(call("_sceIoPwrite",{fd,0x30800,data("ab"),at(12)})==2&&created->size==14&&call("sceIoLseek32",{fd,0,1})==position,"pwrite grows the file and keeps the position");
+            std::string grown(4,'\0');k.ur0->read(*created,10,grown.data(),4);
+            check(grown==std::string("\0\0ab",4),"the pwrite gap reads as zeroes");
+            const auto reader=open("ur0:shell/r.dat",0x1);
+            check(call("_sceIoPwrite",{reader,0x30800,data("z"),at(0)})==0x8001000du&&call("_sceIoPwrite",{reader,0x30800,0,at(-1)})==0,"pwrite needs write access unless no byte is written");
+            call("sceIoClose",{reader});
+            check(call("_sceIoPwrite",{fd,0x30800,data("x"),at(int64_t(41)*512)})==0x8001001cu&&created->size==14,"pwrite beyond the heap is ENOSPC before any change");
+            k.ur0->resize(*created,10,nullptr);
+        }
         check(call("sceIoSyncByFd",{fd,0})==0&&call("sceIoClose",{fd})==0&&!k.writable_handles.contains(int(fd)),"sync and close release the descriptor");
         check(open("ur0:shell/r.dat",0xa03)==0x80010011u,"CREAT|EXCL on an existing file is EEXIST");
         const auto again=open("ur0:SHELL/R.DAT",0x203);

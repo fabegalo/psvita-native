@@ -1118,6 +1118,16 @@ Timed semaphore waits (`_sceKernelWaitSema` 0x8102a710, core 0x81011bc0):
 - A deadline that falls exactly on the current time (zero timeout, tokens not
   available) depends on an unaudited sysroot process version, so it stops.
 
+Timed event flag waits (`_sceKernelWaitEventFlag` 0x8102a39c, core 0x8100f0e4)
+use the same deadline and write-back scheme:
+- A wake by `SetEventFlag` writes the time left.
+- Expiry writes 0, stores the pattern at expiry in the output (wake hook
+  0x8100ef70) and returns 0x80028005, with no rescan.
+- Deletion reports the pattern at deletion (destructor 0x8100efc4) and the time
+  left.
+- A zero timeout stops: its immediate path keeps the single-waiter ownership,
+  and the boundary case depends on the sysroot version.
+
 Message pipes are byte rings (obj+0x38), with no message boundaries. The vector
 syscalls (Send 0x8102ac94, TrySend 0x8102ad2c, TryReceive 0x8102ae0c) check, in
 order:

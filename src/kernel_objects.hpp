@@ -215,7 +215,7 @@ struct KernelObjects {
     std::map<int,int> event_flag_handles; // sceKernelOpenEventFlag handle -> creator UID
     std::map<int,int> mutex_handles; // sceKernelOpenMutex handle -> creator UID
     uint32_t pipe_bytes=0;
-    struct EventWait {int thread;uint32_t bits,mode,output;};
+    struct EventWait {int thread;uint32_t bits,mode,output;uint32_t timeout_address=0;uint64_t deadline=0;};
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};uint32_t opens=0;};
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.

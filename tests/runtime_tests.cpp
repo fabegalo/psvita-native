@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -817,6 +817,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               worker.cpu.r[15]==0x1001&&ipc.read(0x1620,4)==7,"event wake reports full pattern before consuming bits");
         check(!await_flag(12,3)&&ipc.read(0x1620,4)==4&&!flag_call(3,0x1400)&&!ipc.read(0x1430,4)&&
               !ipc.read(0x1434,4),"immediate WAITOR clears all");
+        {
+            // ThreadMgr 3.74 timed event flag waits (0x8102a39c / core 0x8100f0e4).
+            ipc.write(0x1604,0x1630,4);ipc.write(0x1630,500,4);ipc.microseconds=1000;
+            check(!await_flag(8,1)&&worker.state==Thread::waiting&&worker.wake==1500,"a timed event wait arms an absolute deadline");
+            ipc.microseconds=1200;
+            check(!flag_call(1,8)&&worker.state==Thread::ready&&ipc.read(0x1630,4)==300&&ipc.read(0x1620,4)==8,"a wake writes the time left and the pattern");
+            check(!flag_call(2,0),"clear the pattern");ipc.write(0x1630,500,4);ipc.microseconds=2000;
+            check(!await_flag(16,1)&&!flag_call(1,1)&&worker.state==Thread::waiting,"a non-matching set keeps the timed waiter");
+            ipc.microseconds=2499;expire_event_flag_waits(ipc);check(worker.state==Thread::waiting,"no early event expiry");
+            ipc.microseconds=2500;expire_event_flag_waits(ipc);
+            check(worker.state==Thread::ready&&worker.cpu.r[0]==0x80028005u&&!ipc.read(0x1630,4)&&ipc.read(0x1620,4)==1&&!flag_call(3,0x1400)&&!ipc.read(0x1434,4),
+                  "expiry returns 0x80028005 with no time left and the pattern at expiry");
+            ipc.write(0x1604,0,4);check(!flag_call(2,0),"clear the pattern");
+        }
         check(!await_flag(1,0)&&!flag_call(4,0)&&worker.cpu.r[0]==0x80028006&&worker.state==Thread::ready,
               "deleting an event releases a blocked thread");
     }

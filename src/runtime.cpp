@@ -520,6 +520,19 @@ static void grant_semaphore(Machine& m,int uid){
 }
 // ThreadMgr 3.74 timer callback 0x81010790: an expired waiter leaves the queue with 0x80028005 and a
 // zero time left, then the rescan 0x81011944 grants the waiters behind it that now fit.
+// ThreadMgr 3.74 timer callback 0x81010790 on an event flag wait: time left 0, the wake hook 0x8100ef70
+// writes the pattern at expiry to the output, and the waiter returns 0x80028005; nothing is rescanned.
+void expire_event_flag_waits(Machine& m){
+    for(auto& [uid,flag]:m.kernel_objects->event_flags){
+        std::erase_if(flag.waiting,[&](const auto& wait){
+            if(!wait.deadline||m.microseconds<wait.deadline)return false;
+            auto& thread=m.threads.at(wait.thread);
+            m.write(wait.timeout_address,0,4);if(wait.output)m.write(wait.output,flag.pattern,4);
+            thread.cpu.r[0]=0x80028005u;thread.wake=0;thread.state=Thread::ready;
+            return true;
+        });
+    }
+}
 void expire_semaphore_waits(Machine& m){
     for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
         if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
@@ -1594,21 +1607,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
     }
     else if(n=="_sceKernelWaitEventFlag"){
-        // LibKernel 0x8100a8d4 packs output and timeout into a 16-byte block.
+        // LibKernel 0x8100a8d4 packs output and timeout into a 16-byte block. ThreadMgr 3.74 0x8102a39c copies
+        // the timeout value in before the UID check and copies both results back on every exit; the core
+        // 0x8100f0e4 computes the deadline after its checks.
         ptr(r[3],16);
         const auto output=read(r[3],4),timeout=read(r[3]+4,4);
+        uint32_t timeout_value=0;if(timeout){ptr(timeout,4);timeout_value=read(timeout,4);}
         auto found=kernel_objects->event_flags.find(event_flag_uid(*this,r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
         else if((r[2]&~7u)||(r[2]&6)==6)result=0x80020010u;
         else if(!r[1])result=0x80020005u;
         else if(!(found->second.attributes&0x1000)&&!found->second.waiting.empty())result=0x800280e2u;
-        else if(timeout)fault(r[15],timeout,"timed event flag waits are not implemented");
         else{
             auto& flag=found->second;
-            KernelObjects::EventWait request{current,r[1],r[2],output};
+            KernelObjects::EventWait request{current,r[1],r[2],output,timeout,timeout?microseconds+timeout_value:0};
             if(!consume_event(*this,flag,request)){
+                // A deadline at the current time (zero timeout) depends on the unaudited sysroot process version,
+                // and its immediate path (0x8101041e) keeps the single-waiter ownership.
+                if(timeout&&!timeout_value)fault(r[15],im.nid,"zero event flag timeout is not audited");
                 flag.waiting.push_back(request);
-                threads.at(current).state=Thread::waiting;
+                auto& thread=threads.at(current);thread.state=Thread::waiting;if(timeout)thread.wake=request.deadline;
             }
         }
         if(result&&output)write(output,0,4);
@@ -1635,7 +1653,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(found->first!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened event flag is not audited");
             for(auto& wait:found->second.waiting){
                 auto& thread=threads.at(wait.thread);
-                if(wait.output)write(wait.output,0,4);
+                // The class destructor 0x8100efc4 reports the pattern at deletion.
+                if(wait.output)write(wait.output,found->second.pattern,4);
+                if(wait.deadline){write(wait.timeout_address,uint32_t(wait.deadline>microseconds?wait.deadline-microseconds:0),4);thread.wake=0;}
                 thread.cpu.r[0]=0x80028006u;thread.state=Thread::ready;
             }
             kernel_objects->event_flags.erase(found);
@@ -1648,7 +1668,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             });
             std::erase_if(flag.waiting,[&](const auto& wait){
                 if(!consume_event(*this,flag,wait))return false;
-                threads.at(wait.thread).state=Thread::ready;
+                // The wake's timer cancel 0x8101afb8 writes the time left (0x8101b032).
+                auto& thread=threads.at(wait.thread);thread.state=Thread::ready;
+                if(wait.deadline){write(wait.timeout_address,uint32_t(wait.deadline>microseconds?wait.deadline-microseconds:0),4);thread.wake=0;}
                 return true;
             });
         }
@@ -2906,6 +2928,7 @@ static void run_ready(Machine& machine,unsigned budget){
     check_shell_watchdog(machine,machine.microseconds);
     expire_timers(machine);
     expire_semaphore_waits(machine);
+    expire_event_flag_waits(machine);
     finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){

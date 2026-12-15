@@ -1047,6 +1047,23 @@ stops. That currently means getstat on `ur0:` files.
 Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
 needs a dump and an exFAT image implementation); (c) keep the stop.
 
+### Named kernel objects
+
+ThreadMgr 3.74 opens objects by name through SysMem's published dictionary
+(0x81002708). Only objects created with attribute 0x80 are published there, and
+any process may open them.
+
+The name copy (0x8102c478) reads at most 32 bytes:
+- a null name is 0x80020006;
+- no terminator within 32 bytes is 0xc0024002;
+- an absent or unpublished name is 0x8002450a.
+
+`sceKernelOpenMsgPipe` (0x81016340) also checks the exact class and the open
+count, which is 0x8002450c from 0xf0 when the creator set no limit. It then
+returns a new handle of the same object. Creation accepts no options, so the
+creator's ACMgr requirement never applies. Operations through an opened handle
+stop until each one is audited.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

@@ -679,6 +679,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     endpoint.r[15]=0x3000;endpoint.r[0]=0x1000;endpoint.r[1]=0x40;endpoint.r[2]=0x83;endpoint.r[3]=0x1100;blocked=false;
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&ipc.next_id==next_uid,"unsupported duplicate publication cannot fabricate another object");
     ipc.write(0x1200,56,4);blocked=false;try{pipe_info();}catch(const Fault&){blocked=true;}check(blocked,"unimplemented partial pipe info stops");
+    {
+        // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 over the SysMem published-name lookup 0x81002708.
+        ipc.imports.emplace(0x3030,Import{0x3030,0x859a24b1,0x0e1cb9f6,"sceKernelOpenMsgPipe"});
+        auto open_pipe=[&](const char* name){if(name)std::memcpy(ipc.ptr(0x1e00,std::strlen(name)+1,true),name,std::strlen(name)+1);
+            endpoint.r[15]=0x3030;endpoint.r[0]=name?0x1e00:0;ipc.service(endpoint);return endpoint.r[0];};
+        const auto handle=open_pipe("pipe");
+        check(int(handle)>0&&handle!=pipe_uid&&ipc.kernel_objects->message_pipe_handles.at(int(handle))==int(pipe_uid)&&ipc.kernel_objects->message_pipes.at(int(pipe_uid)).opens==1,
+              "a published pipe opens as a new handle of the same object");
+        check(open_pipe("absent")==0x8002450au&&open_pipe(nullptr)==0x80020006u&&open_pipe("0123456789abcdef0123456789abcdef")==0xc0024002u,"absent, null and over-long names fail");
+        blocked=false;endpoint.r[15]=0x3010;endpoint.r[0]=handle;endpoint.r[1]=0x1300;endpoint.r[2]=0x1200;try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}
+        check(blocked,"operations through an opened handle stop until audited");
+        ipc.kernel_objects->message_pipe_handles.erase(int(handle));ipc.kernel_objects->message_pipes.at(int(pipe_uid)).opens=0;std::memset(ipc.ptr(0x1e00,0x40,true),0,0x40);
+    }
     endpoint.r[15]=0x3020;endpoint.r[0]=pipe_uid;ipc.service(endpoint);ipc.write(0x1200,60,4);
     check(pipe_info()==0xc0028221,"deleted message pipe returns the observed user-handle translation error");
     std::vector<std::string> flag_calls={"_sceKernelCreateEventFlag","sceKernelSetEventFlag","sceKernelClearEventFlag","sceKernelGetEventFlagInfo","sceKernelDeleteEventFlag"};

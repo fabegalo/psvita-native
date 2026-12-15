@@ -1094,6 +1094,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
         int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
     }
+    else if(n=="sceKernelOpenMsgPipe"){
+        // ThreadMgr 3.74 0x81016340: the name copy 0x8102c478 reads at most 32 bytes (null:
+        // 0x80020006, no NUL: 0xc0024002); SysMem 0x81002708 finds only published objects (created
+        // with attribute 0x80) in any process (0x8002450a otherwise), checks the open count
+        // (0x8002450c from 0xf0 without a creator limit) and gives the caller a new handle.
+        std::string name;bool terminated=false;
+        for(unsigned i=0;r[0]&&i<0x20;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}name+=char(byte);}
+        auto& pipes=kernel_objects->message_pipes;
+        auto found=std::find_if(pipes.begin(),pipes.end(),[&](auto& item){return (item.second.attributes&0x80)&&item.second.name==name;});
+        if(!r[0])result=0x80020006u;
+        else if(!terminated)result=0xc0024002u;
+        else if(found==pipes.end())result=0x8002450au;
+        else if(found->second.opens>=0xf0)result=0x8002450cu;
+        else{
+            // Creation accepts no options, so the creator's ACMgr requirement (obj+0x68 bit 0) is clear.
+            // The open notification 0x8101df14 has no observer: message pipe waits are not implemented.
+            const int handle=next_id++;
+            kernel_objects->message_pipe_handles.emplace(handle,found->first);++found->second.opens;result=uint32_t(handle);
+        }
+    }
     else if(n=="sceKernelOpenSema"){
         auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"semaphore lookup name outside supported bounds");
         auto object=std::find_if(semaphores.begin(),semaphores.end(),[&](auto& item){return item.second.name==name&&(item.second.attributes&0x80);});
@@ -1152,6 +1172,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelDeleteMsgPipe"||n=="sceKernelGetMsgPipeInfo"||n=="_sceKernelGetMsgPipeInfo"){
         auto found=kernel_objects->message_pipes.find(int(r[0]));
+        if(kernel_objects->message_pipe_handles.contains(int(r[0])))fault(r[15],im.nid,"operations through an opened message pipe handle are not audited");
         if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
         else if(n=="sceKernelDeleteMsgPipe"){kernel_objects->pipe_bytes-=uint32_t(found->second.buffer.size());kernel_objects->message_pipes.erase(found);}
         else{

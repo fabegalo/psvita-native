@@ -167,6 +167,64 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             stopped=false;try{WritableMount::open(third,fold_ascii);}catch(const Fault&){stopped=true;}
             check(stopped,"metadata without a volume geometry needs an explicit migration");
         }
+        {
+            // D37 FAT16 (exfatfs 3.74 FAT branch) on a 512-byte-cluster test volume: 1 reserved sector, two 1-sector FATs,
+            // a 64-entry root (4 sectors) and 40 clusters.
+            const auto root=base/"fat"/"vd0";fs::create_directories(root);
+            std::ofstream(base/"fat"/"vd0.entries")<<"psvn-exfat-entries 3\nvolume fat16 virtual 0 47 512 1 40 1 1 64\nroot 0 0\nnext 1\n";
+            auto mount=WritableMount::open(root,fold_ascii);
+            check(mount.volume.fat16()&&mount.used_clusters()==0&&mount.free_clusters()==40,"a formatted FAT16 volume keeps its FATs and root outside the heap");
+            check(mount.make_directory({"network"},6,1)==0&&mount.root_end==2&&mount.find({"NETWORK"})->short_name=="NETWORK"&&mount.find({"network"})->end==2
+                  &&mount.used_clusters()==1,"a lower-case name takes a long-name entry and its 8.3 entry; the directory starts after \".\" and \"..\"");
+            const auto& stats=mount.create_file({"network","ifstat.bin"},6,1);
+            check(stats.slot==2&&stats.short_name=="IFSTAT.BIN"&&mount.find({"network"})->end==4&&mount.used_clusters()==1,"a new file owns no cluster");
+            const std::string bytes(192,'\x5a');
+            check(mount.write(stats,0,bytes.data(),bytes.size(),nullptr)==0&&mount.used_clusters()==2,"192 bytes take one cluster");
+            mount.create_file({"NAME.TXT"},6,1);
+            check(mount.find({"name.txt"})->slot==2&&mount.root_end==3,"a valid upper-case 8.3 name is one short entry");
+            mount.create_file({"longfilename.txt"},6,1);mount.create_file({"longfiles.txt"},6,1);
+            check(mount.find({"longfilename.txt"})->short_name=="LONGFI~1.TXT"&&mount.find({"longfiles.txt"})->short_name=="LONGFI~2.TXT"&&mount.root_end==8,
+                  "a lossy name gets a numeric tail, bumped past existing 8.3 entries");
+            for(int i=1;i<=8;i++)mount.create_file({"longfilename"+std::to_string(i)+".txt"},6,1);
+            check(mount.find({"longfilename8.txt"})->short_name=="LONGF~01.TXT"&&mount.root_end==32,"tail digits are written least significant first (counter 10 is ~01)");
+            check(mount.alias({"LONGFI~1.TXT"})==mount.find({"longfilename.txt"})&&mount.alias({"longfi~2.txt"})&&!mount.alias({"NAME.TXT"}),
+                  "an 8.3 alias names its entry in any ASCII case");
+            for(const char* name:{"a+b","a.b.c",".hidden","\xc3\xa9t\xc3\xa9"}){
+                bool stopped=false;try{mount.create_file({name},6,1);}catch(const Fault&){stopped=true;}
+                check(stopped&&!mount.find({name}),"names whose 8.3 alias is pseudo-random or not modelled stop");
+            }
+            check(mount.write(stats,0x100000000ull,"x",1,nullptr)==0x8001001bu&&stats.size==192,"a FAT16 write ending at 4 GiB is EFBIG");
+            mount.rename({"NAME.TXT"},{"network","renamed.txt"});
+            check(mount.find({"network","renamed.txt"})->short_name=="RENAMED.TXT"&&mount.find({"network","renamed.txt"})->slot==4&&mount.find({"network"})->end==6,
+                  "a rename writes a new entry set and 8.3 alias");
+            for(int i=0;mount.root_end<64;i++){char name[8];std::snprintf(name,sizeof name,"F%02d",i);mount.create_file({name},6,1);}
+            check(mount.insertion({"MORE"})==WritableMount::enospc&&mount.make_directory({"MORE"},6,1)==WritableMount::enospc&&mount.used_clusters()==2,
+                  "the fixed root never grows: a full root is ENOSPC and mkdir keeps no cluster");
+            for(const auto& [key,entry]:mount.entries)if(key.find('/')==std::string::npos&&entry.slot==63){mount.remove_file(entry);break;}
+            bool stopped=false;try{mount.insertion({"lower"});}catch(const Fault&){stopped=true;}
+            check(stopped&&mount.insertion({"UPPER"})==0,"a set that only partly fits the root stops; one that fits a freed slot does not");
+            for(int i=0;i<9;i++)mount.create_file({"network","N"+std::to_string(i)},6,1);
+            stopped=false;try{mount.create_file({"network","LAST"},6,1);}catch(const Fault&){stopped=true;}
+            check(stopped&&mount.find({"network"})->clusters==1,"FAT16 directory growth stops");
+            auto again=WritableMount::open(root,fold_ascii);
+            check(again.find({"longfilename8.txt"})->short_name=="LONGF~01.TXT"&&again.root_end==64&&again.used_clusters()==mount.used_clusters()
+                  &&again.find({"network","ifstat.bin"})->size==192,"short names, slots and data persist");
+            for(int stage=1;stage<=3;stage++){
+                static int crash_at;crash_at=stage;
+                WritableMount::checkpoint=[](int at){if(at==crash_at)throw Fault("simulated termination");};
+                bool interrupted=false;try{again.remove_file(*again.find({"network","ifstat.bin"}));}catch(const Fault&){interrupted=true;}
+                WritableMount::checkpoint=nullptr;
+                again=WritableMount::open(root,fold_ascii);
+                check(interrupted&&again.find({"network","ifstat.bin"})&&again.find({"network","ifstat.bin"})->size==192,"an interrupted FAT16 removal is rolled back");
+            }
+            std::ofstream(base/"fat"/"vd0.entries")<<"psvn-exfat-entries 3\nvolume fat16 virtual 0 47 512 1 40 1 1 64\nroot 0 5\nnext 1\n"
+                                                    "d 6 1 1 0 1 2 LONGNA~1 longname\nd 6 1 1 3 1 2 LONGNA~1 LONGNA~1\n";
+            stopped=false;try{WritableMount::open(root,fold_ascii);}catch(const Fault&){stopped=true;}
+            check(stopped,"metadata whose 8.3 aliases name two entries stops");
+            std::ofstream(base/"fat"/"vd0.entries")<<"psvn-exfat-entries 3\nvolume fat16 virtual 0 47 512 1 39 1 1 64\nroot 0 0\nnext 1\n";
+            stopped=false;try{WritableMount::open(root,fold_ascii);}catch(const Fault&){stopped=true;}
+            check(stopped,"a FAT16 cluster count the mount would recount differently stops");
+        }
         // External changes are not transactions: they stop and nothing is touched.
         const auto object=first/"0000000000000001";
         {std::ofstream(object,std::ios::app)<<"x";}
@@ -965,6 +1023,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.media_empty=std::set<std::string>{"mcd","gcd"};
         check(mkdir("ux0:data",6)==0x80010013u&&mkdir("gro0:",6)==0x80010013u,"an empty card slot leaves ux0 and gro0 unmounted");
         k.media_empty.reset();
+        auto& capability=k.processes.at(1).capability;const auto saved=capability;
+        capability.emplace();(*capability)[0]=0x40;
         check(mkdir("ur0:SHELL",6)==0x80010011u&&mkdir("ur0:../shell",6)==0x80010011u,"an existing name in any case is EEXIST, also through '..'");
         bool stopped=false;try{mkdir("sa0:data",6);}catch(const Fault&){stopped=true;}
         check(stopped&&!fs::exists(base/"data"),"read-only and unaudited devices are never written");
@@ -972,8 +1032,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             stopped=false;try{mkdir(name,6);}catch(const Fault&){stopped=true;}
             check(stopped&&k.ur0->entries.size()==1,"exFAT names it rewrites or rejects stop before any change");
         }
-        auto& capability=k.processes.at(1).capability;const auto saved=capability;
-        capability.emplace();(*capability)[0]=0x40;k.rtc_base_tick=1000;
+        k.rtc_base_tick=1000;
         check(mkdir("ur0:app",6)==0&&mkdir("ur0:shell/tabpaper",6)==0&&k.ur0->find({"shell","tabpaper"})&&fs::is_empty(base/"ur0"),"system-level mkdir creates directories in the metadata only");
         const auto* tab=k.ur0->find({"shell","tabpaper"});
         check(tab&&tab->attribute==6&&tab->created==63082281600000000ull&&tab->modified==tab->created&&mkdir("ur0:APP",6)==0x80010011u,
@@ -984,7 +1043,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         stopped=false;try{mkdir("ur0:\xc3\x89T\xc3\x89",6);}catch(const Fault&){stopped=true;}
         check(stopped&&!k.ur0->find({"\xc3\x89T\xc3\x89"}),"a non-ASCII case comparison without the volume up-case table stops");
         (*capability)[0]=0x01;
-        check(mkdir("ur0:level",6)==0x80010016u,"other access levels are EINVAL");
+        check(mkdir("ur0:level",6)==0x8001000du&&!k.ur0->find({"level"}),"other access levels fail the parent check 0x81009160 with EACCES");
+        (*capability)[0]=0x20;
+        check(mkdir("ur0:level",6)==0x8001000du&&mkdir("ur0:shell/level",6)==0x80010002u,"at user level the mount root refuses mkdir and an attribute-6 parent is hidden");
         check(WritableMount::open(base/"ur0",fold_ascii).entries.size()==6,"created directories persist with their metadata");
         {
             // AppMgr 3.74 _sceAppMgrGetUserDirPath 0x81034994 / core 0x81020be8.
@@ -1106,13 +1167,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         {
             // sceIoFlockForSystem 0x8101825d -> core 0x81003214: SQLite's levels for one owner process.
             auto flock=[&](uint32_t descriptor,uint32_t mode){return call("sceIoFlockForSystem",{descriptor,mode,0x12345678,0});};
-            check(flock(fd,0x110)==0x80010016u&&k.file_locks.at(k.writable_handles.at(int(fd)).key).level==0&&k.writable_handles.at(int(fd)).registered,
+            check(flock(fd,0x110)==0x80010016u&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level==0&&k.writable_handles.at(int(fd)).registered,
                   "unlocking without a lock is EINVAL after the descriptor is registered");
             check(flock(fd,0x101)==0&&flock(fd,0x104)==0&&flock(fd,0x104)==0x80010010u&&flock(fd,0x102)==0&&flock(fd,0x101)==0&&flock(fd,0x110)==0,
                   "shared, reserved, exclusive and unlock succeed for one owner; reserved twice is EBUSY");
             check(flock(fd,0x103)==0x80010016u&&flock(fd,0x8)==0x80010016u,"other operations are EINVAL");
             const auto reader=open("ur0:shell/r.dat",0x1);
-            check(flock(reader,0x102)==0&&call("sceIoClose",{reader})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).key).level==0,
+            check(flock(reader,0x102)==0&&call("sceIoClose",{reader})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level==0,
                   "closing a locking descriptor that is not the last releases the owner's lock, also on a read-only descriptor");
             bool stopped=false;try{flock(fd,0x102);flock(fd,0x104);}catch(const Fault&){stopped=true;}
             check(stopped,"reserved while exclusive stops");
@@ -1213,6 +1274,74 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(remove("ur0:friends/db-journal")==0&&!k.ur0->find({"friends","db-journal"}),"level 0x80 shares the system table");
         capability=saved;k.rtc_base_tick.reset();
         k.ur0.reset();fs::remove_all(base);
+    }
+    {
+        // D37 vd0 (FAT16 on sdstor0:int-lp-ign-vshdata) through the same IoFileMgr paths, with the SceShell ifstat.bin
+        // sequence (0x8121494e load, 0x81214a0c save) and the D10 registry guard.
+        namespace fs=std::filesystem;
+        const auto base=fs::temp_directory_path()/("psvn-d37-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        auto make=[&](const char* name){fs::create_directories(base/name/"vd0");
+            std::ofstream(base/name/"vd0.entries")<<"psvn-exfat-entries 3\nvolume fat16 virtual 0 47 512 1 40 1 1 64\nroot 0 0\nnext 1\n";return base/name/"vd0";};
+        auto& k=*ipc.kernel_objects;k.vd0=WritableMount::open(make("one"),fold_ascii); // 0x30000 is mapped by the ur0 block
+        auto& capability=k.processes.at(1).capability;const auto saved=capability;capability.emplace();(*capability)[0]=0x40;
+        unsigned at=0x7800;
+        auto call=[&](const char* name,std::initializer_list<uint32_t> args){
+            ipc.imports.insert_or_assign(at,Import{at,1,1,name});unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
+            endpoint.r[15]=at;ipc.service(endpoint);at+=4;return endpoint.r[0];
+        };
+        auto path=[&](const char* text){std::memcpy(ipc.ptr(0x30000,std::strlen(text)+1,true),text,std::strlen(text)+1);return 0x30000u;};
+        auto open=[&](const char* text,uint32_t flags){return call("_sceIoOpen",{path(text),flags,6,0});};
+        auto stopped=[&](auto&& operation){try{operation();}catch(const Fault&){return true;}return false;};
+        // Load on a first boot: nothing exists yet.
+        check(open("vd0:network/ifstat.bin",1)==0x80010002u&&call("_sceIoRemove",{path("vd0:network/ifstat.bin")})==0x80010002u,"a first boot finds no saved statistics");
+        check(call("_sceIoRmdir",{path("vd0:network/sub")})==0x80010002u&&call("_sceIoRmdir",{path("vd0:")})==0,"rmdir below a missing directory is ENOENT; no components is 0");
+        // Save: mkdir mode 6, open WRONLY|CREAT|TRUNC|0x10000, three 64-byte writes, close.
+        check(call("_sceIoMkdir",{path("vd0:network"),6})==0&&k.vd0->find({"network"})->short_name=="NETWORK","SceShell creates vd0:network itself");
+        const auto fd=open("vd0:network/ifstat.bin",0x10602);
+        for(int i=0;i<3;i++){std::memset(ipc.ptr(0x30800,0x40,true),0x10+i,0x40);check(call("sceIoWrite",{fd,0x30800,0x40})==0x40,"each 64-byte record is written");}
+        check(call("sceIoClose",{fd})==0&&k.vd0->find({"network","ifstat.bin"})->size==192&&k.vd0->used_clusters()==2,"the 192-byte file is the Shell's own output");
+        check(!fs::is_empty(base/"one"/"vd0"),"file contents live in the console's own vd0 directory");
+        // getstat: FAT16 mode, size and DOS times (2000-01-01 from the uninstalled time hook).
+        check(call("_sceIoGetstat",{path("vd0:network/ifstat.bin"),0x30300})==0&&ipc.read(0x30300,4)==0x2006&&ipc.read(0x30308,4)==192
+              &&ipc.read(0x30310,2)==2000&&ipc.read(0x30320,2)==2000&&!ipc.read(0x30326,4),"getstat reports the FAT16 file");
+        check(call("_sceIoGetstat",{path("vd0:NETWORK"),0x30300})==0&&ipc.read(0x30300,4)==0x1006&&ipc.read(0x30308,4)==512,"a directory's size is its cluster chain");
+        // Reload on the next boot.
+        k.vd0=WritableMount::open(base/"one"/"vd0",fold_ascii);
+        const auto reader=open("vd0:network/ifstat.bin",1);
+        check(call("sceIoRead",{reader,0x30900,0x40})==0x40&&ipc.read(0x30900,1)==0x10&&call("sceIoRead",{reader,0x30900,0x40})==0x40&&ipc.read(0x30900,1)==0x11,
+              "a restart reads back what the Shell saved");
+        call("sceIoClose",{reader});
+        check(call("_sceIoRmdir",{path("vd0:network/ifstat.bin")})==0x80010014u,"rmdir of a file is ENOTDIR");
+        k.vd0->make_directory({"network","sub"},6,1);k.vd0->create_file({"network","sub","x"},6,1);
+        check(call("_sceIoRmdir",{path("vd0:network/sub")})==0x8001005au,"rmdir of a non-empty directory is ENOTEMPTY");
+        check(call("_sceIoRemove",{path("vd0:network/sub/x")})==0&&call("_sceIoRmdir",{path("vd0:network/SUB")})==0&&!k.vd0->find({"network","sub"})
+              &&k.vd0->used_clusters()==2,"an emptied directory is removed and its cluster freed");
+        // devctl 0x3001 on vd0: heap bytes, free bytes, cluster size.
+        ipc.write(0x30500,0,4);ipc.write(0x30504,0x30400,4);ipc.write(0x30508,0x18,4);
+        check(call("_sceIoDevctl",{path("vd0:"),0x3001,0,0x30500})==0&&ipc.read(0x30400,4)==40*512&&ipc.read(0x30408,4)==38*512&&ipc.read(0x30410,4)==512,
+              "devctl 0x3001 reports the FAT16 heap");
+        // D10 owns the registry: every spelling of vd0:registry stops, also as a rename target.
+        for(const char* name:{"vd0:registry","vd0:REGISTRY/system.ireg","vd0:Registry/x","vd0:network/../registry"}){
+            check(stopped([&]{open(name,1);})&&stopped([&]{call("_sceIoMkdir",{path(name),6});})&&stopped([&]{call("_sceIoGetstat",{path(name),0x30300});}),
+                  "direct vd0:registry access stops");
+        }
+        check(stopped([&]{std::memcpy(ipc.ptr(0x30100,19,true),"vd0:registry/x.bin",19);call("_sceIoRename",{path("vd0:network/ifstat.bin"),0x30100});})
+              &&k.vd0->find({"network","ifstat.bin"}),"a rename into vd0:registry stops with nothing changed");
+        check(!k.vd0->find({"registry"})&&!fs::exists(base/"one"/"registry"),"no second registry representation is created");
+        // An 8.3 alias would resolve to another entry: it stops instead of reaching it under another key.
+        k.vd0->create_file({"network","longfilename.bin"},6,1);
+        check(stopped([&]{open("vd0:network/LONGFI~1.BIN",1);})&&stopped([&]{call("_sceIoMkdir",{path("vd0:network/longfi~1.bin"),6});}),"a lookup through an 8.3 alias stops");
+        // Consoles are isolated; an interrupted transaction is rolled back on the next boot.
+        check(WritableMount::open(make("two"),fold_ascii).entries.empty(),"another console starts with its own empty vd0");
+        {
+            static int crash_at;crash_at=2;
+            WritableMount::checkpoint=[](int stage){if(stage==crash_at)throw Fault("simulated termination");};
+            const bool interrupted=stopped([&]{open("vd0:network/ifstat.bin",0x602);});
+            WritableMount::checkpoint=nullptr;
+            k.vd0=WritableMount::open(base/"one"/"vd0",fold_ascii);
+            check(interrupted&&k.vd0->find({"network","ifstat.bin"})->size==192&&!fs::exists(base/"one"/"vd0.journal"),"an interrupted truncation is rolled back on the next boot");
+        }
+        capability=saved;k.vd0.reset();fs::remove_all(base);
     }
     ipc.imports.emplace(0x3208,Import{0x3208,1,1,"_sceAppMgrDeclareShellProcess2"});
     auto declare_shell=[&](uint32_t name=0x1600,uint32_t option=0x1200){endpoint.r[15]=0x3208;endpoint.r[0]=name;endpoint.r[1]=option;ipc.service(endpoint);return endpoint.r[0];};

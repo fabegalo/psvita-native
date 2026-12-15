@@ -1384,6 +1384,67 @@ disconnected and never touches the host network.
 - **No host network.** The runtime links no host socket API, and a repository
   test keeps it that way.
 
+### D37 — Persistent writable vd0 per logical console (approved 2026-12-15)
+
+SceShell keeps its saved interface statistics in `vd0:network/ifstat.bin`, and the
+3.74 RegMgr keeps the registry under `vd0:/registry`. The maintainer approved
+one writable, persistent vd0 for each logical console, following D34 and D35.
+- **Shared machinery.** vd0 uses the generic IoFileMgr operations and the D34
+  transactional storage, with the original error codes.
+- **Audited first.** The original formatter, mount table, access checks and
+  volume geometry are audited before any value becomes a parameter. Public
+  documentation describes vd0 as FAT16 of about 31.95 MB. That is only a
+  reference until the binaries confirm it.
+- **First boot only.** vd0 starts empty only on the first boot of a console
+  that has no earlier data. It persists across reboots, rebuilds and firmware
+  updates, and it is never reinitialised automatically.
+- **Nothing fabricated.** The firmware creates and manages its own files, such
+  as `vd0:network` and the 192-byte `ifstat.bin`. No file, statistic or network
+  setting is made up.
+- **One registry.** The D10 registry stays the only source of truth. A direct
+  access to `vd0:registry` stops with a Fault. No alias, case variant,
+  normalised spelling or rename may create a second representation of it.
+  Unifying D10 persistence with `vd0:/registry` waits until the original
+  registry storage format is fully audited.
+- **Isolation and import.** Each console owns its own vd0, outside Git. A real
+  partition can be imported later through an explicit migration that keeps the
+  existing data.
+
+The 3.74 audit behind the implementation:
+- **Mount and format.** vd0 is `exfatvd0` on `sdstor0:int-lp-ign-vshdata`,
+  mounted read-write with device flags 0x106, like ur0. The safemode formatter
+  writes FAT16 with 512-byte sectors, 4 KiB clusters, two FATs, 512 root
+  entries, data aligned to 4 KiB in device sectors, and an empty root with no
+  volume label. The partition size comes from the device's MBR and is in no
+  binary, so the console's size is a virtual profile, labelled as such. The
+  default is 32 MiB placed after the virtual ur0. Laid out by the formatter
+  rules, it gives 8179 clusters (31.95 MiB), but that figure is not presented as
+  a hardware measurement.
+- **Entry sets.** A valid upper-case 8.3 name takes one entry. Any other name
+  takes one long-name entry per 13 UTF-16 units plus the 8.3 entry. A lossy name
+  gets "~N", bumped past existing 8.3 entries, with the digits written least
+  significant first. Names whose alias would take pseudo-random characters
+  (non-ASCII, `+ , ; = [ ]`) stop. Placement is first fit, as on exFAT.
+- **Directories.** The root has 512 fixed slots and never grows: a set that
+  does not fit is ENOSPC. A subdirectory starts with "." and "..", and its size
+  is its cluster chain.
+- **Lookups.** A lookup folds ASCII a-z only and also matches 8.3 aliases. A
+  lookup that would resolve through an alias stops.
+- **Times.** File times use DOS fields without a time zone, from the same
+  uninstalled time hook as exFAT, so they read as 2000-01-01.
+- **Permissions.** Both mount roots carry ACMgr attribute 4, set at mount from
+  the device mode 0x106. mkdir, remove, rmdir and open check the parent with
+  mask 3, which the root grants only at system level.
+
+The implementation:
+- `WritableMount` carries a `fat16` volume line with the reserved sectors, FAT
+  length and root entries, and each record's 8.3 alias.
+- `psvn.py` provisions `vd0` per console through `scripts/vd0_volume.py`.
+- The runtime routes ur0 and vd0 through the same IoFileMgr functions, and adds
+  rmdir.
+- Unestablished FAT16 branches stop: directory growth, a root set that only
+  partly fits, gap writes, sync, and the buffer cache ioctl.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary

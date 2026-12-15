@@ -246,6 +246,9 @@ def main():
     parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
     parser.add_argument('--ur0-partition-offset',type=lambda value:int(value,0),help='virtual storage profile (D35) of a new ur0: partition start in 512-byte sectors')
     parser.add_argument('--ur0-partition-sectors',type=lambda value:int(value,0),help='virtual storage profile (D35) of a new ur0: partition size in 512-byte sectors')
+    parser.add_argument('--vd0',type=Path,default=LOCAL/'consoles/pch-1000/vd0',help='console writable vd0 partition (D37): partition tree, with vd0.entries metadata beside it')
+    parser.add_argument('--vd0-partition-offset',type=lambda value:int(value,0),help='virtual storage profile (D37) of a new vd0: partition start in 512-byte sectors')
+    parser.add_argument('--vd0-partition-sectors',type=lambda value:int(value,0),help='virtual storage profile (D37) of a new vd0: partition size in 512-byte sectors')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
     parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
@@ -918,6 +921,31 @@ def console_ur0(directory,emmc,offset=None,sectors=None):
     return str(directory)
 
 
+def console_vd0(directory,emmc,offset=None,sectors=None):
+    """D37: the console's writable vd0 partition (FAT16 on SdStor `vshdata`).
+
+    Only the first boot of a console without previous vd0 data starts with an empty, freshly laid out volume of the
+    virtual storage profile. An existing partition is used as it is: an incomplete one stops and is never
+    reinitialised, and its geometry changes only through an explicit migration.
+    """
+    import vd0_volume
+    directory=directory.resolve()
+    if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('vd0 must remain in ignored local storage')
+    if 'vshdata' in (declared_absent(emmc) or ()):raise ContentError('vd0 needs the internal vshdata partition, which the console map declares absent')
+    manifest=directory.parent/(directory.name+'.entries')
+    if not directory.exists() and not manifest.exists():
+        try:
+            text=vd0_volume.fresh_manifest(vd0_volume.DEFAULT_OFFSET if offset is None else offset,vd0_volume.DEFAULT_SECTORS if sectors is None else sectors)
+        except vd0_volume.VolumeError as error:raise ContentError(str(error)) from error
+        directory.mkdir(parents=True)
+        manifest.write_bytes(text)
+    elif directory.is_symlink() or not directory.is_dir() or not manifest.is_file():
+        raise ContentError('existing vd0 is incomplete; it is never reinitialised automatically')
+    elif offset is not None or sectors is not None:
+        raise ContentError('the vd0 volume already exists; its geometry changes only through an explicit migration')
+    return str(directory)
+
+
 def console_vs0(directory,inventory):
     if not inventory:raise ContentError('vs0 requires a matching firmware inventory')
     record=json.loads(inventory.read_bytes())
@@ -1042,6 +1070,7 @@ def prepare(args,elf,info):
         command.append(console_sa0(args.sa0) if args.sa0 else '')
         command.append(console_vs0(args.vs0,args.firmware_inventory) if args.vs0 else '')
         command.append(console_ur0(args.ur0,args.emmc,args.ur0_partition_offset,args.ur0_partition_sectors))
+        command.append(console_vd0(args.vd0,args.emmc,args.vd0_partition_offset,args.vd0_partition_sectors))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

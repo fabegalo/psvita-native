@@ -15,17 +15,20 @@ struct VfsPath {std::string device;std::vector<std::string> components;};
 // that are not audited (paths without a device).
 uint32_t parse_vfs_path(const std::string& path,VfsPath& out);
 
-// D35: geometry of one exFAT volume, held with the partition's metadata. The origin says where the numbers come
+// D35/D37: geometry of one writable volume, held with the partition's metadata. The origin says where the numbers come
 // from: "virtual" is a storage profile configured for the logical console (laid out by the audited 3.74 formatter
 // rules), "imported" a real volume's boot sector. Virtual numbers are never measurements of a real console.
+// `format` is "exfat" (ur0, D35) or "fat16" (vd0, D37: fixed root directory, FAT and root outside the cluster heap).
 struct ExfatVolume {
-    std::string origin;
-    uint64_t partition_offset=0;      // partition start on the device (exFAT PartitionOffset), 512-byte sectors
-    uint64_t partition_sectors=0;     // physical partition size (exFAT VolumeLength), 512-byte sectors
+    std::string format="exfat",origin;
+    uint64_t partition_offset=0;      // partition start on the device (exFAT PartitionOffset, FAT HiddenSectors), 512-byte sectors
+    uint64_t partition_sectors=0;     // physical partition size (exFAT VolumeLength, FAT TotSec), 512-byte sectors
     uint32_t bytes_per_sector=0,sectors_per_cluster=0;
     uint64_t cluster_count=0;         // clusters in the cluster heap: the usable capacity
-    uint64_t system_clusters=0;       // allocation bitmaps and up-case table, in use from the format
-    uint64_t root_reserved=0;         // root directory slots the format filled (bitmap, up-case and label entries)
+    uint64_t system_clusters=0;       // exFAT: allocation bitmaps and up-case table, in use from the format
+    uint64_t root_reserved=0;         // exFAT: root directory slots the format filled (bitmap, up-case and label entries)
+    uint64_t reserved_sectors=0,fat_sectors=0,root_entries=0; // FAT16: BPB_RsvdSecCnt, BPB_FATSz16, BPB_RootEntCnt
+    bool fat16() const{return format=="fat16";}
     uint64_t cluster_bytes() const{return uint64_t(bytes_per_sector)*sectors_per_cluster;}
     uint64_t slots_per_cluster() const{return cluster_bytes()/32;}
 };
@@ -47,6 +50,7 @@ struct WritableMount {
         int64_t host_time=0;        // files only: host write time recorded by the last transaction
         uint64_t slot=0;            // first 32-byte entry slot of its entry set in the parent directory
         uint64_t clusters=0,end=0;  // directories only: allocated clusters and the slot of the 0x00 end marker
+        std::string short_name;     // FAT16 only: the 8.3 entry as "BASE.EXT" without padding (lookups also match it)
     };
     static constexpr uint32_t enospc=0x8001001cu;
     // Name equivalence of the partition's filesystem: returns the lookup key of one name.
@@ -70,6 +74,13 @@ struct WritableMount {
     uint64_t used_clusters() const;
     uint64_t free_clusters() const;
     uint64_t data_length(const Entry& entry) const;
+    // 32-byte directory slots of one name's entry set on this volume.
+    uint64_t entry_slots(const std::string& name) const;
+    // FAT16 entry-set insertion (0x810110a8) in a fixed root that cannot take the set: 0 or ENOSPC. Callers check it
+    // before make_directory/create_file/rename, which treat a full root as a failed precondition.
+    uint32_t insertion(const std::vector<std::string>& components) const;
+    // FAT16: an existing sibling whose 8.3 alias equals `name` (FAT search 0x8100f9f4 also matches short entries).
+    const Entry* alias(const std::vector<std::string>& components) const;
     // Preconditions (absent name, existing directory parent) are the caller's audited checks;
     // a violation here is a Fault. Returns 0 or ENOSPC when the new directory's cluster is not available.
     uint32_t make_directory(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick);
@@ -92,7 +103,8 @@ struct WritableMount {
     const Entry& rename(const std::vector<std::string>& from,const std::vector<std::string>& to);
 
 private:
-    struct Placement {uint64_t slot,end,clusters;};
+    struct Placement {uint64_t slot,end,clusters;bool full=false;};
+    std::string short_name(const std::vector<std::string>& components,const std::string& moving) const;
     Placement place(const std::vector<std::string>& components,const std::string& moving={}) const;
     uint32_t space_for(const Entry& file,uint64_t end) const;
     void grow(const std::vector<std::string>& components,const Placement& at,uint64_t reserved) const;

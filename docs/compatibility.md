@@ -20,7 +20,7 @@ USSE shaders; the first milestone stays open until original LiveArea pixels exis
 - installs 127.0.0.0/8 through a PF_ROUTE socket, whose RTM_ADD reply returns to the sender;
 - reads the interface list (lo0 only).
 
-No host network is touched. At 359,480 instructions the Shell opens vd0:network/ifstat.bin, its saved interface statistics. vd0 has no runtime device yet; adding one needs a decision. Runs reach 10–12 GXM scenes and 9–11 displayed frames. A separate isolated check of the 49-instruction PAF matrix routine at 0x8205a819 matched all 16 outputs on 128 inputs. Shared synchronization and sole-overlay RGB scanout have synthetic coverage only |
+No host network is touched. The console's D37 vd0 is a FAT16 volume that starts empty, and SceShell manages vd0:network/ifstat.bin itself. At 359,149 instructions the Shell reads the string key /CONFIG/NET/primary_dns_for_3g. The D10 store holds integers only, so sceRegMgrGetKeyStr stops. Runs reach 10–12 GXM scenes and 9–11 displayed frames. A separate isolated check of the 49-instruction PAF matrix routine at 0x8205a819 matched all 16 outputs on 128 inputs. Shared synchronization and sole-overlay RGB scanout have synthetic coverage only |
 | LEGO The Hobbit PCSB00503 | PKG and its public PARAM.SFO agree on content ID EP1018-PCSB00503_00-LEGOHOBBIT000000 | Version 01.00, category gd, system version word 0x03010000 | Only the package is available locally. No verified entitlement, executable module inventory, game instructions or game pixels |
 
 PCH-1000 is the initial semantic target. PCH-2000 and PS TV, Linux/macOS,

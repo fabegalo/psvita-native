@@ -177,10 +177,14 @@ struct KernelObjects {
     std::optional<std::set<std::string>> emmc_absent;
     // D34 writable internal user partition (ur0:), shared by every process of this console.
     std::optional<WritableMount> ur0;
+    // D37 writable vsh data partition (vd0:, FAT16 on sdstor0:int-lp-ign-vshdata), shared by every process of this console.
+    std::optional<WritableMount> vd0;
     // IoFileMgr 3.74 SceVfsFile objects on ur0: the entry key, file->flags (open flags & 0x4103)
     // and the file position. Descriptors share the kernel handle namespace.
     // registered/locked mirror file[0x27]/file[0x26] of the flock core 0x81003214; locked stays unknown until a lock call succeeds.
-    struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};};
+    // `device` names the writable mount (ur0 or vd0) that `key` belongs to.
+    struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
+        std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
     // IoFileMgr 3.74 flock records, one per file identity: the single owner process and its level
     // (0 none, 1 shared, 2 reserved, 3 exclusive). The last close of the file drops the record.

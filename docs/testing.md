@@ -501,6 +501,23 @@ an incomplete partition and never repairs one. Own regressions cover:
 
 They do not certify exFAT on-disk compatibility.
 
+Console `vd0:` (D37): `run --vd0` (default `.local/consoles/pch-1000/vd0/`) creates
+an empty FAT16 volume of the labelled virtual profile only when the partition and
+`vd0.entries` are both absent. Its regressions cover:
+- the formatter layout, its FAT16 size limits and the refusal to reinitialise
+  (`tests/test_registry_defaults.py`);
+- 8.3 entry sets and aliases (lower-case names, lossy tails, reversed counter
+  digits, names that stop), the fixed 512-slot root and its ENOSPC, `.`/`..`,
+  EFBIG, rename aliases, rollback and ambiguous metadata;
+- the SceShell `ifstat.bin` sequence through the IoFileMgr calls, with a
+  restart, getstat, rmdir (ENOTDIR, ENOTEMPTY), devctl 0x3001, isolation and an
+  interrupted truncation;
+- the D10 registry guard for case variants, `..` spellings, mkdir, getstat and
+  rename targets;
+- lookups through 8.3 aliases, which stop.
+
+They do not certify FAT16 on-disk compatibility.
+
 The offline inventory also reads the `sceKernelBootimageEntries` export from the
 converted bootimage and validates its directory, bounded embedded ELFs, canonical
 device paths and nonoverlapping payloads. It never discovers modules by scanning

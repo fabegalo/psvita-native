@@ -121,6 +121,31 @@ class RegistryDefaultsChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'declares absent'):psvn.console_ur0(second,emmc)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_ur0(Path(directory).parents[2]/'ur0',emmc)
 
+    def test_console_vd0_starts_empty_once_and_is_never_reinitialised(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            base=Path(directory);emmc=base/'emmc';first,second=base/'a'/'vd0',base/'b'/'vd0'
+            self.assertEqual(psvn.console_vd0(first,emmc),str(first.resolve()))
+            # 32 MiB virtual profile laid out by the formatter rules: 8 reserved sectors, 32-sector FATs, 8179 clusters.
+            fresh=b'psvn-exfat-entries 3\nvolume fat16 virtual 4227072 65536 512 8 8179 8 32 512\nroot 0 0\nnext 1\n'
+            self.assertEqual((base/'a'/'vd0.entries').read_bytes(),fresh)
+            self.assertEqual(list(first.iterdir()),[])
+            (base/'a'/'vd0.entries').write_bytes(fresh.replace(b'root 0 0',b'root 0 2')+b'd 6 1 1 0 1 2 NETWORK network\n')
+            self.assertEqual(psvn.console_vd0(first,emmc),str(first.resolve()))
+            self.assertIn(b'network',(base/'a'/'vd0.entries').read_bytes())
+            with self.assertRaisesRegex(ValueError,'explicit migration'):psvn.console_vd0(first,emmc,sectors=0x20000)
+            psvn.console_vd0(second,emmc,0x40,0x20000)
+            self.assertIn(b'volume fat16 virtual 64 131072 512 8 16363 8 64 512',(base/'b'/'vd0.entries').read_bytes())
+            with self.assertRaisesRegex(ValueError,'too small'):psvn.console_vd0(base/'c'/'vd0',emmc,0,0x7000)
+            with self.assertRaisesRegex(ValueError,'too large'):psvn.console_vd0(base/'c'/'vd0',emmc,0,0x81000)
+            self.assertFalse((base/'c'/'vd0').exists())
+            (base/'a'/'vd0.entries').unlink()
+            with self.assertRaisesRegex(ValueError,'never reinitialised'):psvn.console_vd0(first,emmc)
+            self.assertTrue(first.is_dir())
+            emmc.mkdir();(emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\nvshdata absent\n')
+            with self.assertRaisesRegex(ValueError,'declares absent'):psvn.console_vd0(second,emmc)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_vd0(Path(directory).parents[2]/'vd0',emmc)
+
     def test_sa0_is_bound_to_one_installed_revision(self):
         with tempfile.TemporaryDirectory() as directory:
             original=psvn.ROOT

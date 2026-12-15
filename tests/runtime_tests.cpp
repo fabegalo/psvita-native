@@ -10,7 +10,7 @@
 #include <thread>
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
-namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);}
+namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
 namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
@@ -813,7 +813,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     scheduled.run(0x1001,1);check(resumed&&worker_ran,"timed wait schedules independent ready work and resumes original state");
     Machine demand;demand.map(0x5000,4096,6);unsigned starts=0;bool argument_copy=false;
     demand.modules.push_back(Module{"own-caller",0x1001,{}});demand.modules.back().uid=demand.next_id++;
-    demand.modules.push_back(Module{"own-demand-module",0x2001,{}});auto& dynamic=demand.modules.back();dynamic.uid=demand.next_id++;dynamic.dependency=true;dynamic.system_id=0x80000008;
+    demand.modules.push_back(Module{"own-demand-module",0x2001,{}});auto& dynamic=demand.modules.back();dynamic.dependency=true;
+    {register_module_path(demand,1,"vs0:sys/external/own_demand.suprx",true);const uint32_t list[]={1};register_system_module(demand,0x80000008,0x42,list,1);}
     for(unsigned i=0;i<6;i++)demand.write(0x5000+4*i,0x100+i,4);
     demand.write(0x5100,0xdeadbeef,4);demand.write(0x5204,0x5100,4);
     demand.imports.emplace(0x4000,Import{0x4000,1,1,"sceSysmoduleLoadModuleInternalWithArg"});
@@ -821,7 +822,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     demand.native=[&](Machine& m,Cpu& cpu,unsigned){
         if(cpu.r[15]==0x1001){
             check(dynamic.state==ModuleState::mapped&&!starts,"system module remains mapped until original request");
-            cpu.r[0]=dynamic.system_id;cpu.r[1]=24;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[4]=0x12345678;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);
+            cpu.r[0]=0x80000008;cpu.r[1]=24;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[4]=0x12345678;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);
             check(m.threads.at(1).state==Thread::waiting&&dynamic.state==ModuleState::starting&&m.read(0x5100,4)==0xdeadbeef,"caller and output wait for actual module return");m.write(0x5000,0xbad,4);
         }else if(cpu.r[15]==0x2001){
             check(cpu.r[0]==24&&cpu.r[1]!=0x5000,"module receives copied argument size and guest stack pointer");
@@ -831,11 +832,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
         else if(cpu.r[15]==0x1003){
             check(dynamic.initialized()&&dynamic.references==1&&cpu.r[0]==0&&cpu.r[4]==0x12345678&&m.read(0x5100,4)==0,"real initializer completion restores caller with actual result");
-            cpu.r[0]=dynamic.system_id;cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x5200;cpu.r[14]=0x1005;cpu.r[15]=0x4000;m.service(cpu);
-        }else if(cpu.r[15]==0x1005){check(starts==1&&dynamic.references==2,"repeated system load retains a reference without another initialization");m.running=false;}
+            cpu.r[0]=0x80000008;cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x5200;cpu.r[14]=0x1005;cpu.r[15]=0x4000;m.service(cpu);
+        }else if(cpu.r[15]==0x1005){check(starts==1&&dynamic.references==1&&m.kernel_objects->system_modules.at(0x80000008).references==2,"repeated system load retains a reference without another initialization");m.running=false;}
         else throw Fault("unexpected demand-start PC");
     };
     demand.run(0x1001,1);check(argument_copy&&starts==1,"shared scheduler carries demand initialization to original return");
+    // SceSysmodule lists load in order, each module once per process; a repeated ID only gains a reference.
+    Machine lists;lists.map(0x5000,4096,6);std::vector<uint32_t> started;bool lists_checked=false;
+    lists.modules.push_back(Module{"own-image",0x1001,{}});
+    for(uint32_t i=1;i<=3;i++){lists.modules.push_back(Module{"own-list-module",0x2001+0x100*i,{}});lists.modules.back().dependency=true;
+        register_module_path(lists,i,("vs0:sys/external/own"+std::to_string(i)+".suprx").c_str(),true);}
+    {const uint32_t first[]={1,2},second[]={2,3,2};register_system_module(lists,1,1,first,2);register_system_module(lists,4,1,second,3);}
+    blocked=false;try{const uint32_t image[]={0};register_system_module(lists,5,1,image,1);}catch(const Fault&){blocked=true;}check(blocked,"system module lists name only demand-loaded modules");
+    lists.imports.emplace(0x4000,Import{0x4000,1,1,"sceSysmoduleLoadModuleInternal"});
+    lists.native=[&](Machine& m,Cpu& cpu,unsigned){
+        if(cpu.r[15]==0x1001){cpu.r[0]=1;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);check(m.threads.at(1).state==Thread::waiting,"system load waits for the first module_start");}
+        else if((cpu.r[15]&0xff)==0x01&&cpu.r[15]>0x2000){started.push_back((cpu.r[15]-0x2001)/0x100);check(cpu.r[0]==0,"argumentless system loads pass no start arguments");cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
+        else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
+        else if(cpu.r[15]==0x1003){
+            check(cpu.r[0]==0&&started==std::vector<uint32_t>{1,2}&&m.modules[1].load_flags==0x8000,"an ID resumes its caller after its whole list, in class 0x8000");
+            cpu.r[0]=4;cpu.r[14]=0x1005;cpu.r[15]=0x4000;m.service(cpu);
+        }else if(cpu.r[15]==0x1005){
+            check(started==std::vector<uint32_t>{1,2,3}&&m.modules[2].references==3&&m.modules[3].references==1,"shared list modules gain references instead of a second start");
+            cpu.r[0]=1;cpu.r[14]=0x1007;cpu.r[15]=0x4000;m.service(cpu);
+            check(cpu.r[15]==0x1007&&cpu.r[0]==0&&started.size()==3&&m.modules[1].references==1&&m.kernel_objects->system_modules.at(1).references==2,"a loaded ID returns at once with another ID reference");
+            Cpu other;other.r[0]=0x80000009;other.r[15]=0x4000;blocked=false;try{m.service(other);}catch(const Fault&){blocked=true;}check(blocked,"an ID without a prepared list stops");
+            lists_checked=true;m.running=false;
+        }else throw Fault("unexpected system-list PC");
+    };
+    lists.run(0x1001,1);check(lists_checked,"system module lists reach their original callers");
     // D33: a module outside the preload set stays mapped, without a UID or a module-list entry,
     // until an original open names its path; the opener waits for module_start and receives the UID.
     Machine opened;opened.map(0x5000,4096,6);unsigned open_starts=0;bool open_checked=false;

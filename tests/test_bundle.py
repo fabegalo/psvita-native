@@ -228,16 +228,24 @@ class BundleChecks(unittest.TestCase):
             struct.pack_into('<I',image,76,0x09d00006)
             with self.assertRaisesRegex(psvn.ContentError,'segment attributes'):psvn.inspect(image)
 
-    def test_system_module_registration_requires_exact_prepared_dependency(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path=Path(directory)/'library.elf';path.write_bytes(b'own')
-            modules=[(b'',{}),(b'',dict(source=str(path)))]
-            psvn.system_modules(modules,[f'0x80000008={path}'])
-            self.assertEqual(modules[1][1]['system_id'],0x80000008)
-            with self.assertRaisesRegex(psvn.ContentError,'one supplied'):psvn.system_modules(modules,[f'0x8000000c={path}'])
-            modules=[(b'',{}),(b'',dict(source=str(path)))]
-            with self.assertRaisesRegex(psvn.ContentError,'duplicate'):psvn.system_modules(modules,[f'8={path}',f'8={path}'])
-            with self.assertRaisesRegex(psvn.ContentError,'requires'):psvn.system_modules(modules,['invalid'])
+    def test_sysmodule_table_reads_lists_in_load_order(self):
+        # Own ELF with one segment at 0x81000000 laid out like the audited SceSysmodule 3.74 tables.
+        image=bytearray(0x3000)
+        def put(address,fmt,*values):struct.pack_into(fmt,image,address-0x81000000,*values)
+        for index,(name,flags) in enumerate([(b'liba.suprx',0x11),(b'libb.suprx',0x1),(b'libc.suprx',0x5)],1):
+            put(0x81001000+0x20*index,f'{len(name)+1}s',name);put(0x81002048+8*index,'<IHH',0x81001000+0x20*index,len(name)+1,flags)
+        put(0x81002900,'<4B',1,2,3,2)
+        put(0x81002488+8*1,'<IHH',0x81002900,2,1)   # public 1: liba, libb
+        put(0x81002488+8*2,'<IHH',0x81002902,1,1)   # public 2: libc (record flag bit 2)
+        put(0x81002488+8*3,'<IHH',0x81002901,1,0x5) # public 3: entry flag bit 2
+        put(0x81002848+8*8,'<IHH',0x81002903,1,0x42) # internal 8: libb
+        header=bytearray(52+32);header[:7]=b'\x7fELF\x01\x01\x01';struct.pack_into('<IHHH',header,28,52,0,0,0);struct.pack_into('<H',header,44,1)
+        struct.pack_into('<8I',header,52,1,len(header),0x81000000,0x81000000,len(image),len(image),5,0x10)
+        table=psvn.sysmodule_table(bytes(header+image))
+        self.assertEqual(table,{1:dict(flags=1,paths=['vs0:sys/external/libb.suprx','vs0:sys/external/liba.suprx']),
+                                0x80000008:dict(flags=0x42,paths=['vs0:sys/external/libb.suprx'])})
+        with self.assertRaisesRegex(psvn.ContentError,'not ELF32'):psvn.sysmodule_table(b'own')
+
     def root(self,imports=None):
         data=module(imports=imports);_,info=psvn.inspect(data)
         info.update(sha256=hashlib.sha256(data).hexdigest(),profile='PCH-1000')
@@ -307,14 +315,13 @@ class BundleChecks(unittest.TestCase):
                 digest=hashlib.sha256(data).hexdigest();records.append(dict(path=path,elf_sha256=digest))
                 dependencies.append((b'',dict(name=path,source=str(elf),sha256=digest)))
             (folder/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=records)),encoding='utf-8')
-            dependencies[2][1]['system_id']=0x80000008
             def classify(mask):
                 struct.pack_into('<I',image,0x40,mask)
                 modules=[(bytes(image),root)]+[(data,dict(metadata)) for data,metadata in dependencies]
-                self.assertEqual(psvn.module_lifecycles(modules,0x1000),mask)
+                self.assertEqual(psvn.module_lifecycles(modules,0x1000),(mask,{}))
                 return [(m['firmware_path'],m['lifecycle'],m['firmware_revision']) for _,m in modules[1:]]
             self.assertEqual(classify(0x790000),[('os0:us/libkernel.suprx','preload','ab'*32),('vs0:sys/external/libshellsvc.suprx','open','ab'*32),
-                                                 ('vs0:sys/external/libpaf.suprx','system','ab'*32),('vs0:sys/external/np_common_ps4.suprx','open','ab'*32)])
+                                                 ('vs0:sys/external/libpaf.suprx','open','ab'*32),('vs0:sys/external/np_common_ps4.suprx','open','ab'*32)])
             self.assertEqual(classify(0)[1][1],'preload')
             self.assertEqual(psvn.preload_inhibit(bytes(image),root,None),0)
             # A name-gated preload entry and a module without an inventory record stop.

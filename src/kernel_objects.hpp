@@ -167,9 +167,15 @@ struct KernelObjects {
     uint32_t motion_state=0;
     uint16_t motion_device_info_id=0; // SceMotion 3.74 BSS at 0x81011ba4
     // `caller_result` is the waiting caller's r0 once module_start returns (zero for a system
-    // module load, the module UID for an open by path).
-    struct ModuleStart {std::size_t module;int caller;uint32_t result_address,caller_result=0;};
+    // module load, the module UID for an open by path). A system-module request loads
+    // `remaining` in order with the same argument bytes before the caller resumes.
+    struct ModuleStart {std::size_t module=0;int caller=0;uint32_t result_address=0,caller_result=0;
+        uint32_t system_id=0;bool system=false,return_uid=false;std::vector<std::size_t> remaining;std::vector<uint8_t> arguments;};
     std::map<int,ModuleStart> module_starts;
+    // SceSysmodule 3.74 IDs whose whole module list is prepared, in load order, with the
+    // process reference count of the ID.
+    struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};
+    std::map<uint32_t,SystemModule> system_modules;
     // D33: original firmware paths of prepared modules (device form, e.g. vs0:sys/external/x.suprx).
     // Demand modules are outside the process preload set and stay mapped, without a UID or
     // linked exports, until an original open names their path or a system load names their ID.

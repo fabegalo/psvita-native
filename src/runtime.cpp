@@ -120,11 +120,23 @@ void register_module_path(Machine& machine,uint32_t index,const char* path,bool 
        std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;}))throw Fault("invalid or late module path registration");
     paths.emplace(index,KernelObjects::ModulePath{path,demand});
 }
+void register_system_module(Machine& machine,uint32_t identifier,uint32_t flags,const uint32_t* list,uint32_t count){
+    auto& paths=machine.kernel_objects->module_paths;
+    if(!machine.threads.empty()||!count||count>64||machine.kernel_objects->system_modules.contains(identifier))throw Fault("invalid or late system module registration");
+    KernelObjects::SystemModule entry{flags,{},0};
+    for(uint32_t i=0;i<count;i++){
+        auto path=paths.find(list[i]);
+        if(path==paths.end()||!path->second.demand)throw Fault("system module list names a module outside the demand-loaded set");
+        entry.modules.push_back(list[i]);
+    }
+    machine.kernel_objects->system_modules.emplace(identifier,std::move(entry));
+}
 static bool demand_module(const Machine& machine,size_t index){
     auto found=machine.kernel_objects->module_paths.find(index);
     return machine.modules.at(index).system_id||(found!=machine.kernel_objects->module_paths.end()&&found->second.demand);
 }
-static void begin_module_start(Machine&,Cpu&,size_t,uint32_t,uint32_t,uint32_t,bool=false);
+static bool begin_module_start(Machine&,Cpu&,size_t,KernelObjects::ModuleStart);
+static bool continue_system_load(Machine&,Cpu&,KernelObjects::ModuleStart);
 static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";default:return "failed";}}
 static uint32_t process_id(Machine& m,Cpu& c){
     auto owner=m.kernel_objects->thread_process.find(m.current);
@@ -624,18 +636,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             write(r[1],value->second,4);
         }
     }
-    else if(n=="sceSysmoduleLoadModuleInternalWithArg"){
-        auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.system_id==r[0]&&m.system_id;});
-        if(module==modules.end())fault(r[15],im.nid,"system module ID has no verified prepared provider");
-        uint32_t output=0;
-        ptr(r[3],16);if(read(r[3],4))fault(r[15],im.nid,"system module start flags are not implemented");output=read(r[3]+4,4);if(output)ptr(output,4,true);
-        if(r[1]>65536)fault(r[15],im.nid,"module start arguments exceed copy budget");
-        if(r[1])ptr(r[2],r[1]);
-        if(module->state==ModuleState::started){
-            if(module->references>=65535)fault(r[15],im.nid,"system module reference count exceeds supported range");
-            module->references++;if(output)write(output,0,4);
-        }else if(module->state==ModuleState::mapped)begin_module_start(*this,c,size_t(module-modules.begin()),r[1],r[2],output);
-        else fault(r[15],im.nid,"concurrent or failed module start requires explicit lifecycle handling");
+    else if(n=="sceSysmoduleLoadModuleInternal"||n=="sceSysmoduleLoadModuleInternalWithArg"||n=="sceSysmoduleLoadModule"){
+        // SceSysmodule 3.74 0x81000c00/0x81000cfc set bit 30 on internal requests; 0x81000130
+        // selects a public entry by the low half (at most 0x55) or, with bit 31, an internal one
+        // (at most 0x29). An ID already loaded in the process only gains a reference (0x810002c0);
+        // otherwise 0x81000230 loads its list in order, each module once per process.
+        const bool internal=n!="sceSysmoduleLoadModule",with_argument=n.ends_with("WithArg");
+        const uint32_t request=internal?r[0]|0x40000000u:r[0];
+        const uint32_t key=(request&0x80000000u)?0x80000000u|(request&0xffff):request&0xffff;
+        auto entry=kernel_objects->system_modules.find(key);
+        char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",r[0]);
+        if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
+        if((entry->second.flags&2)&&!(request&0x40000000u))fault(r[15],im.nid,"internal system module requested through the public loader is not audited");
+        KernelObjects::ModuleStart load;load.caller=current;load.system=true;load.system_id=key;
+        if(with_argument){
+            ptr(r[3],16);if(read(r[3],4))fault(r[15],im.nid,"system module start flags are not implemented");load.result_address=read(r[3]+4,4);if(load.result_address)ptr(load.result_address,4,true);
+            if(r[1]>65536)fault(r[15],im.nid,"module start arguments exceed copy budget");
+            if(r[1]){auto bytes=ptr(r[2],r[1]);load.arguments.assign(bytes,bytes+r[1]);}
+        }
+        if(entry->second.references){
+            if(entry->second.references>=65535)fault(r[15],im.nid,"system module reference count exceeds supported range");
+            entry->second.references++;if(load.result_address)write(load.result_address,0,4);
+        }else{load.remaining=entry->second.modules;continue_system_load(*this,c,std::move(load));}
     }
     else if(n.starts_with("sceGxm"))result=gxm.service(*this,c,im);
     else if(n=="_sceKernelRegisterLibkernelAddresses"){
@@ -1052,7 +1074,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(r[1]>65536)stop("module start arguments exceed copy budget");
             if(r[1])ptr(r[2],r[1]);
             if(status)ptr(status,4,true);
-            begin_module_start(*this,c,found->first,r[1],r[2],status,true);
+            KernelObjects::ModuleStart open;open.caller=current;open.result_address=status;open.return_uid=true;
+            if(r[1]){auto bytes=ptr(r[2],r[1]);open.arguments.assign(bytes,bytes+r[1]);}
+            if(!begin_module_start(*this,c,found->first,std::move(open))&&status)write(status,0,4);
             result=uint32_t(module.uid);
         }
     }
@@ -2186,19 +2210,41 @@ int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int i
     write(t.cpu.tls+28,std::random_device{}(),4);kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
 }
 // A demand module is loaded here: it receives its UID and its exports become reachable while
-// module_start runs (ModuleMgr links a library at load, before the start).
-static void begin_module_start(Machine& machine,Cpu& caller,size_t index,uint32_t size,uint32_t address,uint32_t output,bool return_uid){
+// module_start runs (ModuleMgr links a library at load, before the start). Returns whether the
+// caller waits for a module_start.
+static bool begin_module_start(Machine& machine,Cpu& caller,size_t index,KernelObjects::ModuleStart request){
     auto& module=machine.modules.at(index);
     if(!machine.threads.contains(machine.current)||machine.kernel_objects->module_starts.size()>=16)machine.fault(caller.r[15],module.uid,"module start caller/nesting outside supported contract");
     if(!module.uid)module.uid=machine.next_id++;
-    if(!module.entry){module.state=ModuleState::started;module.references=1;if(output)machine.write(output,0,4);return;}
-    std::vector<uint8_t> arguments;if(size){auto bytes=machine.ptr(address,size);arguments.assign(bytes,bytes+size);}
-    int owner=machine.current,id=machine.create_thread(module.entry,1024*1024,initial_priority(machine,0x10000100));
-    auto& thread=machine.threads.at(id);auto& cpu=thread.cpu;
-    if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),arguments.data(),size);}
+    // SceSysmodule 3.74 0x81000044: records without flag bit 5 load in ModuleMgr class 0x8000.
+    if(request.system)module.load_flags=0x8000;
+    if(request.return_uid)request.caller_result=uint32_t(module.uid);
+    if(!module.entry){module.state=ModuleState::started;module.references=1;return false;}
+    const auto size=uint32_t(request.arguments.size());
+    int id=machine.create_thread(module.entry,1024*1024,initial_priority(machine,0x10000100));
+    auto& cpu=machine.threads.at(id).cpu;
+    if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),request.arguments.data(),size);}
     cpu.r[0]=size;cpu.r[1]=size?cpu.r[13]:0;
-    machine.kernel_objects->module_starts.emplace(id,KernelObjects::ModuleStart{index,owner,output,return_uid?uint32_t(module.uid):0u});
-    module.state=ModuleState::starting;machine.threads.at(owner).state=Thread::waiting;
+    request.module=index;machine.threads.at(request.caller).state=Thread::waiting;
+    machine.kernel_objects->module_starts.emplace(id,std::move(request));
+    module.state=ModuleState::starting;
+    return true;
+}
+// Loads the rest of a system-module list; returns whether a module_start is pending.
+static bool continue_system_load(Machine& machine,Cpu& caller,KernelObjects::ModuleStart request){
+    while(!request.remaining.empty()){
+        const auto index=request.remaining.front();request.remaining.erase(request.remaining.begin());
+        auto& module=machine.modules.at(index);
+        if(module.state==ModuleState::started){
+            if(module.references>=65535)machine.fault(caller.r[15],uint32_t(module.uid),"module reference count exceeds supported range");
+            module.references++;continue;
+        }
+        if(module.state!=ModuleState::mapped)machine.fault(caller.r[15],uint32_t(module.uid),"concurrent or failed module start requires explicit lifecycle handling");
+        if(begin_module_start(machine,caller,index,request))return true;
+    }
+    machine.kernel_objects->system_modules.at(request.system_id).references=1;
+    if(request.result_address)machine.write(request.result_address,0,4);
+    return false;
 }
 static void finish_module_starts(Machine& machine){
     auto& starts=machine.kernel_objects->module_starts;
@@ -2208,9 +2254,16 @@ static void finish_module_starts(Machine& machine){
         auto& module=machine.modules.at(start->second.module);
         if(thread.exit_status){module.state=ModuleState::failed;machine.fault(thread.cpu.r[15],uint32_t(thread.exit_status),"original module start returned a nonresident/failure status; unload semantics not implemented");}
         module.state=ModuleState::started;module.references=1;
-        if(start->second.result_address)machine.write(start->second.result_address,uint32_t(thread.exit_status),4);
-        auto& caller=machine.threads.at(start->second.caller);caller.cpu.r[0]=start->second.caller_result;caller.state=Thread::ready;
-        start=starts.erase(start);
+        auto request=std::move(start->second);start=starts.erase(start);
+        auto& caller=machine.threads.at(request.caller);
+        if(request.system){
+            if(continue_system_load(machine,caller.cpu,std::move(request))){start=starts.begin();continue;}
+            caller.cpu.r[0]=0;
+        }else{
+            if(request.result_address)machine.write(request.result_address,uint32_t(thread.exit_status),4);
+            caller.cpu.r[0]=request.caller_result;
+        }
+        caller.state=Thread::ready;
     }
 }
 // ThreadMgr 3.74 0x8101a1e8/0x8101a32e: set and pulse both notify with

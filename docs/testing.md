@@ -239,15 +239,15 @@ unresolved/TLS providers. Unknown flags are never stripped to make execution pas
 
 ## Original library execution
 
-For demand-started system libraries, supply the same `--module` and
-`--system-module ID=PATH` registrations to `prepare` and `run`. IDs are audited
-firmware API identifiers, never title profiles. Paf is `0x80000008` and Common
-GUI Dialog is `0x8000000c` in the pinned header/database revision. The exact
-dependency bytes and system ID enter the artifact identity. Registered modules
-remain mapped until an original load request supplies their start arguments.
-The caller cannot observe success before the initializer returns. Own regressions
-cover argument copying, a waiting initializer, callee-saved caller state, actual
-completion/output and repeated load references; they do not certify firmware UI.
+For demand-started system libraries, supply the same `--module` arguments (or
+`--firmware-closure`) to `prepare` and `run`. System-module IDs are read from the
+original SceSysmodule tables in the same firmware inventory (D33), never from
+title profiles. The exact dependency bytes, paths and ID lists enter the artifact
+identity. Registered modules remain mapped until an original load request supplies
+their start arguments. The caller cannot observe success before the initializer
+returns. Own regressions cover argument copying, a waiting initializer, callee-saved
+caller state, actual completion/output, ordered lists and repeated load references.
+They do not certify firmware UI.
 Every `--module` must lie in an extracted firmware tree whose `inventory.json`
 records its path and hash. That record and the root's preload-inhibit word decide
 whether it starts before the entry or waits for an original open by path (D33).

@@ -234,7 +234,7 @@ def main():
     parser.add_argument('--process-budget',choices=['unspecified','full-game','other'],default='unspecified',help='run context: current process budget descriptor class; memory reservations are not yet implemented')
     parser.add_argument('--startup-context',choices=['unspecified','direct-entry'],default='unspecified',help='fresh direct entry supplies a zero wakeup factor before module startup')
     parser.add_argument('--module',type=Path,action='append',default=[],help='original dependency prepared offline in the same console')
-    parser.add_argument('--system-module',action='append',default=[],metavar='ID=PATH',help='register an audited system-module ID for demand start; PATH must also be supplied with --module')
+    parser.add_argument('--firmware-closure',action='store_true',help='also prepare every firmware user module that provides an import of a prepared module (D33)')
     parser.add_argument('--registry-defaults',type=Path,help='verified offline registry-default manifest; unresolved settings still stop')
     parser.add_argument('--product-code',type=lambda value:int(value,0),default=0x104,help='retail SBL product code of the console profile; selects the RegMgr region overlay when the store is created (maintainer choice: 0x104, UC2)')
     parser.add_argument('--clock-store',type=Path,default=LOCAL/'consoles/pch-1000/clock.txt',help='persistent console RTC offset (D11), created at 0 on first run')
@@ -635,16 +635,66 @@ def discover_entries(modules,bindings,extra,folder,aot):
     raise ContentError('offline module reachability did not converge within 128 passes')
 
 
-def system_modules(modules,assignments):
-    used=set()
-    for assignment in assignments:
-        try:
-            key,path=assignment.split('=',1);identifier=int(key,0);path=Path(path).resolve(strict=True)
-        except (ValueError,OSError) as exc:raise ContentError('system module requires ID=existing module path') from exc
-        if not 0<identifier<=0xffffffff or identifier in used:raise ContentError('invalid or duplicate system-module ID')
-        matches=[metadata for _,metadata in modules[1:] if Path(metadata['source']).resolve()==path]
-        if len(matches)!=1 or 'system_id' in matches[0]:raise ContentError('system module must identify one supplied dependency')
-        matches[0]['system_id']=identifier;used.add(identifier)
+# SceSysmodule 3.74 (os0/kd/sysmodule.skprx): module records at 0x81002048 (name pointer,
+# u16 name size, u16 flags); entries for public IDs 1..0x55 at 0x81002488+8*id and for internal
+# IDs 0x80000001..0x80000029 at 0x81002848+8*(id&0xffff): list pointer, u16 count, u16 flags.
+# 0x81000230 walks a list from its last index to its first and loads a record with flag bit 0
+# from vs0:sys/external/<name>. Entry flag bits 2-5, record flag bits 2, 3, 5-8 and records 6
+# and 0x26 take further checks that are not audited, so those IDs are not registered.
+SYSMODULE_374='ce89807ee3d7f1e546a3e33820a14d661f01c9fdb7de3219646e11f632cf8b9a'
+
+
+def sysmodule_table(data):
+    if data[:7]!=b'\x7fELF\x01\x01\x01':raise ContentError('SceSysmodule image is not ELF32')
+    segments=[struct.unpack_from('<8I',data,u32(data,28)+32*i) for i in range(u16(data,44))]
+    def read(address,size):
+        for _,offset,base,_,filesz,*_ in segments:
+            if base<=address and address+size<=base+filesz:return span(data,offset+address-base,size)
+        raise ContentError(f'SceSysmodule table address {address:#x} outside its image')
+    word=lambda address:u32(read(address,4),0)
+    half=lambda address:u16(read(address,2),0)
+    table={}
+    for identifier,entry in [(i,0x81002488+8*i) for i in range(1,0x56)]+[(0x80000000|i,0x81002848+8*i) for i in range(1,0x2a)]:
+        pointer,count,flags=word(entry),half(entry+4),half(entry+6)
+        if not pointer or not count or flags&0x3c:continue
+        paths=[]
+        for index in reversed(read(pointer,count)):
+            record=0x81002048+8*index;record_flags=half(record+6)
+            if not 1<=index<=0x7c or index in (6,0x26) or record_flags&0x1ec or not record_flags&1:paths=None;break
+            name=read(word(record),half(record+4)).split(b'\0')[0].decode('ascii')
+            paths.append('vs0:sys/external/'+name)
+        if paths:table[identifier]=dict(flags=flags,paths=paths)
+    return table
+
+
+# D3: SceGxm and the GPU driver are the shared software GXM of the runtime, not original code.
+RUNTIME_PROVIDED={'os0/us/libgxm_es4.suprx','os0/us/libgpu_es4.suprx'}
+
+
+def firmware_closure(info,paths):
+    """Every firmware user module that provides an import of the root or of a supplied module,
+    transitively, from the inventory beside the root."""
+    found=firmware_module(info)
+    if not found:raise ContentError('--firmware-closure requires the root in a firmware inventory')
+    _,_,root,record=found
+    supplied={Path(path).resolve() for path in paths};providers={};images={}
+    for entry in record['modules']:
+        path=entry['path']
+        if not (path.startswith('vs0/') or path.startswith('os0/us/')) or path in RUNTIME_PROVIDED:continue
+        elf=root/(path+'.elf')
+        if not elf.is_file() or elf.stat().st_size>256*1024*1024:continue
+        try:_,metadata=inspect(elf.read_bytes(),inventory=True)
+        except ContentError:continue
+        images[elf.resolve()]=metadata
+        for library in metadata['exports']:
+            for symbol in library['symbols']:providers.setdefault((library['library'],symbol['nid']),set()).add(elf.resolve())
+    pending=[info]+[images[path] for path in supplied if path in images];seen=set(supplied)|{Path(info['source']).resolve()};added=[]
+    while pending:
+        metadata=pending.pop()
+        for im in metadata['imports']+metadata['variable_imports']:
+            for provider in sorted(providers.get((im['library'],im['nid']),())):
+                if provider not in seen:seen.add(provider);added.append(provider);pending.append(images[provider])
+    return list(paths)+sorted(added)
 
 
 # ModuleMgr 3.74 ksceKernelLoadPreloadingModules (0x81003380) walks the table at 0x8100cf64:
@@ -688,7 +738,7 @@ def firmware_module(metadata):
             revision=record['pup_sha256']
         except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
         if len(matches)!=1:break
-        return matches[0],revision
+        return matches[0],revision,root,record
     return None
 
 
@@ -697,11 +747,13 @@ def module_lifecycles(modules,parameter):
     stay mapped until an original open names their path or a system load names their ID."""
     image,metadata=modules[0]
     mask=preload_inhibit(image,metadata,parameter)
-    paths=set()
+    paths=set();firmware=None
     for _,metadata in modules[1:]:
         found=firmware_module(metadata)
         if not found:raise ContentError(f'{metadata["name"]}: dependency has no firmware inventory identity; its original load path is unknown')
-        path,revision=found;device,_,rest=path.partition('/')
+        path,revision,root,record=found;device,_,rest=path.partition('/')
+        if firmware and firmware[0]!=root:raise ContentError('dependencies come from different firmware inventories')
+        firmware=root,record
         if device not in ('os0','vs0') or not rest or path in paths:raise ContentError(f'{path}: dependency outside the user module partitions or duplicated')
         paths.add(path)
         lifecycle='open'
@@ -710,11 +762,19 @@ def module_lifecycles(modules,parameter):
             if library or attributes&0xc0 or not attributes&0x20 or not attributes&2:
                 raise ContentError(f'{path}: preload condition for attributes {attributes:#x} is not audited')
             lifecycle='preload'
-        if 'system_id' in metadata:
-            if lifecycle=='preload':raise ContentError(f'{path}: system module is also preloaded')
-            lifecycle='system'
         metadata.update(firmware_path=device+':'+rest,firmware_revision=revision,lifecycle=lifecycle)
-    return mask
+    # System-module IDs are registered when every module of their list is prepared and loads on demand.
+    systems={}
+    entry=[e for e in firmware[1]['modules'] if e.get('path')=='bootimage/os0/kd/sysmodule.skprx'] if firmware else []
+    if len(entry)==1 and entry[0].get('elf_sha256')==SYSMODULE_374:
+        data=(firmware[0]/(entry[0]['path']+'.elf')).read_bytes()
+        if hashlib.sha256(data).hexdigest()!=SYSMODULE_374:raise ContentError('SceSysmodule image identity mismatch')
+        index={m['firmware_path']:i for i,(_,m) in enumerate(modules) if i}
+        for identifier,item in sysmodule_table(data).items():
+            if all(path in index and modules[index[path]][1]['lifecycle']!='preload' for path in item['paths']):
+                systems[identifier]=dict(flags=item['flags'],modules=[index[path] for path in item['paths']])
+                for path in item['paths']:modules[index[path]][1]['lifecycle']='system'
+    return mask,systems
 
 
 def registry_manifest(path,product_code=None):
@@ -890,11 +950,10 @@ def console_clock(path,pinned=None):
 
 
 def prepare(args,elf,info):
-    modules,bindings=bundle(elf,info,args.module)
-    system_modules(modules,args.system_module)
+    modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
     parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
-    inhibit=module_lifecycles(modules,parameters[0] if parameters else None) if len(modules)>1 else 0
+    inhibit,systems=module_lifecycles(modules,parameters[0] if parameters else None) if len(modules)>1 else (0,{})
     registry=registry_manifest(args.registry_defaults,args.product_code)
     elf,info=modules[0]
     process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
@@ -914,9 +973,10 @@ def prepare(args,elf,info):
     identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
     identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()).hexdigest()
-    identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256'),**({'system_id':m['system_id']} if 'system_id' in m else {})) for _,m in modules[1:]]
+    identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
     if len(modules)>1:
-        identity['module_lifecycle']=dict(preload_inhibit=inhibit,modules=[{k:m[k] for k in ('firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]])
+        identity['module_lifecycle']=dict(preload_inhibit=inhibit,modules=[{k:m[k] for k in ('firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]],
+                                          system_modules={f'{k:#x}':v for k,v in sorted(systems.items())})
     identity.update(discovery='offline-reachability-v1',extra_entries=extra,
                     shader_preparer_sha256=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest())
     if shaders:
@@ -985,7 +1045,7 @@ def prepare(args,elf,info):
     lines.append('void register_blocked_gxp(Gxm&);')
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
-    if len(modules)>1:lines.append('namespace psvn {void register_module_path(Machine&,uint32_t,const char*,bool);}')
+    if len(modules)>1:lines.append('namespace psvn {void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}')
     for field in ('capability','attribute'):
         if process and field in process:lines.append('namespace psvn {void initialize_process_'+field+'(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
@@ -1018,16 +1078,21 @@ def prepare(args,elf,info):
         for path,(digest,stamp) in before.items():
             if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
-        if 'system_id' in metadata:lines.append(f'm.modules.back().system_id={metadata["system_id"]}u;')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
         if index:lines.append(f'register_module_path(m,{index}u,"{metadata["firmware_path"]}",{str(metadata["lifecycle"]!="preload").lower()});')
         for i,s in enumerate(metadata['segments']):
+            if not s['size']:
+                # A LOAD segment without memory (audiocodec, jpegencarm data) maps nothing.
+                if s['filesz']:raise ContentError(f'{metadata["name"]}: segment file bytes exceed its memory size')
+                continue
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
             lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
             lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{len(data)}u);')
         for im in metadata['imports']:
             name=names.get((im['library'],im['nid']),'unresolved')
             lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    for identifier,item in sorted(systems.items()):
+        lines.append(f'{{static const uint32_t list[]={{{",".join(f"{i}u" for i in item["modules"])}}};register_system_module(m,{identifier:#x}u,{item["flags"]:#x}u,list,{len(item["modules"])}u);}}')
     for stub,target in sorted(bindings.items()):lines.append(f'm.bindings.emplace({stub}u,{target}u);')
     lines+=['}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
     load=folder/'load.cpp'

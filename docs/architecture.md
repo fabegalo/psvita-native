@@ -821,6 +821,29 @@ runs newest first. Paths without a prepared original stop. So do nonzero flags,
 options, repeated opens of a loaded module, failed or nonresident starts, unload
 and TLS providers.
 
+System-module IDs come from the original SceSysmodule 3.74 image named by the
+same inventory. Its ELF hash is checked, and it replaces manual `--system-module`
+registration. The tables used are:
+- Module records at 0x81002048.
+- Public entries at 0x81002488 + 8·ID.
+- Internal entries at 0x81002848 + 8·(ID & 0xffff).
+
+An ID is registered only when its whole list consists of prepared demand modules.
+The rules come from 0x81000130 and 0x81000230:
+- A load walks the list from its last index to its first.
+- Each module loads once per process, from `vs0:sys/external/`, in ModuleMgr
+  class 0x8000. A later list naming the same module adds a module reference.
+- Loading an ID that is already loaded adds only an ID reference.
+- The caller resumes after the last module_start returns.
+
+Entry flag bits 2–5, record flag bits 2, 3 and 5–8, records 6 and 0x26, and
+internal IDs requested through the public loader are not audited, so they stop.
+
+`--firmware-closure` adds, transitively, every inventory user module that exports
+an import of a prepared module. It excludes libgxm_es4 and libgpu_es4, the shared
+software GXM boundary of D3. Identifiable dependencies are therefore prepared in
+one offline pass instead of after successive stops.
+
 Variable imports are still bound offline to provider data that is mapped but not
 yet loaded. The lifecycle state is private runtime state registered by the
 generated loader, so the public ABI, and with it the native object cache, is

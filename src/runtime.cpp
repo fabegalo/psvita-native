@@ -1182,6 +1182,27 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else --semaphores.at(opened->second).opens;
         handles.erase(opened);
     }
+    else if(n=="sceKernelRegisterProcessTerminationCallback"||n=="sceKernelUnregisterProcessTerminationCallback"){
+        // ProcessMgr 3.74 0x81006b18 / 0x81006b24 -> 0x81000d44: pid or callback 0 is 0x80020005, an unknown
+        // process 0x80029001 (0x81000838), a handle of another class 0x80020005. Registration pushes the
+        // callback onto the target's list with no permission, duplicate or count check; unregistration
+        // removes the first match (0x80029005 when none). The process destructor 0x810011c0 would notify each
+        // with the pid; processes are never destroyed here yet.
+        auto process=kernel_objects->processes.find(int(r[0]));
+        if(!r[0]||!r[1])result=0x80020005u;
+        else if(r[0]==0x10005u)fault(r[15],im.nid,"kernel process termination callbacks are not audited");
+        else if(process==kernel_objects->processes.end())result=0x80029001u;
+        else if(!kernel_objects->callbacks.contains(int(r[1]))){
+            if(r[1]>=uint32_t(next_id))fault(r[15],im.nid,"handle translation errors for unknown callback handles are not audited");
+            result=0x80020005u;
+        }
+        else{
+            auto& list=process->second.termination_callbacks;
+            if(n=="sceKernelRegisterProcessTerminationCallback")list.insert(list.begin(),int(r[1]));
+            else if(auto found=std::find(list.begin(),list.end(),int(r[1]));found!=list.end())list.erase(found);
+            else result=0x80029005u;
+        }
+    }
     else if(n=="sceKernelGetMsgPipeCreatorId"){
         // ThreadMgr 3.74 0x8102db04: name copy without the length flag, the published lookup 0x81016460,
         // and obj+0x64, which CreateMsgPipe 0x8101604c sets to the creating process id.

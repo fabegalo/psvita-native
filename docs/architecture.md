@@ -1074,6 +1074,17 @@ They then return a new handle (PUID flag 0x80000) of the same object.
 returns obj+0x64, which CreateMsgPipe (0x8101604c) sets to the creating
 process id.
 
+`sceKernelRegisterProcessTerminationCallback` and its unregister counterpart
+(ProcessMgr 0x81006b18 / 0x81006b24 -> 0x81000d44) check, in order:
+1. pid and callback: zero is 0x80020005;
+2. the process: unknown is 0x80029001;
+3. the callback class: wrong is 0x80020005.
+
+Registration pushes onto the target's list, with no permission, duplicate or
+count check. Unregistration removes the first match, or returns 0x80029005 when
+there is none. The process destructor (0x810011c0) notifies each callback with
+the pid. The runtime does not destroy processes yet.
+
 Timed semaphore waits (`_sceKernelWaitSema` 0x8102a710, core 0x81011bc0):
 - The timeout is copied in before every other check and written back on every
   exit. It stays unchanged unless the wait blocked.

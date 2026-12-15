@@ -804,6 +804,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(create_callback(0x1000,0,0)==0x80020006u&&create_callback(0x1000,0,0x1001)==0x80020006u&&ipc.next_id==next_uid,"callback function must be executable and failures consume no UID");
     auto callback_uid=create_callback(0x1000,0,0x8001);auto& callback=ipc.kernel_objects->callbacks.at(int(callback_uid));
     check(callback.name=="pipe"&&callback.function==0x8001&&callback.argument==0x55&&callback.thread==ipc.current&&!callback.notify_count,"callback binds the creating thread, function and argument");
+    {
+        // ProcessMgr 3.74 0x81000d44 process termination callbacks.
+        ipc.imports.emplace(0x3ec0,Import{0x3ec0,0x2dd91812,0x5ec77870,"sceKernelRegisterProcessTerminationCallback"});
+        ipc.imports.emplace(0x3ed0,Import{0x3ed0,0x2dd91812,0x973a4527,"sceKernelUnregisterProcessTerminationCallback"});
+        auto term=[&](uint32_t call,uint32_t pid,uint32_t cb){endpoint.r[15]=call;endpoint.r[0]=pid;endpoint.r[1]=cb;ipc.service(endpoint);return endpoint.r[0];};
+        const auto pid=uint32_t(ipc.kernel_objects->thread_process.at(ipc.current));
+        check(term(0x3ec0,0,callback_uid)==0x80020005u&&term(0x3ec0,pid,0)==0x80020005u&&term(0x3ec0,0x7777,callback_uid)==0x80029001u,"pid and callback are checked first");
+        check(term(0x3ec0,pid,callback_uid)==0&&term(0x3ec0,pid,callback_uid)==0&&ipc.kernel_objects->processes.at(int(pid)).termination_callbacks.size()==2,"registration has no duplicate check");
+        check(term(0x3ed0,pid,callback_uid)==0&&term(0x3ed0,pid,callback_uid)==0&&term(0x3ed0,pid,callback_uid)==0x80029005u,"unregistration removes one match at a time");
+    }
     ipc.imports.emplace(0x3200,Import{0x3200,1,1,"_sceAppMgrGetStatusByName"});
     auto app_status=[&](){endpoint.r[15]=0x3200;endpoint.r[0]=0;endpoint.r[1]=0x1500;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
     std::memset(ipc.ptr(0x1500,128,true),0xaa,128);

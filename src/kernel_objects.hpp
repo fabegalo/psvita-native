@@ -20,6 +20,8 @@ struct KernelObjects {
     std::optional<NativeBatch> native_batch;
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
+        // ProcessMgr 3.74 list at proc+0x2c8, newest first: callbacks notified with the pid when the process object is destroyed.
+        std::vector<int> termination_callbacks;
         // SceTouch 3.74 0x8100146e..14bc enables region zero on each panel.
         std::array<uint8_t,2> active_touch_regions{1,1};
         // SceTouch 3.74 clears the process record at 0x81001384.

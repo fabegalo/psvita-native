@@ -46,9 +46,13 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==9,"shader registration");
+        check(gxm.shaders.size()==11,"shader registration");
+        auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
         check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
+        check_packed_draw(gxm.shaders[9],gxm.shaders[10],0x400080ffu);
+        check(stopped([&]{check_packed_draw(gxm.shaders[5],gxm.shaders[10],0);})&&stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[6],0);}),
+              "a fragment input stops when the vertex program does not write that output");
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {
             std::array<uint32_t,8> pa{x,0xbf000000u,0x3e800000u,0,0,0x3f000000u,0x3f800000u,0x3e800000u},out{};
             std::array<uint32_t,4> sa{0x3f800000u,0,0x3f000000u,0x3e000000u};
@@ -67,7 +71,6 @@ int main() {
             run(4);
             check(pa[0]==sa[2]&&pa[1]==sa[3]&&pa[2]==0x3f800000u,"packed F16 move preserves bits");
         }
-        auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         auto gxp=gxm.shaders.at(3).gxp;
         // Halfway cases round to even: 1+2^-11 -> 0x3c00, 1+3*2^-11 -> 0x3c02; 2^-25 halfway to the smallest denormal.
         std::array<uint32_t,4> pa{0x3f801000u,0x3f803000u,0x33000001u,0x3f800001u};

@@ -1,6 +1,7 @@
 #include <psvn/runtime.hpp>
 #include "kernel_objects.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -54,15 +55,57 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
     const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
     const auto vp=program(m,c,vobject),fp=program(m,c,fobject);
     const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
-    // Fragment inputs: the audited descriptor iterates the four F32 components of vertex
-    // output o4-o7 into PA0-PA3. Every other input descriptor stops.
-    const uint32_t inputs=m.read(fp.varyings+12,2),outputs=m.read(vp.varyings+19,1);
+    // Vertex outputs: position in o0-o3, then COLOR0 and COLOR1 (four F32 each), then
+    // TEXCOORD0-9 by three vo2 bits each (xy, z, w). The layout must reproduce the program's
+    // own output count; fog, point size, clip and half-packed outputs stop.
+    const uint32_t outputs=m.read(vp.varyings+19,1),vo1=m.read(vp.varyings+16,4)&0xffffffu;
+    const uint32_t vo2=m.read(vp.varyings+20,4),packed=m.read(vp.varyings+24,4);
     if(outputs<4||outputs>vp.code->output)stop("GXP vertex output count is inconsistent");
-    if(inputs>1)stop("GXP fragment programs with several inputs are not implemented");
-    if(inputs){
-        const uint32_t entry=fp.varyings+16+m.read(fp.varyings+16,4);
-        if(m.read(entry,4)!=0x0ed0a00fu||m.read(entry+4,4)||m.read(entry+8,4)!=0x30||m.read(entry+12,4)||outputs<8||fp.code->primary<4)
-            stop("GXP fragment input descriptor is not audited");
+    if(!(vo1&0x1000))stop("GXP vertex program without a position output is not implemented");
+    if(vo1&~0x1c00u)stop("GXP vertex fog, point size, clip or unknown outputs are not implemented");
+    if(vo2>>30)stop("GXP vertex output descriptor has unknown TEXCOORD bits");
+    std::array<std::pair<uint32_t,uint32_t>,12> source{};  // {offset in varyings, components}: COLOR0, COLOR1, TEXCOORD0-9
+    uint32_t at=4;std::vector<unsigned> written;
+    for(unsigned i=0;i<2;i++)if(vo1&(0x800u>>i)){source[i]={at-4,4};at+=4;}
+    for(unsigned i=0;i<10;i++){
+        const uint32_t info=(vo2>>(3*i))&7;
+        if(!info)continue;
+        if(info!=1&&info!=3&&info!=7)stop("GXP vertex TEXCOORD component selections other than xy, xyz and xyzw are not implemented");
+        if((packed>>i)&1)stop("GXP half-packed vertex TEXCOORD outputs are not implemented");
+        source[2+i]={at-4,info==1?2u:info==3?3u:4u};at+=source[2+i].second;
+        written.push_back(i);
+    }
+    if(at!=outputs)stop("GXP vertex output layout does not match its output count");
+    // Fragment inputs: each descriptor iterates one vertex output into consecutive PA
+    // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
+    // position, fog and other formats stop.
+    struct Input {uint32_t offset,components,pa;bool half;};
+    std::vector<Input> iterated;
+    const uint32_t inputs=m.read(fp.varyings+12,2);
+    if(m.read(fp.varyings+8,1))stop("GXP fragment output start other than PA0 is not implemented");
+    for(uint32_t i=0,pa=0;i<inputs;i++){
+        const uint32_t entry=fp.varyings+16+m.read(fp.varyings+16,4)+16*i;
+        const uint32_t attribute=m.read(entry,4),size=m.read(entry+8,4);
+        if(m.read(entry+4,4)||m.read(entry+12,4)||(size&~0x30u))stop("GXP fragment input resource or component state is not implemented");
+        if((attribute&0x40fu)!=0xf)stop("GXP fragment texture-query iterators are not implemented");
+        if((attribute&0x0e000000u)!=0x0e000000u||(attribute&~(0x7ed0f40fu)))stop("GXP fragment input descriptor has unaudited bits");
+        const uint32_t id=attribute&0x4000f000u,type=attribute&0x30100000u,components=((attribute>>22)&3)+1;
+        unsigned slot;
+        if(id==0xa000||id==0xb000)slot=id==0xa000?0:1;
+        else if(id<=0x9000){
+            // The patcher's routing (fragment object +88) names the vertex program's n-th written TEXCOORD.
+            const uint32_t route=m.read(fobject+88+(id>>12),1);
+            if(route>=written.size())stop("GXP fragment TEXCOORD routing names a vertex output that is not written");
+            slot=2+written[route];
+        }
+        else{stop("GXP fragment position, fog or sprite-coordinate inputs are not implemented");return;}
+        const bool color=slot<2,half=type==0x20000000u;
+        if(!half&&type!=(color?0x100000u:0u))stop("GXP fragment input formats other than F32 and F16 are not implemented");
+        const uint32_t registers=((size>>4)&3)+1;
+        if(registers!=(half?(components+1)/2:components))stop("GXP fragment input register count does not match its format");
+        if(source[slot].second<components)stop("GXP fragment input reads a vertex output the vertex program does not write");
+        if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
+        iterated.push_back({source[slot].first,components,pa,half});pa+=registers;
     }
     const uint32_t format=m.read(fobject+100,4);
     if(format!=1||m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4)stop("GXM fragment output conversion other than F16x4 to UCHAR4 is not implemented");
@@ -147,8 +190,14 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
             const double l0=w0/total,l1=w1/total,l2=w2/total;
             const double q=l0*a.inverse_w+l1*b.inverse_w+l2*d.inverse_w;
             std::fill(fpa.begin(),fpa.end(),0u);
-            if(inputs)for(unsigned k=0;k<4;k++)
-                fpa[k]=std::bit_cast<uint32_t>(float((l0*a.varyings[k]*a.inverse_w+l1*b.varyings[k]*b.inverse_w+l2*d.varyings[k]*d.inverse_w)/q));
+            for(const auto& input:iterated)for(uint32_t k=0;k<input.components;k++){
+                const uint32_t n=input.offset+k;
+                // shortcut: perspective-correct interpolation in double, rounded once to F32 (and
+                // then to F16 for an F16 iterator); SGX iterator precision is not hardware-verified.
+                const uint32_t value=std::bit_cast<uint32_t>(float((l0*a.varyings[n]*a.inverse_w+l1*b.varyings[n]*b.inverse_w+l2*d.varyings[n]*d.inverse_w)/q));
+                if(input.half)fpa[input.pa+k/2]|=uint32_t(usse_pack_f16(value))<<(16*(k&1));
+                else fpa[input.pa+k]=value;
+            }
             fp.code->execute(fpa,fsa,{});
             const uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);
             std::memcpy(surface+4*(size_t(y)*context.stride+size_t(x)),&rgba,4);

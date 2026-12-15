@@ -385,7 +385,7 @@ def primary_program(data):
     outputs = 0 if fragment else data[varying + 19]
     count = u32(0x3c)
     start = 0x40 + u32(0x40)
-    if not 1 <= primary <= 128 or max(secondary, outputs) > 128 or not 2 <= count <= 4096:
+    if not 1 <= primary <= 128 or max(secondary, outputs) > 128 or not 1 <= count <= 4096:
         raise ShaderError('unsupported register count or instruction count')
     if start % 4:
         raise ShaderError('unaligned primary USSE code')

@@ -10,7 +10,7 @@ import psvn
 import usse
 
 
-def fixture(flags, primary, secondary, outputs, words):
+def fixture(flags, primary, secondary, outputs, words, texcoords=0):
     code = 0xc0
     data = bytearray(code + 8 * len(words))
     data[:8] = b'GXP\0\1\5\0\0'
@@ -21,7 +21,10 @@ def fixture(flags, primary, secondary, outputs, words):
     struct.pack_into('<I', data, 0x64, secondary)
     if flags & 1:
         data[0x9c+10:0x9c+12] = bytes([1, 4])  # F16x4
-    data[0x9c + 19] = outputs
+    else:
+        # Vertex outputs: position, COLOR0 when the outputs beyond it are not TEXCOORDs.
+        color = 0x800 if outputs >= 8 and not texcoords else 0
+        struct.pack_into('<II', data, 0x9c + 16, outputs << 24 | 0x1000 | color, texcoords)
     struct.pack_into('<' + 'Q' * len(words), data, code, *words)
     return bytes(data)
 
@@ -133,6 +136,14 @@ if __name__ == '__main__':
     programs.append(bytes(varying))
     programs.append(fixture(0x190000, 4, 16, 4, transform()))
     programs.append(fixture(0x190000, 4, 8, 4, modifiers()))
+    # TEXCOORD0 xyzw from F32 vertex outputs, iterated as F16 into PA0-PA1 and written
+    # unchanged as the F16x4 color by a program with no instruction after its phase.
+    programs.append(fixture(0x190004, 4, 4, 8, [0xfa44070000000000, 0x38801521c3080000,
+                            0x08a5118590040001, 0x0883118190568001, 0xfb275000a0200000], texcoords=7))
+    varying = bytearray(fixture(0x181001, 2, 0, 0, [0xfa44070000000000]))
+    struct.pack_into('<II', varying, 0x9c+12, 1, 4)
+    struct.pack_into('<4I', varying, 0x9c+20, 0x2ec0000f, 0, 0x10, 0)
+    programs.append(bytes(varying))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

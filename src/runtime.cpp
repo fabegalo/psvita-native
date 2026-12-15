@@ -1014,6 +1014,12 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             cpu.r[0]=r[1];cpu.r[1]=r[1]?cpu.r[13]:0;thread->second.state=Thread::ready;
         }
     }
+    else if(n=="_sceKernelOpenModule"){
+        // LibKernel 3.74 0x8100a758: path, argument size and pointer, then {flags, option, status}.
+        ptr(r[3],12);
+        fault(r[15],im.nid,("module open is not implemented: "+string(r[0])+" args="+std::to_string(r[1])+" flags="+std::to_string(read(r[3],4))+
+                             " option="+std::to_string(read(r[3]+4,4))+" status="+std::to_string(read(r[3]+8,4))).c_str());
+    }
     else if(n=="sceKernelChangeThreadPriority"){
         // ThreadMgr 3.74 0x8102c58c -> 0x81003cdc: uid 0 names the current thread; relative
         // priorities outside 0x100000e0-0x1000011f fail before the lookup; the converted

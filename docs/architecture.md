@@ -1343,11 +1343,21 @@ disconnected and never touches the host network.
   - close: frees the socket. The key and peer survive until the process ends.
 - **Global control 0x20000020.** It stores a console word (0x8103119c) and
   returns 0.
+- **Loopback interface.** Module start attaches only lo0 (loopattach
+  0x81010a84), with flags 0x8008 and the interface down. Network drivers attach
+  the others. The 'i' ioctls run ifioctl on any socket type, with no privilege
+  check:
+  - an exact-name miss is -6;
+  - SIOCGIFFLAGS copies the 32-byte request back with the flags at +16;
+  - SIOCSIFFLAGS runs if_up and keeps the can't-change mask 0x18f52.
+  SceShell brings lo0 up this way through a UDP socket. A UDP socket attaches
+  and detaches like type 6, with its own pcb zone.
 
 **Implementation.**
 - **State.** `KernelObjects::net` holds the console's descriptor table, cursors
   and control word. `Process::net` holds the per-process context.
-- **Supported calls.** Socket, ioctl and close are modelled for AF_INET type 6.
+- **Supported calls.** Socket, ioctl and close are modelled for AF_INET types 2
+  and 6, along with the lo0 flag ioctls.
 - **Stops.** Other domains, types, protocols and ioctls stop. So do the
   32-socket privilege check and the abort calls.
 - **No host network.** The runtime links no host socket API, and a repository

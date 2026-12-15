@@ -2230,8 +2230,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 const uint32_t domain=r[1],type=r[2],protocol=r[3];
                 if(domain!=2)fault(r[15],domain,"SceNetPs socket domains other than AF_INET are not audited");
                 if(protocol)fault(r[15],protocol,"SceNetPs pffindproto (nonzero protocol) is not audited");
+                // UDP attach 0x81029346 reserves the same buffers and takes an in_pcb (zone 0x8102f134); its
+                // 160 refusal needs a 'P' 0x801050d8 registration, which stops before it can exist.
                 if(type==0||type==4||type==5||type==8||type>10)result=uint32_t(-43);
-                else if(type!=6)fault(r[15],type,"SceNetPs AF_INET socket type other than 6 is not audited");
+                else if(type!=6&&type!=2)fault(r[15],type,"SceNetPs AF_INET socket type other than 2 and 6 is not audited");
                 else{
                     std::string label;
                     for(uint32_t i=0;i<31;i++){const auto byte=read(r[0]+i,1);if(!byte)break;label+=char(byte);}
@@ -2251,7 +2253,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             // 0x810065b8 (no pool check) -> 0x810084e8: soclose runs the type-6 PRU_DETACH 0x81027e4e, which
             // frees only the pcb; 0x810010fc clears the slot and the caller's count. The P2P key and peer
             // records stay with the process until it ends.
-            if(socket->second.type!=6)fault(r[15],socket->second.type,"SceNetPs close of a non-type-6 socket is not audited");
+            // An unconnected UDP socket detaches the same way (in_pcbdetach 0x8101b12c), without the linger wait.
+            if(socket->second.type!=6&&socket->second.type!=2)fault(r[15],socket->second.type,"SceNetPs close of this socket type is not audited");
             net.sockets.erase(socket);
             auto& context=kernel_objects->processes.at(int(pid)).net;if(context&&context->sockets)context->sockets--;
             result=0;
@@ -2267,7 +2270,36 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             else if((cmd&0x80000000u)&&length&&!r[2])result=uint32_t(-14);
             else{
                 const uint8_t group=uint8_t(cmd>>8);
-                if(group=='i'||group=='r')fault(r[15],cmd,"SceNetPs interface and route ioctls are not audited");
+                if(group=='i'){
+                    // ifioctl 0x8100fab8 for any socket type, with no privilege check. ifunit 0x8100f864 matches
+                    // if_xname exactly over the ifnet list (no match is -6); an all-digit name is an index lookup.
+                    if(cmd==0xc0086914u||cmd==0xc0086924u||cmd==0x80206979u||cmd==0x8020697au||cmd==0xc00c6978u)
+                        fault(r[15],cmd,"SceNetPs interface list and cloner ioctls are not audited");
+                    if(length!=32||!(cmd&0x80000000u))fault(r[15],cmd,"SceNetPs interface ioctl layout is not audited");
+                    std::array<uint8_t,32> request;std::memcpy(request.data(),ptr(r[2],32),32);
+                    std::string name;for(int i=0;i<16&&request[i];i++)name+=char(request[i]);
+                    if(!name.empty()&&std::all_of(name.begin(),name.end(),[](char x){return x>='0'&&x<='9';}))
+                        fault(r[15],cmd,"SceNetPs interface index lookup is not audited");
+                    auto& interfaces=kernel_objects->net.interfaces;
+                    auto nic=std::find_if(interfaces.begin(),interfaces.end(),[&](const auto& i){return i.name==name;});
+                    if(nic==interfaces.end())result=uint32_t(-6);
+                    else if(cmd==0xc0206911u){
+                        // SIOCGIFFLAGS: the flags at +16; IN|OUT copies the 32 bytes back.
+                        std::memcpy(request.data()+16,&nic->flags,4);std::memcpy(ptr(r[2],32,true),request.data(),32);result=0;
+                    }
+                    else if(cmd==0x80206910u){
+                        // SIOCSIFFLAGS: if_up 0x8100f848 sets UP and notifies routing sockets (none exist yet),
+                        // then flags = (cur & 0x18f52) | (new & ~0x18f52); loioctl returns 0 for this command.
+                        uint32_t flags;std::memcpy(&flags,request.data()+16,4);
+                        if(nic->name!="lo0")fault(r[15],cmd,"SceNetPs driver nic ioctl is not audited");
+                        if((nic->flags&1)&&!(flags&1))fault(r[15],cmd,"SceNetPs if_down is not audited");
+                        if(!(nic->flags&1)&&(flags&1))nic->flags|=1;
+                        nic->flags=(nic->flags&0x18f52u)|(flags&~0x18f52u);result=0;
+                    }
+                    else fault(r[15],cmd,"SceNetPs interface ioctl is not audited");
+                }
+                else{
+                if(group=='r')fault(r[15],cmd,"SceNetPs route ioctls are not audited");
                 if(socket->second.type!=6||cmd!=0x802450c9u)fault(r[15],cmd,"SceNetPs socket ioctl is not audited");
                 std::array<uint8_t,36> buffer;std::memcpy(buffer.data(),ptr(r[2],36),36);
                 auto& context=kernel_objects->processes.at(int(pid)).net;
@@ -2280,6 +2312,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                     else if(peer->key==context->key)peer->references++;
                     else{peer->key=context->key;peer->references=1;}
                     result=0;
+                }
                 }
             }
         }

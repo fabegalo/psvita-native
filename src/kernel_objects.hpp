@@ -191,7 +191,11 @@ struct KernelObjects {
     // 128..1023) and [0x8102e01c] (game fds 0..127), and the global control word 0x8103119c.
     // It has no host interface: nothing here opens a host socket or sends a packet.
     struct NetSocket {uint32_t owner;uint16_t type;std::string label;};
-    struct NetStack {std::map<int,NetSocket> sockets;uint32_t nongame_cursor=0x37f,game_cursor=0x7f,control=0;};
+    // Interfaces are the ifnet list 0x8102ec20: module start attaches only the loopback (loopattach 0x81010a84,
+    // static ifnet 0x8102ec30, "lo0", flags 0x8008 LOOPBACK|MULTICAST, down); drivers attach the others.
+    struct NetInterface {std::string name;uint32_t flags;};
+    struct NetStack {std::map<int,NetSocket> sockets;uint32_t nongame_cursor=0x37f,game_cursor=0x7f,control=0;
+        std::vector<NetInterface> interfaces{{"lo0",0x8008}};};
     NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};

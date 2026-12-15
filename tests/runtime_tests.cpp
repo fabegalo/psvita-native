@@ -1997,7 +1997,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(ioctl(130,0x802450c9u,0x6c20)==0&&context.peers.size()==1&&context.peers[0].references==2,"the same key refreshes the loopback record");
             model_query.write(0x6c30,0x11111111u,4);
             check(ioctl(128,0x802450c9u,0x6c20)==0&&context.peers[0].references==1&&context.peers[0].key[0]==0x11,"a new key replaces the record's key");
-            check(stops([&]{ioctl(128,0x802450c8u,0x6c20);})&&stops([&]{ioctl(128,0xc0206921u,0x6c20);}),"unaudited socket ioctls stop");
+            check(stops([&]{ioctl(128,0x802450c8u,0x6c20);})&&stops([&]{ioctl(128,0xc020720au,0x6c20);}),"unaudited socket ioctls stop");
             k.processes.emplace(2,KernelObjects::Process{});k.thread_process[model_query.current]=2;
             check(ioctl(128,0x802450c9u,0x6c20)==uint32_t(-9)&&close(128)==uint32_t(-9)&&k.processes.at(2).net->peers.empty(),"another process cannot use the descriptor");
             check(socket(0x6c00,2,6,0)==131&&k.net.sockets.at(131).owner==2,"the fd table is shared by the console");
@@ -2006,6 +2006,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.net.sockets.erase(131);k.thread_process[model_query.current]=1;k.processes.erase(2);
             check(close(128)==0&&!k.net.sockets.contains(128)&&context.sockets==1&&close(128)==uint32_t(-9),"close releases the descriptor and the count");
             check(context.flags==1&&context.peers.size()==1,"the loopback key outlives the socket");
+            {
+                // The loopback interface that module start attaches, brought up through a UDP socket.
+                check(k.net.interfaces.size()==1&&k.net.interfaces[0].name=="lo0"&&k.net.interfaces[0].flags==0x8008,"module start attaches only lo0, down");
+                const uint32_t udp=socket(0x6c00,2,2,0);
+                check(udp==132&&k.net.sockets.at(udp).type==2,"an AF_INET datagram socket takes the next fd");
+                std::memset(model_query.ptr(0x6c40,32,true),0,32);std::memcpy(model_query.ptr(0x6c40,4,true),"lo1",4);model_query.write(0x6c5c,0x5a5a5a5au,4);
+                check(ioctl(udp,0xc0206911u,0x6c40)==uint32_t(-6),"an unknown interface is -6");
+                model_query.write(0x6c40,0x00306f6cu,4);
+                check(ioctl(udp,0xc0206911u,0x6c40)==0&&model_query.read(0x6c50,4)==0x8008&&model_query.read(0x6c5c,4)==0x5a5a5a5au,"SIOCGIFFLAGS returns the flags and the caller's other bytes");
+                model_query.write(0x6c50,0x8049u,4);
+                check(ioctl(udp,0x80206910u,0x6c40)==0&&k.net.interfaces[0].flags==0x8009,"SIOCSIFFLAGS brings lo0 up and keeps RUNNING unchangeable");
+                check(ioctl(udp,0xc0206911u,0x6c40)==0&&model_query.read(0x6c50,4)==0x8009,"the new flags are read back");
+                model_query.write(0x6c50,0x8008u,4);
+                check(stops([&]{ioctl(udp,0x80206910u,0x6c40);}),"bringing an interface down stops");
+                model_query.write(0x6c40,0x30u,4);
+                check(stops([&]{ioctl(udp,0xc0206911u,0x6c40);})&&stops([&]{ioctl(udp,0xc0086914u,0x6c40);}),"index lookups and interface lists stop");
+                check(close(udp)==0&&!k.net.sockets.contains(int(udp)),"the datagram socket closes");
+                k.net.interfaces[0].flags=0x8008;context.sockets=1;
+            }
             {
                 // A second logical console has its own stack.
                 Machine console;Cpu console_cpu;console.process_budget=ProcessBudget::other;

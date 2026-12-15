@@ -100,13 +100,20 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             base=Path(directory);emmc=base/'emmc';first,second=base/'a'/'ur0',base/'b'/'ur0'
             self.assertEqual(psvn.console_ur0(first,emmc),str(first.resolve()))
-            self.assertEqual((base/'a'/'ur0.entries').read_bytes(),b'psvn-exfat-entries 2\nnext 1\n')
+            self.assertEqual((base/'a'/'ur0.entries').read_bytes(),
+                             b'psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n')
             self.assertEqual(list(first.iterdir()),[])
-            (base/'a'/'ur0.entries').write_bytes(b'psvn-exfat-entries 2\nnext 1\nd 6 1 1 app\n')
+            (base/'a'/'ur0.entries').write_bytes(b'psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 6\nnext 1\nd 6 1 1 3 1 0 app\n')
             self.assertEqual(psvn.console_ur0(first,emmc),str(first.resolve()))
             self.assertIn(b'app',(base/'a'/'ur0.entries').read_bytes())
-            psvn.console_ur0(second,emmc)
+            with self.assertRaisesRegex(ValueError,'explicit migration'):psvn.console_ur0(first,emmc,sectors=0x100000)
+            psvn.console_ur0(second,emmc,0x40,0x100000)
+            self.assertIn(b'virtual 64 1048576 512 64 16379 3 3',(base/'b'/'ur0.entries').read_bytes())
             self.assertEqual(list(second.iterdir()),[])
+            (base/'b'/'ur0.entries').write_bytes(b'psvn-exfat-entries 2\nnext 1\n')
+            with self.assertRaisesRegex(ValueError,'migrate it'):psvn.console_ur0(second,emmc)
+            with self.assertRaisesRegex(ValueError,'under 1 MiB'):psvn.console_ur0(base/'c'/'ur0',emmc,0,2047)
+            self.assertFalse((base/'c'/'ur0').exists())
             (base/'a'/'ur0.entries').unlink()
             with self.assertRaisesRegex(ValueError,'never reinitialised'):psvn.console_ur0(first,emmc)
             self.assertTrue(first.is_dir())

@@ -291,8 +291,8 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     // exFAT 0x8100a4c1 converts the mode before the directory lookup.
     uint32_t attribute=0;
     if(auto error=fs_attribute(m,c,nid,mode,attribute))return error;
-    mount.make_directory(target.components,attribute,exfat_generated_tick);
-    return 0;
+    // D35: one cluster for the directory (0x810087aa), ENOSPC 0x8001001c when none is free.
+    return mount.make_directory(target.components,attribute,exfat_generated_tick);
 }
 // IoFileMgr 3.74 ksceIoOpen (0x810004a5) -> vfsOpen 0x81008b35 on the D34 writable partition.
 // IoFileMgr 3.74 remove worker 0x81006a58 on ur0: parse, walk (a missing or read-refused directory is ENOENT, a
@@ -361,7 +361,7 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
         if((flags&0xa00)==0xa00)return 0x80010011u; // 0x810090ac
         if(!acmgr_allows(m,c,nid,existing->attribute,access))return 0x8001000du;
         // 0x81009000: O_TRUNC is a chstat to size 0. ur0 is writable, so EROFS does not apply.
-        if(flags&0x400){const auto tick=exfat_generated_tick;mount.resize(*existing,0,&tick);}
+        if(flags&0x400){const auto tick=exfat_generated_tick;mount.resize(*existing,0,&tick);} // a shrink always fits
     }else{
         // 0x81008e4a: the same mode mask as mkdir, then ksceVopCreate -> exFAT 0x8100a69d.
         if(!(mode&0x00f101ffu)||(mode&0xff0efe00u))return 0x80010016u;
@@ -2497,6 +2497,29 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // Sysmem 0x81006c2d is nonzero only for thread state 0x30, which no guest thread here carries.
         if(long_name)result=0x8002710bu;
         else if(cmd&0xe00)fault(r[15],cmd,"access-checked devctl commands are not audited");
+        else if(device=="ur0:"&&cmd==0x3001){
+            // D35 free-space query: user core 0x81016b10 prefills the kernel output with 0xff and copies all of it back
+            // only on success; exFAT devctl 0x8100978d checks ACMgr "ur0:" (flags 0x106: access level 0x40/0x80 or self
+            // capability bit 1), then outlen 0x18 or 0x28 (EINVAL otherwise, input unchecked). Filler 0x81008a90: +0 heap
+            // bytes, +8 free clusters (no reserve: devctl 0x3004 is never issued here) times the cluster size, +0x10 the
+            // cluster size; +0x14 keeps the prefill. ur0 (device 0x600) gets no ux0 32 MiB deduction.
+            if(!kernel_objects->ur0)fault(r[15],cmd,"console has no writable ur0 partition (D34)");
+            const auto& mount=*kernel_objects->ur0;
+            const uint32_t outlen=read(r[3]+8,4);
+            const auto level=syscall_access_level(*this,c,im.nid);
+            if(!buf)fault(r[15],cmd,"ur0 devctl without an output buffer is not audited");
+            else if(level!=0x40&&level!=0x80)fault(r[15],level,"ACMgr ur0 devctl self-capability check is not modelled");
+            else if(outlen!=0x18&&outlen!=0x28)result=0x80010016u;
+            else if(outlen==0x28)fault(r[15],cmd,"ur0 devctl 0x3001 long form reports the VolumeSerialNumber, which the volume does not hold");
+            else{
+                std::array<uint8_t,0x18> out;out.fill(0xff);
+                const uint64_t cluster=mount.volume.cluster_bytes(),total=cluster*mount.volume.cluster_count,free=cluster*mount.free_clusters();
+                const auto size=uint32_t(cluster);
+                std::memcpy(out.data(),&total,8);std::memcpy(out.data()+8,&free,8);std::memcpy(out.data()+0x10,&size,4);
+                std::memcpy(ptr(buf,0x18,true),out.data(),0x18);
+                result=0;
+            }
+        }
         else if(device!="sdstor0:")fault(r[15],cmd,("devctl device is not audited: "+device).c_str());
         else if(!r[2]||arglen>0x400||buf)fault(r[15],cmd,"SdStor devctl argument shape is not audited");
         // SdStor 3.74 vfs_devctl 0x810035d1.
@@ -2610,9 +2633,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 const bool append=handle.flags&0x100;
                 const auto at=append?file.size:handle.position;
                 const auto tick=exfat_generated_tick;
-                mount.write(file,at,ptr(r[1],r[2]),r[2],&tick);
-                if(!append)handle.position+=r[2];
-                result=r[2];
+                // D35: the pre-check 0x81003a4c returns ENOSPC before any byte is written.
+                result=mount.write(file,at,ptr(r[1],r[2]),r[2],&tick);
+                if(!result){if(!append)handle.position+=r[2];result=r[2];}
             }
         }
         else if(n=="_sceIoLseek"||n=="sceIoLseek32"){
@@ -2723,10 +2746,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 else if(!acmgr_allows(*this,c,im.nid,entry->attribute,1))result=0x80010002u;
             }
             if(!result){
-                if(entry->directory)fault(r[15],im.nid,("directory size is the exFAT DataLength, which depends on the undecided ur0 cluster size: "+path).c_str());
                 static constexpr std::array<uint32_t,8> modes{0x186,0x106,0x186,0x106,0x106,0x104,0x006,0x004};
                 const uint32_t mode=modes[entry->attribute&7]|(entry->directory?0x1000u:0x2000u);
-                const uint64_t size=entry->size;
+                // A directory's size is its stream DataLength: whole clusters, never shrinking (D35).
+                const uint64_t size=k.ur0->data_length(*entry);
                 auto seconds=[](uint64_t tick){return tick-tick%1000000;};
                 std::memcpy(stat.data(),&mode,4);std::memcpy(stat.data()+8,&size,8);
                 for(auto [offset,tick]:{std::pair{0x10,entry->created},std::pair{0x20,entry->created},std::pair{0x30,entry->modified}}){

@@ -492,7 +492,11 @@ an incomplete partition and never repairs one. Own regressions cover:
 - mkdir, open and remove error codes, including `RDWR|CREAT` keeping contents
   and ENOTDIR below a file;
 - read/write positions, O_APPEND, zero-filled gaps, lseek limits, truncation,
-  and unmounted card devices.
+  and unmounted card devices;
+- D35 geometry: the formatter layout and cluster count, entry-set slots, first
+  fit over removed entries, directory growth and DataLength, file clusters,
+  ENOSPC before any change, devctl 0x3001, persistence and the explicit
+  migration of version 2 metadata (`tests/test_ur0_volume.py`).
 
 They do not certify exFAT on-disk compatibility.
 

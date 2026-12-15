@@ -187,13 +187,70 @@ fs::path WritableMount::object_path(uint64_t object) const{
 
 std::string WritableMount::serialize() const{
     std::ostringstream output;
-    output<<"psvn-exfat-entries 2\nnext "<<next_object<<'\n';
+    const auto& v=volume;
+    output<<"psvn-exfat-entries 3\nvolume exfat "<<v.origin<<' '<<v.partition_offset<<' '<<v.partition_sectors<<' '<<v.bytes_per_sector<<' '<<v.sectors_per_cluster<<' '
+          <<v.cluster_count<<' '<<v.system_clusters<<' '<<v.root_reserved<<"\nroot "<<root_clusters<<' '<<root_end<<"\nnext "<<next_object<<'\n';
     for(const auto& [k,entry]:entries){
         char attribute[16];std::snprintf(attribute,sizeof attribute,"%x",entry.attribute);
-        if(entry.directory)output<<"d "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.path<<'\n';
-        else output<<"f "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.object<<' '<<entry.size<<' '<<entry.host_time<<' '<<entry.path<<'\n';
+        if(entry.directory)output<<"d "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.slot<<' '<<entry.clusters<<' '<<entry.end<<' '<<entry.path<<'\n';
+        else output<<"f "<<attribute<<' '<<entry.created<<' '<<entry.modified<<' '<<entry.slot<<' '<<entry.object<<' '<<entry.size<<' '<<entry.host_time<<' '<<entry.path<<'\n';
     }
     return output.str();
+}
+
+// exFAT 3.74 entry set (0x81011cbe): a file entry, a stream extension and one name entry per 15 UTF-16 units.
+static uint64_t entry_slots(const std::string& name){
+    uint64_t units=0;
+    for(const auto c:name){const auto byte=uint8_t(c);if((byte&0xc0)!=0x80)units+=byte>=0xf0?2:1;}
+    return 2+(units+14)/15;
+}
+
+static std::string parent_key(const std::string& key){
+    const auto at=key.rfind('/');
+    return at==std::string::npos?std::string():key.substr(0,at);
+}
+
+static uint64_t clusters_for(uint64_t bytes,uint64_t cluster){return (bytes+cluster-1)/cluster;}
+
+uint64_t WritableMount::used_clusters() const{
+    uint64_t used=volume.system_clusters+root_clusters;
+    for(const auto& [k,entry]:entries)used+=entry.directory?entry.clusters:clusters_for(entry.size,volume.cluster_bytes());
+    return used;
+}
+
+uint64_t WritableMount::free_clusters() const{return volume.cluster_count-used_clusters();}
+
+uint64_t WritableMount::data_length(const Entry& entry) const{return entry.directory?entry.clusters*volume.cluster_bytes():entry.size;}
+
+// Entry-set placement of 0x810110a8 in the parent of `components`: first fit over contiguous free slots (deleted
+// entries) before the 0x00 end marker; otherwise the set starts at the free run ending at the marker and a new
+// marker is written after it. Growth is one cluster per slot written past the directory (0x8100ffd4).
+WritableMount::Placement WritableMount::place(const std::vector<std::string>& components) const{
+    const auto parent=key({components.begin(),components.end()-1});
+    uint64_t clusters=root_clusters,end=root_end;
+    std::vector<std::pair<uint64_t,uint64_t>> used;
+    if(parent.empty()){if(volume.root_reserved)used.emplace_back(0,volume.root_reserved);}
+    else{const auto& owner=entries.at(parent);clusters=owner.clusters;end=owner.end;}
+    for(const auto& [k,entry]:entries)if(k!=key(components)&&parent_key(k)==parent)used.emplace_back(entry.slot,entry.slot+entry_slots(split(entry.path).back()));
+    std::sort(used.begin(),used.end());
+    const auto need=entry_slots(components.back());
+    uint64_t cursor=0;
+    for(const auto& [first,last]:used){
+        if(first>=cursor+need)return {cursor,end,clusters};
+        cursor=std::max(cursor,last);
+    }
+    if(end>=cursor+need)return {cursor,end,clusters};
+    const auto marker=cursor+need;
+    return {cursor,marker,std::max(clusters,(marker+1+volume.slots_per_cluster()-1)/volume.slots_per_cluster())};
+}
+
+// Write and truncate pre-checks 0x81003a4c / 0x81004644: the end must fit in the cluster heap and the clusters it
+// adds must be free. Both stop before any byte changes.
+uint32_t WritableMount::space_for(const Entry& file,uint64_t end) const{
+    const auto cluster=volume.cluster_bytes();
+    if(end>cluster*volume.cluster_count)return enospc;
+    const auto need=clusters_for(end,cluster),have=clusters_for(file.size,cluster);
+    return need>have&&need-have>free_clusters()?enospc:0;
 }
 
 // Journal: the manifest before the transaction and, per touched object, how to undo it.
@@ -283,16 +340,30 @@ WritableMount WritableMount::open(const fs::path& root,Fold fold){
         return read_all(mount.manifest);
     }();
     std::istringstream input(text);
-    std::string magic,word;unsigned version=0;
-    if(!(input>>magic>>version)||magic!="psvn-exfat-entries"||version!=2||!(input>>word>>mount.next_object)||word!="next")
+    std::string magic,word,kind;unsigned version=0;
+    if(!(input>>magic>>version)||magic!="psvn-exfat-entries")
         throw Fault("writable partition metadata is missing or unsupported; the partition is left untouched");
+    if(version==2)throw Fault("writable partition metadata predates the D35 volume geometry; migrate it explicitly (scripts/ur0_volume.py)");
+    auto& v=mount.volume;
+    if(version!=3||!(input>>word>>kind>>v.origin>>v.partition_offset>>v.partition_sectors>>v.bytes_per_sector>>v.sectors_per_cluster>>v.cluster_count>>v.system_clusters>>v.root_reserved)
+       ||word!="volume"||kind!="exfat"||(v.origin!="virtual"&&v.origin!="imported")
+       ||!(input>>word>>mount.root_clusters>>mount.root_end)||word!="root"||!(input>>word>>mount.next_object)||word!="next")
+        throw Fault("writable partition metadata is missing or unsupported; the partition is left untouched");
+    // exFAT 3.74 mount (0x81013f00) accepts 512..2048-byte sectors and a cluster shift sum of at most 25.
+    const bool sector=v.bytes_per_sector==512||v.bytes_per_sector==1024||v.bytes_per_sector==2048;
+    const bool cluster=v.sectors_per_cluster&&!(v.sectors_per_cluster&(v.sectors_per_cluster-1))&&v.cluster_bytes()<=(1u<<25);
+    if(!sector||!cluster||!v.cluster_count||v.cluster_count*v.sectors_per_cluster*(v.bytes_per_sector/512)>v.partition_sectors
+       ||!mount.root_clusters||mount.root_end<v.root_reserved||mount.root_end>=mount.root_clusters*v.slots_per_cluster())
+        throw Fault("writable partition volume geometry is invalid; the partition is left untouched");
     std::string line;std::getline(input,line);
     std::set<uint64_t> objects;
     while(std::getline(input,line)){
         std::istringstream fields(line);Entry entry;char type=0;std::string attribute;
-        if(!(fields>>type>>attribute>>entry.created>>entry.modified)||(type!='d'&&type!='f'))
+        if(!(fields>>type>>attribute>>entry.created>>entry.modified>>entry.slot)||(type!='d'&&type!='f'))
             throw Fault("writable partition metadata record is invalid");
         entry.directory=type=='d';entry.attribute=uint32_t(std::stoul(attribute,nullptr,16));
+        if(entry.directory&&(!(fields>>entry.clusters>>entry.end)||!entry.clusters||entry.clusters*v.cluster_bytes()>0x10000000u||entry.end>=entry.clusters*v.slots_per_cluster()))
+            throw Fault("writable partition metadata directory record is invalid");
         if(!entry.directory&&(!(fields>>entry.object>>entry.size>>entry.host_time)||!entry.object||entry.object>=mount.next_object||!objects.insert(entry.object).second))
             throw Fault("writable partition metadata file record is invalid");
         if(fields.get()!=' ')throw Fault("writable partition metadata record is invalid");
@@ -320,6 +391,17 @@ WritableMount WritableMount::open(const fs::path& root,Fold fold){
         auto owner=mount.entries.find(k.substr(0,parent));
         if(owner==mount.entries.end()||!owner->second.directory)throw Fault("writable partition metadata parent is not a directory");
     }
+    // Entry sets lie before their directory's end marker and never overlap; the clusters fit the heap.
+    std::map<std::string,std::vector<std::pair<uint64_t,uint64_t>>> sets;
+    if(v.root_reserved)sets[""].emplace_back(0,v.root_reserved);
+    for(const auto& [k,entry]:mount.entries)sets[parent_key(k)].emplace_back(entry.slot,entry.slot+entry_slots(split(entry.path).back()));
+    for(auto& [parent,used]:sets){
+        const auto end=parent.empty()?mount.root_end:mount.entries.at(parent).end;
+        std::sort(used.begin(),used.end());
+        for(std::size_t i=0;i<used.size();i++)
+            if(used[i].second>end||(i&&used[i].first<used[i-1].second))throw Fault("writable partition metadata entry slots are invalid");
+    }
+    if(mount.used_clusters()>v.cluster_count)throw Fault("writable partition metadata uses more clusters than the volume holds");
     mount.verify();
     return mount;
 }
@@ -364,7 +446,10 @@ WritableMount::Entry& WritableMount::entry(const Entry& file){
     return found->second;
 }
 
-void WritableMount::make_directory(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick){
+// mkdir 0x810086d8: one zeroed cluster for the new directory (ENOSPC when none is free), then its entry set in the
+// parent. When the parent cannot grow, 3.74 frees the new cluster and returns ENOSPC, but whether the slots already
+// written stay on disk is not established (0x810123b2), so that case stops.
+uint32_t WritableMount::make_directory(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick){
     if(components.empty()||find(components)||!std::all_of(components.begin(),components.end(),valid_name))
         throw Fault("writable partition directory creation precondition failed");
     std::string path;
@@ -374,9 +459,14 @@ void WritableMount::make_directory(const std::vector<std::string>& components,ui
         path=owner->path+'/';
     }
     path+=components.back();
+    if(!free_clusters())return enospc;
+    const auto at=place(components);
+    grow(components,at,1);
     begin({});
-    entries.emplace(key(components),Entry{path,true,attribute,tick,tick});
+    commit_placement(components,at);
+    entries.emplace(key(components),Entry{path,true,attribute,tick,tick,0,0,0,at.slot,1,0});
     commit();
+    return 0;
 }
 
 const WritableMount::Entry& WritableMount::create_file(const std::vector<std::string>& components,uint32_t attribute,uint64_t tick){
@@ -389,15 +479,34 @@ const WritableMount::Entry& WritableMount::create_file(const std::vector<std::st
         path=owner->path+'/';
     }
     path+=components.back();
+    const auto at=place(components);
+    grow(components,at,0);
     const auto object=next_object;
     begin({Undo{object,true}});
     const auto host=object_path(object);
     if(fs::exists(host))throw Fault("writable partition object id is already in use");
     {HostFile file(host,"wb");file.durable();file.close();}
     ++next_object;
-    auto& created=entries.emplace(key(components),Entry{path,false,attribute,tick,tick,object,0,host_time(host)}).first->second;
+    commit_placement(components,at);
+    auto& created=entries.emplace(key(components),Entry{path,false,attribute,tick,tick,object,0,host_time(host),at.slot}).first->second;
     commit();
     return created;
+}
+
+// Directory growth that cannot be allocated, or that reaches the 256 MiB exFAT directory limit (0x8100dd34), is
+// ENOSPC in 3.74 with an unestablished partial entry set on disk: it stops instead.
+void WritableMount::grow(const std::vector<std::string>& components,const Placement& at,uint64_t reserved) const{
+    const auto parent=key({components.begin(),components.end()-1});
+    const auto clusters=parent.empty()?root_clusters:entries.at(parent).clusters;
+    if(at.clusters==clusters)return;
+    if(at.clusters*volume.cluster_bytes()>=0x10000000u||at.clusters-clusters+reserved>free_clusters())
+        throw Fault("exFAT directory growth without space leaves an unestablished partial entry set (0x810123b2)");
+}
+
+void WritableMount::commit_placement(const std::vector<std::string>& components,const Placement& at){
+    const auto parent=key({components.begin(),components.end()-1});
+    if(parent.empty()){root_clusters=at.clusters;root_end=at.end;return;}
+    auto& owner=entries.at(parent);owner.clusters=at.clusters;owner.end=at.end;
 }
 
 void WritableMount::remove_file(const Entry& file){
@@ -433,8 +542,9 @@ uint64_t WritableMount::read(const Entry& file,uint64_t offset,void* buffer,uint
     return length;
 }
 
-void WritableMount::write(const Entry& file,uint64_t offset,const void* data,uint64_t length,const uint64_t* modified){
+uint32_t WritableMount::write(const Entry& file,uint64_t offset,const void* data,uint64_t length,const uint64_t* modified){
     auto& target=entry(file);
+    if(auto error=space_for(target,offset+length))return error;
     std::string previous;
     if(offset<target.size){previous.resize(std::size_t(std::min(length,target.size-offset)));read(target,offset,previous.data(),previous.size());}
     begin({Undo{target.object,false,target.size,target.host_time,offset,std::move(previous)}});
@@ -452,10 +562,12 @@ void WritableMount::write(const Entry& file,uint64_t offset,const void* data,uin
     target.host_time=host_time(host);
     if(modified)target.modified=*modified;
     commit();
+    return 0;
 }
 
-void WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* modified){
+uint32_t WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* modified){
     auto& target=entry(file);
+    if(size>target.size)if(auto error=space_for(target,size))return error;
     std::string previous;
     if(size<target.size){previous.resize(std::size_t(target.size-size));read(target,size,previous.data(),previous.size());}
     begin({Undo{target.object,false,target.size,target.host_time,size,std::move(previous)}});
@@ -476,6 +588,7 @@ void WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* modif
     target.host_time=host_time(host);
     if(modified)target.modified=*modified;
     commit();
+    return 0;
 }
 
 void WritableMount::set_modified(const Entry& file,uint64_t tick){

@@ -45,7 +45,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         // D34 persistent mount: first boot, second boot, isolation, transactions, refusal to repair.
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-d34-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";return root;};
+        auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 0 64 512 1 40 2 3\nroot 1 3\nnext 1\n";return root;};
         auto first=make_console("first"),second=make_console("second");
         auto contents=[](WritableMount& mount,std::vector<std::string> path){
             const auto* file=mount.find(path);std::string bytes(file?file->size:0,'\0');
@@ -123,6 +123,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
              try{mount.remove_directory({"shell"});}catch(const Fault&){blocked=true;}
              mount.remove_directory({"EMPTY"});check(blocked&&!mount.find({"empty"}),"only an empty directory is removed");}
             check(!WritableMount::open(first,fold_ascii).find({"empty"}),"a directory removal persists");
+        }
+        {
+            // D35 exFAT accounting on a 512-byte-cluster test volume (16 slots per cluster, 40 clusters, 2 system
+            // clusters, 3 reserved root slots): entry sets of 2 + ceil(units/15) slots, first fit before the end marker,
+            // one directory cluster per overflow, files ceil(size/cluster), ENOSPC before any change.
+            auto third=make_console("third");
+            auto mount=WritableMount::open(third,fold_ascii);
+            check(mount.used_clusters()==3&&mount.free_clusters()==37,"a formatted volume holds its system clusters and one root cluster");
+            for(const char* name:{"a","b","c","d"})mount.make_directory({name},6,1);
+            check(mount.root_end==15&&mount.root_clusters==1&&mount.find({"d"})->slot==12,"entry sets follow the reserved root slots");
+            mount.make_directory({"e"},6,1);
+            check(mount.root_end==18&&mount.root_clusters==2&&mount.used_clusters()==3+1+5,"the end marker past the last cluster grows the directory");
+            mount.remove_directory({"b"});
+            const auto& small=mount.create_file({"f"},6,2);
+            check(small.slot==6&&mount.root_end==18&&mount.used_clusters()==3+1+4,"a removed entry's slots are reused first fit, and rmdir frees its clusters");
+            mount.create_file({std::string(16,'n')},6,3);
+            check(mount.find({std::string(16,'n')})->slot==18&&mount.root_end==22,"a 16-unit name needs four slots and skips a three-slot hole");
+            check(mount.write(small,0,"x",1,nullptr)==0&&mount.write(small,511,"y",1,nullptr)==0&&mount.used_clusters()==3+1+4+1,"bytes within one cluster use one cluster");
+            check(mount.write(small,512,"z",1,nullptr)==0&&mount.used_clusters()==3+1+4+2&&mount.data_length(*mount.find({"a"}))==512,"the next byte takes a second cluster; a directory's size is its DataLength");
+            const auto before=mount.free_clusters();
+            check(mount.write(small,40*512,"!",1,nullptr)==WritableMount::enospc&&small.size==513,"a write past the heap is ENOSPC with nothing written");
+            check(mount.write(small,(before+2)*512,"!",1,nullptr)==WritableMount::enospc&&mount.resize(small,(before+2)*512+1,nullptr)==WritableMount::enospc&&small.size==513,
+                  "a write or extension needing more clusters than are free is ENOSPC");
+            check(mount.resize(small,(before+2)*512,nullptr)==0&&!mount.free_clusters(),"the last free cluster can be used");
+            check(mount.make_directory({"g"},6,4)==WritableMount::enospc&&!mount.find({"g"}),"mkdir without a free cluster is ENOSPC");
+            bool stopped=false;try{mount.create_file({"h"},6,5);mount.create_file({"i"},6,5);mount.create_file({"j"},6,5);mount.create_file({"k"},6,5);}catch(const Fault&){stopped=true;}
+            check(stopped&&mount.root_end<32,"directory growth without space stops instead of guessing the partial entry set");
+            check(mount.resize(small,1,nullptr)==0&&mount.free_clusters()==before+1,"shrinking frees the tail clusters");
+            auto again=WritableMount::open(third,fold_ascii);
+            check(again.used_clusters()==mount.used_clusters()&&again.volume.origin=="virtual"&&again.root_end==mount.root_end,"the volume and its allocation persist");
+            std::ofstream(base/"third"/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";
+            stopped=false;try{WritableMount::open(third,fold_ascii);}catch(const Fault&){stopped=true;}
+            check(stopped,"metadata without a volume geometry needs an explicit migration");
         }
         // External changes are not transactions: they stop and nothing is touched.
         const auto object=first/"0000000000000001";
@@ -907,7 +940,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         // D34 _sceIoMkdir on the console's writable ur0 (IoFileMgr 3.74 0x81001da1 -> 0x810090b5).
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-d34-mkdir-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";
+        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 0 64 512 1 40 2 3\nroot 1 3\nnext 1\n";
         auto& k=*ipc.kernel_objects;k.ur0=WritableMount::open(base/"ur0",fold_ascii);
         k.ur0->make_directory({"shell"},6,1);ipc.map(0x30000,4096,6);
         ipc.imports.emplace(0x3a10,Import{0x3a10,0xf2ff276e,0x8f1acc32,"_sceIoMkdir"});
@@ -962,7 +995,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 endpoint.r[15]=0x3f50;endpoint.r[0]=0x30000;endpoint.r[1]=0x30300;ipc.service(endpoint);return endpoint.r[0];};
             check(getstat("ur0:user/03/missing/friends.db")==0x80010002u&&getstat("ur0:user/03/x")==0x80010002u&&!ipc.read(0x30300,4)&&!ipc.read(0x30354,4),
                   "getstat of a missing ur0 entry is ENOENT with a zeroed stat");
-            stopped=false;try{getstat("ur0:user/03");}catch(const Fault&){stopped=true;}check(stopped,"getstat of a directory stops until the ur0 cluster size is decided");
+            check(getstat("ur0:user/03")==0&&ipc.read(0x30300,4)==0x1006&&ipc.read(0x30308,4)==512&&!ipc.read(0x3030c,4),"a directory's getstat size is its DataLength");
+            ipc.imports.emplace(0x3f60,Import{0x3f60,0xf2ff276e,0x54abacfa,"_sceIoDevctl"});
+            auto devctl=[&](uint32_t length){std::memcpy(ipc.ptr(0x30000,5,true),"ur0:",5);std::memset(ipc.ptr(0x30400,0x28,true),0xaa,0x28);
+                ipc.write(0x30500,0,4);ipc.write(0x30504,0x30400,4);ipc.write(0x30508,length,4);
+                endpoint.r[15]=0x3f60;endpoint.r[0]=0x30000;endpoint.r[1]=0x3001;endpoint.r[2]=0;endpoint.r[3]=0x30500;ipc.service(endpoint);return endpoint.r[0];};
+            check(devctl(0x20)==0x80010016u&&ipc.read(0x30400,4)==0xaaaaaaaau,"devctl 0x3001 needs 0x18 or 0x28 output bytes and copies nothing on error");
+            check(devctl(0x18)==0&&ipc.read(0x30400,4)==40*512&&!ipc.read(0x30404,4)&&ipc.read(0x30408,4)==k.ur0->free_clusters()*512&&ipc.read(0x30410,4)==512
+                  &&ipc.read(0x30414,4)==0xffffffffu&&ipc.read(0x30418,4)==0xaaaaaaaau,"devctl 0x3001 reports heap bytes, free bytes and the cluster size");
             k.media_empty.reset();k.registry.erase("/CONFIG/NP2/current_account2");k.appmgr_user_digits.reset();
         }
         // D34 file I/O (IoFileMgr 3.74 vfsOpen 0x81008b35, vfsRead/vfsWrite, ksceVopLseek, vfsClose).

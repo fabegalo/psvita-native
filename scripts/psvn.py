@@ -244,6 +244,8 @@ def main():
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
     parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
+    parser.add_argument('--ur0-partition-offset',type=lambda value:int(value,0),help='virtual storage profile (D35) of a new ur0: partition start in 512-byte sectors')
+    parser.add_argument('--ur0-partition-sectors',type=lambda value:int(value,0),help='virtual storage profile (D35) of a new ur0: partition size in 512-byte sectors')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
     parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
@@ -889,21 +891,30 @@ def console_emmc(directory,output):
     return str(output)
 
 
-def console_ur0(directory,emmc):
-    """D34: the console's writable ur0 partition (exFAT on SdStor `user`).
+def console_ur0(directory,emmc,offset=None,sectors=None):
+    """D34/D35: the console's writable ur0 partition (exFAT on SdStor `user`).
 
-    A console without previous data starts with an empty root and an empty metadata manifest.
-    An existing partition is used as it is: an incomplete one stops and is never reinitialised.
+    A console without previous data starts with an empty, freshly laid out volume of the virtual storage profile
+    (D35). An existing partition is used as it is: an incomplete one stops and is never reinitialised, and metadata
+    from before D35 must be migrated explicitly (scripts/ur0_volume.py).
     """
+    import ur0_volume
     directory=directory.resolve()
     if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('ur0 must remain in ignored local storage')
     if 'user' in (declared_absent(emmc) or ()):raise ContentError('ur0 needs the internal user partition, which the console map declares absent')
     manifest=directory.parent/(directory.name+'.entries')
     if not directory.exists() and not manifest.exists():
+        try:
+            text=ur0_volume.fresh_manifest(ur0_volume.DEFAULT_OFFSET if offset is None else offset,ur0_volume.DEFAULT_SECTORS if sectors is None else sectors)
+        except ur0_volume.VolumeError as error:raise ContentError(str(error)) from error
         directory.mkdir(parents=True)
-        manifest.write_bytes(b'psvn-exfat-entries 2\nnext 1\n')
+        manifest.write_bytes(text)
     elif directory.is_symlink() or not directory.is_dir() or not manifest.is_file():
         raise ContentError('existing ur0 is incomplete; it is never reinitialised automatically')
+    else:
+        with manifest.open('rb') as f:head=f.readline()
+        if head==b'psvn-exfat-entries 2\n':raise ContentError('ur0 metadata predates the D35 volume geometry; migrate it with scripts/ur0_volume.py')
+        if offset is not None or sectors is not None:raise ContentError('the ur0 volume already exists; its geometry changes only through an explicit migration')
     return str(directory)
 
 
@@ -1030,7 +1041,7 @@ def prepare(args,elf,info):
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
         command.append(console_sa0(args.sa0) if args.sa0 else '')
         command.append(console_vs0(args.vs0,args.firmware_inventory) if args.vs0 else '')
-        command.append(console_ur0(args.ur0,args.emmc))
+        command.append(console_ur0(args.ur0,args.emmc,args.ur0_partition_offset,args.ur0_partition_sectors))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

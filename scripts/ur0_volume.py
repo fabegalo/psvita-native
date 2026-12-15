@@ -1,0 +1,182 @@
+"""D35: exFAT volume geometry of a console's writable partition.
+
+A volume comes from one of three sources, in order of preference: the metadata of a real imported volume, values
+proven on hardware or by the firmware audit, or a virtual storage profile configured for the logical console. Only
+the virtual profile exists today. Its partition offset and size are console configuration; the layout inside the
+partition follows the 3.74 formatter that safemode, auth_reset and backup_restore run on ur0 (sdstor0:int-lp-ign-user):
+exFAT with 32 KiB clusters over the whole partition, two FATs, two allocation bitmaps, the up-case table and a root
+directory of one cluster, no volume label.
+
+    python scripts/ur0_volume.py show --ur0 .local/consoles/pch-1000/ur0
+    python scripts/ur0_volume.py migrate --ur0 .local/consoles/pch-1000/ur0 [--partition-offset N --partition-sectors N]
+
+Migration turns metadata written before D35 into the geometry-carrying form, keeping every entry and object.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+LOCAL=ROOT/'.local'
+
+# Virtual profile defaults: a 2 GiB partition starting 16 MiB into the device. These are configuration choices for a
+# logical console, not measurements of a PS Vita.
+DEFAULT_OFFSET=0x8000
+DEFAULT_SECTORS=0x400000
+
+SECTOR=512
+CLUSTER_SECTORS=64  # 3.74 partition table entry for ur0: cluster 0x8000 (safemode 0x812cca9c)
+SLOT_BYTES=32
+
+
+class VolumeError(Exception):
+    pass
+
+
+def exfat_layout(offset,sectors):
+    """Planner 0x811c6ecc for type exFAT, cluster 0x8000, 512-byte sectors (safemode 0x811c70ee..0x811c7368)."""
+    if not (0<=offset<1<<32 and 0<sectors<1<<32):raise VolumeError('partition offset and size must be 32-bit sector counts')
+    if sectors*SECTOR<0x100000:raise VolumeError('the 3.74 formatter refuses exFAT volumes under 1 MiB (0x80010016)')
+    unit=CLUSTER_SECTORS
+    fat_offset=-(-(offset+24)//unit)*unit-offset
+    cluster=CLUSTER_SECTORS*SECTOR
+    rest=(sectors-fat_offset)*SECTOR-2*cluster
+    if rest//cluster<cluster//4-2:count=rest//cluster
+    else:
+        rest-=cluster*(cluster//4-2);cost=2*cluster+(cluster//4)*cluster
+        count=cluster//4-2+rest//cost*(cluster//4);left=rest%cost
+        if left>2*cluster:count+=(left-2*cluster)//cluster
+    fat_length=-(-(count+2)//(cluster//4))*unit
+    heap=fat_offset+2*fat_length
+    # exfatfs 0x81014666 recounts the heap from VolumeLength; the bitmap covers the formatter's count.
+    if (sectors-heap)//CLUSTER_SECTORS!=count:raise VolumeError('this partition size leaves a heap the kernel counts differently from the formatter; choose another size')
+    bitmap=-(-count//(cluster*8))
+    return dict(fat_offset=fat_offset,fat_length=fat_length,heap_offset=heap,cluster_count=count,bitmap_clusters=bitmap,
+                system_clusters=2*bitmap+1,root_reserved=3)
+
+
+def volume_line(offset,sectors):
+    layout=exfat_layout(offset,sectors)
+    return (f'volume exfat virtual {offset} {sectors} {SECTOR} {CLUSTER_SECTORS} {layout["cluster_count"]} '
+            f'{layout["system_clusters"]} {layout["root_reserved"]}\nroot 1 {layout["root_reserved"]}\n')
+
+
+def fresh_manifest(offset=DEFAULT_OFFSET,sectors=DEFAULT_SECTORS):
+    return ('psvn-exfat-entries 3\n'+volume_line(offset,sectors)+'next 1\n').encode('utf-8')
+
+
+def entry_slots(name):
+    units=sum(2 if ord(ch)>0xffff else 1 for ch in name)
+    return 2+(units+14)//15
+
+
+def place(used,end,clusters,need):
+    """Entry-set placement of exFAT 0x810110a8 (see WritableMount::place)."""
+    cursor=0
+    for first,last in sorted(used):
+        if first>=cursor+need:return cursor,end,clusters
+        cursor=max(cursor,last)
+    if end>=cursor+need:return cursor,end,clusters
+    marker=cursor+need
+    per=CLUSTER_SECTORS*SECTOR//SLOT_BYTES
+    return cursor,marker,max(clusters,-(-(marker+1)//per))
+
+
+def fold(name):
+    return ''.join(chr(ord(c)-32) if 'a'<=c<='z' else c for c in name)
+
+
+def migrate_text(text,offset,sectors):
+    """Version 2 metadata to version 3: entry sets are replayed in creation order (ties in listing order)."""
+    lines=text.split('\n')
+    if lines[0]!='psvn-exfat-entries 2' or not lines[1].startswith('next '):raise VolumeError('only version 2 metadata is migrated')
+    records=[]
+    for index,line in enumerate(lines[2:]):
+        if not line:continue
+        fields=line.split(' ')
+        kind=fields[0]
+        count=4 if kind=='d' else 7
+        if kind not in 'df' or len(fields)<count+1:raise VolumeError(f'invalid record: {line}')
+        path=' '.join(fields[count:])
+        records.append(dict(kind=kind,fields=fields[1:count],path=path,parts=path.split('/'),index=index))
+    layout=exfat_layout(offset,sectors)
+    directories={'':dict(used=[(0,layout['root_reserved'])],end=layout['root_reserved'],clusters=1)}
+    for record in sorted(records,key=lambda r:(len(r['parts']),int(r['fields'][1]),r['index'])):
+        parent='/'.join(fold(p) for p in record['parts'][:-1])
+        owner=directories.get(parent)
+        if owner is None:raise VolumeError(f'parent missing for {record["path"]}')
+        need=entry_slots(record['parts'][-1])
+        slot,owner['end'],owner['clusters']=place(owner['used'],owner['end'],owner['clusters'],need)
+        owner['used'].append((slot,slot+need))
+        record['slot']=slot
+        if record['kind']=='d':
+            directory=dict(used=[],end=0,clusters=1)
+            directories['/'.join(fold(p) for p in record['parts'])]=directory
+            record['directory']=directory
+    root=directories['']
+    out=['psvn-exfat-entries 3',volume_line(offset,sectors).split('\n')[0],f'root {root["clusters"]} {root["end"]}',lines[1]]
+    for record in sorted(records,key=lambda r:r['index']):
+        attribute,created,modified=record['fields'][:3]
+        if record['kind']=='d':
+            d=record['directory']
+            out.append(f'd {attribute} {created} {modified} {record["slot"]} {d["clusters"]} {d["end"]} {record["path"]}')
+        else:
+            out.append(f'f {attribute} {created} {modified} {record["slot"]} {" ".join(record["fields"][3:])} {record["path"]}')
+    return '\n'.join(out)+'\n'
+
+
+def manifest_of(directory):
+    directory=directory.resolve()
+    if not directory.is_relative_to(LOCAL.resolve()):raise VolumeError('the partition must remain in ignored local storage')
+    return directory.parent/(directory.name+'.entries'),directory.parent/(directory.name+'.journal')
+
+
+def migrate(directory,offset,sectors):
+    manifest,journal=manifest_of(directory)
+    if journal.exists():raise VolumeError('an interrupted transaction is pending; it is rolled back by the runtime, never here')
+    text=manifest.read_bytes().decode('utf-8')
+    if text.startswith('psvn-exfat-entries 3\n'):raise VolumeError('the partition already carries a volume geometry; a geometry change needs its own migration')
+    migrated=migrate_text(text,offset,sectors)
+    keep=manifest.with_name(manifest.name+'.v2')
+    if keep.exists():raise VolumeError(f'{keep.name} already exists; it is never overwritten')
+    keep.write_bytes(text.encode('utf-8'))
+    temporary=manifest.with_name(manifest.name+'.tmp')
+    with temporary.open('wb') as output:
+        output.write(migrated.encode('utf-8'));output.flush();os.fsync(output.fileno())
+    os.replace(temporary,manifest)
+    return migrated
+
+
+def describe(directory):
+    manifest,_=manifest_of(directory)
+    lines=manifest.read_bytes().decode('utf-8').split('\n')
+    if lines[0]!='psvn-exfat-entries 3':raise VolumeError('the partition has no volume geometry yet (migrate it)')
+    _,_,origin,offset,sectors,bps,spc,count,system,reserved=lines[1].split(' ')
+    cluster=int(bps)*int(spc)
+    used=int(system)+int(lines[2].split(' ')[1])
+    for line in lines[4:]:
+        fields=line.split(' ')
+        if fields[0]=='d':used+=int(fields[5])
+        elif fields[0]=='f':used+=-(-int(fields[6])//cluster)
+    return (f'origin {origin} (virtual: console configuration, not a hardware measurement)\n' if origin=='virtual' else f'origin {origin}\n')+(
+        f'partition {int(sectors)*512} bytes at sector {offset}\nvolume {int(count)*cluster} bytes in {count} clusters of {cluster}\n'
+        f'used {used} clusters, free {(int(count)-used)*cluster} bytes\n')
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command',choices=['show','migrate'])
+    parser.add_argument('--ur0',type=Path,required=True)
+    parser.add_argument('--partition-offset',type=lambda v:int(v,0),default=DEFAULT_OFFSET,help='virtual profile: partition start, 512-byte sectors')
+    parser.add_argument('--partition-sectors',type=lambda v:int(v,0),default=DEFAULT_SECTORS,help='virtual profile: partition size, 512-byte sectors')
+    args=parser.parse_args()
+    try:
+        if args.command=='migrate':migrate(args.ur0,args.partition_offset,args.partition_sectors)
+        print(describe(args.ur0),end='')
+    except VolumeError as error:
+        sys.exit(f'ur0 volume: {error}')
+
+
+if __name__=='__main__':
+    main()

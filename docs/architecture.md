@@ -1039,12 +1039,6 @@ never reads r3:
 - sceIoSyncByFd with flag 0 returns 0, since every transaction is already
   durable.
 
-**Timestamps.** Creation sets all three exFAT times and writes set the
-modification time. Their source, the function pointer at 0x8101d008, has no static
-writer, so it is not established. The metadata records the console clock tick of
-each change as an observation, and any operation that would present exFAT times
-stops. That currently means getstat on `ur0:` files.
-
 **Other stops:**
 - Devices other than `ur0`, `ux0` and `gro0`.
 - sa0/vs0 mkdir and writable opens.
@@ -1056,9 +1050,8 @@ stops. That currently means getstat on `ur0:` files.
 - pread/pwrite, ioctl and getstat-by-fd on `ur0:` descriptors.
 - Other sync flags, mode 0x1000000, and the ACMgr application-level permission
   check.
-- Remove, rename and directory listing, which are not audited yet.
-- The partition's capacity (ENOSPC) and descriptor limits, which are not
-  modelled.
+- Rename and directory listing, which are not audited yet.
+- Descriptor limits, which are not modelled. Capacity follows D35.
 
 Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
 needs a dump and an exFAT image implementation); (c) keep the stop.
@@ -1092,8 +1085,7 @@ existing file, exFAT vop [14] 0x81009ead fills:
   all in whole seconds.
 
 The user path clears st_attr, and st_private stays zero. A directory's size is
-its exFAT DataLength, which depends on ur0's cluster size. That size is not
-decided yet, so a directory getstat stops.
+its exFAT DataLength (D35).
 
 **Remove.** `_sceIoRemove` follows worker 0x81006a58:
 1. Path copy and parse.
@@ -1114,6 +1106,91 @@ through ACMgr 0x810014e8 with the entry's exFAT attribute. The permission for
 (b b b b b 9 b 9) or table 0x81002834 at levels 0x10/0x20 (b 9 b 9 1 1 0 0).
 Any other level is refused. A check passes when every requested bit is granted:
 1 read, 2 write, 8 execute.
+
+### D35 — Persistent exFAT geometry per logical console (approved 2026-12-15)
+
+A directory's size, the free space and the out-of-space errors all depend on the
+volume's geometry, which D34 did not hold. The maintainer approved one persistent
+geometry per logical console and partition, taken from the best available source:
+1. the metadata of an imported, validated exFAT volume from the console itself;
+2. values proven by hardware measurement or by auditing the original format and
+   storage routines;
+3. a configurable, persistent virtual storage profile, labelled as console
+   configuration, until original values are proven.
+
+Neither a physical PS Vita nor an eMMC dump is required. The host disk's
+geometry is never used. A virtual value is never presented as a hardware
+measurement, and replacing it with real values is an explicit migration.
+
+**Audit.** The 3.74 sources establish these facts:
+- **Who formats ur0.** No kernel module formats ur0. Safemode, auth_reset_plugin
+  and backup_restore run the same user-mode formatter (safemode 0x811cb6dc) on
+  `sdstor0:int-lp-ign-user`. They use partition-table entry {code 7, MBR id 7,
+  cluster 0x8000}, the whole partition, no label and an RTC-derived serial.
+- **Partition position and size.** These come from SdStor devctl 1: the MBR entry
+  with code 9, start sector and sector count. FatOffset is
+  `roundup(A+24, 64) - A`, where A is the start sector.
+- **FATs and cluster count.** There are two FATs. ClusterCount N is the largest
+  value with `F + 2*64*ceil((N+2)/8192) + 64*N <= S`, where S is the partition
+  size in sectors (0x811c7156). The heap follows both FATs. BytesPerSectorShift
+  is 9 and SectorsPerClusterShift 6, which gives 32 KiB clusters.
+- **Format-time contents.** Two allocation bitmaps of B = ceil(N/262144)
+  clusters each, the 5836-byte up-case table in one cluster, and a root of one
+  cluster. The root holds bitmap, bitmap and up-case entries in slots 0–2. There
+  is no label entry and no GUID entry. Used clusters total 2B+2.
+- **Mount.** exFAT mount (0x81013f00) accepts 512–2048-byte sectors and recounts
+  the heap as (VolumeLength - ClusterHeapOffset) / SectorsPerCluster. It counts
+  free clusters lazily from the bitmap.
+
+**Allocation** (exFAT 3.74, all no-space errors are ENOSPC 0x8001001c):
+- **Files.** A new or empty file owns no cluster. A file owns ceil(size/cluster)
+  clusters: a gap written past the end counts like data, and nothing is
+  preallocated.
+- **Write and extend checks.** Write, pwrite, append and truncate-extend check
+  first that the end fits in the heap, then that the added clusters are free
+  (0x81003a4c, 0x81004644). Both checks fail before any byte changes.
+- **Freeing.** Shrinking frees the tail at once. remove and rmdir free every
+  cluster of the entry.
+- **Entry sets.** An entry set takes 2 + ceil(UTF-16 units / 15) slots of 32
+  bytes (0x81011cbe). It goes into the first run of free (deleted) slots before
+  the 0x00 end marker. Otherwise it starts at the free run that ends at the
+  marker, and a new marker is written after it.
+- **Directory growth.** A slot past the directory's last cluster adds one
+  cluster, and DataLength and ValidDataLength grow with it. Directories never
+  shrink.
+- **mkdir.** mkdir takes one zeroed cluster, and is ENOSPC when no cluster is
+  free.
+- **Free-space query.** sceIoDevctl("ur0:", 0x3001) reports the heap bytes,
+  free bytes and cluster size, to callers at access level 0x40/0x80. The output
+  length must be 0x18 or 0x28, otherwise 0x80010016. ur0 gets no ux0 32 MiB
+  deduction. The reserve that devctl 0x3004 sets is never issued here.
+
+**Implementation.**
+- **Storage.** The `ur0.entries` metadata (version 3) holds `volume exfat
+  <origin> <partition offset> <partition sectors> <bytes per sector> <sectors per
+  cluster> <cluster count> <system clusters> <reserved root slots>`. It also
+  holds the root's clusters and end marker, each entry's slot, and each
+  directory's clusters and end marker, all under the D34 transactions. The three
+  quantities stay distinct: partition bytes, usable heap bytes
+  (`cluster count × cluster`) and free bytes (heap minus used clusters).
+- **Virtual profile.** Today the only origin is `virtual`. A new console gets a
+  2 GiB partition at sector 0x8000 (`run --ur0-partition-offset`,
+  `--ur0-partition-sectors`), laid out by the audited formatter rules. A size the
+  kernel would count differently from the formatter is refused.
+  `scripts/ur0_volume.py show` prints the volume.
+- **Migration.** `scripts/ur0_volume.py migrate` converts version 2 metadata,
+  keeping every entry and object and the old file as `ur0.entries.v2`. It
+  replays entry sets in creation order. The slots of earlier removals were never
+  recorded, so they are not reconstructed. The runtime refuses version 2
+  metadata.
+- **Stops.**
+  - Directory growth that fails stops (0x810123b2), because 3.74 leaves an
+    unestablished partial entry set behind.
+  - The long devctl form stops, because it needs the volume serial.
+  - A caller below level 0x40 stops, because its self-capability check is not
+    modelled.
+
+The two existing consoles were migrated to the virtual profile on 2026-12-15.
 
 ### Named kernel objects
 

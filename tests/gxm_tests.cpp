@@ -368,11 +368,35 @@ int main(){try{
                 p.write(0x1800,0,4);allocs.clear();
                 check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0})==0&&allocs.empty()&&p.read(0x1508,4)==fragment&&
                       p.read(fragment+112,4)==2,"null blend shares the no-op blend variant");
-                p.write(0x1900,0x0154010f,4);p.write(0x1800,0x1900,4);
-                bool blocked=false;try{guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0});}catch(const Fault&){blocked=true;}
-                check(blocked&&p.read(fragment+112,4)==2,"real blending still stops");
-                p.guest_frames.clear();
+                // ADD with ONE and ZERO keeps the source, like NONE.
+                p.write(0x1900,0x0001010f,4);p.write(0x1800,0x1900,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0})==0&&p.read(0x1508,4)==fragment&&
+                      p.read(fragment+112,4)==3,"a source-preserving blend shares the null-blend variant");
+                p.write(0x1900,0x0154010f,4);allocs.clear();
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,0,0})==0x805b0009&&allocs.empty()&&p.read(fragment+112,4)==3,
+                      "a blend needs an F16x4 or UCHAR4 output register");
+                p.write(0x1636,1,1);p.write(0x1637,4,1);  // F16x4 output register
+                p.write(0x1900,0x0154019f,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0x805b0003,"color masks above four bits are invalid");
+                p.write(0x1900,0x0154014f,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0x805b0003,"MIN needs ONE source and destination factors");
+                // UCHAR4: conversion (2) + one sum-of-products + 6 -> 9 instructions -> 80 + 80 USSE bytes.
+                p.write(0x1900,0x0154010f,4);allocs.clear();
+                const uint32_t usse_before=p.read(patcher+0x90,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0&&!allocs.empty()&&allocs.front()==171&&
+                      p.read(patcher+0x90,4)-usse_before==160,"blended variant: blend copy in the host object and its USSE operation");
+                const uint32_t blended=p.read(0x1508,4);
+                check(blended!=fragment&&p.read(blended+104,4)==blended+128&&p.read(blended+128,4)==0x0154010f&&p.read(blended+108,4)==0,
+                      "the blend info is copied after the header");
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,2})==0&&p.read(0x1508,4)!=blended&&p.read(p.read(0x1508,4)+108,4)==2,
+                      "a destination-reading blend keeps one variant per MSAA mode");
+                const uint32_t multisampled=p.read(0x1508,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0&&p.read(0x1508,4)==blended&&p.read(blended+112,4)==2,
+                      "identical blend bytes share the variant");
+                for(uint32_t object:{blended,blended,multisampled})guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,object});
+                p.write(0x1636,0,2);
                 check(guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&
+                      guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&
                       guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&p.read(record+20,4)==0,"fragment releases unlink the variant");
                 p.write(0x1614,0,4);p.write(patcher+0x80,0x20,4);
             }

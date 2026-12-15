@@ -7,7 +7,8 @@
 void register_test_programs(psvn::Gxm&);
 
 // Replay a two-triangle quad through the software draw path with a padded color surface.
-static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color){
+static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
+                              uint32_t blend=0,uint32_t destination=0){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -28,6 +29,10 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     put(0x6100,0x3f800000);put(0x6104,0x3f000000);put(0x6108,0);put(0x610c,0x3e800000);
     put(ctx+156,0x6000);
     put(0x6008,0x38003c00);put(0x600c,0x3c000000);
+    if(blend){
+        put(fp+104,0x2180);put(0x2180,blend);
+        for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)put(0x7000+4*(y*stride+x),destination);
+    }
     for(unsigned i=0;i<4;i++){
         put(ctx+496+4*i,std::bit_cast<uint32_t>(i<2?8.f:4.f));
         put(0x5000+8*i,std::bit_cast<uint32_t>(i&1?1.f:-1.f));
@@ -51,6 +56,9 @@ int main() {
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
         check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
         check_packed_draw(gxm.shaders[9],gxm.shaders[10],0x400080ffu);
+        // SRC_ALPHA, ONE_MINUS_SRC_ALPHA color and ONE, ONE_MINUS_SRC_ALPHA alpha over
+        // R=0x60 G=0x40 B=0x20 A=0xff: R=1*a+0.376*(1-a)=0x88, G=0x50, B=0x18, A=0xff.
+        check_packed_draw(gxm.shaders[9],gxm.shaders[10],0xff185088u,0x5154110fu,0xff204060u);
         check(stopped([&]{check_packed_draw(gxm.shaders[5],gxm.shaders[10],0);})&&stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[6],0);}),
               "a fragment input stops when the vertex program does not write that output");
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {

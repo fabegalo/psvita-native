@@ -347,14 +347,17 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     if(!(flags&1))return 0x805b0003;
     if(!(sdk_compatibility(m)&0x2000)&&(format>8||msaa>2))return 0x805b0003;
     if(flags&0x10040)m.fault(c.r[15],flags,"GXP fragment program variants with flags 0x10040 are not audited");
-    // SceGxm 3.74 0x81017058/0x810174bc/0x81017670: colorFunc and alphaFunc NONE with
-    // the full color mask drop the blend info and take the path of a null one.
-    if(blend&&m.read(blend+1,1)==0&&m.read(blend,1)==0x0f)blend=0;
-    if(blend){
-        char reason[96];
-        std::snprintf(reason,sizeof reason,"GXM fragment blending is not implemented (blend info 0x%08x, output format %u)",m.read(blend,4),format);
-        m.fault(c.r[15],blend,reason);
-    }
+    // SceGxm 3.74 0x81017058/0x810174bc/0x81017670: a blend whose color and alpha both keep
+    // the source (func NONE, or ADD/SUBTRACT with ONE and ZERO) under the full mask takes the
+    // path of a null one. A kept blend reads the destination unless both parts ignore it
+    // (0x8101709c/0x8101752c/0x8101754c); only then is the MSAA mode part of the variant.
+    uint32_t info=blend?m.read(blend,4):0;
+    auto field=[&](unsigned shift){return (info>>shift)&15;};
+    auto keeps=[](uint32_t func,uint32_t src,uint32_t dst){return !func||((func==1||func==2)&&src==1&&dst==0);};
+    auto ignores=[](uint32_t func,uint32_t src,uint32_t dst){return !func||(src<=5&&dst==0);};
+    if(blend&&(info&0xff)==15&&keeps(field(8),field(16),field(20))&&keeps(field(12),field(24),field(28)))blend=0;
+    const bool reads_destination=blend&&((info&0xff)!=15||!ignores(field(8),field(16),field(20))||!ignores(field(12),field(24),field(28)));
+    const uint32_t variant_msaa=reads_destination?msaa:0;
     if(sdk_compatibility(m)&0x40)m.fault(c.r[15],0,"GXM legacy varying routing is not audited");
     // Varying routing (10 bytes) from the supplied program's word at varyings+20.
     std::array<uint8_t,10> routing{0,1,2,3,4,5,6,7,8,9};
@@ -374,11 +377,28 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
             conversion=2;
         }
     }
-    const uint32_t generated=m.read(program+60,4)+conversion+6;
-    const uint32_t inputs=m.read(varyings+12,2),relative=m.read(varyings+16,4);
-    const uint32_t host_size=pds_fragment_size(m,relative?varyings+16+relative:0,inputs)+15+4*(m.read(varyings+14,2)+32);
+    // SceGxm 3.74 0x8101edd0/0x81003a90: blend operations after the output conversion.
+    uint32_t blending=0;
+    if(blend){
+        const uint32_t color_func=field(8),alpha_func=field(12);
+        if((info&0xf0)||color_func>5||alpha_func>5||field(16)>11||field(20)>11||field(24)>11||field(28)>11)return 0x805b0003;
+        if((color_func==4||color_func==5)&&((info>>16)&0xff)!=0x11)return 0x805b0003;
+        if((alpha_func==4||alpha_func==5)&&(info>>24)!=0x11)return 0x805b0003;
+        const uint32_t type=format?output_types[format][0]:m.read(varyings+10,1),components=format?output_types[format][1]:m.read(varyings+11,1);
+        if((type!=7&&type!=1)||components!=4)return 0x805b0009;
+        if(type==1)m.fault(c.r[15],info,"GXM blend code generation for F16 output registers (0x810025c8) is not audited");
+        // UCHAR4: one sum-of-products operation, and one more for a partial write mask.
+        blending=(((info>>8)&0xff)!=0)+((info&0xff)!=15)+(reads_destination&&variant_msaa);
+    }
+    const uint32_t generated=m.read(program+60,4)+conversion+blending+6;
+    const uint32_t inputs=m.read(varyings+12,2),relative=m.read(varyings+16,4),uniforms=m.read(varyings+14,2);
+    const uint32_t host_size=pds_fragment_size(m,relative?varyings+16+relative:0,inputs)+15+4*(uniforms+32)+(blend?4:0);
+    // 0x81016f24/0x81016fb4: a variant matches routing, format, the blend bytes and, when the
+    // blend reads the destination, the MSAA mode.
     for(uint32_t object=m.read(record+20,4);object;object=m.read(object+124,4)){
-        if(!std::equal(routing.begin(),routing.end(),m.ptr(object+88,10))||m.read(object+100,4)!=format||m.read(object+104,4))continue;
+        if(!std::equal(routing.begin(),routing.end(),m.ptr(object+88,10))||m.read(object+100,4)!=format)continue;
+        const uint32_t stored=m.read(object+104,4);
+        if(bool(stored)!=bool(blend)||(blend&&m.read(stored,4)!=info)||(reads_destination&&m.read(object+108,4)!=msaa))continue;
         m.write(object+112,m.read(object+112,4)+1,4);m.write(output,object,4);
         return 0;
     }
@@ -394,8 +414,11 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
             if((offset>>24)!=9&&(offset>>24)-4>3)return fail_program(patcher,false,object,block,0x805b0004)(m,c,0);
             std::memset(m.ptr(object,128,true),0,128);
             std::memcpy(m.ptr(object+88,10,true),routing.data(),10);
+            // 0x81017230: the blend info is copied after the header and the uniform words.
+            const uint32_t copy=blend?object+128+4*uniforms:0;
+            if(copy)m.write(copy,info,4);
             const std::pair<uint32_t,uint32_t> fields[]={{0,program},{76,host_size},{80,block},{84,usse_size},{100,format},
-                {104,0},{108,0},{112,1},{116,patcher},{120,record},{124,m.read(record+20,4)}};
+                {104,copy},{108,variant_msaa},{112,1},{116,patcher},{120,record},{124,m.read(record+20,4)}};
             for(auto [at,value]:fields)m.write(object+at,value,4);
             m.write(record+20,object,4);
             m.write(patcher+host_allocated,m.read(patcher+host_allocated,4)+host_size,4);

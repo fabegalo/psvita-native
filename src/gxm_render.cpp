@@ -42,6 +42,37 @@ std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffe
 
 struct Vertex {double x,y,z,inverse_w;std::vector<float> varyings;};
 
+// SceGxmBlendInfo on UCHAR4 lanes R,G,B,A (bytes 0-3). Factors: ZERO, ONE, SRC_COLOR,
+// ONE_MINUS_SRC_COLOR, SRC_ALPHA, ONE_MINUS_SRC_ALPHA, DST_COLOR, ONE_MINUS_DST_COLOR,
+// DST_ALPHA, ONE_MINUS_DST_ALPHA; functions NONE (source), ADD, SUBTRACT,
+// REVERSE_SUBTRACT, MIN, MAX.
+// shortcut: evaluated in double and rounded to nearest; the SOP unit's fixed-point
+// rounding is not hardware-verified.
+uint32_t blend_u8(uint32_t info,uint32_t source,uint32_t destination){
+    auto lane=[](uint32_t v,unsigned i){return double((v>>(8*i))&0xff)/255.0;};
+    uint32_t result=0;
+    for(unsigned i=0;i<4;i++){
+        const bool alpha=i==3;
+        const uint32_t func=(info>>(alpha?12:8))&15,src=(info>>(alpha?24:16))&15,dst=(info>>(alpha?28:20))&15;
+        const double s=lane(source,i),d=lane(destination,i),sa=lane(source,3),da=lane(destination,3);
+        auto factor=[&](uint32_t f){
+            switch(f){case 0:return 0.0;case 1:return 1.0;case 2:return s;case 3:return 1.0-s;case 4:return sa;
+                case 5:return 1.0-sa;case 6:return d;case 7:return 1.0-d;case 8:return da;default:return 1.0-da;}
+        };
+        double value;
+        switch(func){
+            case 0:value=s;break;
+            case 1:value=s*factor(src)+d*factor(dst);break;
+            case 2:value=s*factor(src)-d*factor(dst);break;
+            case 3:value=d*factor(dst)-s*factor(src);break;
+            case 4:value=std::min(s,d);break;
+            default:value=std::max(s,d);break;
+        }
+        result|=uint32_t(std::nearbyint(std::clamp(value,0.0,1.0)*255.0))<<(8*i);
+    }
+    return result;
+}
+
 void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count){
     auto& gxm=m.gxm;auto& context=gxm.contexts.at(ctx);
     auto stop=[&](const char* reason){m.fault(c.r[15],ctx,reason);};
@@ -109,7 +140,11 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
     }
     const uint32_t format=m.read(fobject+100,4);
     if(format!=1||m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4)stop("GXM fragment output conversion other than F16x4 to UCHAR4 is not implemented");
-    if(m.read(fobject+104,4))stop("GXM fragment blending is not implemented");
+    // Blend info copied by the patcher (+104). With UCHAR4 output, SceGxm emits one
+    // sum-of-products operation; it is evaluated here per SceGxmBlendInfo.
+    const uint32_t blend_copy=m.read(fobject+104,4),blend=blend_copy?m.read(blend_copy,4):0;
+    if(blend_copy&&(blend&0xff)!=15)stop("GXM partial color write masks are not implemented");
+    for(unsigned shift:{16u,20u,24u,28u})if(blend_copy&&((blend>>shift)&15)>9)stop("GXM saturating blend factors are not implemented");
     // Attributes: F32 components land in PA[regIndex...]; registers the program reads beyond
     // componentCount need patcher fill code that is not implemented.
     const uint32_t attributes=m.read(vobject+88,4),attribute_count=m.read(vobject+92,4),stream_info=m.read(vobject+96,4);
@@ -199,7 +234,11 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
                 else fpa[input.pa+k]=value;
             }
             fp.code->execute(fpa,fsa,{});
-            const uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);
+            uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);
+            if(blend_copy){
+                uint32_t destination;std::memcpy(&destination,surface+4*(size_t(y)*context.stride+size_t(x)),4);
+                rgba=blend_u8(blend,rgba,destination);
+            }
             std::memcpy(surface+4*(size_t(y)*context.stride+size_t(x)),&rgba,4);
             gxm.fragments++;
         }

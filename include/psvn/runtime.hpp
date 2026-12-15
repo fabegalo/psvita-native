@@ -64,7 +64,7 @@ struct Machine {
     std::map<int,std::pair<uint32_t,uint32_t>> blocks;
     struct Mutex {int owner=0,count=0;bool recursive=false;};
     std::map<int,Mutex> mutexes;
-    struct Semaphore {std::string name;uint32_t attributes;int initial,count,maximum;};
+    struct Semaphore {std::string name;uint32_t attributes;int initial,count,maximum;uint32_t opens=0;};
     std::map<int,Semaphore> semaphores;
     std::map<uint32_t,int> lwmutexes;
     int current=1,next_id=2;

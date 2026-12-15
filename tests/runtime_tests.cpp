@@ -613,7 +613,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     sema.imports.emplace(0x3080,Import{0x3080,1,1,"_sceKernelCreateSema"});sema.write(0x1100,3,4);
     token.r[15]=0x3080;token.r[0]=0x1000;token.r[1]=0x2080;token.r[2]=0;token.r[3]=0x1100;sema.service(token);auto shared_uid=token.r[0];
     check(sema.semaphores.at(int(shared_uid)).attributes==0x2080&&sema.semaphores.at(int(shared_uid)).count==0&&sema.semaphores.at(int(shared_uid)).maximum==3,"raw semaphore creation preserves actual count and priority/openable attributes");
-    blocked=false;try{invoke(1,0x1000);}catch(const Fault&){blocked=true;}check(blocked,"opening an existing shared semaphore stops until handle lifetime is implemented");
+    {
+        // ThreadMgr 3.74 sceKernelOpenSema 0x8102d468 / sceKernelCloseSema 0x8102c2bc: a published semaphore opens as
+        // a new handle of the same object, and closing that handle drops the open count.
+        const auto opened=invoke(1,0x1000);
+        check(int(opened)>0&&opened!=shared_uid&&sema.kernel_objects->semaphore_handles.at(int(opened))==int(shared_uid)&&sema.semaphores.at(int(shared_uid)).opens==1,
+              "a published semaphore opens as a new handle");
+        check(invoke(3,opened,1)==0&&sema.semaphores.at(int(shared_uid)).count==1&&invoke(2,opened,1)==0&&!sema.semaphores.at(int(shared_uid)).count,"the opened handle signals and polls the same object");
+        sema.imports.emplace(0x30a0,Import{0x30a0,0x859a24b1,0xa2d81f9e,"sceKernelCloseSema"});
+        token.r[15]=0x30a0;token.r[0]=opened;sema.service(token);
+        check(!token.r[0]&&!sema.kernel_objects->semaphore_handles.contains(int(opened))&&!sema.semaphores.at(int(shared_uid)).opens,"closing the opened handle releases it");
+        check(invoke(1,0x1100)==0x8002450au,"an absent name is not found");
+    }
     {
         // ThreadMgr 3.74 0x81011bc0 / 0x810125a8 / 0x8100c110 semaphore waits, grants and callback delivery.
         auto first=sema.create_thread(0x2001,4096,100),second=sema.create_thread(0x2001,4096,100);
@@ -689,8 +700,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "a published pipe opens as a new handle of the same object");
         check(open_pipe("absent")==0x8002450au&&open_pipe(nullptr)==0x80020006u&&open_pipe("0123456789abcdef0123456789abcdef")==0xc0024002u,"absent, null and over-long names fail");
         blocked=false;endpoint.r[15]=0x3010;endpoint.r[0]=handle;endpoint.r[1]=0x1300;endpoint.r[2]=0x1200;try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}
-        check(blocked,"operations through an opened handle stop until audited");
-        ipc.kernel_objects->message_pipe_handles.erase(int(handle));ipc.kernel_objects->message_pipes.at(int(pipe_uid)).opens=0;std::memset(ipc.ptr(0x1e00,0x40,true),0,0x40);
+        check(blocked,"pipe info through an opened handle stops until audited");
+        // sceKernelGetMsgPipeCreatorId 0x8102db04 takes the name and reports the creating process.
+        ipc.imports.emplace(0x3040,Import{0x3040,0x859a24b1,0x70e2a6d2,"sceKernelGetMsgPipeCreatorId"});
+        auto creator=[&](const char* name){std::memcpy(ipc.ptr(0x1e00,std::strlen(name)+1,true),name,std::strlen(name)+1);endpoint.r[15]=0x3040;endpoint.r[0]=0x1e00;ipc.service(endpoint);return endpoint.r[0];};
+        check(creator("pipe")==ipc.kernel_objects->thread_process.at(ipc.current)&&creator("absent")==0x8002450au,"the creator id is the creating process");
+        // ThreadMgr 3.74 vector transfers 0x8102ac94 / 0x8102ad2c / 0x8102ae0c over the byte ring.
+        const std::vector<std::string> transfers={"_sceKernelSendMsgPipeVector","_sceKernelTrySendMsgPipeVector","_sceKernelTryReceiveMsgPipeVector","sceKernelCloseMsgPipe"};
+        for(unsigned i=0;i<transfers.size();i++)ipc.imports.emplace(0x3050+i*16,Import{0x3050+i*16,0x859a24b1,0x100+i,transfers[i]});
+        auto transfer=[&](unsigned call,uint32_t uid,uint32_t address,uint32_t size,uint32_t mode,uint32_t count=1){
+            ipc.write(0x1d00,address,4);ipc.write(0x1d04,size,4);ipc.write(0x1d10,mode,4);ipc.write(0x1d14,0x1d20,4);ipc.write(0x1d18,0,4);ipc.write(0x1d20,0xdead,4);
+            endpoint.r[15]=0x3050+call*16;endpoint.r[0]=uid;endpoint.r[1]=0x1d00;endpoint.r[2]=count;endpoint.r[3]=0x1d10;ipc.service(endpoint);return endpoint.r[0];};
+        for(unsigned i=0;i<20;i++)ipc.write(0x1c00+i,0x40+i,1);
+        check(transfer(0,handle,0x1c00,20,1)==0&&ipc.read(0x1d20,4)==20&&ipc.kernel_objects->message_pipes.at(int(pipe_uid)).used==20,"a WAIT_ALL send through the opened handle fills the ring");
+        check(transfer(2,pipe_uid,0x1c40,8,0x101)==0&&ipc.read(0x1d20,4)==8&&ipc.read(0x1c40,4)==0x43424140&&ipc.kernel_objects->message_pipes.at(int(pipe_uid)).used==20,"peek copies without consuming");
+        check(transfer(2,pipe_uid,0x1c40,8,1)==0&&transfer(2,pipe_uid,0x1c48,12,1)==0&&ipc.read(0x1c48,4)==0x4b4a4948&&ipc.read(0x1c50,4)==0x53525150,
+              "one send is read back as a byte stream in separate WAIT_ALL receives");
+        check(transfer(2,pipe_uid,0x1c40,4,1)==0x80028223u&&ipc.read(0x1d20,4)==0xdead&&transfer(2,pipe_uid,0x1c40,4,0)==0x80028223u,"an empty ring fails both receive modes");
+        check(transfer(1,pipe_uid,0x1c00,4097,1)==0x8002000bu&&transfer(1,pipe_uid,0,4,1)==0x80020006u&&transfer(1,pipe_uid,0x1c00,4,1,0)==0x8002000fu&&transfer(1,pipe_uid,0x1c00,4,0x100)==0x80020010u&&transfer(1,0x7777,0x1c00,4,1)==0xc0028221u,
+              "vector, count, mode, size and handle errors");
+        ipc.map(0x40000,4096,6);check(transfer(1,pipe_uid,0x40000,4096,1)==0&&transfer(1,pipe_uid,0x1c00,1,1)==0x80028222u&&transfer(1,pipe_uid,0x1c00,1,0)==0x80028222u,"a full ring rejects try-sends");
+        check(transfer(2,pipe_uid,0x1c40,4,0)==0&&transfer(1,pipe_uid,0x1c00,8,0)==0&&ipc.read(0x1d20,4)==4,"ASAP moves what fits");
+        blocked=false;try{transfer(0,pipe_uid,0x1c00,8,1);}catch(const Fault&){blocked=true;}check(blocked,"a send that must wait stops");
+        ipc.kernel_objects->message_pipes.at(int(pipe_uid)).used=0;
+        endpoint.r[15]=0x3080;endpoint.r[0]=handle;ipc.service(endpoint);
+        check(!endpoint.r[0]&&!ipc.kernel_objects->message_pipe_handles.contains(int(handle))&&!ipc.kernel_objects->message_pipes.at(int(pipe_uid)).opens,"closing the opened pipe handle releases it");std::memset(ipc.ptr(0x1e00,0x40,true),0,0x40);
     }
     endpoint.r[15]=0x3020;endpoint.r[0]=pipe_uid;ipc.service(endpoint);ipc.write(0x1200,60,4);
     check(pipe_info()==0xc0028221,"deleted message pipe returns the observed user-handle translation error");

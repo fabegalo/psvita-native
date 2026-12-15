@@ -465,6 +465,25 @@ static void check_callbacks(Machine& m,Cpu& c,int after,uint32_t ran){
 // ThreadMgr 3.74 0x81011bc0 after argument checks: a CB wait runs pending callbacks, then takes
 // tokens unless a queued waiter goes first (0x81011b88); otherwise the thread blocks with its PC
 // on the import stub, so a wake re-enters this service.
+// SysMem 3.74 keeps one published-name dictionary for every class (0x81001fe8); ThreadMgr's name
+// copy 0x8102c478 reads at most 32 bytes. With flag 0x80 a name without a terminator is 0xc0024002.
+struct KernelName {std::string text;bool null=false,terminated=false;};
+static KernelName kernel_name(Machine& m,uint32_t address){
+    KernelName name;name.null=!address;
+    for(unsigned i=0;address&&i<0x20;i++){auto byte=m.read(address+i,1);if(!byte){name.terminated=true;break;}name.text+=char(byte);}
+    return name;
+}
+enum class PublishedClass {none,semaphore,message_pipe,event_flag};
+static std::pair<PublishedClass,int> find_published(Machine& m,const std::string& name){
+    for(auto& [uid,object]:m.semaphores)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::semaphore,uid};
+    for(auto& [uid,object]:m.kernel_objects->message_pipes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::message_pipe,uid};
+    for(auto& [uid,object]:m.kernel_objects->event_flags)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::event_flag,uid};
+    return {PublishedClass::none,0};
+}
+static int semaphore_uid(Machine& m,uint32_t handle){
+    auto opened=m.kernel_objects->semaphore_handles.find(int(handle));
+    return opened==m.kernel_objects->semaphore_handles.end()?int(handle):opened->second;
+}
 static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout){
     if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c,int){wait_semaphore(m,c,uid,need,callbacks,timeout);}))return;
     auto& object=m.semaphores.at(uid);auto first=sema_waiter(m,uid);
@@ -1094,32 +1113,47 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
         int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
     }
-    else if(n=="sceKernelOpenMsgPipe"){
-        // ThreadMgr 3.74 0x81016340: the name copy 0x8102c478 reads at most 32 bytes (null:
-        // 0x80020006, no NUL: 0xc0024002); SysMem 0x81002708 finds only published objects (created
-        // with attribute 0x80) in any process (0x8002450a otherwise), checks the open count
-        // (0x8002450c from 0xf0 without a creator limit) and gives the caller a new handle.
-        std::string name;bool terminated=false;
-        for(unsigned i=0;r[0]&&i<0x20;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}name+=char(byte);}
-        auto& pipes=kernel_objects->message_pipes;
-        auto found=std::find_if(pipes.begin(),pipes.end(),[&](auto& item){return (item.second.attributes&0x80)&&item.second.name==name;});
-        if(!r[0])result=0x80020006u;
-        else if(!terminated)result=0xc0024002u;
-        else if(found==pipes.end())result=0x8002450au;
-        else if(found->second.opens>=0xf0)result=0x8002450cu;
+    else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"){
+        // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 and sceKernelOpenSema 0x8102d468 over the SysMem
+        // published lookup: null 0x80020006, no terminator in 32 bytes 0xc0024002, absent or unpublished
+        // 0x8002450a, another class 0x80024508 (pipe) or 0x80028002 (semaphore), open count 0x8002450c from
+        // 0xf0 without a creator limit, otherwise a new handle (PUID flag 0x80000) of the same object in any process.
+        const bool pipe=n=="sceKernelOpenMsgPipe";
+        auto name=kernel_name(*this,r[0]);auto [kind,uid]=find_published(*this,name.text);
+        const auto wanted=pipe?PublishedClass::message_pipe:PublishedClass::semaphore;
+        if(name.null)result=0x80020006u;
+        else if(!name.terminated)result=0xc0024002u;
+        else if(kind==PublishedClass::none)result=0x8002450au;
+        else if(kind!=wanted)result=pipe?0x80024508u:0x80028002u;
         else{
-            // Creation accepts no options, so the creator's ACMgr requirement (obj+0x68 bit 0) is clear.
-            // The open notification 0x8101df14 has no observer: message pipe waits are not implemented.
-            const int handle=next_id++;
-            kernel_objects->message_pipe_handles.emplace(handle,found->first);++found->second.opens;result=uint32_t(handle);
+            // Creation accepts no options, so neither the creator's open limit nor the pipe's ACMgr
+            // requirement (obj+0x68 bit 0) is set. The pipe open notification 0x8101df14 has no observer.
+            uint32_t& opens=pipe?kernel_objects->message_pipes.at(uid).opens:semaphores.at(uid).opens;
+            if(opens>=0xf0)result=0x8002450cu;
+            else{
+                const int handle=next_id++;++opens;result=uint32_t(handle);
+                (pipe?kernel_objects->message_pipe_handles:kernel_objects->semaphore_handles).emplace(handle,uid);
+            }
         }
     }
-    else if(n=="sceKernelOpenSema"){
-        auto name=string(r[0]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"semaphore lookup name outside supported bounds");
-        auto object=std::find_if(semaphores.begin(),semaphores.end(),[&](auto& item){return item.second.name==name&&(item.second.attributes&0x80);});
-        // shortcut: existing shared handles need audited UID open/close lifetime semantics.
-        if(object!=semaphores.end())fault(r[15],im.nid,"named semaphore handle lifetime is not implemented");
-        result=0x8002450au;
+    else if(n=="sceKernelCloseMsgPipe"||n=="sceKernelCloseSema"){
+        // ThreadMgr 3.74 0x8102bfe0 / 0x8102c2bc: a handle carrying PUID flag 0x80000 (from an open) is
+        // released through kscePUIDClose, which drops the object's open count.
+        auto& handles=n=="sceKernelCloseMsgPipe"?kernel_objects->message_pipe_handles:kernel_objects->semaphore_handles;
+        auto opened=handles.find(int(r[0]));
+        if(opened==handles.end())fault(r[15],im.nid,"closing a handle that was not opened by name is not audited");
+        if(n=="sceKernelCloseMsgPipe")--kernel_objects->message_pipes.at(opened->second).opens;else --semaphores.at(opened->second).opens;
+        handles.erase(opened);
+    }
+    else if(n=="sceKernelGetMsgPipeCreatorId"){
+        // ThreadMgr 3.74 0x8102db04: name copy without the length flag, the published lookup 0x81016460,
+        // and obj+0x64, which CreateMsgPipe 0x8101604c sets to the creating process id.
+        auto name=kernel_name(*this,r[0]);auto [kind,uid]=find_published(*this,name.text);
+        if(name.null)result=0x80020006u;
+        else if(!name.terminated)fault(r[15],im.nid,"unterminated message pipe name lookup is not audited");
+        else if(kind==PublishedClass::none)result=0x8002450au;
+        else if(kind!=PublishedClass::message_pipe)fault(r[15],im.nid,"creator lookup of another published class is not audited");
+        else result=kernel_objects->message_pipes.at(uid).creator;
     }
     else if(n=="sceKernelWaitSema"||n=="_sceKernelWaitSema"||n=="_sceKernelWaitSemaCB"){
         // ThreadMgr 3.74 checks need > 0, the UID, then need <= maximum before waiting.
@@ -1130,15 +1164,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(callbacks)finish_after_callbacks(*this,c,0);else finish_service(c,0);
         }
         else if(int32_t(r[1])<=0)result=0x8002000fu;
-        else if(!semaphores.contains(int(r[0])))result=0xc0028101u;
-        else if(r[1]>uint32_t(semaphores.at(int(r[0])).maximum))result=0x8002000fu;
-        else wait_semaphore(*this,c,int(r[0]),r[1],n=="_sceKernelWaitSemaCB",r[2]);
+        else if(!semaphores.contains(semaphore_uid(*this,r[0])))result=0xc0028101u;
+        else if(r[1]>uint32_t(semaphores.at(semaphore_uid(*this,r[0])).maximum))result=0x8002000fu;
+        else wait_semaphore(*this,c,semaphore_uid(*this,r[0]),r[1],n=="_sceKernelWaitSemaCB",r[2]);
     }
     else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"){
-        auto found=semaphores.find(int(r[0]));
-        bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==int(r[0]);});
+        const int uid=semaphore_uid(*this,r[0]);auto found=semaphores.find(uid);
+        bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==uid;});
         if(found==semaphores.end())result=0xc0028101u;
-        else if(n=="sceKernelDeleteSema"){if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");semaphores.erase(found);}
+        else if(n=="sceKernelDeleteSema"){if(uid!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened semaphore is not audited");if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");semaphores.erase(found);}
         else{
             auto& object=found->second;
             if(!r[1]||r[1]>0x7fffffffu)fault(r[15],im.nid,"semaphore token request outside supported range");
@@ -1167,12 +1201,62 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"message pipe name/type/attributes/options/allocation outside supported contract");
         if(r[2]&0x80)for(auto&[uid,existing]:kernel_objects->message_pipes)if((existing.attributes&0x80)&&existing.name==name)
             fault(r[15],im.nid,"duplicate published message pipe name requires namespace lifetime support");
-        KernelObjects::MessagePipe pipe{name,r[1],r[2],1,caller,std::vector<uint8_t>(size_t(capacity))};
+        KernelObjects::MessagePipe pipe{name,r[1],r[2],process_id(*this,c),caller,std::vector<uint8_t>(size_t(capacity))};
         int uid=next_id++;kernel_objects->message_pipes.emplace(uid,std::move(pipe));kernel_objects->pipe_bytes+=uint32_t(capacity);result=uint32_t(uid);
+    }
+    else if(n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelTrySendMsgPipeVector"||n=="_sceKernelTryReceiveMsgPipeVector"){
+        // ThreadMgr 3.74 syscalls 0x8102ac94 / 0x8102ad2c / 0x8102ae0c: copy 16 option bytes {mode, pResult,
+        // pTimeout}, translate the handle (0xc0028221), then the bodies 0x81015004 / 0x810165e8 / 0x81016d30.
+        // The pipe is a byte ring (obj+0x38): WAIT_ALL (bit 0) moves everything or nothing, ASAP moves
+        // what fits, and receive bit 0x100 peeks. Nobody can wait on a pipe here, so the queued sender
+        // and receiver paths never apply; a send that would block stops.
+        const bool send=n!="_sceKernelTryReceiveMsgPipeVector",blocking=n=="_sceKernelSendMsgPipeVector";
+        ptr(r[3],16);const uint32_t mode=read(r[3],4),result_address=read(r[3]+4,4),timeout=read(r[3]+8,4);
+        auto opened=kernel_objects->message_pipe_handles.find(int(r[0]));
+        const int uid=opened==kernel_objects->message_pipe_handles.end()?int(r[0]):opened->second;
+        auto found=kernel_objects->message_pipes.find(uid);
+        const uint32_t allowed=blocking?0x11u:send?0x1u:0x101u;
+        if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
+        else if(!r[1])result=0x80020006u;
+        else if(!r[2])result=0x8002000fu;
+        else if(mode&~allowed)result=0x80020010u;
+        else if(mode&0x10)fault(r[15],im.nid,"asynchronous message pipe send is not implemented");
+        else{
+            auto& pipe=found->second;const uint32_t capacity=uint32_t(pipe.buffer.size());
+            if(blocking&&timeout)ptr(timeout,4);
+            uint64_t total=0;std::vector<std::pair<uint32_t,uint32_t>> parts;
+            for(uint32_t i=0;i<r[2]&&!result;i++){
+                ptr(r[1]+i*8,8);const uint32_t address=read(r[1]+i*8,4),size=read(r[1]+i*8+4,4);
+                if(!address)result=0x80020006u;
+                else if(size>capacity||(total+=size)>capacity)result=0x8002000bu;
+                else parts.emplace_back(address,size);
+            }
+            if(!result){
+                const uint32_t free=capacity-pipe.used;
+                uint32_t moved=send?((mode&1)?(free>=total?uint32_t(total):0):std::min<uint32_t>(free,uint32_t(total)))
+                                   :((mode&1)?(pipe.used>=total?uint32_t(total):0):std::min<uint32_t>(pipe.used,uint32_t(total)));
+                if(total&&!moved){
+                    if(blocking)fault(r[15],im.nid,"message pipe send must wait for room; pipe waits are not implemented");
+                    result=send?0x80028222u:0x80028223u;
+                }else{
+                    uint32_t offset=send?(pipe.head+pipe.used)%capacity:pipe.head,left=moved;
+                    for(auto [address,size]:parts){
+                        for(uint32_t i=0;i<size&&left;i++,left--){
+                            if(send)pipe.buffer[offset]=uint8_t(read(address+i,1));else write(address+i,pipe.buffer[offset],1);
+                            offset=(offset+1)%capacity;
+                        }
+                    }
+                    if(send)pipe.used+=moved;
+                    else if(!(mode&0x100)){pipe.used-=moved;pipe.head=offset;}
+                    if(result_address){ptr(result_address,4,true);write(result_address,moved,4);}
+                }
+            }
+        }
     }
     else if(n=="sceKernelDeleteMsgPipe"||n=="sceKernelGetMsgPipeInfo"||n=="_sceKernelGetMsgPipeInfo"){
         auto found=kernel_objects->message_pipes.find(int(r[0]));
-        if(kernel_objects->message_pipe_handles.contains(int(r[0])))fault(r[15],im.nid,"operations through an opened message pipe handle are not audited");
+        if(kernel_objects->message_pipe_handles.contains(int(r[0]))||(n=="sceKernelDeleteMsgPipe"&&found!=kernel_objects->message_pipes.end()&&found->second.opens))
+            fault(r[15],im.nid,"info or deletion through an opened message pipe is not audited");
         if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
         else if(n=="sceKernelDeleteMsgPipe"){kernel_objects->pipe_bytes-=uint32_t(found->second.buffer.size());kernel_objects->message_pipes.erase(found);}
         else{

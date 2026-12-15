@@ -203,10 +203,12 @@ struct KernelObjects {
         std::vector<uint8_t> buffer;
         uint32_t used=0;
         uint32_t opens=0; // SysMem open count, byte obj[13]
+        uint32_t head=0;  // ring read offset (ThreadMgr obj+0x40 relative to the base)
     };
     std::map<int,MessagePipe> message_pipes;
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.
     std::map<int,int> message_pipe_handles;
+    std::map<int,int> semaphore_handles; // sceKernelOpenSema handle -> creator UID
     uint32_t pipe_bytes=0;
     struct EventWait {int thread;uint32_t bits,mode,output;};
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};};

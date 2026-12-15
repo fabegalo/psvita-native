@@ -1058,11 +1058,38 @@ The name copy (0x8102c478) reads at most 32 bytes:
 - no terminator within 32 bytes is 0xc0024002;
 - an absent or unpublished name is 0x8002450a.
 
-`sceKernelOpenMsgPipe` (0x81016340) also checks the exact class and the open
-count, which is 0x8002450c from 0xf0 when the creator set no limit. It then
-returns a new handle of the same object. Creation accepts no options, so the
-creator's ACMgr requirement never applies. Operations through an opened handle
-stop until each one is audited.
+`sceKernelOpenMsgPipe` (0x81016340) and `sceKernelOpenSema` (0x8102d468) check:
+- the exact class: another published class is 0x80024508 for a pipe and
+  0x80028002 for a semaphore;
+- the open count: 0x8002450c from 0xf0 when the creator set no limit.
+
+They then return a new handle (PUID flag 0x80000) of the same object.
+- Creation accepts no options, so the creator's ACMgr requirement never applies.
+- `sceKernelCloseMsgPipe` (0x8102bfe0) and `sceKernelCloseSema` (0x8102c2bc)
+  release such a handle and drop the open count. Closing any other handle stops.
+- Deleting or querying an object through, or while it has, opened handles stops.
+
+`sceKernelGetMsgPipeCreatorId` (0x8102db04) takes a name, not a handle. It
+returns obj+0x64, which CreateMsgPipe (0x8101604c) sets to the creating
+process id.
+
+Message pipes are byte rings (obj+0x38), with no message boundaries. The vector
+syscalls (Send 0x8102ac94, TrySend 0x8102ad2c, TryReceive 0x8102ae0c) check, in
+order:
+1. the 16-byte option copy;
+2. the handle (0xc0028221);
+3. the vector (0x80020006), the count (0x8002000f) and the mode (0x80020010);
+4. each entry's address (0x80020006), and its size and the running total against
+   the capacity (0x8002000b).
+
+Transfers:
+- WAIT_ALL (bit 0) moves everything or nothing; ASAP moves what fits.
+- Receive bit 0x100 peeks without consuming.
+- A try call that moves nothing returns 0x80028222 (full) or 0x80028223 (empty).
+- The moved count is written to the result pointer.
+
+Nothing waits on a pipe yet: a blocking send that cannot complete stops, as do
+blocking receives and the asynchronous mode 0x10.
 
 ### Shared runtime execution
 

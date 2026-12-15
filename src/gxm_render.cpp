@@ -307,6 +307,15 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         m.write(ctx+(name=="sceGxmSetVertexProgram"?vertex_program:fragment_program),c.r[1],4);
         return 0;
     }
+    if(name=="sceGxmSetFragmentTexture"){
+        // SceGxm 3.74 0x81004444: the four control words, word 0 without bits 29-30, fill
+        // slot ctx+160+16*index. The dirty bits it sets at +4 feed SceGxm's own command
+        // generation, which the software GPU replaces.
+        if(!c.r[2])return 0x805b0004;
+        if(c.r[1]>15)return 0x805b0003;
+        for(unsigned i=0;i<4;i++)m.write(ctx+160+16*c.r[1]+4*i,m.read(c.r[2]+4*i,4)&(i?~0u:~0x60000000u),4);
+        return 0;
+    }
     if(name=="sceGxmReserveVertexDefaultUniformBuffer"||name=="sceGxmReserveFragmentDefaultUniformBuffer"){
         const bool vertex=name=="sceGxmReserveVertexDefaultUniformBuffer";
         if(!c.r[1])return 0x805b0004;

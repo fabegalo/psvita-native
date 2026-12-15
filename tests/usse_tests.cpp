@@ -51,7 +51,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==11,"shader registration");
+        check(gxm.shaders.size()==12,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
         check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
@@ -59,6 +59,17 @@ int main() {
         // SRC_ALPHA, ONE_MINUS_SRC_ALPHA color and ONE, ONE_MINUS_SRC_ALPHA alpha over
         // R=0x60 G=0x40 B=0x20 A=0xff: R=1*a+0.376*(1-a)=0x88, G=0x50, B=0x18, A=0xff.
         check_packed_draw(gxm.shaders[9],gxm.shaders[10],0xff185088u,0x5154110fu,0xff204060u);
+        {
+            // VMAD2 against host fused multiply-adds with the same operand modifiers.
+            std::array<uint32_t,4> pa{0x3fc00000u,0xc0200000u,0xbe800000u,0},out{};
+            std::array<uint32_t,8> sa{0x3f000000u,0x40400000u,0xc1000000u,0x3e000000u,0,0,0,0x40a00000u};
+            gxm.run_shader_primary(gxm.shaders.at(11).gxp,pa,sa,out);
+            auto f=[](uint32_t v){return std::bit_cast<float>(v);};
+            auto u=[](float v){return std::bit_cast<uint32_t>(v);};
+            check(out[0]==u(std::fma(f(pa[0]),f(sa[2]),f(sa[0])))&&out[1]==u(std::fma(f(pa[1]),f(sa[3]),f(sa[1])))&&
+                  out[2]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[0]))))&&
+                  out[3]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[2])))),"VMAD2 swizzles, modifiers and fused rounding");
+        }
         check(stopped([&]{check_packed_draw(gxm.shaders[5],gxm.shaders[10],0);})&&stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[6],0);}),
               "a fragment input stops when the vertex program does not write that output");
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {

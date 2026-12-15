@@ -47,6 +47,12 @@ VEC4_SWIZZLES = (
      (X, Y, X, Y), (X, Y, W, Z), (Z, X, Y, W), (Z, W, Z, W), (Y, Z, X, Z), (X, X, Y, Y), (X, Z, W, W), (X, Y, Z, '1')),
     ((Y, Z, X, W), (Z, W, X, Y), (X, Z, W, Y), (Y, Y, W, W), (W, Y, Z, W), (W, Z, W, Z), (X, Y, Z, X), (Z, Z, W, W),
      (X, W, Z, X), (Y, Y, Y, X), (Y, Y, Y, Z), (X, Z, Y, W), (X, X, X, Y), (Z, Y, X, W), (Y, Y, Z, Z), (Z, Z, Z, Y)))
+# VMAD2 three-bit source swizzles for src0, src1 and src2.
+VMAD2_SWIZZLES = (
+    ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (Y, Z, X, W), (X, Y, W, W), (Z, W, X, Y)),
+    ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Y, Y, Z), (Y, Y, W, W), (W, Y, Z, W)),
+    ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Z, W, W), (X, X, Y, Z), (X, Y, Z, Z)))
+SOURCE0_BANKS = (('temp', 'pa'),)
 # Register banks by [bank extension][bank select].
 DEST_BANKS = (('temp', 'out', 'pa', 'indexed'), ('sa', 'special', 'index', 'indexed'))
 SOURCE_BANKS = (('temp', 'out', 'pa', 'sa'), ('indexed', 'special', 'immediate', 'indexed'))
@@ -175,6 +181,35 @@ class Lowering:
         values = [f'psvn::usse_fmad_f32({self.channel(gpi0, swizzles[0], lane, word >> 46 & 1, word >> 11 & 1)},'
                   f'{self.channel(src1, swizzles[1], lane, word >> 37 & 1, word >> 38 & 1)},'
                   f'{self.channel(gpi1, swizzles[2], lane, word >> 35 & 1, word >> 36 & 1)})' for lane in lanes]
+        self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+
+    def vmad2(self, word):
+        """VMAD2: dest = src0 * src1 + src2 per written F32 lane, single rounding."""
+        if word >> 58 & 1:
+            raise ShaderError('F16 VMAD2 is not implemented')
+        unpredicated(bits(word, 57, 56))
+        if word >> 52 & 1:
+            raise ShaderError('VMAD2 syncstart is not implemented')
+        if word >> 54 & 1 or word >> 51 & 1:
+            raise ShaderError('VMAD2 reserved bits 54 and 51 must be clear')
+        dest = operand(DEST_BANKS, 0, bits(word, 33, 32), bits(word, 27, 22), True)
+        src0 = operand(SOURCE0_BANKS, 0, word >> 34 & 1, bits(word, 17, 12), True)
+        src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
+        src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 5, 0), True)
+        swizzles = (VMAD2_SWIZZLES[0][bits(word, 19, 18) | (word >> 53 & 1) << 2],
+                    VMAD2_SWIZZLES[1][bits(word, 21, 20) | (word >> 44 & 1) << 2],
+                    VMAD2_SWIZZLES[2][bits(word, 47, 45)])
+        mask = bits(word, 42, 39)
+        if not mask:
+            raise ShaderError('VMAD2 with an empty write mask is not implemented')
+        if dest[0] != 'internal' and mask & 0b1100:
+            raise ShaderError('F32 VMAD2 writes to Z/W of a unified-store destination are not implemented')
+        # src1 and src2 modifiers: bit 0 negates, bit 1 takes the absolute value.
+        mod1, mod2 = bits(word, 38, 37), bits(word, 36, 35)
+        lanes = [lane for lane in range(4) if mask >> lane & 1]
+        values = [f'psvn::usse_fmad_f32({self.channel(src0, swizzles[0], lane, word >> 50 & 1)},'
+                  f'{self.channel(src1, swizzles[1], lane, mod1 >> 1, mod1 & 1)},'
+                  f'{self.channel(src2, swizzles[2], lane, mod2 >> 1, mod2 & 1)})' for lane in lanes]
         self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
 
     def vpck(self, word):
@@ -415,6 +450,8 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     if not fragment and index == count - 1 and word == 0xfb275000a0200000:
         return  # EMIT, one completed vertex. The caller receives its output registers.
     top = word >> 59
+    if top == 0b00000:
+        return lowering.vmad2(word)
     if top == 0b00011 and word >> 53 & 1:
         return lowering.vmad(word)
     if top == 0b01000:

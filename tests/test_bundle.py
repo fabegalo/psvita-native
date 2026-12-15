@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
 import usse
-from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, transform, vmad, vpck
+from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, three_source, transform, vmad, vmad2, vpck
 
 
 def module(library=0,nid=1,imports=None):
@@ -137,6 +137,21 @@ class BundleChecks(unittest.TestCase):
         lines = lower(vpck(6, 5, (pa, 1), (pa, 0), (pa, 1), 0b0010, (0, 1, 0, 0)))
         self.assertIn('        pa[1]=(pa[1]&0xffffu)|(v0<<16);', lines)
         self.assertEqual(len(usse.primary_program(fixture(0x190000, 4, 8, 4, modifiers()))[1]), 56)
+        lines = usse.primary_program(fixture(0x190000, 4, 8, 4, three_source()))[1]
+        self.assertIn('        const uint32_t v0=psvn::usse_fmad_f32(pa[0],sa[2],sa[0]);', lines)
+        self.assertIn('        const uint32_t v1=psvn::usse_fmad_f32((pa[2]&0x7fffffffu),(sa[7]^0x80000000u),(sa[2]&0x7fffffffu));', lines)
+        three = {
+            'F16 VMAD2': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, d=1),
+            'predicate 2': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, p=2),
+            'VMAD2 syncstart': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, y=1),
+            'Z/W of a unified-store': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0100),
+            'empty write mask': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0),
+            'immediate source bank': vmad2((out, 0), (1, 0), (2, 1), (sa, 0), 0b0011, b=1),
+            'undefined temporary register r0': vmad2((out, 0), (0, 0), (sa, 1), (sa, 0), 0b0011),
+        }
+        for reason, word in three.items():
+            with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
+                lower(word)
 
     def test_gxp_discovery_scans_segments_and_keeps_stop_reasons(self):
         good = fixture(0x190000, 4, 16, 4, transform())

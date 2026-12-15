@@ -32,6 +32,7 @@ def fixture(flags, primary, secondary, outputs, words, texcoords=0):
 # USSE field layouts, most significant bit first; letters name fields.
 VMAD = '00011pppsg1oderaaittnwwwwcbfhzkkjjllmmmmmmqqqquuuuvvxyAAAABBBBBB'
 VPCK = '01000pppsnuydercaaaaffftttmmmmbbkkllgggggggoohiijjqqqqqqvwwwwwwx'
+VMAD2 = '00000dpps-ry-cbawwwineeeemmookttffgghhhhhhzzjjllllllqqqqqquuuuuu'
 PHASE, EMIT, NOP = 0xfa44070000000000, 0xfb275000a0200000, 0xf800014000000000
 
 
@@ -56,6 +57,14 @@ def vmad(dest, src1, mask, gpi0=0, gpi1=1, swizzle0=4, swizzle1=4, swizzle2=4, *
     fields = {'o': 1, 's': 1, **fields}
     return encode(VMAD, k=dest[0], m=dest[1], j=src1[0], B=src1[1], w=mask,
                   l=gpi0, v=gpi1, q=swizzle0, A=swizzle1, u=swizzle2, **fields)
+
+
+def vmad2(dest, src0, src1, src2, mask, swizzles=(4, 4, 4), **fields):
+    """dest/src1/src2 are (bank select, 6-bit pair number); src0 selects temp or PA."""
+    fields = {'s': 1, **fields}
+    return encode(VMAD2, t=dest[0], h=dest[1], k=src0[0], l=src0[1], f=src1[0], q=src1[1], g=src2[0], u=src2[1],
+                  e=mask, j=swizzles[0] & 3, r=swizzles[0] >> 2, z=swizzles[1] & 3, i=swizzles[1] >> 2,
+                  w=swizzles[2], **fields)
 
 
 def vpck(source, target, dest, src1, src2, mask, selectors, **fields):
@@ -98,6 +107,17 @@ def modifiers():
             vpck(6, 5, (out, 2), (temp, 0), (temp, 0), 0b0010, (0, 1, 0, 0)),
             # o3 <- f32(o2 high half)
             vpck(5, 6, (out, 3), (out, 1), (out, 1), 0b0001, (1, 0, 0, 0)),
+            EMIT]
+
+
+def three_source():
+    """VMAD2 with PA, SA, swizzles and modifiers."""
+    out, pa, sa = 1, 1, 3
+    return [PHASE,
+            # o0, o1 = pa0.xy * sa2.xy + sa0.xy
+            vmad2((out, 0), (pa, 0), (sa, 1), (sa, 0), 0b0011),
+            # o2, o3 = |pa2| * -sa7 + |(sa0, sa2)|
+            vmad2((out, 1), (pa, 1), (sa, 2), (sa, 0), 0b0011, swizzles=(0, 3, 5), c=1, m=1, o=2),
             EMIT]
 
 
@@ -144,6 +164,7 @@ if __name__ == '__main__':
     struct.pack_into('<II', varying, 0x9c+12, 1, 4)
     struct.pack_into('<4I', varying, 0x9c+20, 0x2ec0000f, 0, 0x10, 0)
     programs.append(bytes(varying))
+    programs.append(fixture(0x190000, 4, 8, 4, three_source()))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

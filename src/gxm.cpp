@@ -73,7 +73,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name.starts_with("sceGxmProgram")||name=="sceGxmSetUniformDataF")return gxm_program_service(m,c,im);
     if(name.starts_with("sceGxmShaderPatcher"))return gxm_patcher_service(m,c,im);
     for(const char* scene:{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
-        "sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
+        "sceGxmSetFragmentTexture","sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
         "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish"})if(name==scene)return gxm_scene_service(m,c,im);
     if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};

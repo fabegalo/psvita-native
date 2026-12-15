@@ -1363,6 +1363,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(unsigned index:{7u,8u}){model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==uint32_t(index==((panel_flags&9)?8u:7u)),"model panel capability follows actual shared boot flag state");}
     }
     model_cpu.r[15]=0x3000;model_cpu.r[0]=13;blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"unknown boot hardware capability remains explicit");
+    model_query.imports.emplace(0x3028,Import{0x3028,0x756b7e89,0xf45aa706,"sceSblQafMgrIsAllowRemoteSysmoduleLoad"});
+    for(uint8_t flags:{uint8_t(0),uint8_t(2),uint8_t(0xfd)}){
+        model_query.kernel_objects->qa_flags[13]=flags;model_cpu.r[15]=0x3028;model_query.service(model_cpu);
+        check(model_cpu.r[0]==uint32_t((flags>>1)&1),"remote sysmodule loading follows QA flag byte 13 bit 1");
+    }
+    model_query.kernel_objects->qa_flags[13]=0;
     model_query.imports.emplace(0x3020,Import{0x3020,1,3,"vshSblAimgrIsDolce"});
     for(uint32_t flags:{0u,1u,0x1000000u,0x1000001u}){
         model_query.kernel_objects->dip_switches[4]=flags;model_cpu.r[15]=0x3020;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);

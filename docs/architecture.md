@@ -869,7 +869,7 @@ the audited KBL 3.74 model-capability mask combines the model base with panel fl
 The secondary hardware flag for capability 13 remains unknown and stops explicitly.
 Other models cannot inherit this mask. This limited descriptor does not establish
 physical reset, full boot parameters, panel-driver execution or host device readiness.
-The profile is retail, with all KBL DIP-switch flags initially clear. It is a
+The profile is retail, with all KBL DIP-switch and QA flags initially clear. It is a
 consumer unit, not an IDU (kiosk) unit: VshBridge 3.74 reads bit 7 of the Syscon
 hardware-info word, and only that bit is modeled. SblPostSsMgr 3.74 caches DIP
 switch 98 as the PM current mode. The audited

@@ -1231,6 +1231,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         poll();auto& thread=threads.at(current);
         thread.wake=microseconds+std::max(200u,r[0]);thread.state=Thread::waiting;
     }
+    // SblSsMgr 3.74 0x810007e4: bit 1 of cached QA flag byte 13.
+    else if(n=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")result=(kernel_objects->qa_flags[13]>>1)&1u;
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
     else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){

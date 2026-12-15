@@ -1031,6 +1031,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             uint64_t tick=*kernel_objects->rtc_base_tick+microseconds;ptr(r[0],8,true);write(r[0],uint32_t(tick),4);write(r[0]+4,uint32_t(tick>>32),4);
         }
     }
+    else if(n=="_sceRtcGetCurrentNetworkTick"){
+        // RTC 3.74 0x81006888 -> ksceRtcGetCurrentNetworkTick 0x81001be0. Module start (0x81001562)
+        // clears the network and debug-network valid flags (+0x78, +0xf0); only the vshbridge setters
+        // set them, and none is implemented, so both stay clear. The kernel then stores the 1980-01-01
+        // tick (literal 0x81001c98) and returns 0x80251002; the user wrapper copies it out regardless.
+        if(!r[0])result=0x80251001u;
+        else{ptr(r[0],8,true);write(r[0],0xb3a14000u,4);write(r[0]+4,0x00dddef8u,4);result=0x80251002u;}
+    }
     else if(n=="_sceRtcConvertLocalTimeToUtc"){
         // RTC 3.74 0x81006c00 -> 0x810025cc -> 0x81004400: utc = local - (time zone + DST)
         // minutes in ticks. A null pointer fails with 0x80251001; the zeroed result is
@@ -2083,7 +2091,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32
         if(n=="_sceIoOpen")ptr(r[3],8);
-        auto path=string(r[0]);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,"filesystem device/mount unsupported");
+        auto path=string(r[0]);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,("filesystem device/mount unsupported: "+path+" flags="+std::to_string(r[1])).c_str());
         auto h=static_cast<Host*>(host);result=next_id++;h->files[int(result)]=(r[1]&3)==1?stdin:stdout;
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");

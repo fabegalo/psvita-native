@@ -1317,6 +1317,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(!model_cpu.r[0]&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==63932416496789012ull,"current tick is the UTC console tick");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
+    model_query.imports.emplace(0x30ec,Import{0x30ec,0x3503487e,0x06f734fe,"_sceRtcGetCurrentNetworkTick"});
+    model_cpu.r[15]=0x30ec;model_cpu.r[0]=0;model_query.service(model_cpu);check(model_cpu.r[0]==0x80251001u,"network tick rejects a null output");
+    model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30ec;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
+          "without a network time update the kernel reports 0x80251002 and the 1980 tick");
     model_query.imports.emplace(0x30bc,Import{0x30bc,0x3503487e,0x0fc8ac41,"_sceRtcConvertLocalTimeToUtc"});
     auto to_utc=[&](uint32_t local,uint32_t utc){model_cpu.r[15]=0x30bc;model_cpu.r[0]=local;model_cpu.r[1]=utc;model_query.service(model_cpu);return model_cpu.r[0];};
     auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};

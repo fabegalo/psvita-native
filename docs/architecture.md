@@ -377,7 +377,11 @@ VshBridge imports `ksceRtcSetConf`, so the original VSH applies the time zone an
 DST through `vshRtcSetConf`, and until then both offsets are zero. `vshRtcSetConf`
 now follows `ksceRtcSetConf`: date format 0–2, time format 0–1, time zone
 −1439..1439 and DST 0..1440 minutes, else 0x80251000; all four are stored together.
-The other RTC setters and getters still stop.
+The network tick is never valid. Module start (0x81001562) clears the
+network and debug-network flags, and only the VshBridge setters, which are not
+implemented, set them. `_sceRtcGetCurrentNetworkTick` therefore follows
+0x81001be0 as unsynchronised: it writes the 1980-01-01 tick and returns 0x80251002,
+or 0x80251001 for a null output. The other RTC setters and getters still stop.
 
 ### D12 — console IdStorage
 

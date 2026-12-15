@@ -294,6 +294,30 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     // D35: one cluster for the directory (0x810087aa), ENOSPC 0x8001001c when none is free.
     return mount.make_directory(target.components,attribute,exfat_generated_tick);
 }
+// IoFileMgr 3.74 sync worker 0x810075c8 below a mount: the walk (flag 0x50: blocking locks, negative cache entries,
+// no directory requirement) reads every component including the target through ACMgr mask 1, with a refusal hidden
+// as ENOENT; a missing component is ENOENT and a file used as a directory ENOTDIR. The flag argument is never
+// validated and below the root 0 reaches ksceVopSync 0x8100f668, which flushes only that vnode's buffer cache.
+// exFAT 0x81008ef0 -> 0x81005a84 rewrites a dirty entry, commits the bitmap and boot sector and returns the device
+// vnode's sync result; its error-masking bit h[0] & 0x4000 is set only by a forced unmount (0x810060e2). D34 metadata is durable after every operation and this runtime keeps no cache, so nothing
+// visible changes.
+static uint32_t vfs_sync(Machine& m,Cpu& c,uint32_t nid,const VfsPath& target){
+    if(auto error=unmounted_media(m,c,nid,target.device))return *error;
+    auto& k=*m.kernel_objects;
+    if(target.device!="ur0")m.fault(c.r[15],nid,("sync on this device is not audited: "+target.device).c_str());
+    if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
+    auto& mount=*k.ur0;
+    exfat_check_path(m,c,nid,target.components);
+    for(std::size_t depth=1;depth<=target.components.size();depth++){
+        const auto* entry=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
+        if(!entry)return 0x80010002u;
+        if(depth<target.components.size()&&!entry->directory)return 0x80010014u; // exFAT 0x810033b8: ENOTDIR
+        if(!acmgr_allows(m,c,nid,entry->attribute,1))return 0x80010002u;
+    }
+    // The device vnode is sdstor0:int-lp-ign-user (iofm 0x810056f2, 0x81009ffa) with sdstor's table 0x81006440, whose
+    // sync 0x81003068 returns 0; its cache sits on a write-through mount (flags 3), so the flush does no I/O.
+    return 0;
+}
 // IoFileMgr 3.74 ksceIoOpen (0x810004a5) -> vfsOpen 0x81008b35 on the D34 writable partition.
 // IoFileMgr 3.74 remove worker 0x81006a58 on ur0: parse, walk (a missing or read-refused directory is ENOENT, a
 // file used as a directory ENOTDIR), parent ACMgr mask 3 (EACCES), target lookup (missing or read-refused: ENOENT),
@@ -2410,7 +2434,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
         else if(auto error=parse_vfs_path(path,target))result=error;
         else if(target.components.empty())result=0;
-        else fault(r[15],r[1],("sync of a path below a mount (walk flag 0x50, ksceVopSync) is not audited: "+path).c_str());
+        else result=vfs_sync(*this,c,im.nid,target);
     }
     else if(n=="_sceIoRename"){
         // IoFileMgr 3.74 0x81001c98 copies the old path, then the new one (0x400 bytes each, unterminated: 0x8002710b),

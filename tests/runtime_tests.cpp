@@ -1194,7 +1194,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto sync=[&](const char* path){std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);return call("_sceIoSync",{0x30000,0});};
             check(sync("ur0:")==0&&sync("ur0:a/..")==0&&sync("tty")==0x80010016u&&sync("ur0:\x80")==0x80010016u,"a path without components syncs nothing; bad paths are EINVAL");
             check(call("_sceIoSync",{0,0})==0x8001000eu,"a null device is EFAULT");
-            stopped=false;try{sync("ur0:shell/f.db");}catch(const Fault&){stopped=true;}check(stopped,"syncing an entry below the mount stops");
+            check(sync("ur0:app")==0&&call("_sceIoSync",{0x30000,7})==0&&sync("ur0:APP/tp2")==0,"an existing directory syncs for any flag");
+            check(sync("ur0:missing")==0x80010002u&&sync("ur0:missing/x")==0x80010002u,"a missing component is ENOENT");
+            check(sync("ur0:shell/f.db")==0&&sync("ur0:shell/f.db/x")==0x80010014u,"a file syncs; a file used as a directory is ENOTDIR");
         }
         // ACMgr 0x810014e8 tables 0x81002864 (levels 0x40/0x80) and 0x81002834 (levels 0x10/0x20).
         check(mkdir("ur0:locked",0x104)==0&&k.ur0->find({"locked"})->attribute==5&&mkdir("ur0:friends",0x106)==0&&k.ur0->find({"friends"})->attribute==4,

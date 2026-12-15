@@ -1193,10 +1193,21 @@ case stops here.
 
 **Sync.** `_sceIoSync` (0x81002145, worker 0x810075c8) copies the device path
 and applies the 0x81011ee8 check: NULL is 0x8001000e, and a path with neither
-`:` nor a leading `/` is 0x80010016. The worker then returns the parse result
-before any walk when the path has no component, so `sceIoSync("ur0:", 0)`
-returns 0. A path below the mount would walk with flag 0x50 and call
-ksceVopSync, which is not audited, so it stops.
+`:` nor a leading `/` is 0x80010016. A path with no component returns the parse
+result before any walk, so `sceIoSync("ur0:", 0)` returns 0.
+
+Below the mount, the walk uses flag 0x50, which does not require a directory.
+It reads every component, the target included, through ACMgr mask 1 and
+reports a refusal as 0x80010002. A missing component is also 0x80010002, and a
+file used as a directory is 0x80010014. The flag argument is never validated.
+
+ksceVopSync flushes only that vnode's cache. exFAT 0x81005a84 then rewrites a
+dirty entry, commits the bitmap and boot sector, and returns the device sync.
+The device vnode is `sdstor0:int-lp-ign-user`, with sdstor's table 0x81006440.
+Its sync 0x81003068 returns 0, and the cache flush does no I/O because that
+mount is write-through. D34 metadata is already durable, so an existing file or
+directory syncs to 0 with no visible change. SQLite syncs the parent directory
+after every create.
 
 **Access checks.** Every ACMgr check (walk, parent, open, read, write) goes
 through ACMgr 0x810014e8 with the entry's exFAT attribute. The permission for

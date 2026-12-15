@@ -1352,12 +1352,33 @@ disconnected and never touches the host network.
   - SIOCSIFFLAGS runs if_up and keeps the can't-change mask 0x18f52.
   SceShell brings lo0 up this way through a UDP socket. A UDP socket attaches
   and detaches like type 6, with its own pcb zone.
+- **Addresses and routes.** SIOCDIFADDR and SIOCAIFADDR go through the UDP
+  socket's PRU_CONTROL to in_control 0x8101ac44.
+  - Deleting an address that does not exist is -49.
+  - Adding 127.0.0.1/8 to lo0 appends an in_ifaddr. in_ifinit then sets UP,
+    makes the destination equal the address, adds host route 127.0.0.1
+    (flags 5, loopback mtu 0x81a8) and joins 224.0.0.1 without sending a
+    packet.
+  - A PF_ROUTE socket (17, 3) is connected and uses SO_USELOOPBACK.
+  - Its RTM_ADD goes through sendto, route_output and rtrequest1:
+    - checks: version 3 (43), sockaddr layout (22), type (45), gateway (22),
+      ifa_ifwithnet (51) and an identical key and mask (17);
+    - the gateway route takes the host route as its gwroute;
+    - the call returns the message length;
+    - the reply, flagged RTF_DONE or carrying rtm_errno, is queued on every
+      route socket, the sender included;
+    - close frees the queue, and the routes stay.
+- **Interface list.** GetIfList returns the count for a NULL buffer and 0 for a
+  zero count. Otherwise it writes n 320-byte records and returns the count. The
+  lo0 record has its index, address, mask, flags and mtu.
 
 **Implementation.**
 - **State.** `KernelObjects::net` holds the console's descriptor table, cursors
   and control word. `Process::net` holds the per-process context.
 - **Supported calls.** Socket, ioctl and close are modelled for AF_INET types 2
-  and 6, along with the lo0 flag ioctls.
+  and 6 and for PF_ROUTE raw sockets, along with the lo0 flag and address
+  ioctls, route RTM_ADD and GetIfList. The state also keeps lo0's addresses and
+  the inet routes.
 - **Stops.** Other domains, types, protocols and ioctls stop. So do the
   32-socket privilege check and the abort calls.
 - **No host network.** The runtime links no host socket API, and a repository

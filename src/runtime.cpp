@@ -2228,16 +2228,25 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 }
                 context->sockets++;context->most_sockets=std::max(context->most_sockets,context->sockets);
                 const uint32_t domain=r[1],type=r[2],protocol=r[3];
-                if(domain!=2)fault(r[15],domain,"SceNetPs socket domains other than AF_INET are not audited");
                 if(protocol)fault(r[15],protocol,"SceNetPs pffindproto (nonzero protocol) is not audited");
+                // Domains are route (17), arp (28, only a type-0 entry, which pffindtype skips) and inet (2).
                 // UDP attach 0x81029346 reserves the same buffers and takes an in_pcb (zone 0x8102f134); its
                 // 160 refusal needs a 'P' 0x801050d8 registration, which stops before it can exist.
-                if(type==0||type==4||type==5||type==8||type>10)result=uint32_t(-43);
-                else if(type!=6&&type!=2)fault(r[15],type,"SceNetPs AF_INET socket type other than 2 and 6 is not audited");
-                else{
+                // The route protosw 0x8102e324 has only type 3: route_usrreq attach 0x810172e0 takes a rawcb
+                // (family 17, protocol 0), reserves 0x2000/0x2000, connects the socket, sets SO_USELOOPBACK
+                // and counts it in route_cb.any_count.
+                bool created=false;
+                if(domain==2){
+                    if(type==0||type==4||type==5||type==8||type>10)result=uint32_t(-43);
+                    else if(type!=6&&type!=2)fault(r[15],type,"SceNetPs AF_INET socket type other than 2 and 6 is not audited");
+                    else created=true;
+                }
+                else if(domain==17&&type==3)created=true;
+                else result=uint32_t(-43);
+                if(created){
                     std::string label;
                     for(uint32_t i=0;i<31;i++){const auto byte=read(r[0]+i,1);if(!byte)break;label+=char(byte);}
-                    net.sockets.emplace(int(base+*index),KernelObjects::NetSocket{pid,uint16_t(type),label});
+                    net.sockets.emplace(int(base+*index),KernelObjects::NetSocket{pid,uint16_t(type),label,domain});
                     result=base+*index;
                 }
             }
@@ -2254,7 +2263,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             // frees only the pcb; 0x810010fc clears the slot and the caller's count. The P2P key and peer
             // records stay with the process until it ends.
             // An unconnected UDP socket detaches the same way (in_pcbdetach 0x8101b12c), without the linger wait.
-            if(socket->second.type!=6&&socket->second.type!=2)fault(r[15],socket->second.type,"SceNetPs close of this socket type is not audited");
+            // A route socket disconnects, leaves route_cb.any_count and frees its rawcb and queued messages.
+            if(socket->second.type!=6&&socket->second.type!=2&&socket->second.domain!=17)fault(r[15],socket->second.type,"SceNetPs close of this socket type is not audited");
             net.sockets.erase(socket);
             auto& context=kernel_objects->processes.at(int(pid)).net;if(context&&context->sockets)context->sockets--;
             result=0;
@@ -2275,7 +2285,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                     // if_xname exactly over the ifnet list (no match is -6); an all-digit name is an index lookup.
                     if(cmd==0xc0086914u||cmd==0xc0086924u||cmd==0x80206979u||cmd==0x8020697au||cmd==0xc00c6978u)
                         fault(r[15],cmd,"SceNetPs interface list and cloner ioctls are not audited");
-                    if(length!=32||!(cmd&0x80000000u))fault(r[15],cmd,"SceNetPs interface ioctl layout is not audited");
+                    if((length!=32&&cmd!=0x8040691au)||!(cmd&0x80000000u))fault(r[15],cmd,"SceNetPs interface ioctl layout is not audited");
                     std::array<uint8_t,32> request;std::memcpy(request.data(),ptr(r[2],32),32);
                     std::string name;for(int i=0;i<16&&request[i];i++)name+=char(request[i]);
                     if(!name.empty()&&std::all_of(name.begin(),name.end(),[](char x){return x>='0'&&x<='9';}))
@@ -2286,6 +2296,40 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                     else if(cmd==0xc0206911u){
                         // SIOCGIFFLAGS: the flags at +16; IN|OUT copies the 32 bytes back.
                         std::memcpy(request.data()+16,&nic->flags,4);std::memcpy(ptr(r[2],32,true),request.data(),32);result=0;
+                    }
+                    else if(cmd==0x80206919u||cmd==0x8040691au){
+                        // SIOCDIFADDR / SIOCAIFADDR pass from ifioctl to the socket's PRU_CONTROL; UDP sends them
+                        // to in_control 0x8101ac44 (core 0x8101a468). There is no privilege check (the cred is
+                        // the static 0x8102e8bc) and no copyout.
+                        if(socket->second.domain!=2||socket->second.type!=2)fault(r[15],cmd,"SceNetPs address ioctls on this socket type are not audited");
+                        std::array<uint8_t,64> request64{};std::memcpy(request64.data(),ptr(r[2],length),length);
+                        uint32_t address;std::memcpy(&address,request64.data()+20,4);
+                        auto same=std::find_if(nic->addresses.begin(),nic->addresses.end(),[&](const auto& a){return a.address==address;});
+                        if(cmd==0x80206919u){
+                            // Family 2: the address hash (bucket sin_addr % 509) must hold it on this interface,
+                            // otherwise 49. Another family takes the interface's first inet address, 49 if none.
+                            if(request64[17]==2?same==nic->addresses.end():nic->addresses.empty())result=uint32_t(-49);
+                            else fault(r[15],cmd,"SceNetPs address purge (0x8101a3ec) is not audited");
+                        }
+                        else{
+                            // A new inet address: a 152-byte in_ifaddr appended to in_ifaddrhead and the interface,
+                            // the new mask (ifra_mask, sin_len != 0) as subnet mask, then in_ifinit 0x8101a0b8: loioctl
+                            // SIOCSIFADDR sets UP, a loopback's destination is its address, and rtinit adds a host
+                            // route (flags 5, lortrequest mtu) unless an address already routes that key. 224.0.0.1 is
+                            // joined without a packet. A route socket would receive RTM_NEWADDR and RTM_ADD here.
+                            if(request64[17]!=2)fault(r[15],cmd,"SceNetPs SIOCAIFADDR without an AF_INET address is not audited");
+                            if(same!=nic->addresses.end())fault(r[15],cmd,"SceNetPs change of an existing address is not audited");
+                            if(!request64[48])fault(r[15],cmd,"SceNetPs SIOCAIFADDR without a mask is not audited");
+                            if(nic->name!="lo0")fault(r[15],cmd,"SceNetPs address on a driver interface is not audited");
+                            if(std::any_of(net.sockets.begin(),net.sockets.end(),[](const auto& s){return s.second.domain==17;}))
+                                fault(r[15],cmd,"SceNetPs routing messages for a new address are not audited");
+                            if(std::any_of(net.routes.begin(),net.routes.end(),[&](const auto& route){return route.key==address&&!route.mask;}))
+                                fault(r[15],cmd,"SceNetPs host route replacement is not audited");
+                            uint32_t mask;std::memcpy(&mask,request64.data()+52,4);
+                            nic->addresses.push_back({address,address,mask});nic->flags|=1;
+                            net.routes.push_back({address,std::nullopt,address,5,nic->name,nic->mtu});
+                            result=0;
+                        }
                     }
                     else if(cmd==0x80206910u){
                         // SIOCSIFFLAGS: if_up 0x8100f848 sets UP and notifies routing sockets (none exist yet),
@@ -2315,6 +2359,112 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 }
                 }
             }
+        }
+    }
+    else if(n=="sceNetSyscallSendto"){
+        // D36 SceNetPs 3.74 0x8100635c: a 24-byte argument block {s, msg, len, flags, to, tolen} (copy failure -8),
+        // then core 0x81007b18: a NULL msg or flags beyond 0xc80 is -22, the descriptor lookup -9, then
+        // sendit 0x81006ec0 and sosend. Only a connected PF_ROUTE socket with no address is modelled: raw_usrreq
+        // PRU_SEND hands the message to route_output 0x8101740c, and the call returns the length sent.
+        auto& net=kernel_objects->net;const uint32_t pid=process_id(*this,c);
+        std::array<uint32_t,6> args;std::memcpy(args.data(),ptr(r[0],24),24);
+        const auto socket=net.sockets.find(int(args[0]));
+        if(!args[1]||(args[3]&~0xc80u))result=uint32_t(-22);
+        else if(args[0]>=0x400||socket==net.sockets.end()||socket->second.owner!=pid)result=uint32_t(-9);
+        else{
+            if(socket->second.domain!=17)fault(r[15],socket->second.type,"SceNetPs send on this socket type is not audited");
+            if(args[4]||args[5])fault(r[15],args[4],"SceNetPs route send with an address is not audited");
+            if(args[3])fault(r[15],args[3],"SceNetPs send flags are not audited");
+            const uint32_t length=args[2];
+            if(int32_t(length)<0)result=uint32_t(-22);
+            else if(length>0x2000)result=uint32_t(-40);
+            else{
+                std::vector<uint8_t> message(length);if(length)std::memcpy(message.data(),ptr(args[1],length),length);
+                auto u32=[&](std::size_t offset){uint32_t value;std::memcpy(&value,message.data()+offset,4);return value;};
+                auto u16=[&](std::size_t offset){uint16_t value;std::memcpy(&value,message.data()+offset,2);return value;};
+                int error=0;
+                // route_output: length >= 76 and equal to rtm_msglen (22), version 3 (43); rtm_pid is the
+                // static cred word 0x8102e8bc, which nothing writes (0). rt_xaddrs takes sockaddrs in bit order
+                // from +76, each ROUNDUP(sa_len,4) (4 when 0); one past the end or a short message is 22.
+                if(length<76||u16(0)!=length)fault(r[15],length,"SceNetPs route message length refusal (before the copy) is not audited");
+                if(message[2]!=3)error=43;
+                else{
+                    std::memset(message.data()+16,0,4);
+                    const uint32_t addrs=u32(12);
+                    if(addrs&~7u)fault(r[15],addrs,"SceNetPs route message sockaddrs beyond DST, GATEWAY and NETMASK are not audited");
+                    std::array<std::optional<std::size_t>,3> at{};std::size_t cursor=76;
+                    for(int i=0;i<3&&!error;i++)if(addrs&(1u<<i)){
+                        if(cursor>=length){error=22;break;}
+                        at[i]=cursor;const uint32_t size=message[cursor];cursor+=size?(size+3)&~3u:4;
+                    }
+                    if(!error&&cursor!=length)fault(r[15],uint32_t(cursor),"SceNetPs route message trailing bytes are not audited");
+                    if(!error){
+                        auto family=[&](int i){return at[i]?message[*at[i]+1]:0;};
+                        auto in_address=[&](int i){return u32(*at[i]+4);};
+                        if(!at[0]||family(0)>30||(at[1]&&family(1)>30))error=22;
+                        else if(message[3]==2||message[3]==3||message[3]==4||message[3]==8)fault(r[15],message[3],"SceNetPs route message type is not audited");
+                        else if(message[3]!=1)error=45;
+                        else if(!at[1])error=22;
+                        else{
+                            // RTM_ADD -> rtrequest1 0x81016430. Only an inet gateway route is modelled: rt_getifa
+                            // finds the interface by ifa_ifwithnet on the gateway (51 without one), rt_setgate takes
+                            // the gateway's host route as gwroute, rt_key = dst & mask, and an identical key and mask
+                            // is 17. lortrequest sets the loopback mtu. RTF_DONE (0x40) marks the reply.
+                            const uint32_t flags=u32(8);
+                            if(family(0)!=2||family(1)!=2||!at[2]||(family(2)!=2&&message[*at[2]]))fault(r[15],flags,"SceNetPs route with non-inet sockaddrs is not audited");
+                            if((flags&6)!=2)fault(r[15],flags,"SceNetPs route without a gateway or with RTF_HOST is not audited");
+                            const uint32_t destination=in_address(0),gateway=in_address(1),mask=in_address(2);
+                            const KernelObjects::NetInterface* owner=nullptr;int matches=0;
+                            for(const auto& nic:net.interfaces)for(const auto& a:nic.addresses)if(((gateway^a.address)&a.mask)==0){owner=&nic;matches++;}
+                            if(matches>1)fault(r[15],gateway,"SceNetPs ifa_ifwithnet among several matching addresses is not audited");
+                            if(!owner)error=51;
+                            else if(owner->name!="lo0")fault(r[15],gateway,"SceNetPs route through a driver interface is not audited");
+                            else if(!std::any_of(net.routes.begin(),net.routes.end(),[&](const auto& route){return route.key==gateway&&!route.mask;}))
+                                fault(r[15],gateway,"SceNetPs gateway lookup without a host route is not audited");
+                            else if(std::any_of(net.routes.begin(),net.routes.end(),[&](const auto& route){return route.key==(destination&mask)&&route.mask==mask;}))error=17;
+                            else{net.routes.push_back({destination&mask,mask,gateway,flags,owner->name,owner->mtu});const uint32_t done=flags|0x40;std::memcpy(message.data()+8,&done,4);}
+                        }
+                    }
+                }
+                // The reply (rtm_errno on failure) goes to every route socket, the sender included (SO_USELOOPBACK),
+                // within its 0x2000-byte receive buffer.
+                const uint32_t error_word=uint32_t(error);if(error)std::memcpy(message.data()+24,&error_word,4);
+                {
+                    for(auto& [fd,s]:net.sockets)if(s.domain==17){
+                        std::size_t queued=0;for(const auto& m:s.received)queued+=m.size();
+                        if(queued+message.size()>0x2000)fault(r[15],uint32_t(fd),"SceNetPs full route socket queue is not audited");
+                        s.received.push_back(message);
+                    }
+                }
+                result=error?uint32_t(-error):length;
+            }
+        }
+    }
+    else if(n=="sceNetSyscallGetIfList"){
+        // D36 SceNetPs 3.74 0x8100687c -> core 0x8100858c: a buffer with n == 0 is 0, a NULL buffer returns the
+        // ifnet count; otherwise n*320 zeroed bytes (0x81002fc0, one record per ifnet in attach order through
+        // 0x81001eb8) are copied out and the count of records is returned. A loopback record holds the name, if_index
+        // at +32, up to two addresses at +40+16*slot (slot 1 for 169.254/16) with destination at +44/+48 and subnet
+        // mask at +52, flags at +72 and the mtu at +88 and +92.
+        auto& net=kernel_objects->net;
+        if(r[0]&&!r[1])result=0;
+        else if(!r[0])result=uint32_t(net.interfaces.size());
+        else{
+            if(r[1]>64)fault(r[15],r[1],"SceNetPs interface list beyond 64 records is not audited");
+            std::vector<uint8_t> records(std::size_t(r[1])*320);uint32_t count=0;
+            for(const auto& nic:net.interfaces){
+                if(count==r[1])break;
+                if(nic.name!="lo0")fault(r[15],count,"SceNetPs driver interface records are not audited");
+                uint8_t* record=records.data()+std::size_t(count)*320;
+                std::memcpy(record,nic.name.data(),std::min<std::size_t>(nic.name.size(),16));
+                auto put=[&](std::size_t offset,uint32_t value){std::memcpy(record+offset,&value,4);};
+                put(32,nic.index);
+                int listed=0;for(const auto& a:nic.addresses){if(listed++==2)break;const int slot=(a.address&0xffff)==0xfea9;
+                    put(40+16*slot,a.address);put(44+16*slot,a.destination);put(48+16*slot,a.destination);put(52+16*slot,a.mask);}
+                put(72,nic.flags);put(88,nic.mtu);put(92,nic.mtu);count++;
+            }
+            std::memcpy(ptr(r[0],uint32_t(records.size()),true),records.data(),records.size());
+            result=count;
         }
     }
     else if(n=="sceKernelCheckDipsw"){

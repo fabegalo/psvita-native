@@ -1978,14 +1978,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto close=[&](uint32_t fd){return net_call(model_query,model_cpu,0x3710,fd);};
             auto stops=[&](auto call){bool stopped=false;try{call();}catch(const Fault&){stopped=true;}return stopped;};
             const auto budget=model_query.process_budget;model_query.process_budget=ProcessBudget::other;
-            auto& context=*k.processes.at(1).net;model_query.map(0x6c00,256,6);
+            auto& context=*k.processes.at(1).net;model_query.map(0x6c00,0x1000,6);
             check(context.port==0x4a0e&&!context.flags&&context.peers.empty()&&k.net.sockets.empty(),"the process-create context holds port 3658 and no key");
             model_query.write(0x6c00,0,4);std::memcpy(model_query.ptr(0x6c10,12,true),"SceNetLabel",12);
             check(socket(0,2,6,0)==uint32_t(-22)&&k.net.sockets.empty()&&!context.sockets,"a NULL socket name is -22 before an fd is taken");
             check(socket(0x6c00,2,6,0)==128&&k.net.sockets.at(128).owner==1&&k.net.sockets.at(128).label.empty()&&context.sockets==1,"the first non-game socket on the console is fd 128");
             check(socket(0x6c00,2,4,0)==uint32_t(-43)&&!k.net.sockets.contains(129)&&context.sockets==2,"an AF_INET type without protosw is -43 after the fd count was taken");
             check(socket(0x6c10,2,6,0)==130&&k.net.sockets.at(130).label=="SceNetLabel","the round-robin cursor skips the failed fd and keeps the debug label");
-            check(stops([&]{socket(0x6c00,17,6,0);})&&stops([&]{socket(0x6c00,2,6,17);})&&stops([&]{socket(0x6c00,2,1,0);}),"unaudited domains, protocols and types stop");
+            check(socket(0x6c00,17,6,0)==uint32_t(-43)&&socket(0x6c00,28,3,0)==uint32_t(-43)&&socket(0x6c00,1,2,0)==uint32_t(-43),"route types other than raw, arp and unknown domains are -43");
+            check(stops([&]{socket(0x6c00,2,6,17);})&&stops([&]{socket(0x6c00,2,1,0);}),"unaudited protocols and types stop");
             context.sockets=2;k.net.nongame_cursor=2;
             std::array<uint8_t,36> request{};for(int i=0;i<16;i++)request[16+i]=uint8_t(0xa0+i);
             std::memcpy(model_query.ptr(0x6c20,36,true),request.data(),36);
@@ -2022,8 +2023,48 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(stops([&]{ioctl(udp,0x80206910u,0x6c40);}),"bringing an interface down stops");
                 model_query.write(0x6c40,0x30u,4);
                 check(stops([&]{ioctl(udp,0xc0206911u,0x6c40);})&&stops([&]{ioctl(udp,0xc0086914u,0x6c40);}),"index lookups and interface lists stop");
+                // SceShell's address and route setup: SIOCDIFADDR, SIOCAIFADDR 127.0.0.1/8, RTM_ADD 127.0.0.0/8.
+                model_query.write(0x6c40,0x00306f6cu,4);std::memset(model_query.ptr(0x6c44,60,true),0,60);
+                check(ioctl(udp,0x80206919u,0x6c40)==uint32_t(-49)&&k.net.interfaces[0].addresses.empty(),"SIOCDIFADDR without an address is -49");
+                check(stops([&]{ioctl(128+2,0x80206919u,0x6c40);}),"address ioctls on a type-6 socket stop");
+                const std::array<uint8_t,8> loopback{0x10,2,0,0,127,0,0,1},netmask{0x10,2,0,0,255,0,0,0};
+                std::memcpy(model_query.ptr(0x6c50,8,true),loopback.data(),8);std::memcpy(model_query.ptr(0x6c70,8,true),netmask.data(),8);
+                check(ioctl(udp,0x8040691au,0x6c40)==0&&k.net.interfaces[0].addresses.size()==1&&k.net.interfaces[0].addresses[0].address==0x0100007fu&&
+                    k.net.interfaces[0].addresses[0].mask==0xffu&&k.net.routes.size()==1&&k.net.routes[0].key==0x0100007fu&&!k.net.routes[0].mask&&k.net.routes[0].flags==5,
+                    "SIOCAIFADDR adds 127.0.0.1/8 to lo0 with its host route");
+                check(stops([&]{ioctl(udp,0x8040691au,0x6c40);}),"changing an existing address stops");
+                model_query.imports.emplace(0x3720,Import{0x3720,0x2cbed2c6,0x39796c01,"sceNetSyscallSendto"});
+                model_query.imports.emplace(0x3728,Import{0x3728,0x2cbed2c6,0x878274ce,"sceNetSyscallGetIfList"});
+                const uint32_t route=socket(0x6c00,17,3,0);
+                check(k.net.sockets.at(int(route)).domain==17,"PF_ROUTE raw sockets attach");
+                std::array<uint8_t,124> message{};message[0]=124;message[2]=3;message[3]=1;message[8]=0x0b;message[9]=8;message[12]=7;message[0x10]=0x55;message[0x14]=1;
+                const std::array<uint8_t,8> network{0x10,2,0,0,127,0,0,0};
+                std::memcpy(message.data()+0x4c,network.data(),8);std::memcpy(message.data()+0x5c,loopback.data(),8);std::memcpy(message.data()+0x6c,netmask.data(),8);
+                std::memcpy(model_query.ptr(0x6d00,124,true),message.data(),124);
+                auto send=[&](uint32_t fd,uint32_t buffer,uint32_t size,uint32_t flags){
+                    for(auto [offset,value]:{std::pair<uint32_t,uint32_t>{0,fd},{4,buffer},{8,size},{12,flags},{16,0},{20,0}})model_query.write(0x6c80+offset,value,4);
+                    return net_call(model_query,model_cpu,0x3720,0x6c80);};
+                check(send(route,0,124,0)==uint32_t(-22)&&send(route,0x6d00,124,1)==uint32_t(-22)&&send(5,0x6d00,124,0)==uint32_t(-9),"send arguments are checked first");
+                check(send(route,0x6d00,124,0)==124&&k.net.routes.size()==2&&k.net.routes[1].key==0x7fu&&k.net.routes[1].mask==0xffu&&k.net.routes[1].gateway==0x0100007fu,
+                    "RTM_ADD installs 127.0.0.0/8 through the loopback host route");
+                const auto& reply=k.net.sockets.at(int(route)).received;
+                check(reply.size()==1&&reply[0][8]==0x4b&&reply[0][0x10]==0&&reply[0][0x18]==0&&reply[0][0x4c+4]==127,"the sender receives the reply with RTF_DONE");
+                check(send(route,0x6d00,124,0)==uint32_t(-17)&&reply.size()==2&&reply[1][0x18]==17&&reply[1][8]==0x0b,"a repeated route is -17 with rtm_errno");
+                model_query.write(0x6d00,0x0903007cu,4);
+                check(send(route,0x6d00,124,0)==uint32_t(-45)&&reply.size()==3,"an unknown message type is -45");
+                model_query.write(0x6d00,0x0203007cu,4);
+                check(stops([&]{send(route,0x6d00,124,0);})&&stops([&]{send(udp,0x6d00,124,0);}),"route deletes and datagram sends stop");
+                check(close(route)==0&&!k.net.sockets.contains(int(route))&&k.net.routes.size()==2,"closing the route socket frees its queue and keeps the routes");
+                auto iflist=[&](uint32_t buffer,uint32_t count){return net_call(model_query,model_cpu,0x3728,buffer,count);};
+                std::memset(model_query.ptr(0x6e00,3200,true),0xcc,3200);
+                check(iflist(0,10)==1&&iflist(0x6e00,0)==0&&model_query.read(0x6e00,4)==0xccccccccu,"GetIfList counts without a buffer and does nothing for zero records");
+                check(iflist(0x6e00,10)==1&&model_query.read(0x6e00,4)==0x00306f6cu&&model_query.read(0x6e20,4)==1&&model_query.read(0x6e28,4)==0x0100007fu&&
+                    model_query.read(0x6e2c,4)==0x0100007fu&&model_query.read(0x6e34,4)==0xffu&&model_query.read(0x6e48,4)==0x8009&&model_query.read(0x6e58,4)==0x81a8&&
+                    model_query.read(0x6e5c,4)==0x81a8&&model_query.read(0x6e40,4)==0&&model_query.read(0x6e00+320,4)==0&&model_query.read(0x6e00+3196,4)==0,
+                    "GetIfList writes the lo0 record and zeroes the rest");
+                k.net.routes.clear();k.net.interfaces[0].addresses.clear();
                 check(close(udp)==0&&!k.net.sockets.contains(int(udp)),"the datagram socket closes");
-                k.net.interfaces[0].flags=0x8008;context.sockets=1;
+                k.net.interfaces[0].flags=0x8008;context.sockets=1;k.net.nongame_cursor=2;
             }
             {
                 // A second logical console has its own stack.

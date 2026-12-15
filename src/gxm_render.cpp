@@ -19,7 +19,11 @@ Program program(Machine& m,Cpu& c,uint32_t object){
     m.ptr(gxp,0x98);
     const uint32_t size=m.read(gxp+8,4);
     if(size<0x98||size>1024*1024)m.fault(c.r[15],gxp,"GXP image extent outside supported range");
-    return {&m.gxm.prepared({m.ptr(gxp,size),size}),gxp,gxp+44+m.read(gxp+44,4),m.read(gxp+100,4)};
+    const std::span<const uint8_t> image{m.ptr(gxp,size),size};
+    // Name the guest GXP address so the image can be prepared offline (--shader).
+    if(std::none_of(m.gxm.shaders.begin(),m.gxm.shaders.end(),[&](const auto& s){return std::ranges::equal(image,s.gxp);}))
+        m.fault(c.r[15],gxp,"unprepared GXP primary program identity");
+    return {&m.gxm.prepared(image),gxp,gxp+44+m.read(gxp+44,4),m.read(gxp+100,4)};
 }
 // Default uniform buffer words are the program's secondary attributes from SA0.
 std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffer){

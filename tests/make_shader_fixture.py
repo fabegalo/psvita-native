@@ -33,6 +33,8 @@ def fixture(flags, primary, secondary, outputs, words, texcoords=0):
 VMAD = '00011pppsg1oderaaittnwwwwcbfhzkkjjllmmmmmmqqqquuuuvvxyAAAABBBBBB'
 VPCK = '01000pppsnuydercaaaaffftttmmmmbbkkllgggggggoohiijjqqqqqqvwwwwwwx'
 VMAD2 = '00000dpps-ry-cbawwwineeeemmookttffgghhhhhhzzjjllllllqqqqqquuuuuu'
+VNMAD = '000xxpppsrrydcbawwwwneeeemmoiittkkllffffffzzzzzzzggghhhhhhjjjjjj'
+IDENTITY = 0 | 1 << 3 | 2 << 6 | 3 << 9  # twelve-bit swizzle XYZW
 PHASE, EMIT, NOP = 0xfa44070000000000, 0xfb275000a0200000, 0xf800014000000000
 
 
@@ -65,6 +67,25 @@ def vmad2(dest, src0, src1, src2, mask, swizzles=(4, 4, 4), **fields):
     return encode(VMAD2, t=dest[0], h=dest[1], k=src0[0], l=src0[1], f=src1[0], q=src1[1], g=src2[0], u=src2[1],
                   e=mask, j=swizzles[0] & 3, r=swizzles[0] >> 2, z=swizzles[1] & 3, i=swizzles[1] >> 2,
                   w=swizzles[2], **fields)
+
+
+def vnmad(f32, dest, src1, src2, mask, op=0, swizzle1=IDENTITY, swizzle2=4, **fields):
+    """V32NMAD/V16NMAD; dest/sources are (bank select, pair number), op 0 is MUL."""
+    pattern = VNMAD.replace('xx', '01' if f32 else '10')
+    fields = {'s': 1, **fields}
+    return encode(pattern, t=dest[0], f=dest[1], k=src1[0], h=src1[1], l=src2[0], j=src2[1], e=mask, g=op,
+                  z=swizzle1 & 127, i=swizzle1 >> 7 & 3, c=swizzle1 >> 9 & 1, r=swizzle1 >> 10 & 3,
+                  w=swizzle2, **fields)
+
+
+def textured():
+    """A non-dependent TEXCOORD0.xy query of unit 0 stored as F16x4 in PA0-PA1, then
+    PA = SA (F16x4 color) * PA with V16NMAD."""
+    data = bytearray(fixture(0x180801, 2, 2, 0, [PHASE, vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111)]))
+    struct.pack_into('<I', data, 0x1c, 1)
+    struct.pack_into('<II', data, 0x9c + 12, 1, 4)
+    struct.pack_into('<4I', data, 0x9c + 20, 0x0000f900, 0, 0x40, 0x20)
+    return bytes(data)
 
 
 def vpck(source, target, dest, src1, src2, mask, selectors, **fields):
@@ -165,6 +186,7 @@ if __name__ == '__main__':
     struct.pack_into('<4I', varying, 0x9c+20, 0x2ec0000f, 0, 0x10, 0)
     programs.append(bytes(varying))
     programs.append(fixture(0x190000, 4, 8, 4, three_source()))
+    programs.append(textured())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

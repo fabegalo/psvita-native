@@ -53,6 +53,10 @@ VMAD2_SWIZZLES = (
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Y, Y, Z), (Y, Y, W, W), (W, Y, Z, W)),
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Z, W, W), (X, X, Y, Z), (X, Y, Z, Z)))
 SOURCE0_BANKS = (('temp', 'pa'),)
+# Twelve-bit swizzles: three bits per lane, X-W or the constants 0, 1, 2 and 1/2.
+SWIZZLE_CHANNELS = (X, Y, Z, W, '0', '1', '2', 'h')
+F16_CONSTANTS = {'0': '0x0000u', '1': '0x3c00u', '2': '0x4000u', 'h': '0x3800u'}
+NMAD_OPERATIONS = ('MUL', 'ADD', 'FRC', 'DSX', 'DSY', 'MIN', 'MAX', 'DP')
 # Register banks by [bank extension][bank select].
 DEST_BANKS = (('temp', 'out', 'pa', 'indexed'), ('sa', 'special', 'index', 'indexed'))
 SOURCE_BANKS = (('temp', 'out', 'pa', 'sa'), ('indexed', 'special', 'immediate', 'indexed'))
@@ -212,6 +216,76 @@ class Lowering:
                   f'{self.channel(src2, swizzles[2], lane, mod2 >> 1, mod2 & 1)})' for lane in lanes]
         self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
 
+    def half(self, register, swizzle, lane, absolute=False, negate=False):
+        """F16 lane `lane` of a unified-store register pair: lanes 0-3 are the low and
+        high halves of the first and second 32-bit registers."""
+        selected = swizzle[lane]
+        if isinstance(selected, str):
+            expression = F16_CONSTANTS[selected]
+        else:
+            value = self.read(register, selected >> 1)
+            expression = f'(({value}>>16)&0xffffu)' if selected & 1 else f'({value}&0xffffu)'
+        if absolute:
+            expression = f'({expression}&0x7fffu)'
+        if negate:
+            expression = f'({expression}^0x8000u)'
+        return expression
+
+    def half_writes(self, dest, lanes):
+        """Merge F16 lane values v<i> into their registers, keeping unwritten halves."""
+        writes = []
+        for word_index in sorted({lane >> 1 for lane in lanes}):
+            low, high = (lanes.index(2 * word_index + k) if 2 * word_index + k in lanes else None for k in (0, 1))
+            register = self.target(dest, word_index)
+            if low is not None and high is not None:
+                writes.append(f'{register}=v{low}|(v{high}<<16)')
+            elif low is not None:
+                writes.append(f'{register}=({register}&0xffff0000u)|v{low}')
+            else:
+                writes.append(f'{register}=({register}&0xffffu)|(v{high}<<16)')
+        return writes
+
+    def vnmad(self, word):
+        """V32NMAD/V16NMAD: one two-source vector operation per written lane. MUL is
+        implemented; an F16 product is exact in F32 and rounds once to F16."""
+        f32 = bool(word >> 59 & 1)
+        operation = bits(word, 14, 12)
+        name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
+        unpredicated(bits(word, 58, 56))
+        if word >> 52 & 1:
+            raise ShaderError(f'{name} syncstart is not implemented')
+        if operation:
+            raise ShaderError(f'{name} is not implemented')
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
+        src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
+        src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 5, 0), True)
+        encoded = bits(word, 21, 15) | bits(word, 35, 34) << 7 | (word >> 50 & 1) << 9 | bits(word, 54, 53) << 10
+        swizzle1 = tuple(SWIZZLE_CHANNELS[encoded >> 3 * lane & 7] for lane in range(4))
+        swizzle2 = VEC4_SWIZZLES[0][bits(word, 47, 44)]
+        mod1, absolute2 = bits(word, 38, 37), word >> 36 & 1
+        mask = bits(word, 42, 39)
+        if not mask:
+            raise ShaderError(f'{name} with an empty write mask is not implemented')
+        if f32:
+            if dest[0] != 'internal' and mask & 0b1100:
+                raise ShaderError(f'{name} writes to Z/W of a unified-store destination are not implemented')
+            lanes = [lane for lane in range(4) if mask >> lane & 1]
+            values = [f'psvn::usse_move_f32(std::bit_cast<uint32_t>('
+                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)}))*'
+                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src2, swizzle2, lane, absolute2)}))))'
+                      for lane in lanes]
+            self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+            return
+        if 'internal' in (dest[0], src1[0], src2[0]):
+            raise ShaderError(f'{name} internal-register operands are not implemented')
+        # One mask bit per F16 lane, as VPCK; unwritten halves are preserved.
+        lanes = [lane for lane in range(4) if mask >> lane & 1]
+        values = [f'psvn::usse_pack_f16(std::bit_cast<uint32_t>('
+                  f'std::bit_cast<float>(psvn::usse_unpack_f16({self.half(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)}))*'
+                  f'std::bit_cast<float>(psvn::usse_unpack_f16({self.half(src2, swizzle2, lane, absolute2)}))))'
+                  for lane in lanes]
+        self.block(values, self.half_writes(dest, lanes))
+
     def vpck(self, word):
         """VPCK between F16 and F32: dest lane i <- converted source selector i."""
         unpredicated(bits(word, 58, 56))
@@ -254,16 +328,7 @@ class Lowering:
         else:
             if dest[0] == 'internal':
                 raise ShaderError('VPCK F16 internal-register destinations are not implemented')
-            writes = []
-            for word_index in sorted({lane >> 1 for lane in lanes}):
-                low, high = (lanes.index(2 * word_index + k) if 2 * word_index + k in lanes else None for k in (0, 1))
-                register = self.target(dest, word_index)
-                if low is not None and high is not None:
-                    writes.append(f'{register}=v{low}|(v{high}<<16)')
-                elif low is not None:
-                    writes.append(f'{register}=({register}&0xffff0000u)|v{low}')
-                else:
-                    writes.append(f'{register}=({register}&0xffffu)|(v{high}<<16)')
+            writes = self.half_writes(dest, lanes)
         self.block(values, writes)
 
 
@@ -392,7 +457,10 @@ def validate_image(data):
             raise ShaderError('invalid GXP parameter name')
 
 
-ALLOWED_FLAGS = 0x1 | 0x4 | 0x1000 | 0x10000 | 0x80000 | 0x100000
+# Bit 11 marks fragment programs with non-dependent texture reads: across the 130
+# firmware GXP images it is set exactly when a texture unit nibble has its
+# non-dependent bit and a fragment input descriptor queries a texture.
+ALLOWED_FLAGS = 0x1 | 0x4 | 0x800 | 0x1000 | 0x10000 | 0x80000 | 0x100000
 FLAG_NAMES = {1: 'per-instance mode', 3: 'discard', 4: 'depth replace', 5: 'sprite coordinates', 6: 'native color',
               7: 'fragment color input', 8: '2x MSAA native color', 9: '4x MSAA native color', 14: 'buffer store',
               17: 'index input', 18: 'instance input'}
@@ -411,8 +479,14 @@ def primary_program(data):
     if flags & ~ALLOWED_FLAGS:
         raise ShaderError('unsupported GXP program flags: ' + ', '.join(
             FLAG_NAMES.get(bit, f'bit {bit}') for bit in range(32) if (flags & ~ALLOWED_FLAGS) >> bit & 1))
-    if u32(0x18) not in (0, 0x10000000) or any(u32(p) for p in (0x1c, 0x20, 0x50, 0x54, 0x58)):
-        raise ShaderError('unsupported texture, buffer or scratch state')
+    if u32(0x18) not in (0, 0x10000000) or any(u32(p) for p in (0x50, 0x54, 0x58)):
+        raise ShaderError('unsupported buffer or scratch state')
+    # Texture units, four bits each: 1 non-dependent (fetched by the input iterator), 2 dependent.
+    units = u32(0x1c) | u32(0x20) << 32
+    if any(units >> (4 * unit) & 0xe for unit in range(16)):
+        raise ShaderError('dependent texture reads are not implemented')
+    if bool(units) != bool(flags & 0x800) or (units and not flags & 1):
+        raise ShaderError('non-dependent texture units disagree with program flag bit 11')
     if u32(0x44) or struct.unpack_from('<H', data, 0x3a)[0] != 1:
         raise ShaderError('secondary or multiple USSE phases require offline preparation')
     primary, secondary = struct.unpack_from('<HH', data, 0x30)
@@ -461,6 +535,8 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
         operations = fragment_move(word, primary, secondary) if fragment else vertex_move(word, primary, secondary, outputs)
     elif top == 0b00001 and not fragment:
         operations = vertex_mul(word, primary, outputs)
+    if operations is None and top in (0b00001, 0b00010):
+        return lowering.vnmad(word)
     if operations is None:
         raise ShaderError('instruction form is not implemented')
     lowering.secondary_read |= any('sa[' in line for line in operations)
@@ -484,7 +560,7 @@ def blocked_source(entries):
 def generate(data):
     registers, operations = primary_program(data)
     symbol = 'register_gxp_' + hashlib.sha256(data).hexdigest()
-    source = ['#include <psvn/gxm.hpp>',
+    source = ['#include <psvn/gxm.hpp>', '#include <bit>',
               f'static void {symbol}_primary(std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){{',
               *operations, '}', f'void {symbol}(psvn::Gxm& gxm){{',
               '    static constexpr uint8_t image[]={' + ','.join(map(str, data)) + '};',

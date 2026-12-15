@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -42,12 +43,63 @@ std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffe
 
 struct Vertex {double x,y,z,inverse_w;std::vector<float> varyings;};
 
-// SceGxmBlendInfo on UCHAR4 lanes R,G,B,A (bytes 0-3). Factors: ZERO, ONE, SRC_COLOR,
-// ONE_MINUS_SRC_COLOR, SRC_ALPHA, ONE_MINUS_SRC_ALPHA, DST_COLOR, ONE_MINUS_DST_COLOR,
-// DST_ALPHA, ONE_MINUS_DST_ALPHA; functions NONE (source), ADD, SUBTRACT,
-// REVERSE_SUBTRACT, MIN, MAX.
-// shortcut: evaluated in double and rounded to nearest; the SOP unit's fixed-point
-// rounding is not hardware-verified.
+// A texture unit's SceGxmTexture control words, decoded once per draw into RGBA texels.
+// Word 0: bits 3-5/6-8 V/U address mode, 9 mip filter, 10-11/12-13 min/mag filter, 17-20
+// mip count, 21-26 LOD bias, 27-28 gamma, 31 format bit; word 1: bits 0-11/12-23 height-1
+// and width-1 (non-swizzled types), 24-28 base format, 29-31 type; word 2: data address;
+// word 3: palette address >> 6, bits 28-30 swizzle, 31 normalize.
+struct Texture {uint32_t width,height,u_mode,v_mode;bool linear;std::vector<std::array<uint8_t,4>> texels;};
+Texture texture(Machine& m,Cpu& c,uint32_t slot){
+    const uint32_t w0=m.read(slot,4),w1=m.read(slot+4,4),w2=m.read(slot+8,4),w3=m.read(slot+12,4);
+    char words[96];
+    std::snprintf(words,sizeof words," (control words %08x %08x %08x %08x)",w0,w1,w2,w3);
+    auto stop=[&](const char* reason){m.fault(c.r[15],slot,(std::string(reason)+words).c_str());};
+    const uint32_t type=w1>>29,format=(w1&0x1f000000u)|(w0&0x80000000u)|((w3>>16)&0x7000u);
+    if(type!=3)stop("GXM texture types other than LINEAR are not implemented");
+    if(w0&0x7fe00007u||w0&0x1c000u||w2&3||w3&0x0c000000u)stop("GXM texture mipmaps, LOD state, gamma or unaudited control bits are not implemented");
+    const uint32_t min=(w0>>10)&3,mag=(w0>>12)&3;
+    // One level: minification and magnification sample the same image, so a shared
+    // filter needs no LOD.
+    if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
+    Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
+    for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
+    if(format!=0x95000000u)stop("GXM texture formats other than P8_ABGR are not implemented");
+    if(!(w3>>31))stop("GXM unnormalized palette textures are not implemented");
+    // P8_ABGR: one byte per texel, LINEAR rows padded to 8 texels, 256 palette words with
+    // R in the low byte.
+    const uint32_t data=w2&~3u,palette=(w3&0x3ffffffu)<<6,stride=(t.width+7)&~7u;
+    std::array<std::array<uint8_t,4>,256> colors;
+    for(uint32_t i=0;i<256;i++){const uint32_t v=m.read(palette+4*i,4);colors[i]={uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};}
+    t.texels.resize(size_t(t.width)*t.height);
+    for(uint32_t y=0;y<t.height;y++){
+        const uint8_t* row=m.ptr(data+y*stride,t.width);
+        for(uint32_t x=0;x<t.width;x++)t.texels[size_t(y)*t.width+x]=colors[row[x]];
+    }
+    return t;
+}
+// Normalized (u,v) with texel centres at half-integers (GL convention); bilinear weights
+// and the result are evaluated in double. The hardware filter's fixed-point weight
+// precision is not reproduced; the value is then rounded to the query's F16 or F32 store.
+std::array<double,4> sample(const Texture& t,double u,double v){
+    auto wrap=[](int64_t i,uint32_t size,uint32_t mode){
+        if(mode==2)return uint32_t(std::clamp<int64_t>(i,0,int64_t(size)-1));
+        const int64_t r=i%int64_t(size);return uint32_t(r<0?r+size:r);
+    };
+    auto texel=[&](int64_t x,int64_t y){return t.texels[size_t(wrap(y,t.height,t.v_mode))*t.width+wrap(x,t.width,t.u_mode)];};
+    const double x=u*t.width,y=v*t.height;
+    std::array<double,4> out{};
+    if(!t.linear){
+        const auto& p=texel(int64_t(std::floor(x)),int64_t(std::floor(y)));
+        for(unsigned k=0;k<4;k++)out[k]=p[k]/255.0;
+        return out;
+    }
+    const double fx=x-0.5,fy=y-0.5,x0=std::floor(fx),y0=std::floor(fy),ax=fx-x0,ay=fy-y0;
+    const auto &p00=texel(int64_t(x0),int64_t(y0)),&p10=texel(int64_t(x0)+1,int64_t(y0));
+    const auto &p01=texel(int64_t(x0),int64_t(y0)+1),&p11=texel(int64_t(x0)+1,int64_t(y0)+1);
+    for(unsigned k=0;k<4;k++)
+        out[k]=((p00[k]*(1-ax)+p10[k]*ax)*(1-ay)+(p01[k]*(1-ax)+p11[k]*ax)*ay)/255.0;
+    return out;
+}
 uint32_t blend_u8(uint32_t info,uint32_t source,uint32_t destination){
     auto lane=[](uint32_t v,unsigned i){return double((v>>(8*i))&0xff)/255.0;};
     uint32_t result=0;
@@ -111,32 +163,54 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
     // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
     // position, fog and other formats stop.
     struct Input {uint32_t offset,components,pa;bool half;};
-    std::vector<Input> iterated;
+    struct Query {uint32_t offset,unit,pa;bool half;Texture texture;};
+    std::vector<Input> iterated;std::vector<Query> queries;
     const uint32_t inputs=m.read(fp.varyings+12,2);
     if(m.read(fp.varyings+8,1))stop("GXP fragment output start other than PA0 is not implemented");
+    auto texcoord=[&](uint32_t n){
+        // The patcher's routing (fragment object +88) names the vertex program's n-th written TEXCOORD.
+        const uint32_t route=m.read(fobject+88+n,1);
+        if(route>=written.size())stop("GXP fragment TEXCOORD routing names a vertex output that is not written");
+        return 2+written[route];
+    };
+    const uint64_t units=m.read(fp.address+0x1c,4)|uint64_t(m.read(fp.address+0x20,4))<<32;
     for(uint32_t i=0,pa=0;i<inputs;i++){
+        // Descriptor: attribute word, sampler resource, register sizes (bits 4-5 iterator,
+        // 6-7 texture query) and the query's component format.
         const uint32_t entry=fp.varyings+16+m.read(fp.varyings+16,4)+16*i;
-        const uint32_t attribute=m.read(entry,4),size=m.read(entry+8,4);
-        if(m.read(entry+4,4)||m.read(entry+12,4)||(size&~0x30u))stop("GXP fragment input resource or component state is not implemented");
-        if((attribute&0x40fu)!=0xf)stop("GXP fragment texture-query iterators are not implemented");
-        if((attribute&0x0e000000u)!=0x0e000000u||(attribute&~(0x7ed0f40fu)))stop("GXP fragment input descriptor has unaudited bits");
-        const uint32_t id=attribute&0x4000f000u,type=attribute&0x30100000u,components=((attribute>>22)&3)+1;
-        unsigned slot;
-        if(id==0xa000||id==0xb000)slot=id==0xa000?0:1;
-        else if(id<=0x9000){
-            // The patcher's routing (fragment object +88) names the vertex program's n-th written TEXCOORD.
-            const uint32_t route=m.read(fobject+88+(id>>12),1);
-            if(route>=written.size())stop("GXP fragment TEXCOORD routing names a vertex output that is not written");
-            slot=2+written[route];
-        }
-        else{stop("GXP fragment position, fog or sprite-coordinate inputs are not implemented");return;}
-        const bool color=slot<2,half=type==0x20000000u;
-        if(!half&&type!=(color?0x100000u:0u))stop("GXP fragment input formats other than F32 and F16 are not implemented");
-        const uint32_t registers=((size>>4)&3)+1;
-        if(registers!=(half?(components+1)/2:components))stop("GXP fragment input register count does not match its format");
-        if(source[slot].second<components)stop("GXP fragment input reads a vertex output the vertex program does not write");
-        if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
-        iterated.push_back({source[slot].first,components,pa,half});pa+=registers;
+        const uint32_t attribute=m.read(entry,4),resource=m.read(entry+4,4),size=m.read(entry+8,4),component=m.read(entry+12,4);
+        if(attribute&~0x7ed0ff1fu||size&~0xf0u)stop("GXP fragment input descriptor has unaudited bits");
+        const uint32_t id=attribute&0x4000f000u,query=attribute&0x40fu;
+        if(id!=0xf000){
+            // A PA iterator: one vertex output, F32 or F16 pairs.
+            if((attribute&0x0e000000u)!=0x0e000000u)stop("GXP fragment iterator descriptor has unaudited bits");
+            const uint32_t type=attribute&0x30100000u,components=((attribute>>22)&3)+1;
+            unsigned slot;
+            if(id==0xa000||id==0xb000)slot=id==0xa000?0:1;
+            else if(id<=0x9000)slot=texcoord(id>>12);
+            else{stop("GXP fragment position, fog or sprite-coordinate inputs are not implemented");return;}
+            const bool color=slot<2,half=type==0x20000000u;
+            if(!half&&type!=(color?0x100000u:0u))stop("GXP fragment input formats other than F32 and F16 are not implemented");
+            const uint32_t registers=((size>>4)&3)+1;
+            if(registers!=(half?(components+1)/2:components))stop("GXP fragment input register count does not match its format");
+            if(source[slot].second<components)stop("GXP fragment input reads a vertex output the vertex program does not write");
+            if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
+            iterated.push_back({source[slot].first,components,pa,half});pa+=registers;
+        }else if(attribute&0x3ec00000u||size&0x30)stop("GXP fragment descriptor without an iterator has iterator state");
+        if(query!=0xf){
+            // A non-dependent texture query: the iterator samples texture unit `resource` at
+            // TEXCOORDn.xy and stores four F16 or F32 components.
+            if((attribute&0xb10u)!=0x900u)stop("GXP projected, centroid or point-coordinate texture queries are not implemented");
+            if(query&0x400)stop("GXP point-coordinate texture queries are not implemented");
+            if(resource>15||!((units>>(4*resource))&1))stop("GXP texture query names a unit without a non-dependent read");
+            if(component&~0x30u||((component>>4)&3)<2)stop("GXP texture query component formats other than F16x4 and F32x4 are not implemented");
+            const bool half=((component>>4)&3)==2;
+            const uint32_t registers=((size>>6)&3)+1,slot=texcoord(query);
+            if(registers!=(half?2u:4u))stop("GXP texture query register count does not match its format");
+            if(source[slot].second<2)stop("GXP texture query coordinates need two components");
+            if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
+            queries.push_back({source[slot].first,resource,pa,half,texture(m,c,ctx+160+16*resource)});pa+=registers;
+        }else if(attribute&0xb10u||resource||component||size&0xc0)stop("GXP fragment descriptor without a texture query has query state");
     }
     const uint32_t format=m.read(fobject+100,4);
     if(format!=1||m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4)stop("GXM fragment output conversion other than F16x4 to UCHAR4 is not implemented");
@@ -232,6 +306,19 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
                 const uint32_t value=std::bit_cast<uint32_t>(float((l0*a.varyings[n]*a.inverse_w+l1*b.varyings[n]*b.inverse_w+l2*d.varyings[n]*d.inverse_w)/q));
                 if(input.half)fpa[input.pa+k/2]|=uint32_t(usse_pack_f16(value))<<(16*(k&1));
                 else fpa[input.pa+k]=value;
+            }
+            for(const auto& query:queries){
+                double coordinate[2];
+                for(unsigned k=0;k<2;k++){
+                    const uint32_t n=query.offset+k;
+                    coordinate[k]=float((l0*a.varyings[n]*a.inverse_w+l1*b.varyings[n]*b.inverse_w+l2*d.varyings[n]*d.inverse_w)/q);
+                }
+                const auto texel=sample(query.texture,coordinate[0],coordinate[1]);
+                for(unsigned k=0;k<4;k++){
+                    const uint32_t value=std::bit_cast<uint32_t>(float(texel[k]));
+                    if(query.half)fpa[query.pa+k/2]|=uint32_t(usse_pack_f16(value))<<(16*(k&1));
+                    else fpa[query.pa+k]=value;
+                }
             }
             fp.code->execute(fpa,fsa,{});
             uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);

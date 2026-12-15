@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
 import usse
-from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, three_source, transform, vmad, vmad2, vpck
+from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
 
 
 def module(library=0,nid=1,imports=None):
@@ -152,6 +152,43 @@ class BundleChecks(unittest.TestCase):
         for reason, word in three.items():
             with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
                 lower(word)
+        # V16NMAD MUL: one F16 product per written lane, rounded once; mask bits are lanes.
+        registers, lines = usse.primary_program(textured())
+        self.assertEqual(registers, (2, 2, 0))
+        self.assertIn('        const uint32_t v0=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
+                      'psvn::usse_unpack_f16((sa[0]&0xffffu)))*std::bit_cast<float>(psvn::usse_unpack_f16((pa[0]&0xffffu)))));', lines)
+        self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
+        lines = lower(vnmad(False, (2, 1), (3, 0), (2, 0), 0b0110, swizzle1=5 | 7 << 3 | 1 << 6 | 3 << 9, swizzle2=0, m=2, o=1))
+        # Lane 1 = |1/2| * |pa0.x|, lane 2 = |sa0.y| * |pa0.x|; halves outside the mask are kept.
+        self.assertIn('        const uint32_t v0=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
+                      'psvn::usse_unpack_f16((0x3800u&0x7fffu)))*std::bit_cast<float>(psvn::usse_unpack_f16(((pa[0]&0xffffu)&0x7fffu)))));', lines)
+        self.assertIn('        const uint32_t v1=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
+                      'psvn::usse_unpack_f16((((sa[0]>>16)&0xffffu)&0x7fffu)))*std::bit_cast<float>(psvn::usse_unpack_f16(((pa[0]&0xffffu)&0x7fffu)))));', lines)
+        self.assertIn('        pa[2]=(pa[2]&0xffffu)|(v0<<16);', lines)
+        self.assertIn('        pa[3]=(pa[3]&0xffff0000u)|v1;', lines)
+        lines = lower(vnmad(True, (1, 0), (2, 0), (3, 1), 0b0011, swizzle1=1 | 0 << 3, m=1))
+        self.assertIn('        const uint32_t v1=psvn::usse_move_f32(std::bit_cast<uint32_t>(std::bit_cast<float>('
+                      'psvn::usse_move_f32((pa[0]^0x80000000u)))*std::bit_cast<float>(psvn::usse_move_f32(sa[3]))));', lines)
+        nmad = {
+            'V16ADD is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=1),
+            'V32DP is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=7),
+            'predicate 3': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, p=3),
+            'V16MUL syncstart': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, y=1),
+            'empty write mask': vnmad(False, (2, 0), (3, 0), (2, 0), 0),
+            'V32MUL writes to Z/W': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0100),
+            'internal-register operands': vnmad(False, (0, 60), (3, 0), (2, 0), 0b1111),
+        }
+        for reason, word in nmad.items():
+            with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
+                lower(word)
+        # Program flag bit 11 accompanies non-dependent texture units only.
+        units = bytearray(textured())
+        struct.pack_into('<I', units, 0x1c, 0)
+        with self.assertRaisesRegex(usse.ShaderError, 'disagree with program flag bit 11'):
+            usse.primary_program(bytes(units))
+        struct.pack_into('<I', units, 0x1c, 2)
+        with self.assertRaisesRegex(usse.ShaderError, 'dependent texture reads'):
+            usse.primary_program(bytes(units))
 
     def test_gxp_discovery_scans_segments_and_keeps_stop_reasons(self):
         good = fixture(0x190000, 4, 16, 4, transform())

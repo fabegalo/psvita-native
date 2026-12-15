@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -8,7 +9,7 @@ void register_test_programs(psvn::Gxm&);
 
 // Replay a two-triangle quad through the software draw path with a padded color surface.
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
-                              uint32_t blend=0,uint32_t destination=0){
+                              uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -39,6 +40,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
         put(0x5004+8*i,std::bit_cast<uint32_t>(i&2?1.f:-1.f));
         m.write(0x5100+2*i,i,2);
     }
+    if(setup)setup(m);
     c.r[0]=ctx;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;put(c.r[13],4);
     if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
         throw Fault("packed draw coverage");
@@ -46,12 +48,26 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
         if(m.read(0x7000+i*4,4)!=(i%stride<width?color:0u))throw Fault("packed draw color or padding");
 }
 
+// A LINEAR P8_ABGR texture in unit 0 (CLAMP, one shared filter) with palette
+// {red, green a=0x80, blue a=0x40, white}: rows {0,1} and {2,3}, and the fragment
+// color uniform (1, 1, 1, 0.5) at the context's fragment default buffer.
+static void p8_texture(psvn::Machine& m,uint32_t filter,uint32_t height){
+    auto put=[&](uint32_t at,uint32_t value){m.write(at,value,4);};
+    constexpr uint32_t slot=0x1000+160,data=0x6800,palette=0x6c00;
+    put(slot,0x80000000u|2u<<6|2u<<3|filter<<10|filter<<12);
+    put(slot+4,3u<<29|0x15u<<24|1u<<12|(height-1));
+    put(slot+8,data);put(slot+12,0x80000000u|palette>>6);
+    for(uint32_t i=0;i<4;i++)m.write(data+(i>>1)*8+(i&1),i,1);
+    for(uint32_t i=0;i<4;i++)put(palette+4*i,std::array<uint32_t,4>{0xff0000ffu,0x8000ff00u,0x40ff0000u,0xffffffffu}[i]);
+    put(0x6000,0x3c003c00);put(0x6004,0x38003c00);
+}
+
 int main() {
     try {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==12,"shader registration");
+        check(gxm.shaders.size()==13,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
         check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
@@ -70,6 +86,17 @@ int main() {
                   out[2]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[0]))))&&
                   out[3]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[2])))),"VMAD2 swizzles, modifiers and fused rounding");
         }
+        // TEXCOORD0 = (1, 0.5): POINT on a 2x1 texture clamps to texel 1 (green, a=0.5);
+        // LINEAR on 2x2 averages column 1 (green a=0.5 and white): (0.5, 1, 0.5, 0.751).
+        // Each texel F16 lane is then multiplied by the color uniform (1, 1, 1, 0.5).
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x4000ff00u,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x6080ff80u,0,0,[](psvn::Machine& m){p8_texture(m,1,2);});
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,2u<<29|0x15u<<24|0x1001u,4);});}),
+              "non-LINEAR texture types stop");
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,3u<<29|0x0cu<<24|0x1001u,4);});}),
+              "texture formats other than P8 stop");
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+160,0x80000490u,4);});}),
+              "differing minification and magnification filters stop");
         check(stopped([&]{check_packed_draw(gxm.shaders[5],gxm.shaders[10],0);})&&stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[6],0);}),
               "a fragment input stops when the vertex program does not write that output");
         for(uint32_t x:{0x3f000000u,0xbf000000u}) {

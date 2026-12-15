@@ -2001,6 +2001,32 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             }
         }
     }
+    else if(n=="_sceAppMgrAppDataMount"){
+        // AppMgr 3.74 0x81033cdc -> 0x8103214c -> 0x8101deb0. The 16-byte mount name buffer starts
+        // zeroed and is copied out whatever the result; a null output reaches the core as null.
+        const uint32_t id=r[0];std::array<uint8_t,16> name{};
+        if(id-0x64u>0xcu||!((0x1b2fu>>(id-0x64u))&1))result=0x80800001u; // 0x8101ebf4
+        else if(id==0x6a||id==0x6b||id>=0x6e)fault(r[15],id,"AppDataMount caller pre-checks for this id are not audited");
+        else if(!r[1])result=0x80800001u; // 0x8101df1c
+        else{
+            const auto pid=int(process_id(*this,c));auto& k=*kernel_objects;
+            auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
+            if(app==k.applications.end())result=0x80801002u; // 0x8101e250
+            else{
+                // The shell's declared slot keeps entry+0x6e8 bits 0x10/0x20 clear, so the media-mount limit
+                // (0x81014d14) and busy check (0x81025680) do not apply; other applications are not audited.
+                if(app!=k.applications.begin()||!k.shell_pid||*k.shell_pid!=pid)fault(r[15],id,"AppDataMount flags of non-shell applications are not audited");
+                // Fixed sources (0x8101e918 for 0x69). 0x81019698 getstats the source, then mkdirs it with
+                // mode 6 when missing, and returns any error other than EEXIST before a PFS mount is made.
+                const char* source=id==0x64?"ux0:picture":id==0x69?"ux0:music":id==0x6d?"ux0:video":nullptr;
+                if(!source)fault(r[15],id,"AppDataMount source for this id is not audited");
+                VfsPath target;parse_vfs_path(source,target);
+                if(auto error=unmounted_media(*this,c,im.nid,target.device))result=*error;
+                else fault(r[15],id,"AppDataMount PFS mount (kscePfsMount mode 0x16) and Fios2 overlay are not implemented");
+            }
+        }
+        if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
+    }
     else if(n=="_sceAppMgrGetStatusByName"){
         // The original DriverUser wrapper supplies the ignored 3.74 option words.
         ptr(r[2],8);

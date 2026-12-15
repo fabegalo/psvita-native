@@ -849,6 +849,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::memcpy(expected.data()+0xc,"NPXS19999",9);put(0x30,0x1002);put(0x34,1);put(0x38,1);expected[0x71]=2;put(0x78,1);
         check(app_status()==0&&std::memcmp(ipc.ptr(0x1500,128),expected.data(),128)==0,"shell status follows the reset and declared slot fields");
     }
+    {
+        // AppMgr 3.74 AppDataMount 0x81033cdc: the 16-byte name is copied out on failure as well.
+        ipc.imports.emplace(0x3b00,Import{0x3b00,1,1,"_sceAppMgrAppDataMount"});
+        auto mount=[&](uint32_t id,uint32_t out){std::memset(ipc.ptr(0x1500,16,true),0xaa,16);endpoint.r[15]=0x3b00;endpoint.r[0]=id;endpoint.r[1]=out;ipc.service(endpoint);return endpoint.r[0];};
+        auto zeroed=[&]{return std::all_of(ipc.ptr(0x1500,16),ipc.ptr(0x1500,16)+16,[](uint8_t v){return v==0;});};
+        check(mount(0x68,0x1500)==0x80800001u&&zeroed()&&mount(0x69,0)==0x80800001u,"ids outside the accepted mask and a null output are rejected");
+        apps.media_empty=std::set<std::string>{"mcd","gcd"};
+        check(mount(0x69,0x1500)==0x80010013u&&zeroed(),"music0 fails at the mkdir of ux0:music while the card slot is empty");
+        apps.media_empty.reset();blocked=false;try{mount(0x69,0x1500);}catch(const Fault&){blocked=true;}
+        check(blocked,"an undeclared card slot stops before any PFS mount");
+    }
     apps.applications[0]->type=0x20;blocked=false;try{app_status();}catch(const Fault&){blocked=true;}
     check(blocked,"other registered application layouts still stop");apps.applications[0]->type=0x12;
     check_shell_watchdog(ipc,refreshed+15000000);check_shell_watchdog(ipc,refreshed+30000000);

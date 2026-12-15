@@ -583,6 +583,21 @@ launch, suspend, notification and LiveArea operation reads and changes. Display
 and audio ownership become shared console state. The watchdog reads the shared
 guest clock but adds no guest thread.
 
+`_sceAppMgrAppDataMount` (0x81033cdc → 0x8103214c → 0x8101deb0) zeroes a 16-byte
+mount-name buffer and copies it out whatever the result.
+- Ids outside 0x64–0x70 with mask 0x1b2f, or a null output, are 0x80800001.
+- A caller outside the application table is 0x80801002.
+- The shell's slot keeps flag bits 0x30 clear, so the media-mount limit and busy
+  check do not apply to it.
+- Ids 0x64, 0x69 and 0x6d use the fixed sources `ux0:picture`, `ux0:music` and
+  `ux0:video`. AppMgr getstats the source and mkdirs it with mode 6
+  (0x81019698), returning any error other than EEXIST before the PFS mount.
+- With the card slot declared empty (D13), `ux0:` is unmounted and the result is
+  0x80010013.
+
+The PFS mount (kscePfsMount mode 0x16, NULL klicensee), the per-process Fios2
+overlay, the other ids and non-shell callers stop.
+
 ### D16 — Display/IFTU merge configuration (approved 2026-12-12)
 
 The maintainer approved extending the existing shared display device with

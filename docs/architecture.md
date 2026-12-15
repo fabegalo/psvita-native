@@ -793,6 +793,39 @@ Thumb bit, plus ARM slots of traced vtables. Derived flow never enters rodata,
 the other ISA or another module, so the indexed text bounds the site budget;
 unindexed modules keep the fixed budget. No addresses, JIT or interpretation.
 
+### D33 — Module open by path with demand start (approved 2026-12-15)
+
+This extends D8. Preparation identifies every dependency by the firmware inventory
+record beside it: original path, revision (PUP hash) and ELF hash. A dependency
+without that record stops. ModuleMgr 3.74 ksceKernelLoadPreloadingModules
+(0x81003380) walks a fixed table (0x8100cf64). A process image's
+`sceKernelPreloadModuleInhibit` word (SceProcessParam +0x24) clears its entries.
+On the retail profile, entries with attribute bit 5 load from their primary path
+before the image entry. Such dependencies start before the entry, as before.
+Preload conditions not audited stop: attribute bits 6/7, the bit-4 debug class
+and the SceFios2/SceLibc import gates. Every other dependency stays mapped.
+Original SceShell inhibits 0x790000, which covers libc, libshellsvc, libcdlg,
+libfios2 and apputil.
+
+A mapped dependency has no UID and is absent from the module list. Its exports are
+unreachable until an original request loads it. `_sceKernelOpenModule` follows
+ModuleMgr 3.74 0x81007fa8/0x81008470:
+- Flags outside 0x10 and 0x100000 return 0x8002000a before the path is read.
+- The exact path selects the prepared module, which receives its UID.
+- module_start runs on its own thread with the caller's exact argument bytes, as in D8.
+- The caller waits. It gets the UID, and a non-null status gets module_start's return.
+
+Exports are reachable from the load, as ModuleMgr links a library before its
+start, so they are not restricted until module_start returns. The module list
+runs newest first. Paths without a prepared original stop. So do nonzero flags,
+options, repeated opens of a loaded module, failed or nonresident starts, unload
+and TLS providers.
+
+Variable imports are still bound offline to provider data that is mapped but not
+yet loaded. The lifecycle state is private runtime state registered by the
+generated loader, so the public ABI, and with it the native object cache, is
+unchanged.
+
 ### Shared runtime execution
 
 The Windows runtime executes two unchanged VitaSDK homebrews through offline

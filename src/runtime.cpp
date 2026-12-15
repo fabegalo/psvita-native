@@ -114,7 +114,17 @@ void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>&
     if(!machine.threads.empty()||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
     process.attribute=attribute;
 }
-static void begin_module_start(Machine&,Cpu&,size_t,uint32_t,uint32_t,uint32_t);
+void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
+    auto& paths=machine.kernel_objects->module_paths;
+    if(!machine.threads.empty()||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
+       std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;}))throw Fault("invalid or late module path registration");
+    paths.emplace(index,KernelObjects::ModulePath{path,demand});
+}
+static bool demand_module(const Machine& machine,size_t index){
+    auto found=machine.kernel_objects->module_paths.find(index);
+    return machine.modules.at(index).system_id||(found!=machine.kernel_objects->module_paths.end()&&found->second.demand);
+}
+static void begin_module_start(Machine&,Cpu&,size_t,uint32_t,uint32_t,uint32_t,bool=false);
 static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";default:return "failed";}}
 static uint32_t process_id(Machine& m,Cpu& c){
     auto owner=m.kernel_objects->thread_process.find(m.current);
@@ -650,12 +660,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         uint32_t type=r[0]?r[0]:1;
         std::vector<uint32_t> ids;
         // Modulemgr 3.74 selects the loader's 0x8000 class with filter bit 7, independently of ELF attributes.
-        for(auto module=modules.rbegin();module!=modules.rend();++module){
+        // Prepared demand modules are not loaded until an original request; the list runs newest first.
+        for(size_t index=0;index<modules.size();index++){auto module=&modules[index];
+            if(module->dependency&&module->state==ModuleState::mapped&&demand_module(*this,index))continue;
             if(module->load_flags&~0x8000u)fault(r[15],im.nid,"module list has unimplemented load flag classification");
             if(!((module->load_flags&0x8000)?(type&0x80):(type&1)))continue;
             if(module->uid<=0)fault(r[15],im.nid,"loaded module has no registered UID");
             ids.push_back(uint32_t(module->uid));
         }
+        std::sort(ids.begin(),ids.end(),std::greater<>());
         uint32_t count=uint32_t(ids.size());
         if(!r[1])result=count;
         else{
@@ -1016,11 +1029,32 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="_sceKernelOpenModule"){
         // LibKernel 3.74 0x8100a758: path, argument size and pointer, then {flags, option,
-        // status}; the wrapper's caller return address is at sp+0x1c.
-        ptr(r[3],12);
+        // status}; the wrapper's caller return address is at sp+0x1c. ModuleMgr 3.74 0x81007fa8
+        // -> 0x81008470 rejects flags outside 0x10 and 0x100000 with 0x8002000a before reading the
+        // path, then loads and starts the module (0x81003000) with the caller's exact argument
+        // bytes. A null status is allowed; otherwise it receives module_start's return, and the
+        // result is the module UID (0x81001f0c, object +0x18).
+        ptr(r[3],12);const uint32_t flags=read(r[3],4),option=read(r[3]+4,4),status=read(r[3]+8,4);
         char caller[16];std::snprintf(caller,sizeof caller,"%08x",read(r[13]+0x1c,4));
-        fault(r[15],im.nid,("module open is not implemented: "+string(r[0])+" args="+std::to_string(r[1])+" flags="+std::to_string(read(r[3],4))+
-                             " option="+std::to_string(read(r[3]+4,4))+" status="+std::to_string(read(r[3]+8,4))+" caller="+caller).c_str());
+        auto stop=[&](const char* reason){fault(r[15],im.nid,(std::string(reason)+": "+string(r[0])+" args="+std::to_string(r[1])+" flags="+std::to_string(flags)+
+                                         " option="+std::to_string(option)+" status="+std::to_string(status)+" caller="+caller).c_str());};
+        if((flags&0xf000f0u)||((flags&~0x10u)&&flags!=0x100000u))result=0x8002000au;
+        else{
+            if(flags)stop("module open flags are not implemented");
+            if(option)stop("module open options are not implemented");
+            const std::string path=string(r[0]);
+            auto& paths=kernel_objects->module_paths;
+            auto found=std::find_if(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;});
+            // Only prepared originals load; a path without one is a filesystem load outside D33.
+            if(found==paths.end())stop("module open path has no prepared original module");
+            auto& module=modules.at(found->first);
+            if(module.state!=ModuleState::mapped)stop("repeated open of a loaded module is not audited");
+            if(r[1]>65536)stop("module start arguments exceed copy budget");
+            if(r[1])ptr(r[2],r[1]);
+            if(status)ptr(status,4,true);
+            begin_module_start(*this,c,found->first,r[1],r[2],status,true);
+            result=uint32_t(module.uid);
+        }
     }
     else if(n=="sceKernelChangeThreadPriority"){
         // ThreadMgr 3.74 0x8102c58c -> 0x81003cdc: uid 0 names the current thread; relative
@@ -2151,16 +2185,19 @@ int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int i
     write(t.cpu.tls+4,uint32_t(id),4);write(t.cpu.tls+8,t.stack_base,4);write(t.cpu.tls+12,stack_size,4);
     write(t.cpu.tls+28,std::random_device{}(),4);kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
 }
-static void begin_module_start(Machine& machine,Cpu& caller,size_t index,uint32_t size,uint32_t address,uint32_t output){
+// A demand module is loaded here: it receives its UID and its exports become reachable while
+// module_start runs (ModuleMgr links a library at load, before the start).
+static void begin_module_start(Machine& machine,Cpu& caller,size_t index,uint32_t size,uint32_t address,uint32_t output,bool return_uid){
     auto& module=machine.modules.at(index);
     if(!machine.threads.contains(machine.current)||machine.kernel_objects->module_starts.size()>=16)machine.fault(caller.r[15],module.uid,"module start caller/nesting outside supported contract");
+    if(!module.uid)module.uid=machine.next_id++;
     if(!module.entry){module.state=ModuleState::started;module.references=1;if(output)machine.write(output,0,4);return;}
     std::vector<uint8_t> arguments;if(size){auto bytes=machine.ptr(address,size);arguments.assign(bytes,bytes+size);}
     int owner=machine.current,id=machine.create_thread(module.entry,1024*1024,initial_priority(machine,0x10000100));
     auto& thread=machine.threads.at(id);auto& cpu=thread.cpu;
     if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),arguments.data(),size);}
     cpu.r[0]=size;cpu.r[1]=size?cpu.r[13]:0;
-    machine.kernel_objects->module_starts.emplace(id,KernelObjects::ModuleStart{index,owner,output});
+    machine.kernel_objects->module_starts.emplace(id,KernelObjects::ModuleStart{index,owner,output,return_uid?uint32_t(module.uid):0u});
     module.state=ModuleState::starting;machine.threads.at(owner).state=Thread::waiting;
 }
 static void finish_module_starts(Machine& machine){
@@ -2172,7 +2209,7 @@ static void finish_module_starts(Machine& machine){
         if(thread.exit_status){module.state=ModuleState::failed;machine.fault(thread.cpu.r[15],uint32_t(thread.exit_status),"original module start returned a nonresident/failure status; unload semantics not implemented");}
         module.state=ModuleState::started;module.references=1;
         if(start->second.result_address)machine.write(start->second.result_address,uint32_t(thread.exit_status),4);
-        auto& caller=machine.threads.at(start->second.caller);caller.cpu.r[0]=0;caller.state=Thread::ready;
+        auto& caller=machine.threads.at(start->second.caller);caller.cpu.r[0]=start->second.caller_result;caller.state=Thread::ready;
         start=starts.erase(start);
     }
 }
@@ -2223,9 +2260,12 @@ void Machine::run(uint32_t entry,unsigned seconds){
         if(auto value=read(process_param+0x14,4))main_priority=read(value,4);
         if(auto value=read(process_param+0x18,4))main_stack=read(value,4);
     }
+    // The process image and its preloaded modules are loaded before the main thread starts;
+    // demand modules receive their UID when an original request loads them.
+    for(size_t index=0;index<modules.size();index++)if(!modules[index].uid&&!(modules[index].dependency&&demand_module(*this,index)))modules[index].uid=next_id++;
     create_thread(entry,main_stack,initial_priority(*this,main_priority),1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
-    for(auto& module:modules)if(module.dependency&&!module.system_id){
+    for(size_t index=0;index<modules.size();index++)if(auto& module=modules[index];module.dependency&&!demand_module(*this,index)){
         module.state=ModuleState::starting;
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,initial_priority(*this,0x10000100));auto& thread=threads.at(current);auto& cpu=thread.cpu;
             while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
@@ -2246,7 +2286,8 @@ void Machine::run(uint32_t entry,unsigned seconds){
     record_startup(receipt,*kernel_objects);
     receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     receipt<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
-    for(auto& module:modules)receipt<<"module_sha256="<<module.identity<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";
+    for(size_t index=0;index<modules.size();index++){auto& module=modules[index];auto path=kernel_objects->module_paths.find(index);
+        receipt<<"module_sha256="<<module.identity<<" path="<<(path==kernel_objects->module_paths.end()?"-":path->second.path)<<" initialized="<<module.initialized()<<" state="<<module_state(module.state)<<" references="<<module.references<<" instructions="<<module.instructions<<" uid="<<module.uid<<" load_flags="<<module.load_flags<<"\n";}
     receipt<<"exclusive_loads="<<exclusive_loads<<" exclusive_successes="<<exclusive_successes<<" exclusive_failures="<<exclusive_failures<<" barriers="<<barriers<<"\n";
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
     receipt<<"gxm_scenes="<<gxm.scenes<<" gxm_draws="<<gxm.draws<<" gxm_vertices="<<gxm.vertices<<" gxm_fragments="<<gxm.fragments<<" gxm_displayed="<<gxm.displayed<<"\n";

@@ -166,8 +166,15 @@ struct KernelObjects {
     std::map<int,MountEvent> mount_events;
     uint32_t motion_state=0;
     uint16_t motion_device_info_id=0; // SceMotion 3.74 BSS at 0x81011ba4
-    struct ModuleStart {std::size_t module;int caller;uint32_t result_address;};
+    // `caller_result` is the waiting caller's r0 once module_start returns (zero for a system
+    // module load, the module UID for an open by path).
+    struct ModuleStart {std::size_t module;int caller;uint32_t result_address,caller_result=0;};
     std::map<int,ModuleStart> module_starts;
+    // D33: original firmware paths of prepared modules (device form, e.g. vs0:sys/external/x.suprx).
+    // Demand modules are outside the process preload set and stay mapped, without a UID or
+    // linked exports, until an original open names their path or a system load names their ID.
+    struct ModulePath {std::string path;bool demand=false;};
+    std::map<std::size_t,ModulePath> module_paths;
     struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
     // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
     struct LwWaiter {uint32_t cond_uid,mutex_work,count;uint64_t sequence;};

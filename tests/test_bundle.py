@@ -296,4 +296,35 @@ class BundleChecks(unittest.TestCase):
             with self.assertRaisesRegex(psvn.ContentError,'unresolved variable'):psvn.bundle(data,info,[path])
 
 
+    def test_module_lifecycle_follows_inventory_paths_and_preload_inhibit(self):
+        # SceProcessParam at 0x1000 (size 0x34); +0x24 points to the inhibit word at 0x1040.
+        image=bytearray(0x80);struct.pack_into('<I',image,0,0x34);struct.pack_into('<I',image,0x24,0x1040)
+        root=dict(name='root',segments=[dict(address=0x1000,offset=0,filesz=0x80,size=0x80,flags=6)])
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder);records=[];dependencies=[]
+            for path in ('os0/us/libkernel.suprx','vs0/sys/external/libshellsvc.suprx','vs0/sys/external/libpaf.suprx','vs0/sys/external/np_common_ps4.suprx'):
+                elf=folder/(path+'.elf');elf.parent.mkdir(parents=True,exist_ok=True);data=path.encode();elf.write_bytes(data)
+                digest=hashlib.sha256(data).hexdigest();records.append(dict(path=path,elf_sha256=digest))
+                dependencies.append((b'',dict(name=path,source=str(elf),sha256=digest)))
+            (folder/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=records)),encoding='utf-8')
+            dependencies[2][1]['system_id']=0x80000008
+            def classify(mask):
+                struct.pack_into('<I',image,0x40,mask)
+                modules=[(bytes(image),root)]+[(data,dict(metadata)) for data,metadata in dependencies]
+                self.assertEqual(psvn.module_lifecycles(modules,0x1000),mask)
+                return [(m['firmware_path'],m['lifecycle'],m['firmware_revision']) for _,m in modules[1:]]
+            self.assertEqual(classify(0x790000),[('os0:us/libkernel.suprx','preload','ab'*32),('vs0:sys/external/libshellsvc.suprx','open','ab'*32),
+                                                 ('vs0:sys/external/libpaf.suprx','system','ab'*32),('vs0:sys/external/np_common_ps4.suprx','open','ab'*32)])
+            self.assertEqual(classify(0)[1][1],'preload')
+            self.assertEqual(psvn.preload_inhibit(bytes(image),root,None),0)
+            # A name-gated preload entry and a module without an inventory record stop.
+            elf=folder/'vs0/sys/external/libc.suprx.elf';elf.write_bytes(b'libc');digest=hashlib.sha256(b'libc').hexdigest()
+            (folder/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=records+[dict(path='vs0/sys/external/libc.suprx',elf_sha256=digest)])),encoding='utf-8')
+            struct.pack_into('<I',image,0x40,0)
+            with self.assertRaisesRegex(psvn.ContentError,'preload condition'):
+                psvn.module_lifecycles([(bytes(image),root),(b'',dict(name='libc',source=str(elf),sha256=digest))],0x1000)
+            with self.assertRaisesRegex(psvn.ContentError,'no firmware inventory identity'):
+                psvn.module_lifecycles([(bytes(image),root),(b'',dict(name='libc',source=str(elf),sha256='00'*32))],0x1000)
+
+
 if __name__=='__main__':unittest.main()

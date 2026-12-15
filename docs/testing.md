@@ -248,6 +248,9 @@ remain mapped until an original load request supplies their start arguments.
 The caller cannot observe success before the initializer returns. Own regressions
 cover argument copying, a waiting initializer, callee-saved caller state, actual
 completion/output and repeated load references; they do not certify firmware UI.
+Every `--module` must lie in an extracted firmware tree whose `inventory.json`
+records its path and hash. That record and the root's preload-inhibit word decide
+whether it starts before the entry or waits for an original open by path (D33).
 
 Use the same explicit dependency for offline preparation and execution:
 

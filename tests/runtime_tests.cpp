@@ -10,7 +10,7 @@
 #include <thread>
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
-namespace psvn {void initialize_process_auth(Machine&,uint64_t);}
+namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);}
 namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
@@ -836,6 +836,46 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         else throw Fault("unexpected demand-start PC");
     };
     demand.run(0x1001,1);check(argument_copy&&starts==1,"shared scheduler carries demand initialization to original return");
+    // D33: a module outside the preload set stays mapped, without a UID or a module-list entry,
+    // until an original open names its path; the opener waits for module_start and receives the UID.
+    Machine opened;opened.map(0x5000,4096,6);unsigned open_starts=0;bool open_checked=false;
+    opened.modules.push_back(Module{"own-image",0x1001,{}});
+    opened.modules.push_back(Module{"own-preloaded",0,{}});opened.modules.back().dependency=true;
+    opened.modules.push_back(Module{"own-path-module",0x2001,{}});opened.modules.back().dependency=true;
+    blocked=false;try{register_module_path(opened,0,"app0:own.suprx",true);}catch(const Fault&){blocked=true;}check(blocked,"the process image has no module path registration");
+    register_module_path(opened,1,"os0:us/own_preload.suprx",false);
+    blocked=false;try{register_module_path(opened,2,"os0:us/own_preload.suprx",true);}catch(const Fault&){blocked=true;}check(blocked,"duplicate module paths stop");
+    register_module_path(opened,2,"vs0:sys/external/own_path.suprx",true);
+    const char own_path[]="vs0:sys/external/own_path.suprx";for(unsigned i=0;i<sizeof own_path;i++)opened.write(0x5100+i,uint8_t(own_path[i]),1);
+    opened.write(0x5000,0xa5,1);opened.write(0x5200,0x20,4);opened.write(0x5204,0,4);opened.write(0x5208,0x5300,4);opened.write(0x5300,0xdeadbeef,4);
+    opened.imports.emplace(0x4000,Import{0x4000,1,1,"_sceKernelOpenModule"});opened.imports.emplace(0x4010,Import{0x4010,1,2,"sceKernelGetModuleList"});
+    auto& path_module=opened.modules[2];
+    opened.native=[&](Machine& m,Cpu& cpu,unsigned){
+        auto listed=[&]{Cpu query;query.r[15]=0x4010;query.r[0]=0;query.r[1]=0;m.service(query);return query.r[0];};
+        if(cpu.r[15]==0x1001){
+            check(path_module.state==ModuleState::mapped&&!path_module.uid&&m.modules[1].initialized()&&m.modules[1].uid&&listed()==2,"demand module is not loaded before its open while preloaded modules start first");
+            cpu.r[0]=0x5100;cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[14]=0x1001;cpu.r[15]=0x4000;m.service(cpu);
+            check(cpu.r[0]==0x8002000au&&path_module.state==ModuleState::mapped,"unsupported open flags fail before the path is read");
+            m.write(0x5200,0,4);cpu.r[0]=0x5100;cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[4]=0x12345678;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);
+            check(m.threads.at(1).state==Thread::waiting&&path_module.state==ModuleState::starting&&path_module.uid&&m.read(0x5300,4)==0xdeadbeef,"open loads the module and waits for module_start");
+            m.write(0x5000,0xbad,4);
+        }else if(cpu.r[15]==0x2001){
+            check(cpu.r[0]==1&&m.read(cpu.r[1],1)==0xa5,"module_start receives the exact argument size and bytes");
+            open_starts++;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;
+        }else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
+        else if(cpu.r[15]==0x1003){
+            check(cpu.r[0]==uint32_t(path_module.uid)&&cpu.r[4]==0x12345678&&path_module.initialized()&&m.read(0x5300,4)==0&&listed()==3,"opener receives the module UID and module_start status");
+            Cpu query;query.r[15]=0x4010;query.r[0]=0;query.r[1]=0x5500;query.r[2]=0x5400;m.write(0x5400,4,4);m.service(query);
+            check(m.read(0x5500,4)==uint32_t(path_module.uid),"module list names the newest load first");
+            open_checked=true;m.running=false;
+        }else throw Fault("unexpected module-open PC");
+    };
+    opened.run(0x1001,1);check(open_checked&&open_starts==1,"original open by path starts a demand module once");
+    for(auto [address,reason]:{std::pair{0x5100u,"repeated open of a loaded module stops"},std::pair{0x5180u,"a path without a prepared original stops"}}){
+        const char other[]="vs0:sys/external/absent.suprx";for(unsigned i=0;i<sizeof other;i++)opened.write(0x5180+i,uint8_t(other[i]),1);
+        Cpu call;call.r[0]=address;call.r[1]=0;call.r[3]=0x5200;call.r[13]=0x5600;call.r[15]=0x4000;
+        blocked=false;try{opened.service(call);}catch(const Fault&){blocked=true;}check(blocked,reason);
+    }
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
     const std::string header="psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";

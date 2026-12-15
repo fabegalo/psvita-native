@@ -647,6 +647,76 @@ def system_modules(modules,assignments):
         matches[0]['system_id']=identifier;used.add(identifier)
 
 
+# ModuleMgr 3.74 ksceKernelLoadPreloadingModules (0x81003380) walks the table at 0x8100cf64:
+# primary path, SceKernelPreloadInhibit bit, attributes and library-name gate. On a retail
+# console (DIP switches 0xd2/0xd4 clear) an entry whose bit the process image's inhibit mask
+# leaves clear loads from its primary path when its attributes have bit 5; bit 1 selects the
+# path without the game-program check. Bits 6/7, the bit-4 debug class and the name-gated
+# entries depend on conditions not audited here.
+PRELOAD_374=(('os0/us/libkernel.suprx',0,0x32,None),('os0/us/driver_us.suprx',0,0x32,None),('os0/us/avcodec_us.suprx',0,0x32,None),
+             ('os0/us/libgpu_es4.suprx',0,0x32,None),('os0/us/libgxm_es4.suprx',0,0x22,None),('vs0/sys/external/libgxm_dbg_es4.suprx',0,0x18,None),
+             ('vs0/sys/external/libfios2.suprx',0x200000,0x20000030,'SceFios2'),('vs0/sys/external/libc.suprx',0x10000,0x10000030,'SceLibc'),
+             ('vs0/sys/external/libshellsvc.suprx',0x80000,0x32,None),('vs0/sys/external/libcdlg.suprx',0x100000,0x32,None),
+             ('vs0/sys/external/libdbg.suprx',0x20000,0x32,None),('vs0/sys/external/libSceFt2.suprx',0x800000,0x32,None),
+             ('vs0/sys/external/libpvf.suprx',0x1000000,0x32,None),('vs0/sys/external/apputil.suprx',0x400000,0x30,None),
+             ('vs0/sys/external/libperf.suprx',0x2000000,0xb8,None))
+
+
+def image_word(image,metadata,address):
+    for s in metadata['segments']:
+        if s['address']<=address and address+4<=s['address']+s['filesz']:return u32(image,s['offset']+address-s['address'])
+    raise ContentError('process parameter field outside initialized module data')
+
+
+def preload_inhibit(image,metadata,parameter):
+    # SceProcessParam +0x24 points to the image's sceKernelPreloadModuleInhibit word.
+    if parameter is None or image_word(image,metadata,parameter)<0x28:return 0
+    pointer=image_word(image,metadata,parameter+0x24)
+    return image_word(image,metadata,pointer) if pointer else 0
+
+
+def firmware_module(metadata):
+    # The firmware inventory beside an original module records its path and revision.
+    source=Path(metadata['source']).resolve()
+    for root in source.parents:
+        inventory=root/'inventory.json'
+        if not inventory.is_file():continue
+        if inventory.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
+        try:
+            record=json.loads(inventory.read_bytes())
+            matches=[entry['path'] for entry in record['modules'] if entry.get('elf_sha256')==metadata['sha256'] and (root/(entry['path']+'.elf')).resolve()==source]
+            revision=record['pup_sha256']
+        except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
+        if len(matches)!=1:break
+        return matches[0],revision
+    return None
+
+
+def module_lifecycles(modules,parameter):
+    """D33: dependencies in the process preload set start before the image entry; the others
+    stay mapped until an original open names their path or a system load names their ID."""
+    image,metadata=modules[0]
+    mask=preload_inhibit(image,metadata,parameter)
+    paths=set()
+    for _,metadata in modules[1:]:
+        found=firmware_module(metadata)
+        if not found:raise ContentError(f'{metadata["name"]}: dependency has no firmware inventory identity; its original load path is unknown')
+        path,revision=found;device,_,rest=path.partition('/')
+        if device not in ('os0','vs0') or not rest or path in paths:raise ContentError(f'{path}: dependency outside the user module partitions or duplicated')
+        paths.add(path)
+        lifecycle='open'
+        for entry,bit,attributes,library in PRELOAD_374:
+            if entry!=path or bit&mask:continue
+            if library or attributes&0xc0 or not attributes&0x20 or not attributes&2:
+                raise ContentError(f'{path}: preload condition for attributes {attributes:#x} is not audited')
+            lifecycle='preload'
+        if 'system_id' in metadata:
+            if lifecycle=='preload':raise ContentError(f'{path}: system module is also preloaded')
+            lifecycle='system'
+        metadata.update(firmware_path=device+':'+rest,firmware_revision=revision,lifecycle=lifecycle)
+    return mask
+
+
 def registry_manifest(path,product_code=None):
     if path is None:return None
     if not path.is_file() or path.stat().st_size>2*1024*1024:raise ContentError('registry manifest outside budget')
@@ -822,6 +892,9 @@ def console_clock(path,pinned=None):
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,args.module)
     system_modules(modules,args.system_module)
+    parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
+    if len(parameters)>1:raise ContentError('duplicate application process parameters')
+    inhibit=module_lifecycles(modules,parameters[0] if parameters else None) if len(modules)>1 else 0
     registry=registry_manifest(args.registry_defaults,args.product_code)
     elf,info=modules[0]
     process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
@@ -842,6 +915,8 @@ def prepare(args,elf,info):
     identity['headers_sha256']=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
     identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()).hexdigest()
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256'),**({'system_id':m['system_id']} if 'system_id' in m else {})) for _,m in modules[1:]]
+    if len(modules)>1:
+        identity['module_lifecycle']=dict(preload_inhibit=inhibit,modules=[{k:m[k] for k in ('firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]])
     identity.update(discovery='offline-reachability-v1',extra_entries=extra,
                     shader_preparer_sha256=hashlib.sha256(Path(usse.__file__).read_bytes()).hexdigest())
     if shaders:
@@ -910,6 +985,7 @@ def prepare(args,elf,info):
     lines.append('void register_blocked_gxp(Gxm&);')
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
+    if len(modules)>1:lines.append('namespace psvn {void register_module_path(Machine&,uint32_t,const char*,bool);}')
     for field in ('capability','attribute'):
         if process and field in process:lines.append('namespace psvn {void initialize_process_'+field+'(Machine&,const std::array<uint8_t,32>&);}')
     symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
@@ -921,8 +997,6 @@ def prepare(args,elf,info):
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
     for field in ('capability','attribute'):
         if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')
-    parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
-    if len(parameters)>1:raise ContentError('duplicate application process parameters')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
     sources=list(shader_sources.values())+['gxp_blocked']
     for index,(image,metadata) in enumerate(modules):
@@ -944,9 +1018,9 @@ def prepare(args,elf,info):
         for path,(digest,stamp) in before.items():
             if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
-        lines.append('m.modules.back().uid=m.next_id++;')
         if 'system_id' in metadata:lines.append(f'm.modules.back().system_id={metadata["system_id"]}u;')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
+        if index:lines.append(f'register_module_path(m,{index}u,"{metadata["firmware_path"]}",{str(metadata["lifecycle"]!="preload").lower()});')
         for i,s in enumerate(metadata['segments']):
             data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
             lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')

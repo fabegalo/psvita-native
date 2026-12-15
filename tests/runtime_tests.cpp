@@ -1325,6 +1325,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(timer_call(0x3180,0)==0x80028022u&&timer_call(0x3180,0x7fff)==0xc0028021u&&timer_call(0x3180,worker,4,0x6380)==0,"start checks the thread UID");
         {auto& cpu=model_query.threads.at(int(worker)).cpu;
             check(model_query.threads.at(int(worker)).state==Thread::ready&&cpu.r[0]==4&&model_query.read(cpu.r[1],4)==0x11223344&&cpu.r[15]==0x1001,"start copies the arguments to the new stack");}
+        model_query.imports.emplace(0x3190,Import{0x3190,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"});
+        check(timer_call(0x3190,worker,0x10000120)==0x80028023u&&timer_call(0x3190,0x7fff,0x1000010a)==0xc0028021u&&
+              timer_call(0x3190,worker,0x10000200)==0x80028023u&&timer_call(0x3190,worker,40)==0x80028023u&&
+              model_query.threads.at(int(worker)).priority==0x6a,"priority changes check the relative range, the UID and the user range");
+        check(timer_call(0x3190,worker,0x100000f6)==0&&model_query.threads.at(int(worker)).priority==0x56&&
+              timer_call(0x3190,worker,0x60)==0&&model_query.threads.at(int(worker)).priority==0x60,"relative and absolute priorities are applied");
+        blocked=false;try{timer_call(0x3190,worker,0x90);}catch(const Fault&){blocked=true;}
+        check(blocked&&model_query.threads.at(int(worker)).priority==0x60,"moving into the 128-251 band stops");
         model_query.process_budget=ProcessBudget::full_game;
         const uint32_t game_worker=timer_call(0x3170,0x63f0,0x1001,0x10000100,thread_params(0x1000,0));
         check(model_query.threads.at(int(game_worker)).priority==0xa0,"the full-game budget bases relative priorities on 160");

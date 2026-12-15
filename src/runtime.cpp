@@ -1003,6 +1003,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             cpu.r[0]=r[1];cpu.r[1]=r[1]?cpu.r[13]:0;thread->second.state=Thread::ready;
         }
     }
+    else if(n=="sceKernelChangeThreadPriority"){
+        // ThreadMgr 3.74 0x8102c58c -> 0x81003cdc: uid 0 names the current thread; relative
+        // priorities outside 0x100000e0-0x1000011f fail before the lookup; the converted
+        // priority is range-checked like thread creation. The user export returns 0 on success.
+        const int id=r[0]?int(r[0]):current;
+        auto thread=threads.find(id);
+        if(!r[1])fault(r[15],im.nid,"changing to the thread's initial priority (0) is not implemented");
+        else if(r[1]&0x10000000u&&r[1]-0x100000e0u>0x3fu)result=0x80028023u;
+        else if(r[0]&&(thread==threads.end()||!kernel_objects->thread_process.count(id)))result=0xc0028021u;
+        else if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
+        else if(process_budget==ProcessBudget::full_game&&r[1]&0x10000000u)fault(r[15],im.nid,"full-game relative priorities depend on thread flags at +0xd0/+0xe8 that are not modelled");
+        else if(const uint32_t priority=user_priority(process_budget,r[1]);!priority)result=0x80028023u;
+        else{
+            // 0x81003e78: moving a thread into or out of the 128-251 band takes a
+            // process-class check that is not modelled.
+            auto band=[](uint32_t p){return p-0x80u<=0x7bu;};
+            if(band(uint32_t(thread->second.priority))!=band(priority))fault(r[15],im.nid,"ThreadMgr priority band change checks (0x81003e78) are not modelled");
+            thread->second.priority=int(priority);
+        }
+    }
     else if(n=="_sceKernelLockLwMutex"||n=="_sceKernelUnlockLwMutex"){
         // LibKernel 3.74 enters these only after its atomic fast path sees contention or kernel waiters (+4).
         auto work=r[0];auto found=lwmutexes.find(work);

@@ -97,6 +97,33 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             mount.resize(*mount.find({"shell","r.dat"}),5,nullptr);
             check(contents(mount,{"shell","r.dat"})==std::string("hel\0\0",5),"growth reads as zeroes");
         }
+        {
+            // Removal parks the object under the journal; an interruption restores it, a committed leftover is deleted.
+            std::string id;
+            {auto mount=WritableMount::open(first,fold_ascii);const auto& gone=mount.create_file({"gone.bin"},6,300);mount.write(gone,0,"bye",3,nullptr);
+             char name[17];std::snprintf(name,sizeof name,"%016llx",static_cast<unsigned long long>(gone.object));id=name;}
+            for(int stage=1;stage<=3;stage++){
+                auto mount=WritableMount::open(first,fold_ascii);
+                static int crash_at;crash_at=stage;
+                WritableMount::checkpoint=[](int at){if(at==crash_at)throw Fault("simulated termination");};
+                bool interrupted=false;try{mount.remove_file(*mount.find({"gone.bin"}));}catch(const Fault&){interrupted=true;}
+                WritableMount::checkpoint=nullptr;
+                auto after=WritableMount::open(first,fold_ascii);
+                check(interrupted&&contents(after,{"GONE.BIN"})=="bye"&&fs::exists(first/id)&&!fs::exists(base/"first"/"ur0.removed"/id)&&!fs::exists(base/"first"/"ur0.journal"),
+                      "an interrupted removal is rolled back with the object in place");
+            }
+            {auto mount=WritableMount::open(first,fold_ascii);mount.remove_file(*mount.find({"gone.bin"}));}
+            auto removed=WritableMount::open(first,fold_ascii);
+            check(!removed.find({"gone.bin"})&&!fs::exists(first/id)&&!fs::exists(base/"first"/"ur0.removed"/id),"a committed removal persists and deletes the object");
+            std::ofstream(base/"first"/"ur0.removed"/id)<<"bye";std::ofstream(base/"first"/"ur0.removed"/"00000000000000ff")<<"x";
+            check(WritableMount::open(first,fold_ascii).entries.size()==removed.entries.size()&&!fs::exists(base/"first"/"ur0.removed"/id),
+                  "the leftover of a committed removal is deleted on the next open");
+            check(fs::exists(base/"first"/"ur0.removed"/"00000000000000ff"),"a parked id that was never issued is left alone");
+            {auto mount=WritableMount::open(first,fold_ascii);mount.make_directory({"empty"},6,301);bool blocked=false;
+             try{mount.remove_directory({"shell"});}catch(const Fault&){blocked=true;}
+             mount.remove_directory({"EMPTY"});check(blocked&&!mount.find({"empty"}),"only an empty directory is removed");}
+            check(!WritableMount::open(first,fold_ascii).find({"empty"}),"a directory removal persists");
+        }
         // External changes are not transactions: they stop and nothing is touched.
         const auto object=first/"0000000000000001";
         {std::ofstream(object,std::ios::app)<<"x";}
@@ -941,7 +968,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         (*capability)[0]=0x40;
         unsigned at=0x3a14;
         auto call=[&](const char* name,std::initializer_list<uint32_t> args){
-            if(!ipc.imports.contains(at))ipc.imports.emplace(at,Import{at,1,1,name});
+            ipc.imports.insert_or_assign(at,Import{at,1,1,name}); // a stopped call leaves at unchanged
             unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
             endpoint.r[15]=at;ipc.service(endpoint);at+=4;return endpoint.r[0];
         };
@@ -981,6 +1008,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(int(truncating)>0&&created->size==0,"O_TRUNC empties an existing file");
         call("sceIoClose",{truncating});
         check(WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"})->size==0,"file state persists across a reopen");
+        // IoFileMgr 3.74 remove worker 0x81006a58.
+        check(remove("ur0:shell/missing.db-journal")==0x80010002u&&remove("ur0:nope/x")==0x80010002u&&remove("ur0:shell/r.dat/x")==0x80010014u,
+              "a missing target or parent is ENOENT and a file used as a directory ENOTDIR");
+        check(remove("ur0:shell/tabpaper")==0x80010015u&&k.ur0->find({"shell","tabpaper"}),"removing a directory is EISDIR");
+        check(open("ur0:shell/r.dat/x",0x203)==0x80010014u&&mkdir("ur0:shell/r.dat/x",6)==0x80010014u,"open and mkdir share the ENOTDIR walk");
+        const auto held=open("ur0:shell/r.dat",0x1);stopped=false;
+        try{remove("ur0:shell/r.dat");}catch(const Fault&){stopped=true;}
+        check(stopped&&k.ur0->find({"shell","r.dat"}),"removing an open file stops before the unimplemented SCEDEL~ rename");
+        call("sceIoClose",{held});
+        check(remove("ur0:SHELL/R.DAT")==0&&!k.ur0->find({"shell","r.dat"})&&!WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"}),
+              "a closed file is removed in any case and the removal persists");
+        check(remove("ur0:shell/r.dat")==0x80010002u,"a removed file is gone");
         capability=saved;k.rtc_base_tick.reset();
         k.ur0.reset();fs::remove_all(base);
     }

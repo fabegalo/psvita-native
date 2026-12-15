@@ -128,18 +128,29 @@ struct HostFile {
 
 static int64_t host_time(const fs::path& path){return fs::last_write_time(path).time_since_epoch().count();}
 
+// Windows scanners briefly hold freshly written files: retry a rename, never skip it.
+static void rename_host(const fs::path& from,const fs::path& to,const char* what){
+    std::error_code error;
+    for(int attempt=0;attempt<=50;attempt++){
+        fs::rename(from,to,error);
+        if(!error)return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw Fault((std::string(what)+": "+error.message()).c_str());
+}
+
 // Writes a whole file beside its final name, makes it durable, then swaps it in.
 static void replace_durable(const fs::path& target,const std::string& bytes){
     auto temporary=target;temporary+=".tmp";
     {HostFile output(temporary,"wb");output.put(bytes.data(),bytes.size());output.durable();output.close();}
-    std::error_code error;
-    // Windows scanners briefly hold freshly written files: retry the swap, never skip it.
-    for(int attempt=0;attempt<=50;attempt++){
-        fs::rename(temporary,target,error);
-        if(!error)return;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    throw Fault(("writable partition metadata replace failed: "+error.message()).c_str());
+    rename_host(temporary,target,"writable partition metadata replace failed");
+}
+
+// Removed objects wait beside the partition, never inside it: whatever a host scanner leaves while a
+// parked file is deleted stays out of the directory verify() checks.
+static fs::path parked(const fs::path& object){
+    const auto root=object.parent_path();
+    return root.parent_path()/(root.filename().string()+".removed")/object.filename();
 }
 
 static std::string read_all(const fs::path& path){
@@ -191,7 +202,8 @@ void WritableMount::begin(const std::vector<Undo>& undo) const{
     const auto previous=serialize();
     output<<"psvn-exfat-journal 1\nmanifest "<<previous.size()<<'\n'<<previous;
     for(const auto& step:undo){
-        if(step.remove)output<<"remove "<<step.object<<'\n';
+        if(step.unremove)output<<"unremove "<<step.object<<'\n';
+        else if(step.remove)output<<"remove "<<step.object<<'\n';
         else output<<"restore "<<step.object<<' '<<step.size<<' '<<step.host_time<<' '<<step.offset<<' '<<step.bytes.size()<<'\n'<<step.bytes;
     }
     output<<"end\n";
@@ -222,6 +234,7 @@ void WritableMount::recover(){
         if(word=="end")break;
         Undo step{};
         if(word=="remove"){step.remove=true;if(!(input>>step.object))broken();}
+        else if(word=="unremove"){step.unremove=true;if(!(input>>step.object))broken();}
         else if(word=="restore"){
             if(!(input>>step.object>>step.size>>step.host_time>>step.offset>>length)||input.get()!='\n')broken();
             step.bytes.resize(length);
@@ -233,6 +246,15 @@ void WritableMount::recover(){
         const auto path=object_path(step->object);
         std::error_code error;
         if(step->remove){fs::remove(path,error);if(error)throw Fault("writable partition rollback cannot remove a created object");continue;}
+        if(step->unremove){
+            // A parked object goes back; one never parked is still in place.
+            const auto held=parked(path);
+            if(fs::exists(held)){
+                if(fs::exists(path))throw Fault("writable partition rollback finds a removed object twice");
+                rename_host(held,path,"writable partition rollback cannot restore a removed object");
+            }else if(!fs::is_regular_file(path))throw Fault("writable partition rollback finds its object missing");
+            continue;
+        }
         if(!fs::is_regular_file(path))throw Fault("writable partition rollback finds its object missing");
         fs::resize_file(path,step->size,error);
         if(error)throw Fault("writable partition rollback cannot restore an object size");
@@ -279,6 +301,19 @@ WritableMount WritableMount::open(const fs::path& root,Fold fold){
         if(!std::all_of(parts.begin(),parts.end(),valid_name))throw Fault("writable partition metadata path is invalid");
         if(!mount.entries.emplace(mount.key(parts),entry).second)throw Fault("writable partition metadata names one entry twice");
     }
+    // A parked object without a journal belongs to a committed removal whose final delete did not happen:
+    // it is deleted when its id was issued and is no longer listed. Other names there are left alone.
+    const auto removed=parked(mount.object_path(1)).parent_path();
+    if(fs::is_directory(removed,error)){
+        for(fs::directory_iterator it(removed,error),end;!error&&it!=end;it.increment(error)){
+            const auto name=it->path().filename().string();
+            if(name.size()!=16||!std::all_of(name.begin(),name.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');}))continue;
+            const auto object=std::stoull(name,nullptr,16);
+            std::error_code ignored;
+            if(object&&object<mount.next_object&&!objects.contains(object)&&fs::is_regular_file(it->symlink_status()))fs::remove(it->path(),ignored);
+        }
+    }
+    error.clear();
     for(const auto& [k,entry]:mount.entries){
         const auto parent=k.rfind('/');
         if(parent==std::string::npos)continue;
@@ -287,6 +322,15 @@ WritableMount WritableMount::open(const fs::path& root,Fold fold){
     }
     mount.verify();
     return mount;
+}
+
+static bool transient(const fs::path& path){
+    for(int attempt=0;attempt<50;attempt++){
+        std::error_code error;
+        if(!fs::exists(fs::symlink_status(path,error)))return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
 }
 
 // The directory must hold exactly the listed objects, each as the last transaction left it.
@@ -301,8 +345,11 @@ void WritableMount::verify() const{
         const bool numeric=name.size()==16&&std::all_of(name.begin(),name.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
         if(numeric)object=std::stoull(name,nullptr,16);
         auto found=numeric?files.find(object):files.end();
-        if(!fs::is_regular_file(status)||fs::is_symlink(status)||found==files.end())
+        if(!fs::is_regular_file(status)||fs::is_symlink(status)||found==files.end()){
+            // Windows scanners briefly drop their own copies beside a file: only an entry that stays is foreign.
+            if(!error&&transient(it->path()))continue;
             throw Fault(("writable partition directory holds an entry its metadata does not list: "+name).c_str());
+        }
         if(fs::file_size(it->path())!=found->second->size||host_time(it->path())!=found->second->host_time)
             throw Fault(("writable partition file was changed outside the runtime: "+found->second->path).c_str());
         ++seen;
@@ -351,6 +398,30 @@ const WritableMount::Entry& WritableMount::create_file(const std::vector<std::st
     auto& created=entries.emplace(key(components),Entry{path,false,attribute,tick,tick,object,0,host_time(host)}).first->second;
     commit();
     return created;
+}
+
+void WritableMount::remove_file(const Entry& file){
+    auto& target=entry(file);
+    const auto object=target.object;const auto name=key(split(target.path));
+    Undo step{object,false};step.unremove=true;
+    begin({step});
+    const auto host=object_path(object);
+    std::error_code error;fs::create_directory(parked(host).parent_path(),error);
+    if(error)throw Fault("writable partition removal area cannot be created");
+    rename_host(host,parked(host),"writable partition object cannot be parked for removal");
+    entries.erase(name);
+    commit();
+    fs::remove(parked(host),error); // a leftover is deleted by the next open
+}
+
+void WritableMount::remove_directory(const std::vector<std::string>& components){
+    const auto* target=find(components);
+    if(!target||!target->directory)throw Fault("writable partition directory removal precondition failed");
+    const auto prefix=key(components)+'/';
+    for(const auto& [k,entry]:entries)if(k.starts_with(prefix))throw Fault("writable partition directory removal precondition failed");
+    begin({});
+    entries.erase(key(components));
+    commit();
 }
 
 uint64_t WritableMount::read(const Entry& file,uint64_t offset,void* buffer,uint64_t length) const{

@@ -256,7 +256,7 @@ static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path
     for(std::size_t depth=1;depth<target.components.size();depth++){
         const auto* entry=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
         if(!entry)return 0x80010002u;
-        if(!entry->directory)m.fault(c.r[15],nid,"mkdir below a regular file is not audited");
+        if(!entry->directory)return 0x80010014u; // exFAT 0x810033b8: ENOTDIR
     }
     // exFAT 0x8100a5ea finds an existing name in any case: 0x80010011. ksceVopMkdir 0x8100eab4:
     // ur0 is mounted writable, so 0x8001001e does not apply.
@@ -279,6 +279,36 @@ static uint64_t console_tick(Machine& m,Cpu& c,uint32_t nid){
     return *m.kernel_objects->rtc_base_tick+m.microseconds;
 }
 // IoFileMgr 3.74 ksceIoOpen (0x810004a5) -> vfsOpen 0x81008b35 on the D34 writable partition.
+// IoFileMgr 3.74 remove worker 0x81006a58 on ur0: parse, walk (a missing or read-refused directory is ENOENT, a
+// file used as a directory ENOTDIR), parent ACMgr mask 3 (EACCES), target lookup (missing or read-refused: ENOENT),
+// a directory is EISDIR; the file itself needs no write permission and ur0 is writable. exFAT then deletes the
+// entry; the parent's on-disk modification time is not updated. An open file takes the SCEDEL~ rename path.
+static uint32_t vfs_remove(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
+    VfsPath target;
+    if(auto error=parse_vfs_path(path,target))return error;
+    if(auto error=unmounted_media(m,c,nid,target.device))return *error;
+    auto& k=*m.kernel_objects;
+    if(target.device!="ur0")m.fault(c.r[15],nid,("file removal on this device is not audited: "+target.device).c_str());
+    if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
+    if(target.components.size()<2)m.fault(c.r[15],nid,"removal in the partition root needs its root attribute, which is not audited");
+    auto& mount=*k.ur0;
+    exfat_check_path(m,c,nid,target.components);
+    const WritableMount::Entry* parent=nullptr;
+    for(std::size_t depth=1;depth<target.components.size();depth++){
+        parent=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
+        if(!parent)return 0x80010002u;
+        if(!parent->directory)return 0x80010014u;
+        if(!acmgr_allows(m,c,nid,parent->attribute,1))return 0x80010002u;
+    }
+    if(!acmgr_allows(m,c,nid,parent->attribute,3))return 0x8001000du;
+    const auto* existing=exfat_find(m,c,nid,mount,target.components);
+    if(!existing||!acmgr_allows(m,c,nid,existing->attribute,1))return 0x80010002u;
+    if(existing->directory)return 0x80010015u;
+    const auto key=mount.key(target.components);
+    for(const auto& [fd,handle]:k.writable_handles)if(handle.key==key)m.fault(c.r[15],nid,"removing an open file (SCEDEL~ rename, deferred delete) is not implemented");
+    mount.remove_file(*existing);
+    return 0;
+}
 static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t flags,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
@@ -298,7 +328,7 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
     for(std::size_t depth=1;depth<target.components.size();depth++){
         parent=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
         if(!parent)return 0x80010002u;
-        if(!parent->directory)m.fault(c.r[15],nid,"open below a regular file is not audited (0x81004bb8)");
+        if(!parent->directory)return 0x80010014u; // exFAT 0x810033b8: ENOTDIR
     }
     // 0x8100c794: a refused parent only marks it not writable.
     const bool parent_writable=acmgr_allows(m,c,nid,parent->attribute,3);
@@ -2287,8 +2317,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(!terminated)result=0x8002710bu;
         else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
         else if(auto error=parse_vfs_path(path,target))result=error;
-        else if(auto missing=unmounted_media(*this,c,im.nid,target.device))result=*missing;
-        else fault(r[15],im.nid,("file removal is not audited: "+path).c_str());
+        else result=vfs_remove(*this,c,im.nid,path);
     }
     else if(n=="sceRegMgrSetKeys"){
         // RegMgr 3.74 SDK syscall 0x8100cdfc: the GetKeys copy-in checks, then core 0x8100445c resolves,
@@ -2500,7 +2529,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         auto& files=vs0?k.vs0:k.sa0;
         if(files.empty())fault(r[15],im.nid,vs0?"vs0 installation missing (D30)":"sa0 installation missing (D19)");
         auto key=asset_key(path.substr(4));
-        if(vs0&&!key.ends_with(".rco"))fault(r[15],im.nid,"unsupported vs0 resource type");
+        if(vs0&&!key.ends_with(".rco"))fault(r[15],im.nid,("unsupported vs0 resource type: "+path).c_str());
         auto file=files.find(key);
         if(n=="_sceIoGetstat"){
             if(r[1]){
@@ -2671,10 +2700,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             for(std::size_t depth=1;depth<=target.components.size()&&!missing;depth++){
                 const auto* entry=exfat_find(*this,c,im.nid,*k.ur0,{target.components.begin(),target.components.begin()+depth});
                 if(!entry)missing=true;
-                else if(depth<target.components.size()&&!entry->directory)fault(r[15],im.nid,"getstat below a regular file is not audited");
+                else if(depth<target.components.size()&&!entry->directory){missing=true;result=0x80010014u;} // exFAT 0x810033b8: ENOTDIR
             }
             if(!missing)fault(r[15],im.nid,("getstat of an existing ur0 entry needs the unaudited exFAT timestamps: "+path).c_str());
-            result=0x80010002u;
+            if(!result)result=0x80010002u;
         }
         else if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
         else{

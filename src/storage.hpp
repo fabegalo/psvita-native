@@ -57,9 +57,14 @@ struct WritableMount {
     void write(const Entry& file,uint64_t offset,const void* data,uint64_t length,const uint64_t* modified);
     void resize(const Entry& file,uint64_t size,const uint64_t* modified);
     void set_modified(const Entry& file,uint64_t tick);
+    // Removes a file: its object is parked in "<root>.removed/<id>" under the journal and deleted only
+    // after the journal is retired, so an interruption either restores it or leaves a committed leftover.
+    void remove_file(const Entry& file);
+    // Removes an empty directory (metadata only).
+    void remove_directory(const std::vector<std::string>& components);
 
 private:
-    struct Undo {uint64_t object;bool remove;uint64_t size=0;int64_t host_time=0;uint64_t offset=0;std::string bytes;};
+    struct Undo {uint64_t object;bool remove;uint64_t size=0;int64_t host_time=0;uint64_t offset=0;std::string bytes;bool unremove=false;};
     std::string serialize() const;
     std::filesystem::path object_path(uint64_t object) const;
     void begin(const std::vector<Undo>& undo) const;

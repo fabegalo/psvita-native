@@ -923,8 +923,8 @@ partition's name-equivalence rule as a parameter, so later writable partitions
 can reuse it with their own decisions. A later import of a real `ur0:` would
 supply both parts.
 
-**Transactions.** Every mutation (mkdir, create, write, truncate) is one
-transaction:
+**Transactions.** Every mutation (mkdir, create, write, truncate, remove, rmdir)
+is one transaction:
 1. An undo journal is written beside the manifest and made durable. It holds the
    previous manifest plus, for each touched object, either "remove" or the
    previous size, host write time and overwritten bytes.
@@ -939,9 +939,17 @@ or reformatted. Disagreements include an unlisted host entry, a missing object, 
 object whose size or host write time differs from its record, and damaged
 metadata.
 
+A removed file's object is moved to `ur0.removed/<id>` beside the partition
+while the journal is live, and deleted after the journal is retired. Rollback
+moves it back. An object left there after a committed removal is deleted on the
+next open, but only when its id was issued and is no longer listed; anything else
+there is left alone.
+
 On Windows, scanners briefly hold files that were just written or renamed. So the
-host opens retry on sharing violations, and so does the metadata swap. Any other
-host error stops at once.
+host opens retry on sharing violations, and so does the metadata swap. They also
+drop short-lived copies beside a file: an unlisted entry counts as an external
+change only if it is still there after about half a second. Any other host error
+stops at once.
 
 **Paths.** The service extends the D19 IoFileMgr HLE with the generic path parse
 of 0x81004718:
@@ -1065,6 +1073,19 @@ anything:
 **Getstat.** On ur0, getstat walks like mkdir and open: a missing parent or
 name is 0x80010002, with the zeroed stat. An existing entry stops, because the
 exFAT timestamp source is not audited.
+
+**Remove.** `_sceIoRemove` follows worker 0x81006a58:
+1. Path copy and parse.
+2. Walk. A missing directory, or one refused by the ACMgr read check, is
+   0x80010002. A regular file used as a directory is 0x80010014; mkdir, open and
+   getstat share this walk.
+3. Parent ACMgr mask 3. A refusal is 0x8001000d.
+4. Target. Missing or read-refused is 0x80010002; a directory is 0x80010015.
+5. The file needs no write permission of its own. exFAT deletes the entry and
+   leaves the parent's on-disk modification time unchanged.
+
+Removing a file that is still open renames it to `SCEDEL~…` and deletes it on
+the last close. That path is not implemented and stops.
 
 ### Named kernel objects
 

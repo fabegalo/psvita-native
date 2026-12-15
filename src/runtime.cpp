@@ -355,6 +355,28 @@ static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::strin
     unsigned access=found->second.access&~0x6000u,mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1,modes=found->second.modes;
     return access<=15?0x800d0015u:modes&&(modes&mode)!=mode?0x800d000eu:0u;
 }
+// RegMgr 3.74 integer write (0x8100445c): an equal value writes and notifies nothing; access class
+// 0x1000 keeps the value in RegMgr memory only. Otherwise the store is written, then each started
+// slot is notified once, with the index of its first matching watch (0xfffe, the key, or a category).
+static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source,uint32_t count);
+static void write_registry_int(Machine& machine,const std::string& path,unsigned access,uint32_t value){
+    auto& kernel=*machine.kernel_objects;
+    auto& stored=kernel.registry.at(path);
+    if(stored==value)return;
+    stored=value;
+    if(access==0x1000)return;
+    persist_registry_value(*kernel.registry_store,path,value);
+    for(auto& slot:kernel.registry_callbacks){
+        if(!slot)continue;
+        auto watch=std::find_if(slot->categories.begin(),slot->categories.end(),[&](const std::string& category){
+            return category.empty()||category==path||path.starts_with(category+"/");});
+        const bool watched=slot->started&&watch!=slot->categories.end();
+        auto callback=kernel.callbacks.find(slot->callback);
+        // RegMgr frees slots whose callback no longer exists while scanning them.
+        if(callback==kernel.callbacks.end()){if(!slot->started||watched)slot.reset();}
+        else if(watched)notify_callback(machine,callback->second,uint32_t(watch-slot->categories.begin()),0xffffffffu,1);
+    }
+}
 static void initialize_avconfig(Machine& machine,Cpu& cpu){
     auto& kernel=*machine.kernel_objects;
     if(kernel.avconfig)return;
@@ -1700,22 +1722,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 // System programs pass RegMgr's caller check; retail consoles run in mode 1, Dolce in mode 4.
                 result=registry_access_error(*this,c,path,im.nid);
                 unsigned access=kernel_objects->registry_attributes.at(path).access&~0x6000u;
-                if(!result&&set&&value->second!=r[2]){
-                    value->second=r[2];
-                    // Access class 0x1000 keeps the value in RegMgr memory only: no store write and no callback notification.
-                    if(access!=0x1000){
-                        persist_registry_value(*kernel_objects->registry_store,path,r[2]);
-                        for(auto& slot:kernel_objects->registry_callbacks){
-                            if(!slot)continue;
-                            bool watched=slot->started&&std::any_of(slot->categories.begin(),slot->categories.end(),[&](const std::string& category){
-                                return category.empty()||category==path||path.starts_with(category+"/");});
-                            auto callback=kernel_objects->callbacks.find(slot->callback);
-                            // RegMgr frees slots whose callback no longer exists while scanning them.
-                            if(callback==kernel_objects->callbacks.end()){if(!slot->started||watched)slot.reset();}
-                            else if(watched)notify_callback(*this,callback->second,0);
-                        }
-                    }
-                }
+                if(!result&&set)write_registry_int(*this,path,access,r[2]);
                 if(!set&&!result)write(r[2],value->second,4);
             }
         }
@@ -1998,6 +2005,98 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 kernel.display_owner.fill({-1,pid});kernel.audio_adopt_mode=1;kernel.foreground[0]=pid;
                 kernel.shell_render_port=1;
                 poll();kernel.shell_watchdog=KernelObjects::ShellWatchdog{microseconds,microseconds+15000000};
+            }
+        }
+    }
+    else if(n=="sceRegMgrGetKeys"){
+        // RegMgr 3.74 SDK syscall 0x8100ce8c: system programs only; copy-in 0x8100c090 checks the
+        // category, count 1..32 and each 16-byte entry in order; core 0x81004b58 then resolves every
+        // entry. Values reach user memory only when all entries succeed (copy-out 0x8100bfd8).
+        auto terminated=[&](uint32_t address,unsigned capacity){
+            for(unsigned i=0;i<capacity;i++){
+                if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
+                if(!read(address+i,1))return true;
+            }
+            return false;
+        };
+        const uint32_t category=r[0],keys=r[1],count=r[2];
+        result=0;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!category||!keys)result=0x800d0004u;
+        else if(!terminated(category,256))result=0x800d000au;
+        else if(count-1>31u)result=0x800d0004u;
+        else{
+            ptr(keys,count*16);
+            for(uint32_t i=0;i<count&&!result;i++){
+                const uint32_t entry=keys+16*i,name=read(entry+4,4),type=read(entry+8,2);
+                if(read(entry,4)!=0x10)result=0x800d001cu;
+                else if(!name)result=0x800d0004u;
+                else if(!terminated(name,26))result=0x800d0014u;
+                else if(type==1||type==2)fault(r[15],im.nid,"string and binary registry keys are not in the D10 integer store");
+                else if(type)result=0x800d0004u;
+            }
+            std::vector<uint32_t> values;
+            for(uint32_t i=0;i<count&&!result;i++){
+                const uint32_t entry=keys+16*i;
+                const auto path=string(category)+"/"+string(read(entry+4,4));
+                auto value=kernel_objects->registry.find(path);
+                if(value==kernel_objects->registry.end())fault(r[15],im.nid,("registry store has no integer value for "+path+"; its name and record lookup are not audited").c_str());
+                // 0x81004b58: access class and mode, then type (the store holds integers) and size 4.
+                result=registry_access_error(*this,c,path,im.nid);
+                if(!result&&read(entry+0xa,2)!=4)result=0x800d000cu;
+                values.push_back(value->second);
+            }
+            if(!result)for(uint32_t i=0;i<count;i++)write(keys+16*i+0xc,values[i],4);
+        }
+    }
+    else if(n=="_sceIoRemove"){
+        // IoFileMgr 3.74 0x81001c20: 0x400-byte path copy (unterminated: 0x8002710b), then 0x81016598
+        // (FIOS resolve, identity without overlays) -> ksceIoRemove 0x81000a58, whose 0x81011ee8 check
+        // rejects a path with neither ':' nor a leading '/' (the empty string included) with 0x80010016.
+        if(!r[0])fault(r[15],im.nid,"null remove path is not audited");
+        std::string path;bool terminated=false;
+        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        VfsPath target;
+        if(!terminated)result=0x8002710bu;
+        else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
+        else if(auto error=parse_vfs_path(path,target))result=error;
+        else if(auto missing=unmounted_media(*this,c,im.nid,target.device))result=*missing;
+        else fault(r[15],im.nid,("file removal is not audited: "+path).c_str());
+    }
+    else if(n=="sceRegMgrSetKeys"){
+        // RegMgr 3.74 SDK syscall 0x8100cdfc: the GetKeys copy-in checks, then core 0x8100445c resolves,
+        // checks and writes each entry before the next one; a later failure keeps earlier writes. No
+        // copy-out.
+        auto terminated=[&](uint32_t address,unsigned capacity){
+            for(unsigned i=0;i<capacity;i++){
+                if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
+                if(!read(address+i,1))return true;
+            }
+            return false;
+        };
+        const uint32_t category=r[0],keys=r[1],count=r[2];
+        result=0;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!category||!keys)result=0x800d0004u;
+        else if(!terminated(category,256))result=0x800d000au;
+        else if(count-1>31u)result=0x800d0004u;
+        else{
+            ptr(keys,count*16);
+            for(uint32_t i=0;i<count&&!result;i++){
+                const uint32_t entry=keys+16*i,name=read(entry+4,4),type=read(entry+8,2);
+                if(read(entry,4)!=0x10)result=0x800d001cu;
+                else if(!name)result=0x800d0004u;
+                else if(!terminated(name,26))result=0x800d0014u;
+                else if(type==1||type==2)fault(r[15],im.nid,"string and binary registry keys are not in the D10 integer store");
+                else if(type)result=0x800d0004u;
+            }
+            for(uint32_t i=0;i<count&&!result;i++){
+                const uint32_t entry=keys+16*i;
+                const auto path=string(category)+"/"+string(read(entry+4,4));
+                if(!kernel_objects->registry.count(path))fault(r[15],im.nid,("registry store has no integer value for "+path+"; its name and record lookup are not audited").c_str());
+                result=registry_access_error(*this,c,path,im.nid);
+                if(!result&&read(entry+0xa,2)!=4)result=0x800d000cu;
+                if(!result)write_registry_int(*this,path,kernel_objects->registry_attributes.at(path).access&~0x6000u,read(entry+0xc,4));
             }
         }
     }

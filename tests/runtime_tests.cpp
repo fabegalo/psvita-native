@@ -784,6 +784,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);return call("_sceIoOpen",{0x30000,flags,mode,0});
         };
         auto data=[&](const char* text){auto size=uint32_t(std::strlen(text));std::memcpy(ipc.ptr(0x30800,size,true),text,size);return size;};
+        auto remove=[&](const char* path){std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);return call("_sceIoRemove",{0x30000});};
+        k.media_empty=std::set<std::string>{"mcd","gcd"};
+        check(remove("")==0x80010016u&&remove("file")==0x80010016u&&remove("ux0:a")==0x80010013u,"remove rejects device-less paths and unmounted cards");
+        k.media_empty.reset();
         check(open("ur0:shell/missing/r.dat",0x203)==0x80010002u&&open("ur0:shell/r.dat",0x3)==0x80010002u,"a missing parent or file without CREAT is ENOENT");
         check(open("ur0:shell/r.dat",0x200)==0x80010016u&&!k.ur0->find({"shell","r.dat"}),"access mode 0 is EINVAL before creation");
         check(open("ur0:shell/r.dat",0x203,0x1)==0x80010016u&&open("ur0:shell/r.dat",0x703)==0x80010016u&&open("ur0:shell/r.dat",0x601)==0x80010016u,
@@ -1620,6 +1624,36 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(callbacks.at(101).notify_count==1&&callbacks.at(101).notify_argument==0&&callbacks.at(102).notify_count==1&&!callbacks.at(100).notify_count&&!callbacks.at(103).notify_count,"a changed value notifies started callbacks watching its key, its category or every key");
     callbacks.erase(101);callbacks.erase(103);callbacks.erase(104);slots[4]->started=true;slots[4]->categories={"/REGISTRY"};
     check(set_key(0x6000,0x6020,4)==0&&!slots[1]&&!slots[3]&&slots[4]&&callbacks.at(102).notify_count==2,"RegMgr frees idle or watching slots whose callback was deleted");
+    {
+        // RegMgr 3.74 sceRegMgrGetKeys 0x8100ce8c: all-or-nothing over 16-byte int entries.
+        model_query.imports.emplace(0x30c4,Import{0x30c4,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
+        auto& owner=model_query.kernel_objects->processes.at(model_query.kernel_objects->thread_process.at(model_query.current));const auto saved=owner.capability;
+        owner.capability.emplace();(*owner.capability)[0]=0x40;
+        auto entry=[&](unsigned i,uint32_t name,uint32_t size=0x10,uint16_t type=0,uint16_t bytes=4){
+            model_query.write(0x6200+16*i,size,4);model_query.write(0x6204+16*i,name,4);model_query.write(0x6208+16*i,type,2);
+            model_query.write(0x620a+16*i,bytes,2);model_query.write(0x620c+16*i,0xaaaaaaaau,4);
+        };
+        auto get_keys=[&](uint32_t category,uint32_t count){model_cpu.r[15]=0x30c4;model_cpu.r[0]=category;model_cpu.r[1]=0x6200;model_cpu.r[2]=count;model_query.service(model_cpu);return model_cpu.r[0];};
+        entry(0,0x6020);entry(1,0x6020);
+        check(get_keys(0x6000,2)==0&&model_query.read(0x620c,4)==4&&model_query.read(0x621c,4)==4,"every entry receives its integer value");
+        entry(0,0x6020);entry(1,0x6040);
+        check(get_keys(0x6000,2)==0x800d000eu&&model_query.read(0x620c,4)==0xaaaaaaaau,"a failing later entry leaves user memory untouched");
+        entry(1,0x6020,0x10,0,8);check(get_keys(0x6000,2)==0x800d000cu,"an integer entry must hold 4 bytes");
+        entry(1,0x6020,0x14);check(get_keys(0x6000,2)==0x800d001cu,"entries are 16 bytes");
+        entry(1,0x6020,0x10,3);check(get_keys(0x6000,2)==0x800d0004u&&get_keys(0x6000,0)==0x800d0004u&&get_keys(0x6000,33)==0x800d0004u,"unknown types and counts outside 1..32 are rejected");
+        // RegMgr 3.74 sceRegMgrSetKeys 0x8100cdfc: entries commit in order and stay committed when a later one fails.
+        model_query.imports.emplace(0x30c8,Import{0x30c8,0xc436f916,0x34e550da,"sceRegMgrSetKeys"});
+        auto set_keys=[&](uint32_t category,uint32_t count){model_cpu.r[15]=0x30c8;model_cpu.r[0]=category;model_cpu.r[1]=0x6200;model_cpu.r[2]=count;model_query.service(model_cpu);return model_cpu.r[0];};
+        slots[2]->categories={"/OTHER","/CONFIG/SYSTEM"};const auto notified=callbacks.at(102).notify_count;
+        entry(0,0x6020);model_query.write(0x620c,9,4);entry(1,0x6040);model_query.write(0x621c,1,4);
+        check(set_keys(0x6000,2)==0x800d000eu&&model_query.kernel_objects->registry.at("/CONFIG/SYSTEM/initialize")==9&&store_text().find("int /CONFIG/SYSTEM/initialize 9\n")!=std::string::npos,
+              "a later failing entry keeps the earlier write");
+        check(callbacks.at(102).notify_count==notified+1&&callbacks.at(102).notify_argument==1&&model_query.read(0x620c,4)==9,"callbacks receive the matching watch index; nothing is copied out");
+        check(set_keys(0x6000,1)==0&&callbacks.at(102).notify_count==notified+1,"an equal value is neither written nor notified");
+        slots[2]->categories={""};
+        (*owner.capability)[0]=0;check(get_keys(0x6000,1)==0x80010058u&&set_keys(0x6000,1)==0x80010058u,"only system programs may use the SDK syscalls");
+        owner.capability=saved;
+    }
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
     }

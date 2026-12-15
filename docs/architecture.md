@@ -342,6 +342,27 @@ RegMgr's external write hook is never installed: no 3.74 module imports the
 library that sets it. The volatile mode, which forces class 0x1000, is only
 entered after a store failure.
 
+`sceRegMgrGetKeys` and `sceRegMgrSetKeys` (SDK syscalls 0x8100ce8c and
+0x8100cdfc) accept system programs only (0x80010058 otherwise). Their copy-in
+(0x8100c090) checks, in order:
+- the category and array pointers (0x800d0004);
+- the category terminator within 256 bytes (0x800d000a);
+- a count of 1 to 32 (0x800d0004);
+- each 16-byte entry `{size 0x10, name, u16 type, u16 size, value}`: size
+  (0x800d001c), name (0x800d0004 or 0x800d0014) and type (0x800d0004).
+
+The cores (0x81004b58, 0x8100445c) apply the GetKeyInt access and mode rules per
+entry, plus the integer size 4 (0x800d000c).
+- **GetKeys** is all-or-nothing at the user boundary: values are copied out only
+  when every entry succeeds.
+- **SetKeys** writes each entry before checking the next, keeps earlier writes
+  when a later one fails, and copies nothing out.
+- Writes of equal values neither persist nor notify.
+
+Each callback slot is notified once per changed key, with the index of its first
+matching watch as the argument (0x8102b8e0). String and binary entries stop
+because the D10 store holds integers only.
+
 ### D11 — console wall clock
 
 Current behavior: after its registry callback setup, original SceShell calls

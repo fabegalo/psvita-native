@@ -2805,6 +2805,27 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(r[1])fault(r[15],r[1],"sceIoSyncByFd flag on ur0 is not audited");
             result=0;
         }
+        else if(n=="_sceIoIoctl"&&r[1]==0x1001){
+            // IoFileMgr 3.74 vfsIoctl 0x810083b9 -> 0x81008184 owns 0x1001 (buffer cache geometry). ksceVopOpen 0x8100db51
+            // gave the vnode a cache (mount flags 0x50002 have no NOBUF; 0x10004000 is not in the open flags) of
+            // T=0x2000 bytes, B=0x200 blocks, W=2 ways and a big-buffer unit U=M=min(cluster bytes, 0x8000). Only the
+            // cache object changes, and a 0x1001 result never copies anything back. The unit is the only geometry this
+            // runtime lets change, and only up to M, so later opens never meet vfsOpen's bc[4] > M write check.
+            const auto request=ptr(r[3],12);uint32_t arglen;std::memcpy(&arglen,request,4);
+            if(!r[2])result=0x80010016u;
+            else if(arglen<0x1c||arglen>0x400)fault(r[15],arglen,"buffer cache ioctl argument length is not audited");
+            else if(read(r[2]+0x18,4))result=0x80010016u;
+            else if(read(r[2]+0x14,4)!=8)fault(r[15],read(r[2]+0x14,4),"buffer cache ioctl fields other than the unit are not audited");
+            else{
+                const uint32_t unit=read(r[2]+0x0c,4);
+                const uint32_t limit=uint32_t(std::min<uint64_t>(mount.volume.cluster_bytes(),0x8000));
+                if(!unit||unit%0x200)result=0x80010016u;
+                else if(unit<=limit)result=0x2000%unit?0x80010016u:0; // vfsBuffCacheCtl 0x81011450; allocator limits are not audited
+                else if(std::any_of(handles.begin(),handles.end(),[&](const auto& other){return other.second.key==handle.key&&(other.second.flags&2);}))
+                    result=0x80010016u; // 0x8100828e: a unit above M is refused while the file is open for writing
+                else fault(r[15],unit,"a buffer cache unit above the mount limit without writers is not audited");
+            }
+        }
         else fault(r[15],im.nid,"this descriptor operation on ur0 is not audited (pread/pwrite internals, exFAT time source 0x8101d008, ioctl)");
     }
     else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")

@@ -1050,7 +1050,20 @@ never reads r3:
   changes nothing visible.
 - Operations below a regular file.
 - ACMgr access pairs other than level 0x40 with attribute 6.
-- pread/pwrite, ioctl and getstat-by-fd on `ur0:` descriptors.
+- pread/pwrite, getstat-by-fd and ioctls other than 0x1001 on `ur0:`
+  descriptors.
+
+**Buffer cache ioctl.** vfsIoctl (0x810083b9, 0x81008184) handles 0x1001
+itself; exFAT never sees it. ksceVopOpen gives every ur0 file vnode a cache,
+because the mount flags 0x50002 have no NOBUF and the open flags miss
+0x10004000. The default geometry is 0x2000 bytes, 0x200-byte blocks, 2 ways
+and a big-buffer unit M = min(cluster bytes, 0x8000). SQLite sends mask 8, the
+unit alone, and ignores the result. A null argument or a non-zero word 6 is
+0x80010016. A unit that is 0, not a multiple of 0x200, or above M while the
+file is open for writing is also 0x80010016. A unit up to M that divides 0x2000
+returns 0 and changes only the cache. Since this runtime writes through,
+nothing else is visible. Other masks, other argument lengths and a unit above
+M with no writer stop.
 - Other sync flags, mode 0x1000000, and the ACMgr application-level permission
   check.
 - Directory listing, which is not audited yet.

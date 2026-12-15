@@ -1074,6 +1074,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call("sceIoLseek32",{fd,8,0})==8&&call("sceIoWrite",{fd,0x30800,data("XY")})==2&&created->size==10,"a write after a seek past the end grows the file");
         std::string bytes(10,'\0');k.ur0->read(*created,0,bytes.data(),10);
         check(bytes==std::string("hello\0\0\0XY",10),"the gap reads as zeroes");
+        {
+            // vfsIoctl 0x810083b9 / 0x81008184: SQLite's 0x1001 sets only the big-buffer unit (mask 8).
+            auto ioctl=[&](uint32_t descriptor,uint32_t unit,uint32_t mask=8,uint32_t word6=0){
+                const uint32_t words[8]{0,0,0,unit,0,mask,word6,0};std::memcpy(ipc.ptr(0x30a00,0x20,true),words,0x20);
+                const uint32_t record[3]{0x20,0,0};std::memcpy(ipc.ptr(0x30a40,12,true),record,12);
+                return call("_sceIoIoctl",{descriptor,0x1001,0x30a00,0x30a40});};
+            check(ioctl(fd,0x200)==0&&ioctl(fd,0x200,8,1)==0x80010016u&&ioctl(fd,0x300)==0x80010016u&&ioctl(fd,0)==0x80010016u,
+                  "a unit up to the cluster size that divides the cache is accepted; word 6 and bad units are EINVAL");
+            check(ioctl(fd,0x1000)==0x80010016u,"a unit above the mount limit is EINVAL while the file is open for writing");
+            const uint32_t record[3]{0x20,0,0};std::memcpy(ipc.ptr(0x30a40,12,true),record,12);
+            check(call("_sceIoIoctl",{fd,0x1001,0,0x30a40})==0x80010016u,"a null argument is EINVAL");
+            for(uint32_t mask:{1u,0xfu}){bool stopped=false;try{ioctl(fd,0x200,mask);}catch(const Fault&){stopped=true;}check(stopped,"other geometry fields stop");}
+        }
         check(call("sceIoSyncByFd",{fd,0})==0&&call("sceIoClose",{fd})==0&&!k.writable_handles.contains(int(fd)),"sync and close release the descriptor");
         check(open("ur0:shell/r.dat",0xa03)==0x80010011u,"CREAT|EXCL on an existing file is EEXIST");
         const auto again=open("ur0:SHELL/R.DAT",0x203);

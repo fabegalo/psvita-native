@@ -2184,6 +2184,18 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(length)std::memcpy(ptr(r[0],length,true),buffer.data(),length);
         }
     }
+    else if(n=="sceNetSyscallControl"){
+        // SceNetPs 3.74 0x810068b0: pool headroom (0x81005708, -55) and a kernel buffer of len bytes (-12) come first;
+        // the module-start "SceNetPs" pool is 1 MiB and nothing else has allocated from it here. fd < 0 goes to the
+        // global dispatcher 0x810089ec, whose cmd 0x14 (0x81008e16) needs a buffer and len > 3 (-22), stores
+        // ksceSblRngPseudoRandomNumber(4) (0x8102a284), copies len bytes out and returns 0. libnet's sceNetInit seeds
+        // its private generator with it.
+        if(int32_t(r[0])>=0)fault(r[15],r[0],"SceNetPs socket control is not audited");
+        if(r[1]!=0x14)fault(r[15],r[1],"SceNetPs global control command is not audited");
+        if(!r[2]||r[3]<=3)result=uint32_t(-22);
+        else if(r[3]>4)fault(r[15],r[3],"SceNetPs random control beyond 4 bytes copies unaudited kernel buffer bytes");
+        else{std::random_device device;const uint32_t value=device();std::memcpy(ptr(r[2],4,true),&value,4);result=0;}
+    }
     else if(n=="sceKernelCheckDipsw"){
         // Sysmem 3.74: bits 0x40-0xff need capability bit 1 (the system-program bit); every refusal is 0x80021001.
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;

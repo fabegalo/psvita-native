@@ -1951,6 +1951,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::memset(model_query.ptr(0x6390,0x50,true),0xaa,0x50);
         check(random(0,4,4)==0x80010016u&&random(0x6390,4,0x41)==0x8002710bu&&model_query.read(0x6390,4)==0xaaaaaaaa,"random output and option length are checked first");
         check(random(0x6390,0x41,8)==0x80010016u&&model_query.read(0x6390,4)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"refused fill still copies the zeroed buffer");
+        {
+            // SceNetPs 3.74 global control 0x14: four random bytes for libnet's generator seed.
+            model_query.imports.emplace(0x3118,Import{0x3118,0xb2a5c920,0xea0c1b71,"sceNetSyscallControl"});
+            auto control=[&](uint32_t fd,uint32_t cmd,uint32_t buffer,uint32_t length){
+                model_cpu.r[15]=0x3118;model_cpu.r[0]=fd;model_cpu.r[1]=cmd;model_cpu.r[2]=buffer;model_cpu.r[3]=length;model_query.service(model_cpu);return model_cpu.r[0];};
+            model_query.write(0x6390,0xaaaaaaaau,4);
+            check(control(0xffffffffu,0x14,0,4)==uint32_t(-22)&&control(0xffffffffu,0x14,0x6390,3)==uint32_t(-22)&&model_query.read(0x6390,4)==0xaaaaaaaau,"a missing buffer or fewer than 4 bytes is -22");
+            bool seeded=false;for(int i=0;i<4&&!seeded;i++)seeded=control(0xffffffffu,0x14,0x6390,4)==0&&model_query.read(0x6390,4)!=0xaaaaaaaau;
+            check(seeded,"the control writes four random bytes");
+            for(auto [fd,cmd,length]:{std::tuple<uint32_t,uint32_t,uint32_t>{3,0x14,4},{0xffffffffu,0x15,4},{0xffffffffu,0x14,8}}){
+                bool stopped=false;try{control(fd,cmd,0x6390,length);}catch(const Fault&){stopped=true;}check(stopped,"other SceNetPs controls stop");
+            }
+        }
         for(auto [address,name]:{std::pair<uint32_t,const char*>{0x3120,"_sceKernelCreateTimer"},{0x3130,"sceKernelStartTimer"},{0x3140,"sceKernelStopTimer"},{0x3150,"_sceKernelSetTimerEvent"},{0x3160,"sceKernelDeleteTimer"}})
             model_query.imports.emplace(address,Import{address,0x859a24b1,0,name});
         auto timer_call=[&](uint32_t address,uint32_t a,uint32_t b=0,uint32_t c2=0,uint32_t d=0){

@@ -939,6 +939,10 @@ or reformatted. Disagreements include an unlisted host entry, a missing object, 
 object whose size or host write time differs from its record, and damaged
 metadata.
 
+On Windows, scanners briefly hold files that were just written or renamed. So the
+host opens retry on sharing violations, and so does the metadata swap. Any other
+host error stops at once.
+
 **Paths.** The service extends the D19 IoFileMgr HLE with the generic path parse
 of 0x81004718:
 - Leading spaces are skipped.
@@ -1057,6 +1061,9 @@ The name copy (0x8102c478) reads at most 32 bytes:
 - a null name is 0x80020006;
 - no terminator within 32 bytes is 0xc0024002;
 - an absent or unpublished name is 0x8002450a.
+
+`sceKernelOpenMutex` (0x8102d670) has the semaphore shape. Mutex creation
+does not accept attribute 0x80 yet, so no mutex can be found by name.
 
 `sceKernelOpenMsgPipe` (0x81016340), `sceKernelOpenSema` (0x8102d468) and
 `sceKernelOpenEventFlag` (0x8102d1a8) check:

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <iterator>
 #include <utility>
@@ -87,7 +88,13 @@ namespace fs=std::filesystem;
 static std::FILE* open_host(const fs::path& path,const char* mode){
 #ifdef _WIN32
     std::wstring wide(mode,mode+std::strlen(mode));
-    return _wfopen(path.c_str(),wide.c_str());
+    // Windows scanners briefly hold a file that was just written or renamed (a sharing violation is
+    // EACCES): retry the open like the swap below, and fail on anything else at once.
+    for(int attempt=0;;attempt++){
+        if(auto file=_wfopen(path.c_str(),wide.c_str()))return file;
+        if(errno!=EACCES||attempt==50)return nullptr;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #else
     return std::fopen(path.c_str(),mode);
 #endif

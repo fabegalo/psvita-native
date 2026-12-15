@@ -332,6 +332,18 @@ bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
     if(!capability)machine.fault(cpu.r[15],nid,"process has no prepared original SELF capabilities");
     return ((*capability)[0]&0x40)!=0;
 }
+// AppMgr 3.74 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
+// 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero: +0x40 rests on
+// +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list copy +0x50 is entry +0x3c,
+// which 0x81008628 zeroes.
+static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::array<uint8_t,128>& status){
+    auto& k=*m.kernel_objects;const auto& app=*k.applications[slot];
+    if(slot||!k.shell_pid||*k.shell_pid!=app.pid||app.type!=0x12)m.fault(c.r[15],nid,"non-shell application status layout/lifecycle is not implemented");
+    auto put=[&](std::size_t offset,uint32_t value){std::memcpy(status.data()+offset,&value,4);};
+    std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
+    put(0x30,app.id);put(0x34,uint32_t(app.pid));put(0x38,(app.type&0xf)==2);
+    status[0x71]=2;put(0x78,app.shell_orientation);put(0x7c,app.recommended_orientation_active);
+}
 // AppMgr 3.74 0x81009360: check every 15 seconds; exactly 30 seconds is still alive.
 void check_shell_watchdog(Machine& machine,uint64_t now){
     auto& watchdog=machine.kernel_objects->shell_watchdog;
@@ -1145,6 +1157,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[1]&0x80)for(auto&[uid,existing]:semaphores)if((existing.attributes&0x80)&&existing.name==name)
             fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
         int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
+    }
+    else if(n=="sceKernelOpenMutex"){
+        // ThreadMgr 3.74 0x8102d670 has the sceKernelOpenSema shape with the mutex class (+0x233c). Mutex
+        // creation does not accept the published attribute 0x80 yet, so no mutex can be found by name.
+        auto name=kernel_name(*this,r[0]);auto kind=find_published(*this,name.text).first;
+        if(name.null)result=0x80020006u;
+        else if(!name.terminated)result=0xc0024002u;
+        else if(kind==PublishedClass::none)result=0x8002450au;
+        else result=0x80028002u;
     }
     else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"){
         // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 and sceKernelOpenSema 0x8102d468 over the SysMem
@@ -2302,21 +2323,23 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
             std::array<uint8_t,128> status{};
             if(app==k.applications.end())result=0x80802012u; // Direct entry: the zero block is still copied out.
-            else{
-                if(app!=k.applications.begin()||!k.shell_pid||*k.shell_pid!=pid||app->value().type!=0x12)
-                    fault(r[15],im.nid,"non-shell application status layout/lifecycle is not implemented");
-                // 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
-                // 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero:
-                // +0x40 rests on +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list
-                // copy +0x50 is entry +0x3c, which 0x81008628 zeroes.
-                const auto& shell=app->value();
-                auto put=[&](std::size_t offset,uint32_t value){std::memcpy(status.data()+offset,&value,4);};
-                std::memcpy(status.data()+0xc,shell.name.data(),std::min<std::size_t>(shell.name.size(),0x20));
-                put(0x30,shell.id);put(0x34,uint32_t(pid));put(0x38,(shell.type&0xf)==2);
-                status[0x71]=2;put(0x78,shell.shell_orientation);put(0x7c,shell.recommended_orientation_active);
-            }
+            else application_status(*this,c,im.nid,size_t(app-k.applications.begin()),status);
             std::memcpy(ptr(r[1],128,true),status.data(),128);
         }
+    }
+    else if(n=="_sceAppMgrGetStatusByAppId"){
+        // AppMgr 3.74 0x81035460 -> 0x810105c0: system programs only (0x8080201f), a null buffer
+        // 0x80802016; slot ((id & 0xfff) - 2) >> 1 within 0..0x13 must hold that id (0x81002ff8),
+        // otherwise 0x80802012; then 0x81002a6c. The wrapper zeroes 0x80 bytes and copies them out
+        // whenever the buffer is not null.
+        std::array<uint8_t,128> status{};
+        if(int32_t(r[0])<0)fault(r[15],im.nid,"negative application id lookup 0x81002bd8 is not audited");
+        const int32_t slot=(int32_t(r[0]&0xfff)-2)>>1;auto& k=*kernel_objects;
+        if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
+        else if(!r[1])result=0x80802016u;
+        else if(slot<0||slot>0x13||!k.applications[size_t(slot)]||k.applications[size_t(slot)]->id!=r[0])result=0x80802012u;
+        else application_status(*this,c,im.nid,size_t(slot),status);
+        if(r[1])std::memcpy(ptr(r[1],128,true),status.data(),128);
     }
     else if(n=="sceKernelIsGameBudget"){
         if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");

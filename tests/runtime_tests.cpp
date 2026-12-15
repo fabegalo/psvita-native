@@ -760,6 +760,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.imports.emplace(0x3e80,Import{0x3e80,0x859a24b1,0xbc19f8a1,"sceKernelOpenEventFlag"});ipc.imports.emplace(0x3e90,Import{0x3e90,0x859a24b1,0x9a68f547,"sceKernelCloseEventFlag"});
         ipc.imports.emplace(0x3ea0,Import{0x3ea0,0x859a24b1,0xcbe235c7,"sceKernelOpenSema"});
         const auto saved_pattern=ipc.kernel_objects->event_flags.at(int(flag_uid)).pattern;
+        ipc.imports.emplace(0x3ef0,Import{0x3ef0,0x859a24b1,0x52e17182,"sceKernelOpenMutex"});
+        endpoint.r[15]=0x3ef0;endpoint.r[0]=0x1000;ipc.service(endpoint);check(endpoint.r[0]==0x80028002u,"a published event flag name opened as a mutex is a class mismatch");
+        std::memcpy(ipc.ptr(0x1e00,8,true),"nomutex",8);endpoint.r[15]=0x3ef0;endpoint.r[0]=0x1e00;ipc.service(endpoint);check(endpoint.r[0]==0x8002450au,"an absent mutex name is not found");
         endpoint.r[15]=0x3e80;endpoint.r[0]=0x1000;ipc.service(endpoint);const auto opened=endpoint.r[0];
         check(int(opened)>0&&opened!=flag_uid&&ipc.kernel_objects->event_flag_handles.at(int(opened))==int(flag_uid)&&ipc.kernel_objects->event_flags.at(int(flag_uid)).opens==1,"a published event flag opens as a new handle");
         endpoint.r[15]=0x3110;endpoint.r[0]=opened;endpoint.r[1]=2;ipc.service(endpoint);
@@ -824,6 +827,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.kernel_objects->applications[1].reset();ipc.kernel_objects->thread_process[1]=99;blocked=false;
     try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"status lookup requires an actual current process owner");
     ipc.kernel_objects->thread_process[1]=1;
+    {
+        // AppMgr 3.74 _sceAppMgrGetStatusByAppId 0x81035460 -> 0x810105c0 over the 0x81002ff8 slot lookup.
+        auto& k=*ipc.kernel_objects;auto& owner=k.processes.at(1);const auto saved=owner.capability;
+        owner.capability=std::array<uint8_t,32>{};
+        ipc.imports.emplace(0x3ee0,Import{0x3ee0,0x8af17416,0xbf4213a3,"_sceAppMgrGetStatusByAppId"});
+        auto by_id=[&](uint32_t id,uint32_t out){std::memset(ipc.ptr(0x1500,128,true),0xaa,128);endpoint.r[15]=0x3ee0;endpoint.r[0]=id;endpoint.r[1]=out;ipc.service(endpoint);return endpoint.r[0];};
+        check(by_id(0x1002,0x1500)==0x8080201fu&&!ipc.read(0x1500,4),"only system programs may query by id; the zero block is still copied");
+        (*owner.capability)[0]=0x40;
+        check(by_id(0x1002,0)==0x80802016u&&by_id(0x1002,0x1500)==0x80802012u&&by_id(0x1001,0x1500)==0x80802012u,"null buffer and empty slots");
+        k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"main"};k.shell_pid=1;
+        check(by_id(0x1002,0x1500)==0&&ipc.read(0x1530,4)==0x1002&&ipc.read(0x1534,4)==1&&ipc.string(0x150c)=="main"&&by_id(0x2002,0x1500)==0x80802012u,
+              "the shell slot reports its status and other ids do not match it");
+        k.applications[0].reset();k.shell_pid.reset();owner.capability=saved;
+    }
     {
         // D34 _sceIoMkdir on the console's writable ur0 (IoFileMgr 3.74 0x81001da1 -> 0x810090b5).
         namespace fs=std::filesystem;

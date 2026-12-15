@@ -326,6 +326,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!call(remove,first)&&!call(remove,second)&&sys.blocks.empty(),"owner releases both framebuffer blocks");
         auto reused=call(create,1,0x1000);
         check(sys.blocks.at(int(reused)).first==sys.read(0x1100,4)&&!call(remove,reused),"released CDRAM can be reused");
+        constexpr uint32_t render_port=0xac49fc1d;
+        check(call(render_port,0)==0&&!k.shell_render_port,"render port starts at the zeroed AppMgr word");
+        k.shell_render_port=1;
+        check(call(render_port,0)==1,"render port reads the foreground update's value");
+        (*k.processes.at(1).capability)[0]=0;
+        check(call(render_port,0)==0x80010058u,"render port requires a system program");
     }
     {
         Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
@@ -655,6 +661,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto& shell=*apps.applications[0];auto& active=*apps.running_applications[0];
     check(shell.id==0x1002&&shell.type==0x12&&shell.pid==1&&shell.name=="NPXS19999"&&active.id==shell.id&&active.pid==1&&active.name==shell.name&&active.flags==1,"declaration fills the actual reserved application and running-list slots");
     check(apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==1&&apps.foreground==std::array<int32_t,7>{1,-1,-1,-1,0,-1,0},"first foreground adopts both overlay planes, clears base owners and adopts audio for the sole shell");
+    check(apps.shell_render_port==1,"first foreground update sets render port 1");apps.shell_render_port=0;
     ipc.imports.emplace(0x3204,Import{0x3204,1,1,"sceAppMgrRestoreDisplaySettingForShell"});
     auto restore_display=[&](){endpoint.r[15]=0x3204;ipc.service(endpoint);return endpoint.r[0];};
     apps.display_owner.fill({99,99});apps.processes.at(1).auth_id=0x2800000000000002ull;
@@ -663,6 +670,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(restore_display()==0x8080201cu,"display restoration requires a registered shell even with its original authority");
     apps.shell_pid=1;apps.audio_adopt_mode=77;
     check(restore_display()==0&&apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==77,"restoration reapplies both heads' cached base/overlay owners without replaying an unchanged audio foreground transition");apps.audio_adopt_mode=1;
+    check(apps.shell_render_port==1,"display restoration reapplies render port 1");
     auto refreshed=apps.shell_watchdog->refreshed;
     check(declare_shell()==0x8080201fu&&apps.shell_watchdog->refreshed==refreshed,"duplicate declaration preserves entries and watchdog timestamp");
     blocked=false;try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"registered shell status reads the same application table and stops on unaudited layout");

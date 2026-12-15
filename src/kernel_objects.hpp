@@ -95,6 +95,8 @@ struct KernelObjects {
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
     std::optional<int> shell_pid;
+    // AppMgr 3.74 0x8108425c: set to 1 by each foreground update that adopts a process (0x81038cc4).
+    uint32_t shell_render_port=0;
     // Per display head, base-plane and overlay-plane owner PIDs.
     std::array<std::array<int,2>,2> display_owner{{{-1,-1},{-1,-1}}};
     // AppMgr 3.74 initializes (merge setting, alpha) to (2, 256); Display has two destinations.

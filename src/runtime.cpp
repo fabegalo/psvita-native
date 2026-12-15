@@ -710,6 +710,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         else if(!kernel_objects->shared_fb_update)fault(r[15],im.nid,"shared framebuffer update end without a successful begin");
     }
+    else if(im.library==0x32a0442eu&&im.nid==0xac49fc1du){
+        // AppMgr 3.74 0x81038854: system caller, then the render port under the AppMgr lock.
+        result=is_system_program(*this,c,im.nid)?kernel_objects->shell_render_port:0x80010058u;
+    }
     else if(im.library==0x32a0442eu&&im.nid==0x819954fbu){
         // AppMgr 0x81038750 copies the slot's 0x58 bytes from +0x18: base, size,
         // then the render info of the latest update (zero before the first).
@@ -1615,8 +1619,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                std::any_of(kernel.applications.begin()+1,kernel.applications.end(),[](auto& app){return app.has_value();})||
                std::any_of(kernel.running_applications.begin()+1,kernel.running_applications.end(),[](auto& app){return app.has_value();}))
                 fault(r[15],im.nid,"display restoration with other foreground applications is not audited");
-            // 0x81008e2c reapplies cached owners; clearing override 0x140 leaves the sole-shell foreground unchanged.
-            kernel.display_owner.fill({-1,pid});
+            // 0x81008e2c reapplies cached owners and render port 1; clearing override 0x140 leaves the sole-shell foreground unchanged.
+            kernel.display_owner.fill({-1,pid});kernel.shell_render_port=1;
         }
     }
     else if(n=="sceAVConfigDisplayOn"){
@@ -1659,6 +1663,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 kernel.shell_pid=pid;
                 // 0x81008198: first foreground is the sole shell, no secondary/background application.
                 kernel.display_owner.fill({-1,pid});kernel.audio_adopt_mode=1;kernel.foreground[0]=pid;
+                kernel.shell_render_port=1;
                 poll();kernel.shell_watchdog=KernelObjects::ShellWatchdog{microseconds,microseconds+15000000};
             }
         }

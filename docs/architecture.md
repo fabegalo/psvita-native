@@ -222,7 +222,7 @@ the same Machine and shared kernel/memory/GPU; the proposal requires explicit
 module transitions and refcounts. After this proposal and its approval question,
 the maintainer instructed “continua” on 2026-12-07, authorizing work to proceed
 with the proposed lifecycle. Prepared system modules are registered by exact ID
-and supplied dependency identity (`--system-module ID=PATH`), then remain mapped
+from the original SceSysmodule table and the dependency identity (D33), then remain mapped
 until an original request starts them. Start arguments are copied to the guest
 initializer stack; the caller waits for its actual return. Successful repeated
 loads retain references without rerunning initialization. Unknown providers,
@@ -556,8 +556,11 @@ Approved implementation boundary:
 
 The implementation checks the complete SceShell authority ID, bounded names and
 the option copy, and refuses duplicate declarations. Status queries consult this
-same application table; registered status layouts and other application types
-still stop. Retail watchdog checks run every 15 guest seconds and expire only
+same application table. For the declared shell, the 0x80-byte status
+(0x81002a6c) is built from the slot reset (0x81002968) plus declaration. The name,
+app ID, PID, type flag, the +0x138 byte 2 and the two orientation words come from
+the model; every other field is a reset zero that no implemented service changes.
+Other registered applications still stop. Retail watchdog checks run every 15 guest seconds and expire only
 when the last refresh is more than 30 seconds old. Development-mode expiry stops
 on its unaudited registry policy. The original 3.74 session passes declaration with one shell entry in each list.
 The per-application user-drive mount list starts empty, matching the reserved

@@ -1814,11 +1814,24 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[0])fault(r[15],im.nid,"named application status requires process permission checks");
         if(!r[1])result=0x80802016u;
         else{
-            const auto pid=int(process_id(*this,c));
-            if(std::any_of(kernel_objects->applications.begin(),kernel_objects->applications.end(),[&](auto& app){return app&&app->pid==pid;}))
-                fault(r[15],im.nid,"registered application status layout/lifecycle is not implemented");
-            // Direct entry has no AppMgr launch context; the original syscall copies a zero status on NOT_FOUND.
-            std::memset(ptr(r[1],128,true),0,128);result=0x80802012u;
+            const auto pid=int(process_id(*this,c));auto& k=*kernel_objects;
+            auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
+            std::array<uint8_t,128> status{};
+            if(app==k.applications.end())result=0x80802012u; // Direct entry: the zero block is still copied out.
+            else{
+                if(app!=k.applications.begin()||!k.shell_pid||*k.shell_pid!=pid||app->value().type!=0x12)
+                    fault(r[15],im.nid,"non-shell application status layout/lifecycle is not implemented");
+                // 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
+                // 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero:
+                // +0x40 rests on +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list
+                // copy +0x50 is entry +0x3c, which 0x81008628 zeroes.
+                const auto& shell=app->value();
+                auto put=[&](std::size_t offset,uint32_t value){std::memcpy(status.data()+offset,&value,4);};
+                std::memcpy(status.data()+0xc,shell.name.data(),std::min<std::size_t>(shell.name.size(),0x20));
+                put(0x30,shell.id);put(0x34,uint32_t(pid));put(0x38,(shell.type&0xf)==2);
+                status[0x71]=2;put(0x78,shell.shell_orientation);put(0x7c,shell.recommended_orientation_active);
+            }
+            std::memcpy(ptr(r[1],128,true),status.data(),128);
         }
     }
     else if(n=="sceKernelIsGameBudget"){

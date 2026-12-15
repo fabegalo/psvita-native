@@ -673,7 +673,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(apps.shell_render_port==1,"display restoration reapplies render port 1");
     auto refreshed=apps.shell_watchdog->refreshed;
     check(declare_shell()==0x8080201fu&&apps.shell_watchdog->refreshed==refreshed,"duplicate declaration preserves entries and watchdog timestamp");
-    blocked=false;try{app_status();}catch(const Fault&){blocked=true;}check(blocked,"registered shell status reads the same application table and stops on unaudited layout");
+    std::memset(ipc.ptr(0x1500,128,true),0xaa,128);
+    {
+        std::array<uint8_t,128> expected{};
+        auto put=[&](std::size_t offset,uint32_t value){std::memcpy(expected.data()+offset,&value,4);};
+        std::memcpy(expected.data()+0xc,"NPXS19999",9);put(0x30,0x1002);put(0x34,1);put(0x38,1);expected[0x71]=2;put(0x78,1);
+        check(app_status()==0&&std::memcmp(ipc.ptr(0x1500,128),expected.data(),128)==0,"shell status follows the reset and declared slot fields");
+    }
+    apps.applications[0]->type=0x20;blocked=false;try{app_status();}catch(const Fault&){blocked=true;}
+    check(blocked,"other registered application layouts still stop");apps.applications[0]->type=0x12;
     check_shell_watchdog(ipc,refreshed+15000000);check_shell_watchdog(ipc,refreshed+30000000);
     check(apps.shell_watchdog->next_check==refreshed+45000000,"watchdog checks the 15-second cadence and permits exactly 30 seconds");
     blocked=false;try{check_shell_watchdog(ipc,refreshed+45000000);}catch(const Fault& e){blocked=std::string(e.what()).find("SceAppMgrShellWatchDog")!=std::string::npos;}

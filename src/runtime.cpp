@@ -466,6 +466,12 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
         candidate=(uint64_t(overlap->base)+overlap->size+0x3ffff)&~uint64_t(0x3ffff);
     }throw Fault("CDRAM allocation budget exhausted");
 }
+// The last composed panel frame: written at session end and with a stop's evidence.
+static void write_frame(const Machine& m){
+    if(m.scanout.empty())return;
+    std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<m.scanout_width<<" "<<m.scanout_height<<"\n255\n";
+    frame.write(reinterpret_cast<const char*>(m.scanout.data()),std::streamsize(m.scanout.size()));
+}
 [[noreturn]]void Machine::fault(uint32_t pc,uint32_t raw,const char* why){
     std::ofstream evidence("aot-stop.txt");evidence<<"pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<" reason="<<why<<"\n";
     for(size_t index=0;index<modules.size();index++){
@@ -480,6 +486,7 @@ uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     evidence<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
+    write_frame(*this);
     std::cerr<<"PSVN_BLOCKED pc=0x"<<std::hex<<pc<<" value=0x"<<raw<<std::dec<<" "<<why<<"\n";
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
@@ -2203,8 +2210,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     receipt<<"gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<" gxm_finishes="<<gxm.finishes<<"\n";
     receipt<<"gxm_scenes="<<gxm.scenes<<" gxm_draws="<<gxm.draws<<" gxm_vertices="<<gxm.vertices<<" gxm_fragments="<<gxm.fragments<<" gxm_displayed="<<gxm.displayed<<"\n";
     receipt<<"module_list_queries="<<module_list_queries<<" module_list_type="<<module_list_type<<" module_list_matches="<<module_list_matches<<" module_list_returned="<<module_list_returned<<"\n";
-    if(!scanout.empty()){std::ofstream frame("frame.ppm",std::ios::binary);frame<<"P6\n"<<scanout_width<<" "<<scanout_height<<"\n255\n";
-        frame.write(reinterpret_cast<const char*>(scanout.data()),std::streamsize(scanout.size()));}
+    write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
     if(argc>13)throw Fault("unexpected runtime arguments");

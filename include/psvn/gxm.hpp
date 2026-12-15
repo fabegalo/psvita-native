@@ -18,6 +18,9 @@ struct Gxm {
         void (*execute)(std::span<uint32_t>,std::span<const uint32_t>,std::span<uint32_t>);
     };
     std::vector<ShaderPrimary> shaders;
+    // GXP images found in the prepared modules whose offline lowering stopped.
+    struct BlockedShader {std::span<const uint8_t> gxp;const char* reason;};
+    std::vector<BlockedShader> blocked;
     const ShaderPrimary& prepared(std::span<const uint8_t> gxp) const;
     void run_shader_primary(std::span<const uint8_t> gxp,std::span<uint32_t> primary,
                             std::span<const uint32_t> secondary,std::span<uint32_t> output) const;

@@ -879,6 +879,22 @@ def prepare(args,elf,info):
         if symbol not in shader_sources:
             shader_sources[symbol]=f'gxp{len(shader_sources)}'
             (folder/(shader_sources[symbol]+'.cpp')).write_text(source,encoding='utf-8')
+    # Every GXP image in the prepared modules is lowered now, so a draw never waits
+    # for another preparation pass. Images that stop keep their reason for the run.
+    names={m['sha256']:m['name'] for _,m in modules}
+    blocked=[];report=[]
+    for data,record in usse.discover(modules):
+        where=f'{record["address"]:#010x} {names[record["module"]]} {record["sha256"]}'
+        try:symbol,source=usse.generate(data)
+        except usse.ShaderError as exc:
+            blocked.append((data,str(exc)));report.append(f'blocked {where} {exc}');continue
+        report.append(f'prepared {where}')
+        if symbol not in shader_sources:
+            shader_sources[symbol]=f'gxp{len(shader_sources)}'
+            (folder/(shader_sources[symbol]+'.cpp')).write_text(source,encoding='utf-8')
+    (folder/'shaders.txt').write_text(''.join(line+'\n' for line in report),encoding='utf-8')
+    (folder/'gxp_blocked.cpp').write_text(usse.blocked_source(blocked),encoding='utf-8')
+    print(f'GXP images: {len(report)-len(blocked)} prepared, {len(blocked)} blocked (shaders.txt)')
     discover_entries(modules,bindings,extra,folder,ROOT/'build/psvn-aot.exe')
     names={}
     if db.is_dir():
@@ -891,6 +907,7 @@ def prepare(args,elf,info):
                 if match and library and match[1]!='nid':names[library,int(match[2],16)]=match[1]
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
     lines.extend(f'void {symbol}(Gxm&);' for symbol in shader_sources)
+    lines.append('void register_blocked_gxp(Gxm&);')
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
     for field in ('capability','attribute'):
@@ -899,6 +916,7 @@ def prepare(args,elf,info):
     lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
+    lines.append('register_blocked_gxp(m.gxm);')
     if registry:lines.extend(f'initialize_registry_parameter(m,{row["id"]}u,"{row["category"]}/{row["name"]}");' for row in registry['values'])
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
     for field in ('capability','attribute'):
@@ -906,7 +924,7 @@ def prepare(args,elf,info):
     parameters=[s['address'] for l in info['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
-    sources=list(shader_sources.values())
+    sources=list(shader_sources.values())+['gxp_blocked']
     for index,(image,metadata) in enumerate(modules):
         if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
         code=next(s for s in metadata['segments'] if s['flags']&1)

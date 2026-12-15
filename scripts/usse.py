@@ -9,6 +9,7 @@ word, field value or configuration that is not implemented raises
 ShaderError so the program is never partially prepared.
 """
 import hashlib
+import re
 import struct
 
 class ShaderError(ValueError):
@@ -247,6 +248,24 @@ def nop(word):
     return word >> 59 == 0b11111 and not bits(word, 54, 52) and bits(word, 40, 38) == 0b101
 
 
+
+def discover(modules):
+    """Every distinct valid GXP image in file-backed module segments, at its first address."""
+    found = {}
+    for image, metadata in modules:
+        for segment in metadata['segments']:
+            view = memoryview(image)[segment['offset']:segment['offset'] + segment['filesz']]
+            for match in re.finditer(b'GXP\0', view):
+                if match.start() % 4:
+                    continue
+                try:
+                    data, record = module_program([(image, metadata)], segment['address'] + match.start())
+                    validate_image(data)
+                except ShaderError:
+                    continue
+                found.setdefault(record['sha256'], (data, record))
+    return list(found.values())
+
 # Exact encodings of earlier audited fixtures, kept until VMOV and V32NMAD
 # are decoded generically.
 def vertex_move(word, primary, secondary, outputs):
@@ -413,6 +432,16 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
             if line.startswith(f'    {bank}['):
                 lowering.defined.add((bank, int(line[len(bank) + 5:line.index(']')])))
     lowering.lines += operations
+
+
+def blocked_source(entries):
+    """Register discovered GXP images that stop preparation, with their reason."""
+    source = ['#include <psvn/gxm.hpp>', 'void register_blocked_gxp(psvn::Gxm& gxm){']
+    for index, (data, reason) in enumerate(entries):
+        text = reason.replace('\\', '\\\\').replace('"', '\\"')
+        source += [f'    static constexpr uint8_t image{index}[]={{' + ','.join(map(str, data)) + '};',
+                   f'    gxm.blocked.push_back({{image{index},"{text}"}});']
+    return '\n'.join(source + ['}']) + '\n'
 
 
 def generate(data):

@@ -138,6 +138,17 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('        pa[1]=(pa[1]&0xffffu)|(v0<<16);', lines)
         self.assertEqual(len(usse.primary_program(fixture(0x190000, 4, 8, 4, modifiers()))[1]), 56)
 
+    def test_gxp_discovery_scans_segments_and_keeps_stop_reasons(self):
+        good = fixture(0x190000, 4, 16, 4, transform())
+        bad = fixture(0x190000, 4, 16, 4, [PHASE, vmad((1, 0), (3, 0), 0b0011), EMIT])
+        image = bytearray(0x40) + good + b'GXP\0' + bytes(8) + bad + bytes(2) + good
+        segment = dict(address=0x81000000, offset=0x10, filesz=len(image) - 0x10)
+        found = usse.discover([(bytes(image), dict(name='m', sha256='00', segments=[segment]))])
+        self.assertEqual([record['address'] for _, record in found], [0x81000030, 0x81000030 + len(good) + 12])
+        self.assertEqual([data for data, _ in found], [good, bad])
+        with self.assertRaisesRegex(usse.ShaderError, 'undefined internal register i0.x'):usse.primary_program(bad)
+        self.assertIn('gxm.blocked.push_back({image0,"say \\"no\\""});', usse.blocked_source([(b'G', 'say "no"')]))
+
     def test_audited_velf_bit_27_preserves_original_flags_and_relocations(self):
         data,info=self.root(imports=(0x123,3));dependency=bytearray(module(0x123,3))
         struct.pack_into('<I',dependency,52+24,0x08000005)

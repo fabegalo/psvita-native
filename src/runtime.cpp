@@ -2353,6 +2353,38 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
         if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
     }
+    else if(n=="_sceAppMgrGetUserDirPath"){
+        // AppMgr 3.74 0x81034994: copies 8 ignored bytes from r3, then core 0x81020be8 with the current user.
+        // Null buffer or size < 0x20: 0x80801000; device other than 1 (ur0) or 2 (ux0): 0x80800001. The path
+        // "%s/%s" of "ur0:user" (ux0 for device 2) and the cached digits of /CONFIG/NP2/current_account2
+        // ("00" when absent or above 63) goes through 0x81019698: a missing directory is created as
+        // ur0:user then the user directory, mode 6, under permission 0x80, results ignored. The copy-out is
+        // min(length + 1, 0x20) bytes, or one NUL byte on an error.
+        ptr(r[3],8);std::string path;
+        if(!r[1]||int32_t(r[2])<0x20)result=0x80801000u;
+        else if(r[0]!=1&&r[0]!=2)result=0x80800001u;
+        else{
+            auto& k=*kernel_objects;
+            if(!k.appmgr_user_digits){
+                auto value=k.registry.find("/CONFIG/NP2/current_account2");
+                char digits[3]="00";if(value!=k.registry.end()&&value->second<=63)std::snprintf(digits,sizeof digits,"%02u",value->second);
+                k.appmgr_user_digits=digits;
+            }
+            const std::string device=r[0]==1?"ur0":"ux0";path=device+":user/"+*k.appmgr_user_digits;
+            VfsPath target;parse_vfs_path(path,target);
+            bool exists=false;
+            if(!unmounted_media(*this,c,im.nid,device)){
+                if(device!="ur0"||!k.ur0)fault(r[15],im.nid,"user directory lookup on this device is not audited");
+                exists=exfat_find(*this,c,im.nid,*k.ur0,target.components)!=nullptr;
+            }
+            // Permission 0x80 uses the same ACMgr attribute table as the shell's level 0x40.
+            if(!exists){vfs_mkdir(*this,c,im.nid,device+":user",6);vfs_mkdir(*this,c,im.nid,path,6);}
+        }
+        if(r[1]){
+            if(result)write(r[1],0,1);
+            else{const auto size=std::min<std::size_t>(path.size()+1,0x20);std::memcpy(ptr(r[1],uint32_t(size),true),path.c_str(),size);}
+        }
+    }
     else if(n=="_sceAppMgrGetStatusByName"){
         // The original DriverUser wrapper supplies the ignored 3.74 option words.
         ptr(r[2],8);
@@ -2628,10 +2660,28 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
         // sdstor0:gcd-lp-ign-gamero (0x8101de1c); an empty slot leaves them unmounted.
         const auto path=string(r[0]);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
-        if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
+        VfsPath target;
+        if(!slot&&!parse_vfs_path(path,target)&&target.device=="ur0"&&!target.components.empty()){
+            // D34: the exFAT walk (as for mkdir and open) reports a missing parent or name as 0x80010002 with the
+            // zeroed stat. A found entry needs exFAT timestamps, whose source (0x8101d008) is not audited.
+            auto& k=*kernel_objects;if(!k.ur0)fault(r[15],im.nid,"console has no writable ur0 partition (D34)");
+            exfat_check_path(*this,c,im.nid,target.components);
+            if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
+            bool missing=false;
+            for(std::size_t depth=1;depth<=target.components.size()&&!missing;depth++){
+                const auto* entry=exfat_find(*this,c,im.nid,*k.ur0,{target.components.begin(),target.components.begin()+depth});
+                if(!entry)missing=true;
+                else if(depth<target.components.size()&&!entry->directory)fault(r[15],im.nid,"getstat below a regular file is not audited");
+            }
+            if(!missing)fault(r[15],im.nid,("getstat of an existing ur0 entry needs the unaudited exFAT timestamps: "+path).c_str());
+            result=0x80010002u;
+        }
+        else if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
+        else{
         if(!kernel_objects->media_empty||!kernel_objects->media_empty->contains(slot))fault(r[15],im.nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
         if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
         result=0x80010013u;
+        }
     }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32

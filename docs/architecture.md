@@ -1051,6 +1051,21 @@ stops. That currently means getstat on `ur0:` files.
 Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
 needs a dump and an exFAT image implementation); (c) keep the stop.
 
+**User directory.** `_sceAppMgrGetUserDirPath` (AppMgr 0x81034994, core
+0x81020be8) builds the path on the firmware's own terms, without fabricating
+anything:
+- Device 1 is ur0 and device 2 is ux0.
+- The user part is `/CONFIG/NP2/current_account2`, cached once as two digits
+  ("00" when the key is absent or above 63).
+- A missing directory is created as `ur0:user`, then `ur0:user/NN`, with mode 6
+  under permission 0x80. The results are ignored.
+- Errors: a null buffer or a size below 0x20 is 0x80801000; any other device is
+  0x80800001. An error copies out one NUL byte.
+
+**Getstat.** On ur0, getstat walks like mkdir and open: a missing parent or
+name is 0x80010002, with the zeroed stat. An existing entry stops, because the
+exFAT timestamp source is not audited.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary

@@ -915,6 +915,28 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         (*capability)[0]=0x01;
         check(mkdir("ur0:level",6)==0x80010016u,"other access levels are EINVAL");
         check(WritableMount::open(base/"ur0",fold_ascii).entries.size()==6,"created directories persist with their metadata");
+        {
+            // AppMgr 3.74 _sceAppMgrGetUserDirPath 0x81034994 / core 0x81020be8.
+            (*capability)[0]=0x40;ipc.imports.emplace(0x3f40,Import{0x3f40,0x8af17416,0x84b138bf,"_sceAppMgrGetUserDirPath"});
+            auto user_dir=[&](uint32_t device,uint32_t buffer,uint32_t size){std::memset(ipc.ptr(0x30100,0x40,true),'x',0x40);
+                endpoint.r[15]=0x3f40;endpoint.r[0]=device;endpoint.r[1]=buffer;endpoint.r[2]=size;endpoint.r[3]=0x30200;ipc.service(endpoint);return endpoint.r[0];};
+            k.registry["/CONFIG/NP2/current_account2"]=3;
+            check(user_dir(1,0,0x20)==0x80801000u&&user_dir(1,0x30100,0x1f)==0x80801000u&&!ipc.read(0x30100,1)&&user_dir(3,0x30100,0x20)==0x80800001u&&!ipc.read(0x30100,1),
+                  "buffer, size and device checks write one NUL byte");
+            check(!user_dir(1,0x30100,0x40)&&ipc.string(0x30100)=="ur0:user/03"&&ipc.read(0x3010c,1)=='x'&&k.ur0->find({"user","03"})&&k.ur0->find({"user","03"})->attribute==6,
+                  "the current user's directory is created and its path copied with the terminator only");
+            k.registry["/CONFIG/NP2/current_account2"]=5;
+            check(!user_dir(1,0x30100,0x20)&&ipc.string(0x30100)=="ur0:user/03","the user digits are cached once");
+            k.media_empty=std::set<std::string>{"mcd","gcd"};
+            check(!user_dir(2,0x30100,0x20)&&ipc.string(0x30100)=="ux0:user/03","an unmounted ux0 leaves the ignored mkdir results");
+            ipc.imports.emplace(0x3f50,Import{0x3f50,0xf2ff276e,0x75c96d25,"_sceIoGetstat"});
+            auto getstat=[&](const char* path){std::memcpy(ipc.ptr(0x30000,std::strlen(path)+1,true),path,std::strlen(path)+1);std::memset(ipc.ptr(0x30300,0x58,true),0xaa,0x58);
+                endpoint.r[15]=0x3f50;endpoint.r[0]=0x30000;endpoint.r[1]=0x30300;ipc.service(endpoint);return endpoint.r[0];};
+            check(getstat("ur0:user/03/missing/friends.db")==0x80010002u&&getstat("ur0:user/03/x")==0x80010002u&&!ipc.read(0x30300,4)&&!ipc.read(0x30354,4),
+                  "getstat of a missing ur0 entry is ENOENT with a zeroed stat");
+            stopped=false;try{getstat("ur0:user/03");}catch(const Fault&){stopped=true;}check(stopped,"getstat of an existing ur0 entry stops until exFAT timestamps are audited");
+            k.media_empty.reset();k.registry.erase("/CONFIG/NP2/current_account2");k.appmgr_user_digits.reset();
+        }
         // D34 file I/O (IoFileMgr 3.74 vfsOpen 0x81008b35, vfsRead/vfsWrite, ksceVopLseek, vfsClose).
         (*capability)[0]=0x40;
         unsigned at=0x3a14;

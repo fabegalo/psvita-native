@@ -800,11 +800,15 @@ power transitions remain unimplemented.
 ### D30 — Read-only vs0 resources (approved 2026-12-14)
 
 The D19 IoFileMgr service also owns process-scoped reads from installed
-`vs0:` resources. Initial coverage is RCO files. Windows snapshots them
-at startup after `run --vs0 firmware/<revision>/vs0` verifies the set,
-sizes and hashes against the selected firmware inventory. Original Paf
-and Shell code must request and process the assets. Other resource types,
-writes and executable loading through this mount remain unsupported.
+`vs0:` resources. Coverage started with RCO files and now spans every
+installed vs0 file. The first boot needs this because the firmware copies its
+own SQLite templates (for example `vsh/common/mms/db_template/friends.db`) into
+ur0. Windows snapshots the files at startup after
+`run --vs0 firmware/<revision>/vs0` verifies the whole set, sizes and hashes
+against the selected firmware inventory. Original Paf and Shell code must
+request and process the assets. SCE and ELF images are listed for getstat, but
+opening one stops: writes and executable loading through this mount remain
+unsupported.
 
 ### D31 — VFS buffer-cache ioctls on system assets (approved 2026-12-14)
 

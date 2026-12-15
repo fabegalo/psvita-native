@@ -155,6 +155,7 @@ struct KernelObjects {
     struct SystemFile {
         std::array<uint8_t,0x58> stat{};
         std::vector<uint8_t> bytes;
+        bool executable=false; // D30: SCE or ELF image; listed for getstat, never served as data
     };
     std::map<std::string,SystemFile> sa0,vs0;
     uint64_t sa0_bytes_read=0,vs0_bytes_read=0;

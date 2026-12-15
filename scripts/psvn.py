@@ -245,7 +245,7 @@ def main():
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
     parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
-    parser.add_argument('--vs0',type=Path,help='read-only vs0 RCO resources from the selected firmware inventory (D30)')
+    parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
@@ -914,10 +914,10 @@ def console_vs0(directory,inventory):
     if (root!=Path(record['source']).resolve(strict=True)/'vs0' or not root.is_dir()
             or not root.is_relative_to((ROOT/'firmware').resolve())):
         raise ContentError('vs0 does not belong to the selected firmware')
-    expected={f['path']:f for f in record['files'] if f['path'].startswith('vs0/') and f['path'].lower().endswith('.rco')}
+    expected={f['path']:f for f in record['files'] if f['path'].startswith('vs0/')}
     total=0
     for path in root.rglob('*'):
-        if path.suffix.lower()!='.rco':continue
+        if path.is_dir() and not path.is_symlink():continue
         entry=expected.pop(path.relative_to(root.parent).as_posix(),None)
         if not entry or not path.resolve(strict=True).is_relative_to(root) or not path.is_file():
             raise ContentError('unexpected vs0 resource')

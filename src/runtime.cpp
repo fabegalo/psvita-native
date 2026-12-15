@@ -681,7 +681,8 @@ static std::string asset_key(std::string path){
 }
 
 // Only the host-selected installation is enumerated. Guest strings never reach host file APIs.
-static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,const std::filesystem::path& root,bool rco_only){
+// D30: vs0 serves every installed file read-only; SCE/ELF images are listed but their bytes are never served.
+static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,const std::filesystem::path& root,bool vs0){
 #ifdef _WIN32
     namespace fs=std::filesystem;
     uint64_t total=0;
@@ -690,7 +691,6 @@ static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,c
         if(!GetFileAttributesExW(item.path().c_str(),GetFileExInfoStandard,&info)||
            (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw Fault("invalid system asset installation entry");
         if(item.is_directory())continue;
-        if(rco_only&&_wcsicmp(item.path().extension().c_str(),L".rco"))continue;
         uint64_t size=item.file_size();
         if(!item.is_regular_file()||size>(128u<<20)||(total+=size)>(256u<<20)||files.size()>=4096)
             throw Fault("invalid or oversized system asset installation");
@@ -702,6 +702,9 @@ static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,c
         std::ifstream input(item.path(),std::ios::binary);
         if(!input.read(reinterpret_cast<char*>(file.bytes.data()),std::streamsize(size))||input.peek()!=EOF)
             throw Fault("system asset file changed or unreadable");
+        if(vs0&&size>=4&&(!std::memcmp(file.bytes.data(),"SCE\0",4)||!std::memcmp(file.bytes.data(),"\x7f" "ELF",4))){
+            total-=size;file.executable=true;file.bytes.clear();file.bytes.shrink_to_fit();
+        }
         // SceIoStat, exfatfs 3.74 0x81001af8. Regular file, user/system read, installation dates.
         uint32_t mode=0020000|0400|04;
         std::memcpy(file.stat.data(),&mode,4);
@@ -2541,8 +2544,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         auto& files=vs0?k.vs0:k.sa0;
         if(files.empty())fault(r[15],im.nid,vs0?"vs0 installation missing (D30)":"sa0 installation missing (D19)");
         auto key=asset_key(path.substr(4));
-        if(vs0&&!key.ends_with(".rco"))fault(r[15],im.nid,("unsupported vs0 resource type: "+path).c_str());
         auto file=files.find(key);
+        if(n!="_sceIoGetstat"&&file!=files.end()&&file->second.executable)fault(r[15],im.nid,("opening a vs0 executable image is not supported (D30): "+path).c_str());
         if(n=="_sceIoGetstat"){
             if(r[1]){
                 auto out=ptr(r[1],0x58,true);

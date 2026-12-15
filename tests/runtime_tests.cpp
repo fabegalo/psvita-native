@@ -1453,7 +1453,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         path("vs0:vsh/absent.rco");
         check(open(1)==0x80010002u,"absent vs0 RCO");
         path("vs0:vsh/module.self");
-        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"unprepared resource types stop");
+        check(open(1)==0x80010002u,"an absent vs0 file of any type is ENOENT");
+        {auto& image=k.vs0["vsh/image.self"];image.executable=true;}
+        path("vs0:vsh/image.self");
+        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"opening a vs0 executable image stops");
+        k.vs0.erase("vsh/image.self");
     }
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
     blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");

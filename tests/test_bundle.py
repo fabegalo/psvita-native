@@ -67,6 +67,12 @@ class BundleChecks(unittest.TestCase):
             with self.assertRaises(psvn.ContentError):psvn.console_vs0(root,inventory)
             file.unlink()
             with self.assertRaises(psvn.ContentError):psvn.console_vs0(root,inventory)
+            file.write_bytes(b'RCOF');(root/'extra.db').write_bytes(b'SQLite')
+            with self.assertRaises(psvn.ContentError):psvn.console_vs0(root,inventory)
+            inventory.write_text(json.dumps(dict(source=str(revision),files=[
+                dict(path='vs0/test.rco',size=4,sha256=hashlib.sha256(b'RCOF').hexdigest()),
+                dict(path='vs0/extra.db',size=6,sha256=hashlib.sha256(b'SQLite').hexdigest())])))
+            self.assertEqual(psvn.console_vs0(root,inventory),str(root.resolve()))
 
     def test_gxp_relative_ranges_and_uniform_move(self):
         words=[0xfa44070000000000,0x38801521c3080000,0xfb275000a0200000]

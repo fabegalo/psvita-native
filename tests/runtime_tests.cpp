@@ -979,6 +979,32 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(invert(1,2)==0&&model_query.kernel_objects->display_invert[1]==2&&invert(0,0)==0&&model_query.kernel_objects->display_invert[0]==0,"display inversion retains each head's original raw configuration, including disable");
     model_query.framebuffer=1;blocked=false;try{model_query.present();}catch(const Fault& e){blocked=std::string(e.what()).find("color-conversion")!=std::string::npos;}
     check(blocked&&model_query.scanout.empty(),"unimplemented display CSC cannot silently present unconverted pixels");model_query.framebuffer=0;
+    {
+        model_query.map(0x7f000000,4096,6);
+        model_query.imports.emplace(0x300c,Import{0x300c,1,1,"_vshDisplaySetViewportConf"});
+        auto& viewports=model_query.kernel_objects->display_viewport;
+        auto viewport=[&](uint32_t head,uint32_t plane,uint32_t conf,uint32_t size){
+            model_query.write(0x7f000100,size,4);model_cpu.r[15]=0x300c;model_cpu.r[0]=head;model_cpu.r[1]=plane;model_cpu.r[2]=conf;model_cpu.r[3]=0x7f000100;
+            model_query.service(model_cpu);return model_cpu.r[0];};
+        auto conf=[&](uint32_t size,uint32_t x,uint32_t y,uint32_t w,uint32_t h){for(uint32_t i=0,v[5]={size,x,y,w,h};i<5;i++)model_query.write(0x7f000000+4*i,v[i],4);};
+        conf(20,32,16,896,512);
+        check(viewport(0,1,0x7f000000,24)==0x8002710bu&&!viewports[0][1],"viewport copy size above 20 precedes every other check");
+        model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+        check(viewport(0,1,0x7f000000,20)==0x80010058u&&!viewports[0][1],"viewport changes require a system program");
+        model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        check(viewport(2,1,0x7f000000,20)==0x80290000u&&viewport(0,2,0x7f000000,20)==0x80290000u,"viewport head and plane are 0 or 1");
+        conf(16,32,16,896,512);check(viewport(0,1,0x7f000000,20)==0x80290001u,"viewport descriptor size must be 20");
+        conf(20,641,0,896,512);check(viewport(0,1,0x7f000000,20)==0x80290001u,"viewport x is at most 640");
+        conf(20,0,365,896,512);check(viewport(0,1,0x7f000000,20)==0x80290001u&&!viewports[0][1],"viewport y is at most 364");
+        conf(20,32,16,896,512);
+        check(!viewport(0,1,0x7f000000,20)&&viewports[0][1]==std::array<uint32_t,4>{32,16,896,512},"a scaled viewport is stored per head and plane");
+        model_query.framebuffer=1;blocked=false;try{model_query.present();}catch(const Fault& e){blocked=std::string(e.what()).find("viewport")!=std::string::npos;}
+        check(blocked,"composition stops on viewport scaling instead of ignoring it");model_query.framebuffer=0;
+        conf(20,0,0,960,544);check(!viewport(0,1,0x7f000000,20)&&!viewports[0][1],"the full panel rectangle is the identity viewport");
+        check(!viewport(1,0,0,20)&&!viewports[1][0],"a null configuration restores the identity");
+        bool partial=false;try{viewport(0,0,0x7f000000,12);}catch(const Fault&){partial=true;}
+        check(partial,"a partial configuration copy stops");
+    }
     Machine av_query(StartupContext::direct_entry);Cpu av_cpu;
     initialize_process_auth(av_query,0x2800000000000001ull);initialize_process_capability(av_query,capability);
     av_query.imports.emplace(0x3000,Import{0x3000,1,1,"sceAVConfigDisplayOn"});

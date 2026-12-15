@@ -509,6 +509,7 @@ void latch_overlays(Machine& m){
 }
 void compose_panel(Machine& m){
     auto& k=*m.kernel_objects;
+    if(k.display_viewport[0][0]||k.display_viewport[0][1])m.fault(0,0,"display viewport scaling is not implemented");
     if(k.display_merge_configured||k.display_color_configured||k.active_overlay[0]){
         const auto& plane=k.active_overlay[0];
         if(!plane||k.display_owner[0][0]!=-1||k.display_owner[0][1]!=plane->owner||
@@ -1296,15 +1297,36 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         }
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
         if(n=="_vshAppMgrSystemParamDateTimeSetConf"&&r[0])std::memcpy(date_time_conf.data(),ptr(r[0],20),20);
         if(n=="_vshRtcSetAlarmTick"&&r[0]){ptr(r[0],8);alarm_tick=uint64_t(read(r[0],4))|(uint64_t(read(r[0]+4,4))<<32);}
-        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        // VshBridge 3.74 0x81003904 copies the 8-byte option, then option[0] (at most 20) bytes of the configuration.
+        std::optional<std::array<uint32_t,5>> viewport;bool viewport_oversize=false;
+        if(n=="_vshDisplaySetViewportConf"){
+            ptr(r[3],8);const auto size=read(r[3],4);
+            if(r[2]&&size>20)viewport_oversize=true;
+            else if(r[2]){
+                if(size!=20)fault(r[15],size,"partial viewport configuration copies leave kernel stack words unaudited");
+                ptr(r[2],20);viewport.emplace();for(unsigned i=0;i<5;i++)(*viewport)[i]=read(r[2]+4*i,4);
+            }
+        }
+        if(viewport_oversize)result=0x8002710bu;
+        else if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         // VshBridge 3.74 returns bit 7 of the Syscon hardware info word.
         else if(n=="vshSysconIsIduMode")result=kernel_objects->idu_mode;
+        else if(n=="_vshDisplaySetViewportConf"){
+            // Display 3.74 0x81003c88: head/plane check, 20-byte {size,x,y,w,h}; (0,0,960,544) is the identity.
+            if(r[0]>1||r[1]>1)result=0x80290000u;
+            else if(viewport&&((*viewport)[0]!=20||(*viewport)[1]>640||(*viewport)[2]>364))result=0x80290001u;
+            else{
+                const bool identity=!viewport||((*viewport)[1]==0&&(*viewport)[2]==0&&(*viewport)[3]==960&&(*viewport)[4]==544);
+                auto& slot=kernel_objects->display_viewport[r[0]][r[1]];
+                if(identity)slot.reset();else slot=std::array<uint32_t,4>{(*viewport)[1],(*viewport)[2],(*viewport)[3],(*viewport)[4]};
+            }
+        }
         else if(n=="vshDisplaySetInvertColors"){
             // VshBridge 3.74 0x81000568 -> Display 0x81002ff4: head check, raw enable stored, CSC reconfigured.
             if(r[0]>1)result=0x80290000u;

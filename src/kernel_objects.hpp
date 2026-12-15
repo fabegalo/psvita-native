@@ -105,6 +105,8 @@ struct KernelObjects {
     std::array<std::array<uint32_t,2>,2> display_merge_conf{{{2,256},{2,256}}};
     bool display_merge_configured=false;
     std::array<uint32_t,2> display_invert{};
+    // Display 3.74 per head/plane viewport {x,y,w,h}; empty is the full 960x544 identity.
+    std::array<std::array<std::optional<std::array<uint32_t,4>>,2>,2> display_viewport{};
     bool display_color_configured=false;
     struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
     std::array<std::optional<Overlay>,2> pending_overlay,active_overlay;

@@ -424,7 +424,7 @@ static void lw_mutex_handoff(Machine& m,uint32_t work){
 static Thread* sema_waiter(Machine& m,int sema){
     Thread* selected=nullptr;uint64_t best=0;bool priority=m.semaphores.at(sema).attributes&0x2000;
     for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
-        if(waiter.sema!=sema||waiter.granted)continue;auto& thread=m.threads.at(id);
+        if(waiter.sema!=sema||waiter.granted||waiter.expired)continue;auto& thread=m.threads.at(id);
         if(!selected||(priority&&thread.priority<selected->priority)||((!priority||thread.priority==selected->priority)&&waiter.sequence<best)){selected=&thread;best=waiter.sequence;}
     }
     return selected;
@@ -434,8 +434,10 @@ static Thread* sema_waiter(Machine& m,int sema){
 static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1){
     callback.notify_id=source;callback.notify_count+=count;callback.notify_argument=argument;
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
-    if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted){
-        m.kernel_objects->sema_waiters.erase(waiter);m.threads.at(callback.thread).state=Thread::ready;
+    if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted&&!waiter->second.expired){
+        // The timer cancel 0x8101afb8 writes the remaining time; the re-entered wait keeps that deadline.
+        if(waiter->second.deadline)m.write(waiter->second.timeout_address,uint32_t(waiter->second.deadline>m.microseconds?waiter->second.deadline-m.microseconds:0),4);
+        m.kernel_objects->sema_waiters.erase(waiter);auto& thread=m.threads.at(callback.thread);thread.wake=0;thread.state=Thread::ready;
     }
 }
 // ThreadMgr 3.74 0x8100c110 runs the calling thread's notified callbacks as
@@ -480,20 +482,51 @@ static std::pair<PublishedClass,int> find_published(Machine& m,const std::string
     for(auto& [uid,object]:m.kernel_objects->event_flags)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::event_flag,uid};
     return {PublishedClass::none,0};
 }
+static int event_flag_uid(Machine& m,uint32_t handle){
+    auto opened=m.kernel_objects->event_flag_handles.find(int(handle));
+    return opened==m.kernel_objects->event_flag_handles.end()?int(handle):opened->second;
+}
 static int semaphore_uid(Machine& m,uint32_t handle){
     auto opened=m.kernel_objects->semaphore_handles.find(int(handle));
     return opened==m.kernel_objects->semaphore_handles.end()?int(handle):opened->second;
 }
-static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout){
-    if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c,int){wait_semaphore(m,c,uid,need,callbacks,timeout);}))return;
+// ThreadMgr 3.74 0x810125a8 hands tokens to queued waiters in order until one does not fit; a timed
+// waiter records the time left (0x8101b032) when it is granted.
+static void grant_semaphore(Machine& m,int uid){
+    auto& object=m.semaphores.at(uid);
+    while(auto thread=sema_waiter(m,uid)){
+        auto& next=m.kernel_objects->sema_waiters.at(thread->id);
+        if(next.need>uint32_t(object.count))break;
+        object.count-=int(next.need);next.granted=true;thread->state=Thread::ready;
+        if(next.deadline){next.remaining=uint32_t(next.deadline>m.microseconds?next.deadline-m.microseconds:0);thread->wake=0;}
+    }
+}
+// ThreadMgr 3.74 timer callback 0x81010790: an expired waiter leaves the queue with 0x80028005 and a
+// zero time left, then the rescan 0x81011944 grants the waiters behind it that now fit.
+void expire_semaphore_waits(Machine& m){
+    for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
+        if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
+        waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
+        grant_semaphore(m,waiter.sema);
+    }
+}
+static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout_address,uint64_t deadline){
+    if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c,int){wait_semaphore(m,c,uid,need,callbacks,timeout_address,deadline);}))return;
     auto& object=m.semaphores.at(uid);auto first=sema_waiter(m,uid);
     if(first&&!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
     bool ahead=first&&(!(object.attributes&0x2000)||first->priority<=m.threads.at(m.current).priority);
     if(!ahead&&need<=uint32_t(object.count)){object.count-=int(need);m.finish_service(c,0);return;}
     if(!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
-    if(timeout)m.fault(c.r[15],timeout,"semaphore wait timeout is not implemented");
-    m.kernel_objects->sema_waiters[m.current]={uid,need,callbacks,false,m.kernel_objects->lw_sequence++};
-    m.threads.at(m.current).state=Thread::waiting;c.exclusive=false;m.service_redirected=true;
+    if(timeout_address&&m.microseconds>=deadline){
+        // 0x8101ae28: a deadline already passed times out without queueing. One exactly at the current
+        // time (a zero timeout) also arms a timer for older processes, by a sysroot value not yet audited.
+        if(m.microseconds==deadline)m.fault(c.r[15],uint32_t(uid),"zero semaphore timeout depends on the unaudited sysroot process version");
+        m.write(timeout_address,0,4);
+        if(callbacks)finish_after_callbacks(m,c,0x80028005u);else m.finish_service(c,0x80028005u);return;
+    }
+    m.kernel_objects->sema_waiters[m.current]={uid,need,callbacks,false,m.kernel_objects->lw_sequence++,timeout_address,timeout_address?deadline:0};
+    auto& thread=m.threads.at(m.current);if(timeout_address)thread.wake=deadline;
+    thread.state=Thread::waiting;c.exclusive=false;m.service_redirected=true;
 }
 // ThreadMgr 3.74 0x8100f27a/0x8100f3a8: report the entire matched
 // pattern before applying CLEAR_PAT or CLEAR, including for immediate waits.
@@ -1113,14 +1146,15 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
         int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
     }
-    else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"){
+    else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"){
         // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 and sceKernelOpenSema 0x8102d468 over the SysMem
         // published lookup: null 0x80020006, no terminator in 32 bytes 0xc0024002, absent or unpublished
-        // 0x8002450a, another class 0x80024508 (pipe) or 0x80028002 (semaphore), open count 0x8002450c from
+        // 0x8002450a, another class 0x80024508 (pipe) or 0x80028002 (semaphore; sceKernelOpenEventFlag 0x8102d1a8
+        // has the same shape), open count 0x8002450c from
         // 0xf0 without a creator limit, otherwise a new handle (PUID flag 0x80000) of the same object in any process.
-        const bool pipe=n=="sceKernelOpenMsgPipe";
+        const bool pipe=n=="sceKernelOpenMsgPipe",flag=n=="sceKernelOpenEventFlag";
         auto name=kernel_name(*this,r[0]);auto [kind,uid]=find_published(*this,name.text);
-        const auto wanted=pipe?PublishedClass::message_pipe:PublishedClass::semaphore;
+        const auto wanted=pipe?PublishedClass::message_pipe:flag?PublishedClass::event_flag:PublishedClass::semaphore;
         if(name.null)result=0x80020006u;
         else if(!name.terminated)result=0xc0024002u;
         else if(kind==PublishedClass::none)result=0x8002450au;
@@ -1128,21 +1162,24 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else{
             // Creation accepts no options, so neither the creator's open limit nor the pipe's ACMgr
             // requirement (obj+0x68 bit 0) is set. The pipe open notification 0x8101df14 has no observer.
-            uint32_t& opens=pipe?kernel_objects->message_pipes.at(uid).opens:semaphores.at(uid).opens;
+            uint32_t& opens=pipe?kernel_objects->message_pipes.at(uid).opens:flag?kernel_objects->event_flags.at(uid).opens:semaphores.at(uid).opens;
             if(opens>=0xf0)result=0x8002450cu;
             else{
                 const int handle=next_id++;++opens;result=uint32_t(handle);
-                (pipe?kernel_objects->message_pipe_handles:kernel_objects->semaphore_handles).emplace(handle,uid);
+                (pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:kernel_objects->semaphore_handles).emplace(handle,uid);
             }
         }
     }
-    else if(n=="sceKernelCloseMsgPipe"||n=="sceKernelCloseSema"){
-        // ThreadMgr 3.74 0x8102bfe0 / 0x8102c2bc: a handle carrying PUID flag 0x80000 (from an open) is
-        // released through kscePUIDClose, which drops the object's open count.
-        auto& handles=n=="sceKernelCloseMsgPipe"?kernel_objects->message_pipe_handles:kernel_objects->semaphore_handles;
+    else if(n=="sceKernelCloseMsgPipe"||n=="sceKernelCloseSema"||n=="sceKernelCloseEventFlag"){
+        // ThreadMgr 3.74 0x8102bfe0 / 0x8102c2bc / 0x8102c228: a handle carrying PUID flag 0x80000 (from an
+        // open) is released through kscePUIDClose, which drops the object's open count.
+        const bool pipe=n=="sceKernelCloseMsgPipe",flag=n=="sceKernelCloseEventFlag";
+        auto& handles=pipe?kernel_objects->message_pipe_handles:flag?kernel_objects->event_flag_handles:kernel_objects->semaphore_handles;
         auto opened=handles.find(int(r[0]));
         if(opened==handles.end())fault(r[15],im.nid,"closing a handle that was not opened by name is not audited");
-        if(n=="sceKernelCloseMsgPipe")--kernel_objects->message_pipes.at(opened->second).opens;else --semaphores.at(opened->second).opens;
+        if(pipe)--kernel_objects->message_pipes.at(opened->second).opens;
+        else if(flag)--kernel_objects->event_flags.at(opened->second).opens;
+        else --semaphores.at(opened->second).opens;
         handles.erase(opened);
     }
     else if(n=="sceKernelGetMsgPipeCreatorId"){
@@ -1159,18 +1196,26 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // ThreadMgr 3.74 checks need > 0, the UID, then need <= maximum before waiting.
         auto waiter=kernel_objects->sema_waiters.find(current);
         if(waiter!=kernel_objects->sema_waiters.end()){
-            if(!waiter->second.granted)fault(r[15],im.nid,"semaphore waiter resumed without a grant or callback wake");
-            bool callbacks=waiter->second.callbacks;kernel_objects->sema_waiters.erase(waiter);
-            if(callbacks)finish_after_callbacks(*this,c,0);else finish_service(c,0);
+            auto ended=waiter->second;
+            if(!ended.granted&&!ended.expired)fault(r[15],im.nid,"semaphore waiter resumed without a grant, expiry or callback wake");
+            kernel_objects->sema_waiters.erase(waiter);
+            if(ended.deadline)write(ended.timeout_address,ended.expired?0:ended.remaining,4);
+            const uint32_t status=ended.expired?0x80028005u:0;
+            if(ended.callbacks)finish_after_callbacks(*this,c,status);else finish_service(c,status);
         }
-        else if(int32_t(r[1])<=0)result=0x8002000fu;
-        else if(!semaphores.contains(semaphore_uid(*this,r[0])))result=0xc0028101u;
-        else if(r[1]>uint32_t(semaphores.at(semaphore_uid(*this,r[0])).maximum))result=0x8002000fu;
-        else wait_semaphore(*this,c,semaphore_uid(*this,r[0]),r[1],n=="_sceKernelWaitSemaCB",r[2]);
+        else{
+            // _sceKernelWaitSema 0x8102a710 copies the timeout in before anything else and back out on
+            // every exit (unchanged unless the wait blocked); the core computes the deadline after its checks.
+            uint32_t timeout=0;if(r[2]){ptr(r[2],4);timeout=read(r[2],4);}
+            if(int32_t(r[1])<=0)result=0x8002000fu;
+            else if(!semaphores.contains(semaphore_uid(*this,r[0])))result=0xc0028101u;
+            else if(r[1]>uint32_t(semaphores.at(semaphore_uid(*this,r[0])).maximum))result=0x8002000fu;
+            else{wait_semaphore(*this,c,semaphore_uid(*this,r[0]),r[1],n=="_sceKernelWaitSemaCB",r[2],microseconds+timeout);}
+        }
     }
     else if(n=="sceKernelDeleteSema"||n=="sceKernelSignalSema"||n=="sceKernelPollSema"){
         const int uid=semaphore_uid(*this,r[0]);auto found=semaphores.find(uid);
-        bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==uid;});
+        bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==uid&&!w.second.granted&&!w.second.expired;});
         if(found==semaphores.end())result=0xc0028101u;
         else if(n=="sceKernelDeleteSema"){if(uid!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened semaphore is not audited");if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");semaphores.erase(found);}
         else{
@@ -1179,13 +1224,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(n=="sceKernelSignalSema"){
                 if(uint64_t(object.count)+r[1]>uint32_t(object.maximum))result=0x80028103u;
                 else{
-                    // ThreadMgr 3.74 0x810125a8 hands tokens to queued waiters in order until one does not fit.
-                    object.count+=int(r[1]);
-                    while(auto thread=sema_waiter(*this,found->first)){
-                        auto& next=kernel_objects->sema_waiters.at(thread->id);
-                        if(next.need>uint32_t(object.count))break;
-                        object.count-=int(next.need);next.granted=true;thread->state=Thread::ready;
-                    }
+                    object.count+=int(r[1]);grant_semaphore(*this,found->first);
                 }
             }else if(waiters)fault(r[15],im.nid,"semaphore poll with queued waiters is not audited");
             else if(r[1]>uint32_t(object.count))result=0x80028102u;
@@ -1498,7 +1537,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // LibKernel 0x8100a8d4 packs output and timeout into a 16-byte block.
         ptr(r[3],16);
         const auto output=read(r[3],4),timeout=read(r[3]+4,4);
-        auto found=kernel_objects->event_flags.find(int(r[0]));
+        auto found=kernel_objects->event_flags.find(event_flag_uid(*this,r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
         else if((r[2]&~7u)||(r[2]&6)==6)result=0x80020010u;
         else if(!r[1])result=0x80020005u;
@@ -1518,7 +1557,7 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // ThreadMgr 3.74 0x8102a4f4/0x8100f9d8: the syscall copies out the whole
         // pattern even when the condition fails (0x800280e3), else zero.
         uint32_t pattern=0;
-        auto found=kernel_objects->event_flags.find(int(r[0]));
+        auto found=kernel_objects->event_flags.find(event_flag_uid(*this,r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
         else if(!r[1])result=0x80020005u;
         else if((r[2]&~7u)||(r[2]&6)==6)result=0x80020010u;
@@ -1530,9 +1569,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(r[3]){ptr(r[3],4);write(r[3],pattern,4);}
     }
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
-        auto found=kernel_objects->event_flags.find(int(r[0]));
+        auto found=kernel_objects->event_flags.find(event_flag_uid(*this,r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
         else if(n=="sceKernelDeleteEventFlag"){
+            if(found->first!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened event flag is not audited");
             for(auto& wait:found->second.waiting){
                 auto& thread=threads.at(wait.thread);
                 if(wait.output)write(wait.output,0,4);
@@ -2803,6 +2843,7 @@ static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
     expire_timers(machine);
+    expire_semaphore_waits(machine);
     finish_module_starts(machine);
     int selected=0;
     for(auto&[id,thread]:machine.threads){

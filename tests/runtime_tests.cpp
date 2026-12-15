@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -639,6 +639,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(signal(1)==0&&sema.threads.at(first).state==Thread::waiting&&sema.semaphores.at(int(shared_uid)).count==1,"a signal that does not fit the first waiter keeps it queued");
         check(signal(1)==0&&sema.threads.at(first).state==Thread::ready&&waiters.at(first).granted&&!sema.semaphores.at(int(shared_uid)).count,"a fitting signal hands the tokens over");
         check(wait(first,shared_uid,2)==0&&token.r[15]==0x4000&&waiters.empty(),"the woken waiter re-enters and returns success");
+        {
+            // ThreadMgr 3.74 timed waits: deadline = system time + *timeout (0x8101ade0); a grant writes the time
+            // left (0x8101b032); expiry (0x81010790) writes 0, returns 0x80028005 and rescans the queue (0x81011944).
+            auto timed=[&](int thread,uint32_t need,uint32_t timeout){sema.write(0x1180,timeout,4);sema.current=thread;token.r[15]=0x3200;token.r[14]=0x4000;
+                token.r[0]=shared_uid;token.r[1]=need;token.r[2]=0x1180;sema.service(token);return token.r[0];};
+            sema.microseconds=1000;timed(first,1,500);
+            check(waiters.at(first).deadline==1500&&sema.threads.at(first).wake==1500,"a timed wait arms an absolute deadline");
+            sema.microseconds=1200;signal(1);
+            check(timed(first,1,500)==0&&sema.read(0x1180,4)==300&&waiters.empty(),"a grant writes back the time left");
+            const auto third=sema.create_thread(0x2001,4096,100);
+            sema.microseconds=2000;timed(first,2,500);wait(third,shared_uid,1);signal(1);
+            check(!waiters.at(third).granted&&sema.semaphores.at(int(shared_uid)).count==1,"the queue head blocks the waiter behind it");
+            sema.microseconds=2499;expire_semaphore_waits(sema);check(!waiters.at(first).expired,"no early expiry");
+            sema.microseconds=2500;expire_semaphore_waits(sema);
+            check(waiters.at(first).expired&&waiters.at(third).granted&&!sema.semaphores.at(int(shared_uid)).count,"expiry leaves the queue and the rescan grants the next waiter");
+            check(timed(first,2,500)==0x80028005u&&!sema.read(0x1180,4)&&wait(third,shared_uid,1)==0&&waiters.empty(),"the expired wait returns 0x80028005 with no time left");
+            sema.semaphores.at(int(shared_uid)).count=1;
+            check(timed(first,1,0)==0&&!sema.read(0x1180,4)&&!sema.semaphores.at(int(shared_uid)).count,"a zero timeout does not block a take that fits");
+            sema.threads.at(third).state=Thread::exited;
+        }
         objects.callbacks.emplace(900,KernelObjects::Callback{"cb",0x5001,0x77,first,2,9});
         objects.callbacks.at(900).notify_argument=9;
         sema.semaphores.at(int(shared_uid)).count=1;wait(first,shared_uid,1);
@@ -735,6 +755,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(flag_call(1,5)==0&&flag_call(2,0xfb)==0,"event flag set and AND-mask clear update the actual pattern");
     ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
     check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
+    {
+        // ThreadMgr 3.74 sceKernelOpenEventFlag 0x8102d1a8 / sceKernelCloseEventFlag 0x8102c228 follow the semaphore shape.
+        ipc.imports.emplace(0x3e80,Import{0x3e80,0x859a24b1,0xbc19f8a1,"sceKernelOpenEventFlag"});ipc.imports.emplace(0x3e90,Import{0x3e90,0x859a24b1,0x9a68f547,"sceKernelCloseEventFlag"});
+        ipc.imports.emplace(0x3ea0,Import{0x3ea0,0x859a24b1,0xcbe235c7,"sceKernelOpenSema"});
+        const auto saved_pattern=ipc.kernel_objects->event_flags.at(int(flag_uid)).pattern;
+        endpoint.r[15]=0x3e80;endpoint.r[0]=0x1000;ipc.service(endpoint);const auto opened=endpoint.r[0];
+        check(int(opened)>0&&opened!=flag_uid&&ipc.kernel_objects->event_flag_handles.at(int(opened))==int(flag_uid)&&ipc.kernel_objects->event_flags.at(int(flag_uid)).opens==1,"a published event flag opens as a new handle");
+        endpoint.r[15]=0x3110;endpoint.r[0]=opened;endpoint.r[1]=2;ipc.service(endpoint);
+        check(!endpoint.r[0]&&(ipc.kernel_objects->event_flags.at(int(flag_uid)).pattern&2),"the opened handle sets the same event flag");
+        endpoint.r[15]=0x3ea0;endpoint.r[0]=0x1000;ipc.service(endpoint);check(endpoint.r[0]==0x80028002u,"opening an event flag name as a semaphore is a class mismatch");
+        endpoint.r[15]=0x3e90;endpoint.r[0]=opened;ipc.service(endpoint);
+        check(!endpoint.r[0]&&ipc.kernel_objects->event_flag_handles.empty()&&!ipc.kernel_objects->event_flags.at(int(flag_uid)).opens,"closing the opened event flag releases it");
+        ipc.kernel_objects->event_flags.at(int(flag_uid)).pattern=saved_pattern;
+    }
     ipc.imports.emplace(0x3170,Import{0x3170,0x859a24b1,0xdab1b1c8,"_sceKernelPollEventFlag"});
     auto poll_flag=[&](uint32_t uid,uint32_t bits,uint32_t mode){ipc.write(0x1640,42,4);endpoint.r[15]=0x3170;endpoint.r[0]=uid;
         endpoint.r[1]=bits;endpoint.r[2]=mode;endpoint.r[3]=0x1640;ipc.service(endpoint);return endpoint.r[0];};

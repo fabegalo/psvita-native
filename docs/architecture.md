@@ -1058,20 +1058,36 @@ The name copy (0x8102c478) reads at most 32 bytes:
 - no terminator within 32 bytes is 0xc0024002;
 - an absent or unpublished name is 0x8002450a.
 
-`sceKernelOpenMsgPipe` (0x81016340) and `sceKernelOpenSema` (0x8102d468) check:
+`sceKernelOpenMsgPipe` (0x81016340), `sceKernelOpenSema` (0x8102d468) and
+`sceKernelOpenEventFlag` (0x8102d1a8) check:
 - the exact class: another published class is 0x80024508 for a pipe and
   0x80028002 for a semaphore;
 - the open count: 0x8002450c from 0xf0 when the creator set no limit.
 
 They then return a new handle (PUID flag 0x80000) of the same object.
 - Creation accepts no options, so the creator's ACMgr requirement never applies.
-- `sceKernelCloseMsgPipe` (0x8102bfe0) and `sceKernelCloseSema` (0x8102c2bc)
-  release such a handle and drop the open count. Closing any other handle stops.
+- `sceKernelCloseMsgPipe` (0x8102bfe0), `sceKernelCloseSema` (0x8102c2bc) and
+  `sceKernelCloseEventFlag` (0x8102c228) release such a handle and drop the open count. Closing any other handle stops.
 - Deleting or querying an object through, or while it has, opened handles stops.
 
 `sceKernelGetMsgPipeCreatorId` (0x8102db04) takes a name, not a handle. It
 returns obj+0x64, which CreateMsgPipe (0x8101604c) sets to the creating
 process id.
+
+Timed semaphore waits (`_sceKernelWaitSema` 0x8102a710, core 0x81011bc0):
+- The timeout is copied in before every other check and written back on every
+  exit. It stays unchanged unless the wait blocked.
+- A take that fits succeeds even with a zero timeout.
+- Otherwise the deadline is system time plus the timeout, in microseconds
+  (0x8101ade0).
+- A grant writes back the time left (0x8101b032).
+- Expiry (0x81010790) writes 0 and returns 0x80028005, removes the waiter from
+  the queue and rescans it, granting the waiters behind it that now fit
+  (0x81011944).
+- A callback notify writes back the time left, and the re-entered wait keeps the
+  same deadline.
+- A deadline that falls exactly on the current time (zero timeout, tokens not
+  available) depends on an unaudited sysroot process version, so it stops.
 
 Message pipes are byte rings (obj+0x38), with no message boundaries. The vector
 syscalls (Send 0x8102ac94, TrySend 0x8102ad2c, TryReceive 0x8102ae0c) check, in

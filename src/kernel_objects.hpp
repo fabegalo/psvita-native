@@ -194,7 +194,8 @@ struct KernelObjects {
     struct LwWaiter {uint32_t cond_uid,mutex_work,count;uint64_t sequence;};
     std::map<int,LwWaiter> lw_waiters;uint64_t lw_sequence=0;
     // Threads blocked on a semaphore; `granted` marks tokens a signal already handed over.
-    struct SemaWaiter {int sema;uint32_t need;bool callbacks,granted;uint64_t sequence;};
+    // A timed wait keeps the user timeout address and its absolute deadline in system-time microseconds.
+    struct SemaWaiter {int sema;uint32_t need;bool callbacks,granted;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;bool expired=false;uint32_t remaining=0;};
     std::map<int,SemaWaiter> sema_waiters;
     std::map<uint32_t,LwCond> lwconds;
     struct MessagePipe {
@@ -209,9 +210,10 @@ struct KernelObjects {
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.
     std::map<int,int> message_pipe_handles;
     std::map<int,int> semaphore_handles; // sceKernelOpenSema handle -> creator UID
+    std::map<int,int> event_flag_handles; // sceKernelOpenEventFlag handle -> creator UID
     uint32_t pipe_bytes=0;
     struct EventWait {int thread;uint32_t bits,mode,output;};
-    struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};};
+    struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};uint32_t opens=0;};
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};

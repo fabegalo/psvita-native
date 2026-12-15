@@ -1301,6 +1301,58 @@ measurement, and replacing it with real values is an explicit migration.
 
 The two existing consoles were migrated to the virtual profile on 2026-12-15.
 
+### D36 — Internal network stack per logical console (approved 2026-12-15)
+
+sceNetInit opens a SceNetPs socket and registers a loopback port through it, so
+the firmware needs a network stack before NetCtl, SSL and HTTP start. The
+maintainer approved one internal SceNetPs stack per logical console. It starts
+disconnected and never touches the host network.
+- **Selective HLE.** SceNetPs is modelled syscall by syscall from the audited
+  3.74 code: sockets, descriptors, ioctls, states, events and error codes. An
+  operation that has not been audited stops with a Fault.
+- **Loopback.** 127.0.0.1, including the port 3658 registration made by
+  sceNetInit, exists only inside the logical console. No host port is opened and
+  no packet leaves the runtime.
+- **NetCtl.** NetCtl reports the state that the console's own registry settings
+  produce. A new console has no Wi-Fi configured.
+- **Isolation and lifetime.** Each console and process owns its own sockets.
+  They are released on close and when the process ends, as the firmware does.
+- **Nothing is simulated.** There is no internet connection, PSN sign-in, Sony
+  server or external service reply. Initialisation is never failed on purpose to
+  skip a firmware service: sceNetInit, NetCtl, SSL and HTTP start whenever their
+  original conditions hold.
+- **Future host bridge.** The stack keeps one interface boundary, so optional
+  host networking can be added later. That needs its own decision.
+
+**Audit (SceNetPs 3.74).**
+- **Descriptors.** One table of 1024 sockets (0x81031854) serves the whole
+  console. The fd is the table index. Non-game processes take 128–1023
+  round-robin from cursor 895, and games take 0–127. Each socket records its
+  owner pid, and another process's fd is -9.
+- **Per-process state.** The process-create handler 0x81001a78 gives each
+  process a node and a P2P context: port 3658 in network order, a zero key and
+  an empty peer list. Exit and kill (0x810019bc) close the pid's sockets and
+  free both.
+- **sceNetInit.** It needs three calls, and none depends on an interface,
+  registry key or NetCtl:
+  - socket(name, AF_INET, 6, 0): a NULL name is -22, no free fd is -24 and a type
+    without a protosw is -43;
+  - ioctl 0x802450c9: IN, 36 bytes. It stores bytes 16–31 as the process key and
+    adds or refreshes the in-memory peer 127.0.0.1:3658. Nothing is copied out,
+    and a caller without a context gets -28;
+  - close: frees the socket. The key and peer survive until the process ends.
+- **Global control 0x20000020.** It stores a console word (0x8103119c) and
+  returns 0.
+
+**Implementation.**
+- **State.** `KernelObjects::net` holds the console's descriptor table, cursors
+  and control word. `Process::net` holds the per-process context.
+- **Supported calls.** Socket, ioctl and close are modelled for AF_INET type 6.
+- **Stops.** Other domains, types, protocols and ioctls stop. So do the
+  32-socket privilege check and the abort calls.
+- **No host network.** The runtime links no host socket API, and a repository
+  test keeps it that way.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary

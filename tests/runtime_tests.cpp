@@ -1963,6 +1963,62 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             for(auto [fd,cmd,length]:{std::tuple<uint32_t,uint32_t,uint32_t>{3,0x14,4},{0xffffffffu,0x15,4},{0xffffffffu,0x14,8}}){
                 bool stopped=false;try{control(fd,cmd,0x6390,length);}catch(const Fault&){stopped=true;}check(stopped,"other SceNetPs controls stop");
             }
+            model_query.write(0x6390,1,4);
+            check(control(0xffffffffu,0x20000020u,0,4)==uint32_t(-22)&&control(0xffffffffu,0x20000020u,0x6390,4)==0&&k.net.control==1&&model_query.read(0x6390,4)==1,
+                "global control 0x20000020 stores the console word and copies nothing out");
+            k.net.control=0;
+            // D36 SceNetPs sockets: sceNetInit's type-6 socket, P2P key ioctl and close.
+            model_query.imports.emplace(0x3700,Import{0x3700,0x2cbed2c6,0x81a120be,"sceNetSyscallSocket"});
+            model_query.imports.emplace(0x3708,Import{0x3708,0x2cbed2c6,0x310f0725,"sceNetSyscallIoctl"});
+            model_query.imports.emplace(0x3710,Import{0x3710,0x2cbed2c6,0x1ebc2e28,"sceNetSyscallClose"});
+            auto net_call=[&](Machine& m,Cpu& cpu,uint32_t address,uint32_t a,uint32_t b=0,uint32_t c2=0,uint32_t d=0){
+                cpu.r[15]=address;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c2;cpu.r[3]=d;m.service(cpu);return cpu.r[0];};
+            auto socket=[&](uint32_t name,uint32_t domain,uint32_t type,uint32_t protocol){return net_call(model_query,model_cpu,0x3700,name,domain,type,protocol);};
+            auto ioctl=[&](uint32_t fd,uint32_t cmd,uint32_t buffer){return net_call(model_query,model_cpu,0x3708,fd,cmd,buffer);};
+            auto close=[&](uint32_t fd){return net_call(model_query,model_cpu,0x3710,fd);};
+            auto stops=[&](auto call){bool stopped=false;try{call();}catch(const Fault&){stopped=true;}return stopped;};
+            const auto budget=model_query.process_budget;model_query.process_budget=ProcessBudget::other;
+            auto& context=*k.processes.at(1).net;model_query.map(0x6c00,256,6);
+            check(context.port==0x4a0e&&!context.flags&&context.peers.empty()&&k.net.sockets.empty(),"the process-create context holds port 3658 and no key");
+            model_query.write(0x6c00,0,4);std::memcpy(model_query.ptr(0x6c10,12,true),"SceNetLabel",12);
+            check(socket(0,2,6,0)==uint32_t(-22)&&k.net.sockets.empty()&&!context.sockets,"a NULL socket name is -22 before an fd is taken");
+            check(socket(0x6c00,2,6,0)==128&&k.net.sockets.at(128).owner==1&&k.net.sockets.at(128).label.empty()&&context.sockets==1,"the first non-game socket on the console is fd 128");
+            check(socket(0x6c00,2,4,0)==uint32_t(-43)&&!k.net.sockets.contains(129)&&context.sockets==2,"an AF_INET type without protosw is -43 after the fd count was taken");
+            check(socket(0x6c10,2,6,0)==130&&k.net.sockets.at(130).label=="SceNetLabel","the round-robin cursor skips the failed fd and keeps the debug label");
+            check(stops([&]{socket(0x6c00,17,6,0);})&&stops([&]{socket(0x6c00,2,6,17);})&&stops([&]{socket(0x6c00,2,1,0);}),"unaudited domains, protocols and types stop");
+            context.sockets=2;k.net.nongame_cursor=2;
+            std::array<uint8_t,36> request{};for(int i=0;i<16;i++)request[16+i]=uint8_t(0xa0+i);
+            std::memcpy(model_query.ptr(0x6c20,36,true),request.data(),36);
+            check(ioctl(5,0x802450c9u,0x6c20)==uint32_t(-9)&&ioctl(0x400,0x802450c9u,0x6c20)==uint32_t(-9)&&ioctl(0xffffffffu,0x802450c9u,0x6c20)==uint32_t(-9),"unknown descriptors are -9");
+            check(ioctl(128,0x90010000u,0x6c20)==uint32_t(-25)&&ioctl(128,0x802450c9u,0)==uint32_t(-14)&&!context.flags,"ioctl length and buffer are checked before the handler");
+            check(ioctl(128,0x802450c9u,0x6c20)==0&&context.flags==1&&std::equal(context.key.begin(),context.key.end(),request.begin()+16)&&context.peers.size()==1&&
+                context.peers[0].address==0x0100007fu&&context.peers[0].port==0x4a0e&&context.peers[0].local_port==0x4a0e&&context.peers[0].references==1,
+                "0x802450c9 stores the key and registers 127.0.0.1:3658 inside the console");
+            check(ioctl(130,0x802450c9u,0x6c20)==0&&context.peers.size()==1&&context.peers[0].references==2,"the same key refreshes the loopback record");
+            model_query.write(0x6c30,0x11111111u,4);
+            check(ioctl(128,0x802450c9u,0x6c20)==0&&context.peers[0].references==1&&context.peers[0].key[0]==0x11,"a new key replaces the record's key");
+            check(stops([&]{ioctl(128,0x802450c8u,0x6c20);})&&stops([&]{ioctl(128,0xc0206921u,0x6c20);}),"unaudited socket ioctls stop");
+            k.processes.emplace(2,KernelObjects::Process{});k.thread_process[model_query.current]=2;
+            check(ioctl(128,0x802450c9u,0x6c20)==uint32_t(-9)&&close(128)==uint32_t(-9)&&k.processes.at(2).net->peers.empty(),"another process cannot use the descriptor");
+            check(socket(0x6c00,2,6,0)==131&&k.net.sockets.at(131).owner==2,"the fd table is shared by the console");
+            k.processes.at(2).net.reset();
+            check(ioctl(131,0x802450c9u,0x6c20)==uint32_t(-28),"the P2P ioctl needs the caller's context");
+            k.net.sockets.erase(131);k.thread_process[model_query.current]=1;k.processes.erase(2);
+            check(close(128)==0&&!k.net.sockets.contains(128)&&context.sockets==1&&close(128)==uint32_t(-9),"close releases the descriptor and the count");
+            check(context.flags==1&&context.peers.size()==1,"the loopback key outlives the socket");
+            {
+                // A second logical console has its own stack.
+                Machine console;Cpu console_cpu;console.process_budget=ProcessBudget::other;
+                console.imports.emplace(0x3700,Import{0x3700,0x2cbed2c6,0x81a120be,"sceNetSyscallSocket"});
+                console.map(0x6c00,256,6);
+                check(net_call(console,console_cpu,0x3700,0x6c00,2,6,0)==128&&k.net.sockets.size()==1&&console.kernel_objects->processes.at(1).net->peers.empty(),
+                    "logical consoles do not share sockets or loopback records");
+                console.threads.emplace(1,Thread{});console.imports.emplace(0x3718,Import{0x3718,1,1,"sceKernelExitProcess"});
+                net_call(console,console_cpu,0x3718,0);
+                check(console.process_exited&&console.kernel_objects->net.sockets.empty()&&!console.kernel_objects->processes.at(1).net&&k.net.sockets.size()==1,
+                    "process exit closes its own sockets and frees its context");
+            }
+            k.net={};context=KernelObjects::Process::NetContext{};model_query.process_budget=budget;
         }
         for(auto [address,name]:{std::pair<uint32_t,const char*>{0x3120,"_sceKernelCreateTimer"},{0x3130,"sceKernelStartTimer"},{0x3140,"sceKernelStopTimer"},{0x3150,"_sceKernelSetTimerEvent"},{0x3160,"sceKernelDeleteTimer"}})
             model_query.imports.emplace(address,Import{address,0x859a24b1,0,name});

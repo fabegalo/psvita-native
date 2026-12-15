@@ -88,6 +88,14 @@ class RepositoryChecks(unittest.TestCase):
                     self.assertTrue(path.is_relative_to(ROOT), "Link escapes repository")
                     self.assertTrue(path.is_file(), "Local link target does not exist")
 
+    def test_runtime_has_no_host_network(self):
+        # D36: the logical console's SceNetPs stack is internal; the runtime never opens host sockets.
+        host_network = re.compile(r"winsock|ws2_32|wsock32|WSAStartup|sys/socket\.h|netinet/|arpa/inet\.h|\bgetaddrinfo\b|asio", re.I)
+        sources = list((ROOT / "src").glob("*.[ch]pp")) + [ROOT / "CMakeLists.txt"]
+        for source in sources:
+            with self.subTest(source=source.name):
+                self.assertIsNone(host_network.search(source.read_text(encoding="utf-8")), "Runtime reaches the host network")
+
 
 if __name__ == "__main__":
     unittest.main()

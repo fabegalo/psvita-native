@@ -2190,11 +2190,99 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         // global dispatcher 0x810089ec, whose cmd 0x14 (0x81008e16) needs a buffer and len > 3 (-22), stores
         // ksceSblRngPseudoRandomNumber(4) (0x8102a284), copies len bytes out and returns 0. libnet's sceNetInit seeds
         // its private generator with it.
+        // Commands with 0x30000000 bits copy len bytes in (0x81005e28) and 0x2xxxxxxx ones copy nothing out.
+        // Global 0x20000020 (0x81008d32) stores the first word in the console word 0x8103119c and returns 0.
         if(int32_t(r[0])>=0)fault(r[15],r[0],"SceNetPs socket control is not audited");
-        if(r[1]!=0x14)fault(r[15],r[1],"SceNetPs global control command is not audited");
+        if(r[1]!=0x14&&r[1]!=0x20000020u)fault(r[15],r[1],"SceNetPs global control command is not audited");
         if(!r[2]||r[3]<=3)result=uint32_t(-22);
-        else if(r[3]>4)fault(r[15],r[3],"SceNetPs random control beyond 4 bytes copies unaudited kernel buffer bytes");
+        else if(r[3]>4)fault(r[15],r[3],"SceNetPs control beyond 4 bytes uses unaudited kernel buffer bytes");
+        else if(r[1]==0x20000020u){kernel_objects->net.control=read(r[2],4);result=0;}
         else{std::random_device device;const uint32_t value=device();std::memcpy(ptr(r[2],4,true),&value,4);result=0;}
+    }
+    else if(n=="sceNetSyscallSocket"){
+        // D36 SceNetPs 3.74 0x810061c8, core 0x81007488 under lock 0x8102e850: a NULL name is -22; then
+        // 0x81000df0 takes the next free fd round-robin (non-game 128..1023 from [0x8102e004], game 0..127
+        // from [0x8102e01c]), stores the cursor and counts the socket for the caller (0x81000cf4: an
+        // unprivileged process past 31 sockets is -1), and both failures are -24. socreate 0x8100e574 then
+        // finds the protosw (pffindtype for protocol 0; -43 for no entry) and attaches it. The AF_INET
+        // type-6 attach 0x81027dd8 reserves 0x2400/0x1e780 socket bytes under sb_max 524288 and takes a
+        // pcb; it needs no interface. A socreate failure only unlocks: the cursor and count stay advanced.
+        // The name is a 31-character debug label whose copy result is ignored. The fd is the table index.
+        auto& net=kernel_objects->net;const uint32_t pid=process_id(*this,c);
+        auto& context=kernel_objects->processes.at(int(pid)).net;
+        if(!context)fault(r[15],im.nid,"SceNetPs socket from a process without its process-create node");
+        if(!r[0])result=uint32_t(-22);
+        else{
+            if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
+            const bool game=process_budget==ProcessBudget::full_game;
+            auto& cursor=game?net.game_cursor:net.nongame_cursor;
+            const uint32_t span=game?128:896,base=game?0:128;
+            std::optional<uint32_t> index;
+            for(uint32_t i=1;i<=span&&!index;i++)if(!net.sockets.contains(int(base+(cursor+i)%span)))index=(cursor+i)%span;
+            if(!index)result=uint32_t(-24);
+            else{
+                cursor=*index;
+                if(!game){
+                    context->limit_checked=true;
+                    if(context->sockets>31&&!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"SceNetPs 32-socket limit needs the unaudited ACMgr root-program check");
+                }
+                context->sockets++;context->most_sockets=std::max(context->most_sockets,context->sockets);
+                const uint32_t domain=r[1],type=r[2],protocol=r[3];
+                if(domain!=2)fault(r[15],domain,"SceNetPs socket domains other than AF_INET are not audited");
+                if(protocol)fault(r[15],protocol,"SceNetPs pffindproto (nonzero protocol) is not audited");
+                if(type==0||type==4||type==5||type==8||type>10)result=uint32_t(-43);
+                else if(type!=6)fault(r[15],type,"SceNetPs AF_INET socket type other than 6 is not audited");
+                else{
+                    std::string label;
+                    for(uint32_t i=0;i<31;i++){const auto byte=read(r[0]+i,1);if(!byte)break;label+=char(byte);}
+                    net.sockets.emplace(int(base+*index),KernelObjects::NetSocket{pid,uint16_t(type),label});
+                    result=base+*index;
+                }
+            }
+        }
+    }
+    else if(n=="sceNetSyscallIoctl"||n=="sceNetSyscallClose"){
+        // D36 SceNetPs 3.74 descriptor lookup 0x8100123c: fd >= 1024 (unsigned), an empty slot or a socket of
+        // another pid (so+192) is -9. The abort bitmaps (-162/-163) are set only by abort calls, which stop.
+        auto& net=kernel_objects->net;const uint32_t pid=process_id(*this,c);
+        const auto socket=net.sockets.find(int(r[0]));
+        if(r[0]>=0x400||socket==net.sockets.end()||socket->second.owner!=pid)result=uint32_t(-9);
+        else if(n=="sceNetSyscallClose"){
+            // 0x810065b8 (no pool check) -> 0x810084e8: soclose runs the type-6 PRU_DETACH 0x81027e4e, which
+            // frees only the pcb; 0x810010fc clears the slot and the caller's count. The P2P key and peer
+            // records stay with the process until it ends.
+            if(socket->second.type!=6)fault(r[15],socket->second.type,"SceNetPs close of a non-type-6 socket is not audited");
+            net.sockets.erase(socket);
+            auto& context=kernel_objects->processes.at(int(pid)).net;if(context&&context->sockets)context->sockets--;
+            result=0;
+        }
+        else{
+            // 0x81006580 -> core 0x8100838c: BSD _IOC; a length above 0x1000 is -25; IN copies len bytes
+            // (a NULL buffer is -14); groups 'i' and 'r' go to the interface and route ioctls, the rest to
+            // the protosw usrreq PRU_CONTROL. Type 6 (0x81027c94) needs the caller's P2P context (-28).
+            // 0x802450c9 (IN, 36 bytes, 'P' 0xc9) stores buf[16..31] as the process key, sets flag bit 0 and
+            // adds or refreshes the peer 127.0.0.1:3658 with that key (0x810270c8, memory only). Returns 0.
+            const uint32_t cmd=r[1],length=(cmd>>16)&0x1fff;
+            if(length>0x1000)result=uint32_t(-25);
+            else if((cmd&0x80000000u)&&length&&!r[2])result=uint32_t(-14);
+            else{
+                const uint8_t group=uint8_t(cmd>>8);
+                if(group=='i'||group=='r')fault(r[15],cmd,"SceNetPs interface and route ioctls are not audited");
+                if(socket->second.type!=6||cmd!=0x802450c9u)fault(r[15],cmd,"SceNetPs socket ioctl is not audited");
+                std::array<uint8_t,36> buffer;std::memcpy(buffer.data(),ptr(r[2],36),36);
+                auto& context=kernel_objects->processes.at(int(pid)).net;
+                if(!context)result=uint32_t(-28);
+                else{
+                    std::memcpy(context->key.data(),buffer.data()+16,16);context->flags|=1;
+                    // 0x81027064: 127.0.0.1 is found by address, port and flag 0 whatever the interface list holds.
+                    auto peer=std::find_if(context->peers.begin(),context->peers.end(),[](const auto& p){return p.address==0x0100007fu&&p.port==0x4a0e;});
+                    if(peer==context->peers.end())context->peers.insert(context->peers.begin(),{0x0100007fu,0x4a0e,context->port,context->key,1});
+                    else if(peer->key==context->key)peer->references++;
+                    else{peer->key=context->key;peer->references=1;}
+                    result=0;
+                }
+            }
+        }
     }
     else if(n=="sceKernelCheckDipsw"){
         // Sysmem 3.74: bits 0x40-0xff need capability bit 1 (the system-program bit); every refusal is 0x80021001.
@@ -3076,6 +3164,9 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
     }
     else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){
         if(kernel_objects->power_locks)fault(r[15],im.nid,"process exit with power locks requires original power/process-storage cleanup");
+        // D36 SceNetPs exit handler 0x810019bc closes the pid's sockets, then frees its P2P context and node.
+        const uint32_t pid=process_id(*this,c);std::erase_if(kernel_objects->net.sockets,[&](const auto& s){return s.second.owner==pid;});
+        kernel_objects->processes.at(int(pid)).net.reset();
         for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }
     else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){

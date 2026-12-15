@@ -30,7 +30,14 @@ struct KernelObjects {
         // zeroed with the record. Only host panel frames (D25) advance them.
         struct TouchSample {uint64_t timestamp=0;uint32_t status=0,reports=0;};
         struct TouchRing {std::array<TouchSample,64> samples{};uint32_t next=0;};
-        std::array<TouchRing,2> touch_rings{};};
+        std::array<TouchRing,2> touch_rings{};
+        // D36 SceNetPs 3.74 per-process state. Its process-create handler 0x81001a78 adds the node
+        // (0x81000c78: socket count at +20, maximum at +32) and the P2P context 0x81028b88
+        // (port 3658 in network order, zero key and flags, empty peer list). Exit 0x810019bc drops both.
+        struct NetPeer {uint32_t address;uint16_t port,local_port;std::array<uint8_t,16> key{};uint32_t references=1;};
+        struct NetContext {uint32_t sockets=0,most_sockets=0;bool limit_checked=false;uint16_t port=0x4a0e;
+            std::array<uint8_t,16> key{};uint32_t flags=0;std::vector<NetPeer> peers;};
+        std::optional<NetContext> net=NetContext{};};
     std::map<int,Process> processes{{1,{}}};
     // SceTouch 3.74 BSS buffer 0x81009a78: 64 SceTouchData records shared by
     // every caller; fields a sample does not rewrite keep earlier bytes.
@@ -179,6 +186,13 @@ struct KernelObjects {
     // (0 none, 1 shared, 2 reserved, 3 exclusive). The last close of the file drops the record.
     struct FileLock {uint32_t owner;int level=0;};
     std::map<std::string,FileLock> file_locks;
+    // D36 SceNetPs 3.74 console stack, volatile like the kernel's: descriptor table 0x81031854 (fd 0..1023,
+    // each socket with its owner pid at so+192), the round-robin cursors [0x8102e004] (non-game fds
+    // 128..1023) and [0x8102e01c] (game fds 0..127), and the global control word 0x8103119c.
+    // It has no host interface: nothing here opens a host socket or sends a packet.
+    struct NetSocket {uint32_t owner;uint16_t type;std::string label;};
+    struct NetStack {std::map<int,NetSocket> sockets;uint32_t nongame_cursor=0x37f,game_cursor=0x7f,control=0;};
+    NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};
     std::map<int,MountEvent> mount_events;

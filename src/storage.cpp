@@ -225,13 +225,13 @@ uint64_t WritableMount::data_length(const Entry& entry) const{return entry.direc
 // Entry-set placement of 0x810110a8 in the parent of `components`: first fit over contiguous free slots (deleted
 // entries) before the 0x00 end marker; otherwise the set starts at the free run ending at the marker and a new
 // marker is written after it. Growth is one cluster per slot written past the directory (0x8100ffd4).
-WritableMount::Placement WritableMount::place(const std::vector<std::string>& components) const{
+WritableMount::Placement WritableMount::place(const std::vector<std::string>& components,const std::string& moving) const{
     const auto parent=key({components.begin(),components.end()-1});
     uint64_t clusters=root_clusters,end=root_end;
     std::vector<std::pair<uint64_t,uint64_t>> used;
     if(parent.empty()){if(volume.root_reserved)used.emplace_back(0,volume.root_reserved);}
     else{const auto& owner=entries.at(parent);clusters=owner.clusters;end=owner.end;}
-    for(const auto& [k,entry]:entries)if(k!=key(components)&&parent_key(k)==parent)used.emplace_back(entry.slot,entry.slot+entry_slots(split(entry.path).back()));
+    for(const auto& [k,entry]:entries)if(k!=key(components)&&k!=moving&&parent_key(k)==parent)used.emplace_back(entry.slot,entry.slot+entry_slots(split(entry.path).back()));
     std::sort(used.begin(),used.end());
     const auto need=entry_slots(components.back());
     uint64_t cursor=0;
@@ -531,6 +531,39 @@ void WritableMount::remove_directory(const std::vector<std::string>& components)
     begin({});
     entries.erase(key(components));
     commit();
+}
+
+const WritableMount::Entry& WritableMount::rename(const std::vector<std::string>& from,const std::vector<std::string>& to){
+    const auto* source=find(from);
+    const auto old_key=key(from),new_key=key(to);
+    if(!source||to.empty()||find(to)||!std::all_of(to.begin(),to.end(),valid_name))throw Fault("writable partition rename precondition failed");
+    std::string path;
+    if(to.size()>1){
+        const auto* owner=find({to.begin(),to.end()-1});
+        if(!owner||!owner->directory)throw Fault("writable partition rename precondition failed");
+        path=owner->path+'/';
+    }
+    path+=to.back();
+    const auto old_path=source->path;
+    // exFAT 3.74 has no check against moving a directory below itself; its on-disk outcome is not established.
+    if(new_key.starts_with(old_key+'/'))throw Fault("moving a directory into its own subtree is not established (0x810056a8)");
+    // The old set's slots are free before the insert (delete first, 0x810123f0, then 0x810110a8).
+    const auto at=place(to,old_key);
+    grow(to,at,0);
+    begin({});
+    std::vector<std::pair<std::string,Entry>> moved;
+    for(auto it=entries.begin();it!=entries.end();){
+        if(it->first==old_key||it->first.starts_with(old_key+'/')){
+            auto entry=it->second;
+            entry.path=path+entry.path.substr(old_path.size());
+            moved.emplace_back(new_key+it->first.substr(old_key.size()),entry);
+            it=entries.erase(it);
+        }else ++it;
+    }
+    for(auto& [k,entry]:moved){if(k==new_key)entry.slot=at.slot;entries.emplace(k,std::move(entry));}
+    commit_placement(to,at);
+    commit();
+    return entries.at(new_key);
 }
 
 uint64_t WritableMount::read(const Entry& file,uint64_t offset,void* buffer,uint64_t length) const{

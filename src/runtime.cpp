@@ -325,6 +325,66 @@ static uint32_t vfs_remove(Machine& m,Cpu& c,uint32_t nid,const std::string& pat
     mount.remove_file(*existing);
     return 0;
 }
+// IoFileMgr 3.74 rename worker 0x81009278 on ur0. The old path follows the remove walk: parent missing or read-refused
+// ENOENT, a file used as a directory ENOTDIR, parent ACMgr mask 3 EACCES, source missing or read-refused ENOENT. A new
+// path with neither ':' nor a leading '/' is a bare name in the same directory (any '/' or anything but one component
+// is EINVAL). A full new path is parsed and walked the same way; no components return 0. Another mount is EPERM
+// 0x80010001, an existing destination of any type (also a case variant of the source) is EEXIST. exFAT 0x810056a8
+// deletes the old entry set and inserts the new one, keeping size, clusters, attribute and times; open descriptors
+// follow the entry.
+static uint32_t vfs_rename(Machine& m,Cpu& c,uint32_t nid,const std::string& from,const std::string& to){
+    VfsPath source;
+    if(auto error=parse_vfs_path(from,source))return error;
+    if(auto error=unmounted_media(m,c,nid,source.device))return *error;
+    auto& k=*m.kernel_objects;
+    if(source.device!="ur0")m.fault(c.r[15],nid,("rename on this device is not audited: "+source.device).c_str());
+    if(!k.ur0)m.fault(c.r[15],nid,"console has no writable ur0 partition (D34)");
+    if(source.components.empty())return 0;
+    if(source.components.size()<2)m.fault(c.r[15],nid,"rename in the partition root needs its root attribute, which is not audited");
+    auto& mount=*k.ur0;
+    exfat_check_path(m,c,nid,source.components);
+    auto walk=[&](const std::vector<std::string>& components)->uint32_t{
+        const WritableMount::Entry* parent=nullptr;
+        for(std::size_t depth=1;depth<components.size();depth++){
+            parent=exfat_find(m,c,nid,mount,{components.begin(),components.begin()+depth});
+            if(!parent)return 0x80010002u;
+            if(!parent->directory)return 0x80010014u;
+            if(!acmgr_allows(m,c,nid,parent->attribute,1))return 0x80010002u;
+        }
+        return acmgr_allows(m,c,nid,parent->attribute,3)?0:0x8001000du;
+    };
+    if(auto error=walk(source.components))return error;
+    const auto* existing=exfat_find(m,c,nid,mount,source.components);
+    if(!existing||!acmgr_allows(m,c,nid,existing->attribute,1))return 0x80010002u;
+    std::vector<std::string> target;
+    const auto first=to.find_first_not_of(' ');
+    const std::string trimmed=first==std::string::npos?std::string():to.substr(first);
+    if(trimmed.find(':')==std::string::npos&&!trimmed.starts_with('/')){
+        // 0x810096b6: the splitter keeps leading spaces and drops "." and "..", leaving no component.
+        if(to.find('/')!=std::string::npos||to.empty()||to=="."||to=="..")return 0x80010016u;
+        target.assign(source.components.begin(),source.components.end()-1);target.push_back(to);
+    }else{
+        VfsPath destination;
+        if(auto error=parse_vfs_path(to,destination))return error;
+        if(auto error=unmounted_media(m,c,nid,destination.device))return *error;
+        if(destination.components.empty())return 0;
+        if(destination.device!="ur0")m.fault(c.r[15],nid,("rename to another device is not audited: "+destination.device).c_str());
+        if(destination.components.size()<2)m.fault(c.r[15],nid,"rename into the partition root needs its root attribute, which is not audited");
+        exfat_check_path(m,c,nid,destination.components);
+        if(auto error=walk(destination.components))return error;
+        target=destination.components;
+    }
+    exfat_check_path(m,c,nid,target);
+    if(const auto* present=exfat_find(m,c,nid,mount,target)){
+        if(!acmgr_allows(m,c,nid,present->attribute,1))m.fault(c.r[15],nid,"rename onto a read-refused entry is not audited");
+        return 0x80010011u;
+    }
+    const auto old_key=mount.key(source.components),new_key=mount.key(target);
+    mount.rename(source.components,target);
+    for(auto& [fd,handle]:k.writable_handles)
+        if(handle.key==old_key||handle.key.starts_with(old_key+'/'))handle.key=new_key+handle.key.substr(old_key.size());
+    return 0;
+}
 static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t flags,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
@@ -2333,6 +2393,17 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
         else if(auto error=parse_vfs_path(path,target))result=error;
         else result=vfs_remove(*this,c,im.nid,path);
+    }
+    else if(n=="_sceIoRename"){
+        // IoFileMgr 3.74 0x81001c98 copies the old path, then the new one (0x400 bytes each, unterminated: 0x8002710b),
+        // resolves both through FIOS (identity without overlays), and ksceIoRename 0x81000cf0 pre-checks only the old
+        // path with 0x81011ee8 (neither ':' nor a leading '/': 0x80010016).
+        if(!r[0]||!r[1])fault(r[15],im.nid,"null rename path is not audited");
+        auto copy=[&](uint32_t at,std::string& out){for(unsigned i=0;i<0x400;i++){auto byte=read(at+i,1);if(!byte)return true;out+=char(byte);}return false;};
+        std::string from,to;
+        if(!copy(r[0],from)||!copy(r[1],to))result=0x8002710bu;
+        else if(!from.starts_with('/')&&from.find(':')==std::string::npos)result=0x80010016u;
+        else result=vfs_rename(*this,c,im.nid,from,to);
     }
     else if(n=="sceRegMgrSetKeys"){
         // RegMgr 3.74 SDK syscall 0x8100cdfc: the GetKeys copy-in checks, then core 0x8100445c resolves,

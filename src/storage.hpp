@@ -86,10 +86,14 @@ struct WritableMount {
     void remove_file(const Entry& file);
     // Removes an empty directory (metadata only).
     void remove_directory(const std::vector<std::string>& components);
+    // exFAT rename 0x810056a8: the old entry set is deleted, then a set under the new name is inserted in the
+    // destination directory with the same size, clusters, attribute and times; a directory moves with its contents.
+    // Returns the moved entry.
+    const Entry& rename(const std::vector<std::string>& from,const std::vector<std::string>& to);
 
 private:
     struct Placement {uint64_t slot,end,clusters;};
-    Placement place(const std::vector<std::string>& components) const;
+    Placement place(const std::vector<std::string>& components,const std::string& moving={}) const;
     uint32_t space_for(const Entry& file,uint64_t end) const;
     void grow(const std::vector<std::string>& components,const Placement& at,uint64_t reserved) const;
     void commit_placement(const std::vector<std::string>& components,const Placement& at);

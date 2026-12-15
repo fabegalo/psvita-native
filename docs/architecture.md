@@ -927,7 +927,7 @@ partition's name-equivalence rule as a parameter, so later writable partitions
 can reuse it with their own decisions. A later import of a real `ur0:` would
 supply both parts.
 
-**Transactions.** Every mutation (mkdir, create, write, truncate, remove, rmdir)
+**Transactions.** Every mutation (mkdir, create, write, truncate, remove, rmdir, rename)
 is one transaction:
 1. An undo journal is written beside the manifest and made durable. It holds the
    previous manifest plus, for each touched object, either "remove" or the
@@ -1050,7 +1050,9 @@ never reads r3:
 - pread/pwrite, ioctl and getstat-by-fd on `ur0:` descriptors.
 - Other sync flags, mode 0x1000000, and the ACMgr application-level permission
   check.
-- Rename and directory listing, which are not audited yet.
+- Directory listing, which is not audited yet.
+- Rename into or out of the partition root, onto a read-refused entry, to
+  another device, or of a directory into its own subtree.
 - Descriptor limits, which are not modelled. Capacity follows D35.
 
 Alternatives: (b) import the maintainer's own `ur0:` image (exact state, but it
@@ -1099,6 +1101,25 @@ its exFAT DataLength (D35).
 
 Removing a file that is still open renames it to `SCEDEL~…` and deletes it on
 the last close. That path is not implemented and stops.
+
+**Rename.** `_sceIoRename` (0x81001c98, worker 0x81009278) copies the old path,
+then the new one, and pre-checks only the old path:
+1. Walk to the source and check its parent. A missing or read-refused parent or
+   source is 0x80010002, and a file used as a directory 0x80010014. A parent
+   refused by ACMgr mask 3 is 0x8001000d.
+2. Resolve the new path. With neither `:` nor a leading `/` it is a bare name in
+   the same directory: any `/`, or anything other than one component, is
+   0x80010016. A full path walks and checks its parent the same way, and with no
+   components it returns 0. Another mount is 0x80010001.
+3. Check the destination. One that exists is 0x80010011, whatever its type,
+   including a case variant of the source.
+
+Nothing is ever replaced. exFAT 0x810056a8 deletes the old entry set first, then
+inserts the new one under the D35 placement rules. The entry keeps its size,
+clusters, attribute and times, and no parent time changes. A directory moves
+with its contents, and open descriptors follow the entry. When the insert finds
+no space, 3.74 leaves the source deleted with its clusters still allocated; that
+case stops here.
 
 **Access checks.** Every ACMgr check (walk, parent, open, read, write) goes
 through ACMgr 0x810014e8 with the entry's exFAT attribute. The permission for

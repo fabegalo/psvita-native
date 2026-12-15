@@ -151,6 +151,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             bool stopped=false;try{mount.create_file({"h"},6,5);mount.create_file({"i"},6,5);mount.create_file({"j"},6,5);mount.create_file({"k"},6,5);}catch(const Fault&){stopped=true;}
             check(stopped&&mount.root_end<32,"directory growth without space stops instead of guessing the partial entry set");
             check(mount.resize(small,1,nullptr)==0&&mount.free_clusters()==before+1,"shrinking frees the tail clusters");
+            for(int stage=1;stage<=3;stage++){
+                static int crash_at;crash_at=stage;
+                WritableMount::checkpoint=[](int at){if(at==crash_at)throw Fault("simulated termination");};
+                bool interrupted=false;try{mount.rename({"f"},{"c","f2"});}catch(const Fault&){interrupted=true;}
+                WritableMount::checkpoint=nullptr;
+                mount=WritableMount::open(third,fold_ascii);
+                check(interrupted&&mount.find({"f"})&&!mount.find({"c","f2"})&&mount.find({"c"})->end==0,"an interrupted rename is rolled back");
+            }
+            mount.rename({"f"},{"c","f2"});
+            check(mount.find({"c","f2"})->slot==0&&mount.find({"c"})->end==3&&mount.find({"c","f2"})->size==1,"a rename inserts the set in the destination directory");
             auto again=WritableMount::open(third,fold_ascii);
             check(again.used_clusters()==mount.used_clusters()&&again.volume.origin=="virtual"&&again.root_end==mount.root_end,"the volume and its allocation persist");
             std::ofstream(base/"third"/"ur0.entries")<<"psvn-exfat-entries 2\nnext 1\n";
@@ -1007,7 +1017,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         }
         // D34 file I/O (IoFileMgr 3.74 vfsOpen 0x81008b35, vfsRead/vfsWrite, ksceVopLseek, vfsClose).
         (*capability)[0]=0x40;
-        unsigned at=0x3a14;
+        unsigned at=0x7000; // a private import range: other tests own the low addresses
         auto call=[&](const char* name,std::initializer_list<uint32_t> args){
             ipc.imports.insert_or_assign(at,Import{at,1,1,name}); // a stopped call leaves at unchanged
             unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
@@ -1076,6 +1086,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(remove("ur0:SHELL/R.DAT")==0&&!k.ur0->find({"shell","r.dat"})&&!WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"}),
               "a closed file is removed in any case and the removal persists");
         check(remove("ur0:shell/r.dat")==0x80010002u,"a removed file is gone");
+        {
+            // IoFileMgr 3.74 rename worker 0x81009278 and exFAT 0x810056a8.
+            auto rename=[&](const char* from,const char* to){
+                std::memcpy(ipc.ptr(0x30000,std::strlen(from)+1,true),from,std::strlen(from)+1);std::memcpy(ipc.ptr(0x30600,std::strlen(to)+1,true),to,std::strlen(to)+1);
+                return call("_sceIoRename",{0x30000,0x30600});};
+            const auto tmp=open("ur0:shell/f.tmp",0x203);call("sceIoWrite",{tmp,0x30800,data("db")});
+            const auto* staged=k.ur0->find({"shell","f.tmp"});const auto slot=staged->slot;const auto object=staged->object;
+            check(rename("ur0:shell/missing","ur0:shell/x")==0x80010002u&&rename("ur0:nope/a","ur0:shell/x")==0x80010002u&&rename("shell/f.tmp","ur0:x")==0x80010016u,
+                  "a missing source or parent is ENOENT; an old path without a device is EINVAL");
+            check(rename("ur0:shell/f.tmp","ur0:shell/tabpaper")==0x80010011u&&rename("ur0:shell/f.tmp","F.TMP")==0x80010011u,"an existing destination, a case variant included, is EEXIST");
+            check(rename("ur0:shell/f.tmp","a/b")==0x80010016u&&rename("ur0:shell/f.tmp","..")==0x80010016u&&rename("ur0:shell/f.tmp","ur0:")==0,
+                  "a bare name with '/' or no component is EINVAL; a full path without components does nothing");
+            k.media_empty=std::set<std::string>{"mcd","gcd"};
+            check(rename("ur0:shell/f.tmp","ux0:f")==0x80010013u,"an unmounted destination device is ENODEV");
+            k.media_empty.reset();
+            check(rename("ur0:shell/f.tmp","f.db")==0&&!k.ur0->find({"shell","f.tmp"}),"a bare name renames within the directory");
+            const auto* renamed=k.ur0->find({"SHELL","F.DB"});
+            check(renamed&&renamed->path=="shell/f.db"&&renamed->slot==slot&&renamed->object==object&&renamed->size==2,
+                  "the entry keeps its object, size and times and reuses its own freed slots");
+            check(call("sceIoWrite",{tmp,0x30800,data("!")})==1&&k.ur0->find({"shell","f.db"})->size==3,"an open descriptor follows the renamed entry");
+            call("sceIoClose",{tmp});
+            check(rename("ur0:shell/tabpaper","ur0:app/tabpaper")==0&&k.ur0->find({"app","tabpaper"})&&k.ur0->find({"app","tabpaper"})->directory,"a directory moves to another parent");
+            k.ur0->make_directory({"app","tabpaper","inner"},6,1);
+            check(rename("ur0:app/tabpaper","ur0:app/tp2")==0&&k.ur0->find({"app","tp2","inner"})&&!k.ur0->find({"app","tabpaper"}),"a directory moves with its contents");
+            auto reopened=WritableMount::open(base/"ur0",fold_ascii);
+            check(reopened.find({"app","tp2","inner"})&&reopened.find({"shell","f.db"})&&reopened.find({"shell","f.db"})->size==3,"renames persist");
+            stopped=false;try{rename("ur0:app/tp2","ur0:app/tp2/inner/x");}catch(const Fault&){stopped=true;}
+            check(stopped&&k.ur0->find({"app","tp2"}),"moving a directory into itself stops");
+        }
         // ACMgr 0x810014e8 tables 0x81002864 (levels 0x40/0x80) and 0x81002834 (levels 0x10/0x20).
         check(mkdir("ur0:locked",0x104)==0&&k.ur0->find({"locked"})->attribute==5&&mkdir("ur0:friends",0x106)==0&&k.ur0->find({"friends"})->attribute==4,
               "system modes 0x104 and 0x106 map to attributes 5 and 4");

@@ -489,7 +489,8 @@ an incomplete partition and never repairs one. Own regressions cover:
 - rollback of writes, creates and removals interrupted at each transaction stage,
   and cleanup of a committed removal's leftover;
 - refusal of external changes;
-- mkdir, open and remove error codes, including `RDWR|CREAT` keeping contents
+- mkdir, open, remove and rename error codes (EEXIST without replacement,
+  bare names, slot reuse, directory moves, descriptors following a rename), including `RDWR|CREAT` keeping contents
   and ENOTDIR below a file;
 - read/write positions, O_APPEND, zero-filled gaps, lseek limits, truncation,
   and unmounted card devices;

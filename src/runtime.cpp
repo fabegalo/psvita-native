@@ -1020,6 +1020,15 @@ static void write_frame(const Machine& m){
     evidence<<std::dec<<"gxm_initialized="<<gxm.initialized<<" gxm_fills="<<gxm.fills<<" gxm_copies="<<gxm.copies<<" gxm_pixels="<<gxm.pixels<<"\n";
     evidence<<"gxm_scenes="<<gxm.scenes<<" gxm_draws="<<gxm.draws<<" gxm_vertices="<<gxm.vertices<<" gxm_fragments="<<gxm.fragments<<" gxm_displayed="<<gxm.displayed<<"\n";
     if(auto thread=threads.find(current);thread!=threads.end())evidence<<"thread="<<current<<" priority=0x"<<std::hex<<thread->second.priority<<" lr=0x"<<thread->second.cpu.r[14]<<" r0=0x"<<thread->second.cpu.r[0]<<" r1=0x"<<thread->second.cpu.r[1]<<" r2=0x"<<thread->second.cpu.r[2]<<" r3=0x"<<thread->second.cpu.r[3]<<" sp=0x"<<thread->second.cpu.r[13]<<std::dec<<" threads="<<threads.size()<<"\n";
+    // Every guest thread: state, wake deadline, pc/lr and, when parked on a service, its import name.
+    for(const auto& [id,thread]:threads){
+        static constexpr const char* states[]={"ready","waiting","exited","dormant"};
+        const auto service=imports.find(thread.cpu.r[15]&~1u);
+        evidence<<std::dec<<"guest_thread="<<id<<" state="<<states[thread.state]<<" wake="<<thread.wake<<std::hex<<" priority=0x"<<thread.priority
+                <<" pc=0x"<<thread.cpu.r[15]<<" lr=0x"<<thread.cpu.r[14]<<" sp=0x"<<thread.cpu.r[13]
+                <<" service="<<(service!=imports.end()?service->second.name:std::string("-"))<<std::dec<<"\n";
+    }
+    evidence<<"guest_microseconds="<<microseconds<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";

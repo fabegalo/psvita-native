@@ -248,6 +248,11 @@ struct KernelObjects {
     // A timed wait keeps the user timeout address and its absolute deadline in system-time microseconds.
     struct SemaWaiter {int sema;uint32_t need;bool callbacks,granted;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;bool expired=false;uint32_t remaining=0;};
     std::map<int,SemaWaiter> sema_waiters;
+    // ThreadMgr 3.74 mutex waiters (wait type 0x40). The queue position is fixed when the thread queues: by
+    // priority then arrival with attribute 0x2000 (0x810100f8), arrival otherwise.
+    struct MutexWaiter {int mutex;uint32_t count;int priority;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;
+        bool granted=false,expired=false;uint32_t remaining=0;};
+    std::map<int,MutexWaiter> mutex_waiters;
     std::map<uint32_t,LwCond> lwconds;
     struct MessagePipe {
         std::string name;

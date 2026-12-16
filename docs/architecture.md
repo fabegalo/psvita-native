@@ -1612,6 +1612,26 @@ Attribute 0x80 publishes the name. Priority-ceiling mutexes stop.
 `sceKernelOpenMutex` (0x8102d670) and `sceKernelCloseMutex` (0x8102c350) have
 the semaphore shape.
 
+`_sceKernelLockMutex` (0x8102a918, core 0x8100d79c) and `sceKernelUnlockMutex`
+(0x8102d81c, 0x8100e6cc) wait like semaphores:
+- The timeout word is copied in first and written back on every exit.
+- A count of 0 or less, or above 1 on a non-recursive mutex, is 0x8002000f, checked
+  before ownership. The owner adds to a recursive count (0x80028143 on overflow).
+- The caller takes an unowned mutex when nobody waits, or under attribute 0x2000
+  when it strictly outranks the head waiter. Otherwise it queues with its count.
+- The queue position is fixed on entry: by priority then arrival with 0x2000,
+  arrival otherwise (0x810100f8).
+- Unlock to zero hands the mutex straight to the head waiter, with that waiter's
+  count. It wakes with 0, and a timed waiter gets the time left.
+- Expiry returns 0x80028005 with no time left; the rescan (0x8100d754) then
+  hands an unowned mutex to the head waiter.
+- No waiter raises the owner's priority.
+
+Relocking an owned non-recursive mutex, unlocking by a non-owner and over-release
+take 0x8002 or 0xc002 error forms by a TPIDRURO bit not audited, so they stop.
+Exiting threads release their mutexes (0x8100dda0); that is not implemented, and
+waiting on an exited owner stops. CB locks stop as unimplemented imports.
+
 `sceKernelOpenMsgPipe` (0x81016340), `sceKernelOpenSema` (0x8102d468) and
 `sceKernelOpenEventFlag` (0x8102d1a8) check:
 - the exact class: another published class is 0x80024508 for a pipe and

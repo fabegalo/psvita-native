@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -1690,6 +1690,46 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         }else throw Fault("unexpected module-load PC");
     };
     loading.run(0x1001,1);check(load_checked&&load_starts==1,"original load then start runs module_start once");
+    {
+        // ThreadMgr 3.74 mutex contention (core 0x8100d79c, unlock 0x8100e6cc): queued waiters, direct hand-off with
+        // the waiter's own count, priority order with attribute 0x2000, expiry with 0x80028005 and the rescan.
+        Machine locks;locks.map(0x1000,4096,6);
+        locks.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
+        locks.imports.emplace(0x3010,Import{0x3010,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
+        const int a=locks.create_thread(0x2001,4096,0x60),b=locks.create_thread(0x2001,4096,0x60),d=locks.create_thread(0x2001,4096,0x50);
+        locks.mutexes[700]=Machine::Mutex{a,1,false,"fifo",0,0};locks.mutexes[701]=Machine::Mutex{a,1,true,"prio",0x2002,0};
+        auto& waiters=locks.kernel_objects->mutex_waiters;Cpu call;
+        auto lock=[&](int thread,uint32_t uid,uint32_t count,uint32_t timeout=0){locks.current=thread;call.r[15]=0x3000;call.r[14]=0x4000;call.r[0]=uid;call.r[1]=count;call.r[2]=timeout;locks.service(call);return call.r[0];};
+        auto unlock=[&](int thread,uint32_t uid,uint32_t count){locks.current=thread;Cpu other;other.r[15]=0x3010;other.r[14]=0x4000;other.r[0]=uid;other.r[1]=count;locks.service(other);return other.r[0];};
+        check(lock(b,700,0)==0x8002000fu&&lock(b,700,2)==0x8002000fu&&unlock(a,700,2)==0x8002000fu,"mutex counts are checked before ownership");
+        bool stopped=false;try{lock(a,700,1);}catch(const Fault&){stopped=true;}check(stopped,"relocking an owned non-recursive mutex stops on its unaudited error form");
+        lock(b,700,1);check(locks.threads.at(b).state==Thread::waiting&&call.r[15]==0x3000&&waiters.at(b).count==1,"a held mutex blocks with the PC on the import stub");
+        lock(d,700,1);
+        check(!unlock(a,700,1)&&locks.mutexes.at(700).owner==b&&waiters.at(b).granted&&locks.threads.at(b).state==Thread::ready&&locks.threads.at(d).state==Thread::waiting,
+              "FIFO hands the mutex to the first waiter even when a later one outranks it");
+        check(lock(b,700,1)==0&&call.r[15]==0x4000&&!waiters.contains(b),"the new owner re-enters and returns 0");
+        check(!unlock(b,700,1)&&locks.mutexes.at(700).owner==d&&lock(d,700,1)==0&&!unlock(d,700,1)&&!locks.mutexes.at(700).owner,"the hand-off continues down the queue");
+        check(!lock(a,701,2)&&locks.mutexes.at(701).count==3,"the owner adds to a recursive count");
+        lock(b,701,2);lock(d,701,1);
+        check(!unlock(a,701,2)&&locks.mutexes.at(701).owner==a&&!unlock(a,701,1)&&locks.mutexes.at(701).owner==d&&locks.mutexes.at(701).count==1&&!waiters.at(b).granted,
+              "attribute 0x2000 serves the higher priority first, with its own count");
+        lock(d,701,1);check(!unlock(d,701,1)&&locks.mutexes.at(701).owner==b&&locks.mutexes.at(701).count==2,"the lower priority waiter takes the mutex next");
+        lock(b,701,2);unlock(b,701,2);
+        // Timed waits: the deadline is absolute; expiry returns 0x80028005 with no time left, and a hand-off writes the time left.
+        locks.mutexes.at(700).owner=a;locks.mutexes.at(700).count=1;
+        locks.write(0x1100,500,4);locks.microseconds=1000;lock(b,700,1,0x1100);locks.write(0x1104,800,4);lock(d,700,1,0x1104);
+        check(waiters.at(b).deadline==1500&&locks.threads.at(b).wake==1500,"a timed mutex wait arms an absolute deadline");
+        locks.microseconds=1499;expire_mutex_waits(locks);check(!waiters.at(b).expired,"no early mutex expiry");
+        locks.microseconds=1500;expire_mutex_waits(locks);
+        check(waiters.at(b).expired&&locks.mutexes.at(700).owner==a&&!waiters.at(d).granted,"expiry leaves the queue without taking an owned mutex");
+        check(lock(b,700,1,0x1100)==0x80028005u&&!locks.read(0x1100,4),"the expired lock returns 0x80028005 with no time left");
+        locks.microseconds=1600;
+        check(!unlock(a,700,1)&&lock(d,700,1,0x1104)==0&&locks.read(0x1104,4)==200&&locks.mutexes.at(700).owner==d,"a hand-off writes back the time left");
+        unlock(d,700,1);locks.write(0x1100,0,4);
+        check(!lock(b,700,1,0x1100)&&locks.mutexes.at(700).owner==b,"a zero timeout takes an unowned mutex");
+        locks.threads.at(b).state=Thread::exited;stopped=false;try{lock(a,700,1);}catch(const Fault&){stopped=true;}
+        check(stopped,"waiting on a mutex held by an exited thread stops before the unimplemented exit release");
+    }
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
     const std::string header="psvn-registry 3 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";

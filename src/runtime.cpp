@@ -757,6 +757,35 @@ void expire_event_flag_waits(Machine& m){
         });
     }
 }
+static Thread* mutex_head(Machine& m,int uid){
+    Thread* selected=nullptr;const KernelObjects::MutexWaiter* best=nullptr;const bool priority=m.mutexes.at(uid).attributes&0x2000;
+    for(auto& [id,waiter]:m.kernel_objects->mutex_waiters){
+        if(waiter.mutex!=uid||waiter.granted||waiter.expired)continue;
+        if(!best||(priority&&waiter.priority<best->priority)||((!priority||waiter.priority==best->priority)&&waiter.sequence<best->sequence)){
+            selected=&m.threads.at(id);best=&waiter;
+        }
+    }
+    return selected;
+}
+// ThreadMgr 3.74 0x8100e6cc/0x8100d4a0: when an unowned mutex has waiters, ownership passes straight to the head
+// waiter with its own requested count; it wakes with 0 and a timed waiter records the time left. Only the head is served.
+static void hand_off_mutex(Machine& m,int uid){
+    auto& object=m.mutexes.at(uid);
+    if(object.owner)return;
+    auto thread=mutex_head(m,uid);if(!thread)return;
+    auto& waiter=m.kernel_objects->mutex_waiters.at(thread->id);
+    object.owner=thread->id;object.count=int(waiter.count);waiter.granted=true;thread->state=Thread::ready;
+    if(waiter.deadline){waiter.remaining=uint32_t(waiter.deadline>m.microseconds?waiter.deadline-m.microseconds:0);thread->wake=0;}
+}
+// ThreadMgr 3.74 timer callback 0x81010790 on a mutex wait: 0x80028005 with no time left, then the rescan hook
+// 0x8100d754 hands an unowned mutex to its head waiter.
+void expire_mutex_waits(Machine& m){
+    for(auto& [id,waiter]:m.kernel_objects->mutex_waiters){
+        if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
+        waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
+        hand_off_mutex(m,waiter.mutex);
+    }
+}
 void expire_semaphore_waits(Machine& m){
     for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
         if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
@@ -1440,8 +1469,63 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             int id=next_id++;Mutex mutex{r[2]?current:0,int(r[2]),bool(r[1]&2),name.text,r[1],pid};mutexes[id]=mutex;result=uint32_t(id);
         }
     }
-    else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){auto&v=mutexes.at(mutex_uid(*this,r[0]));if(r[1]!=1||(v.owner&&(!v.recursive||v.owner!=current)))fault(r[15],im.nid,"mutex contention/lock contract unsupported");v.owner=current;v.count++;}
-    else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){auto&v=mutexes.at(mutex_uid(*this,r[0]));if(v.owner!=current||r[1]!=1||v.count<1)fault(r[15],im.nid,"mutex ownership mismatch");if(!--v.count)v.owner=0;}
+    else if(n=="sceKernelLockMutex"||n=="_sceKernelLockMutex"){
+        // ThreadMgr 3.74 _sceKernelLockMutex 0x8102a918 -> core 0x8100d79c: the timeout word is copied in first and back
+        // on every exit. After the UID: a count <= 0, or above 1 on a non-recursive mutex, is 0x8002000f; the owner
+        // adds to a recursive count (0x80028143 on overflow). Otherwise the caller takes an unowned mutex when nobody
+        // waits, or with attribute 0x2000 when it strictly outranks the head waiter; else it queues with its count
+        // and wakes owning the mutex (0) or on its deadline (0x80028005). No waiter raises the owner's priority.
+        auto waiter=kernel_objects->mutex_waiters.find(current);
+        if(waiter!=kernel_objects->mutex_waiters.end()){
+            auto ended=waiter->second;
+            if(!ended.granted&&!ended.expired)fault(r[15],im.nid,"mutex waiter resumed without a hand-off or expiry");
+            kernel_objects->mutex_waiters.erase(waiter);
+            if(ended.timeout_address)write(ended.timeout_address,ended.expired?0:ended.remaining,4);
+            finish_service(c,ended.expired?0x80028005u:0);
+        }
+        else{
+            uint32_t timeout=0;if(r[2]){ptr(r[2],4,true);timeout=read(r[2],4);}
+            const int uid=mutex_uid(*this,r[0]);auto found=mutexes.find(uid);
+            if(found==mutexes.end())fault(r[15],r[0],"unknown mutex UID is not audited");
+            auto& v=found->second;
+            if(int32_t(r[1])<=0||(r[1]>1&&!v.recursive))result=0x8002000fu;
+            else if(v.owner==current){
+                // 0x8100da48: relocking a non-recursive mutex fails with 0x80028142 or 0xc0028142 by a TPIDRURO bit not audited.
+                if(!v.recursive)fault(r[15],uid,"relocking an owned non-recursive mutex has an unaudited error form");
+                if(uint64_t(v.count)+r[1]>0x7fffffffu)result=0x80028143u;else v.count+=int(r[1]);
+            }
+            else{
+                auto head=mutex_head(*this,uid);
+                if(!v.owner&&(!head||((v.attributes&0x2000)&&threads.at(current).priority<head->priority))){v.owner=current;v.count=int(r[1]);}
+                else{
+                    auto owner=threads.find(v.owner);
+                    // ExitThread releases owned mutexes (0x8100dda0); that release is not implemented.
+                    if(owner!=threads.end()&&owner->second.state==Thread::exited)fault(r[15],uid,"mutex owned by an exited thread needs the unimplemented exit release");
+                    const uint64_t deadline=microseconds+timeout;
+                    if(r[2]&&microseconds>=deadline){
+                        if(microseconds==deadline)fault(r[15],uid,"zero mutex timeout depends on the unaudited sysroot process version");
+                        write(r[2],0,4);result=0x80028005u;
+                    }
+                    else{
+                        kernel_objects->mutex_waiters[current]={uid,r[1],threads.at(current).priority,kernel_objects->lw_sequence++,r[2],r[2]?deadline:0};
+                        auto& thread=threads.at(current);if(r[2])thread.wake=deadline;
+                        thread.state=Thread::waiting;c.exclusive=false;service_redirected=true;
+                    }
+                }
+            }
+        }
+    }
+    else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){
+        // ThreadMgr 3.74 sceKernelUnlockMutex 0x8102d81c -> 0x8100e6cc: count checks (0x8002000f) precede ownership;
+        // at zero the owner clears and the head waiter takes the mutex.
+        const int uid=mutex_uid(*this,r[0]);auto found=mutexes.find(uid);
+        if(found==mutexes.end())fault(r[15],r[0],"unknown mutex UID is not audited");
+        auto& v=found->second;
+        if(int32_t(r[1])<=0||(r[1]>1&&!v.recursive))result=0x8002000fu;
+        // Not-owner (0x...8146) and over-release (0x...8144) take the same unaudited TPIDRURO error form.
+        else if(v.owner!=current||r[1]>uint32_t(v.count))fault(r[15],im.nid,"mutex ownership mismatch");
+        else{v.count-=int(r[1]);if(!v.count){v.owner=0;hand_off_mutex(*this,uid);}}
+    }
     else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");mutexes.erase(found);}
     else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
         uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
@@ -3954,6 +4038,7 @@ static void run_ready(Machine& machine,unsigned budget){
     check_shell_watchdog(machine,machine.microseconds);
     expire_timers(machine);
     expire_semaphore_waits(machine);
+    expire_mutex_waits(machine);
     expire_event_flag_waits(machine);
     finish_module_starts(machine);
     int selected=0;

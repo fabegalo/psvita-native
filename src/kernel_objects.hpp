@@ -197,6 +197,8 @@ struct KernelObjects {
     struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
         std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
+    // Files removed while open (IoFileMgr 3.74 SCEDEL~ silly rename): identities whose last close deletes the entry.
+    std::set<std::string> deferred_removals;
     // D39 FIOS 3.74 overlays (Fios2 0x81000a50): one list ascending by order, a new entry before equal orders; ids
     // come from one counter from 1 and are never reused. dst and src are stored normalised ("dev:" -> "dev:/").
     struct FiosOverlay {uint32_t id;uint8_t type,order;int pid;std::string dst,src;};

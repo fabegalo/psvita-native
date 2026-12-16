@@ -1232,10 +1232,30 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "a missing target or parent is ENOENT and a file used as a directory ENOTDIR");
         check(remove("ur0:shell/tabpaper")==0x80010015u&&k.ur0->find({"shell","tabpaper"}),"removing a directory is EISDIR");
         check(open("ur0:shell/r.dat/x",0x203)==0x80010014u&&mkdir("ur0:shell/r.dat/x",6)==0x80010014u,"open and mkdir share the ENOTDIR walk");
-        const auto held=open("ur0:shell/r.dat",0x1);stopped=false;
-        try{remove("ur0:shell/r.dat");}catch(const Fault&){stopped=true;}
-        check(stopped&&k.ur0->find({"shell","r.dat"}),"removing an open file stops before the unimplemented SCEDEL~ rename");
-        call("sceIoClose",{held});
+        {
+            // Remove worker 0x81006ca0: an open file is renamed to SCEDEL~ (bytes 0..6 of the given name, then '~' per
+            // EEXIST retry) and keeps its descriptors, data and flock record; vfsClose deletes it on the last close.
+            const auto held=open("ur0:shell/r.dat",0x1),writer=open("ur0:shell/r.dat",0x2);
+            const auto object=k.ur0->find({"shell","r.dat"})->object;
+            k.ur0->create_file({"shell","SCEDEL~"},6,1);
+            check(call("sceIoFlockForSystem",{held,0x101,0,0})==0&&remove("ur0:shell/r.dat")==0&&!k.ur0->find({"shell","r.dat"}),"removing an open file succeeds");
+            const auto* hidden=k.ur0->find({"shell","SCEDEL~~"});
+            check(hidden&&hidden->object==object&&k.writable_handles.at(int(held)).key=="SHELL/SCEDEL~~"&&k.file_locks.contains("ur0:SHELL/SCEDEL~~")&&!k.file_locks.contains("ur0:SHELL/R.DAT"),
+                  "a short name becomes SCEDEL~, a taken name gets another '~', and the entry keeps its descriptors and lock");
+            check(call("sceIoWrite",{writer,0x30800,data("ok")})==2&&call("sceIoRead",{held,0x30900,2})==2&&std::memcmp(ipc.ptr(0x30900,2),"ok",2)==0,"descriptors keep reading and writing");
+            check(open("ur0:shell/r.dat",0x1)==0x80010002u,"the old name is gone");
+            call("sceIoFlockForSystem",{held,0x110,0,0});
+            check(call("sceIoClose",{held})==0&&k.ur0->find({"shell","SCEDEL~~"}),"an earlier close keeps the entry");
+            check(call("sceIoClose",{writer})==0&&!k.ur0->find({"shell","SCEDEL~~"})&&k.deferred_removals.empty()&&!WritableMount::open(base/"ur0",fold_ascii).find({"shell","SCEDEL~~"}),
+                  "the last close removes it durably");
+            k.ur0->remove_file(*k.ur0->find({"shell","SCEDEL~"}));
+            k.ur0->create_file({"shell","r.dat"},6,1);
+            const auto again=open("ur0:shell/r.dat",0x1);
+            check(remove("ur0:shell/r.dat")==0&&k.ur0->find({"shell","SCEDEL~"})&&call("sceIoClose",{again})==0&&!k.ur0->find({"shell","SCEDEL~"}),"a free SCEDEL~ name is used first");
+            k.ur0->create_file({"shell","r.dat"},6,1);
+            const auto longer=open("ur0:shell/longname.db",0x203);
+            check(remove("ur0:shell/longname.db")==0&&k.ur0->find({"shell","SCEDEL~e.db"})&&call("sceIoClose",{longer})==0,"a long name keeps its bytes from index 7");
+        }
         check(remove("ur0:SHELL/R.DAT")==0&&!k.ur0->find({"shell","r.dat"})&&!WritableMount::open(base/"ur0",fold_ascii).find({"shell","r.dat"}),
               "a closed file is removed in any case and the removal persists");
         check(remove("ur0:shell/r.dat")==0x80010002u,"a removed file is gone");

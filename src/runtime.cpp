@@ -373,7 +373,7 @@ static uint32_t vfs_sync(Machine& m,Cpu& c,uint32_t nid,const VfsPath& target){
 // IoFileMgr 3.74 remove worker 0x81006a58 on ur0: parse, walk (a missing or read-refused directory is ENOENT, a
 // file used as a directory ENOTDIR), parent ACMgr mask 3 (EACCES), target lookup (missing or read-refused: ENOENT),
 // a directory is EISDIR; the file itself needs no write permission and ur0 is writable. exFAT then deletes the
-// entry; the parent's on-disk modification time is not updated. An open file takes the SCEDEL~ rename path.
+// entry; the parent's on-disk modification time is not updated. An open file takes the SCEDEL~ rename path below.
 static uint32_t vfs_remove(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
     VfsPath target;
     if(auto error=parse_vfs_path(path,target))return error;
@@ -394,8 +394,32 @@ static uint32_t vfs_remove(Machine& m,Cpu& c,uint32_t nid,const std::string& pat
     if(!existing||!acmgr_allows(m,c,nid,existing->attribute,1))return 0x80010002u;
     if(existing->directory)return 0x80010015u;
     const auto key=mount.key(target.components);
-    for(const auto& [fd,handle]:k.writable_handles)if(handle.device==target.device&&handle.key==key)m.fault(c.r[15],nid,"removing an open file (SCEDEL~ rename, deferred delete) is not implemented");
-    mount.remove_file(*existing);
+    if(std::none_of(k.writable_handles.begin(),k.writable_handles.end(),[&](const auto& h){return h.second.device==target.device&&h.second.key==key;})){
+        mount.remove_file(*existing);
+        return 0;
+    }
+    // Open file (vp[0x94] > 0, 0x81006ca0): ksceVopSync (D34 is already durable), then the "silly rename". The name as
+    // given has bytes 0..6 replaced by "SCEDEL~" (0x8101cec0); while exFAT whiteout 0x8100a97d finds the name taken
+    // (EEXIST), byte 6+k becomes '~' for try k, up to index 0x3ff. The whiteout keeps the vnode, so descriptors, the
+    // flock record (vp[0x68]) and the data stay; vp state becomes 0x500 and the last close removes the entry
+    // (vfsClose 0x8100654c: ur0's mount state is 1 once 0x101 loses 0x100 after mounting, 0x81005064).
+    if(mount.volume.fat16())m.fault(c.r[15],nid,"removing an open file on FAT16 (its whiteout vop) is not audited");
+    std::string name=target.components.back();
+    if(name.size()<7)name.resize(7);
+    std::memcpy(name.data(),"SCEDEL~",7);
+    auto renamed=target.components;
+    for(size_t attempt=0;;attempt++){
+        if(attempt){if(6+attempt<name.size())name[6+attempt]='~';else name.push_back('~');}
+        if(6+attempt>0x3ff)return 0x80010011u;
+        renamed.back()=name;
+        exfat_check_path(m,c,nid,renamed);
+        if(!exfat_find(m,c,nid,mount,renamed))break;
+    }
+    const auto new_key=mount.key(renamed),old_identity=target.device+':'+key,new_identity=target.device+':'+new_key;
+    mount.rename(target.components,renamed);
+    for(auto& [fd,handle]:k.writable_handles)if(handle.device==target.device&&handle.key==key)handle.key=new_key;
+    if(auto lock=k.file_locks.find(old_identity);lock!=k.file_locks.end()){k.file_locks.emplace(new_identity,lock->second);k.file_locks.erase(lock);}
+    k.deferred_removals.insert(new_identity);
     return 0;
 }
 // IoFileMgr 3.74 rmdir worker 0x810066cc on a writable mount: parse (no components: 0), walk (a missing or read-refused
@@ -3798,7 +3822,12 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                     if(*handle.locked)lock->second.level=0;
                 }
             }
+            // 0x8100654c..0x8100655a, 0x8100661e: a removed-while-open vnode (state 0x500) loses its SCEDEL~ entry on the
+            // last close (ksceVopRemove with the 0x400 state allowed).
+            const auto identity=handle.identity();
+            const bool last=std::count_if(handles.begin(),handles.end(),[&](const auto& other){return other.second.identity()==identity;})==1;
             handles.erase(int(r[0]));result=0;
+            if(last&&kernel_objects->deferred_removals.erase(identity))mount.remove_file(file);
         }
         else if(n=="sceIoFlockForSystem"){
             // IoFileMgr 3.74 0x8101825d -> ksceIoFlock 0x810015dd -> worker 0x810080dc -> core 0x81003214. Only r0 and r1

@@ -1206,8 +1206,20 @@ its exFAT DataLength (D35).
 5. The file needs no write permission of its own. exFAT deletes the entry and
    leaves the parent's on-disk modification time unchanged.
 
-Removing a file that is still open renames it to `SCEDEL~…` and deletes it on
-the last close. That path is not implemented and stops.
+Removing a file that is still open takes the "silly rename" path (0x81006ca0):
+- ksceVopSync runs first. D34 is already durable, so it changes nothing.
+- The new name is the given name with bytes 0..6 replaced by `SCEDEL~`. A
+  shorter name becomes `SCEDEL~` itself.
+- While exFAT whiteout (0x8100a97d) finds the name taken, byte 6+k becomes `~`
+  for try k. Past index 0x3ff the result is EEXIST.
+- The whiteout keeps the vnode, so the entry moves with its open descriptors,
+  data and flock record. The remove returns 0.
+- The last close deletes the entry (vfsClose 0x8100654c). That requires the
+  mount state `mnt[0x48]` to be 1. A mount starts at 0x101, and the mount path
+  clears 0x100 on success (0x81005064), so ur0 qualifies.
+- A session that ends with the file still open leaves the `SCEDEL~` entry on
+  ur0, as a power cut would.
+- FAT16 (vd0) has its own whiteout vop, which is not audited, so it stops.
 
 **Rename.** `_sceIoRename` (0x81001c98, worker 0x81009278) copies the old path,
 then the new one, and pre-checks only the old path:

@@ -363,6 +363,13 @@ Each callback slot is notified once per changed key, with the index of its first
 matching watch as the argument (0x8102b8e0). String entries follow D38; binary
 entries stop.
 
+`sceRegMgrSrvGetRegion` (0x8100d524 -> 0x8100bc2c) ignores its arguments and returns
+0x80010058 to non-system callers. Otherwise it returns the region number RegMgr computes
+at init (0x81005264) from ksceSblAimgrGetProductCode through the table at 0x81005288:
+0x103-0x10d give 1, 2, 5, 6, 4, 10, 3, 7, 8, 9 and 13. The product code is the store
+header's, so the PCH-1000 UC2 console reports 2. On retail codes both region setters
+fail (0x800d001e) and DbRestore recomputes the same number. Without a store it stops.
+
 ### D11 — console wall clock
 
 Current behavior: after its registry callback setup, original SceShell calls

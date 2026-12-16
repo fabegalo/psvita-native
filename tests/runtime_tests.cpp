@@ -2428,6 +2428,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         strings.imports.emplace(0x3008,Import{0x3008,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
         strings.imports.emplace(0x300c,Import{0x300c,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
         strings.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x34e550da,"sceRegMgrSetKeys"});
+        {
+            // RegMgr 3.74 0x8100d524: the region number follows the store's product code (tbb 0x81005288); args are ignored.
+            strings.imports.emplace(0x3014,Import{0x3014,0x23a10d9b,0xbec3f77a,"sceRegMgrSrvGetRegion"});
+            Cpu region;region.r[15]=0x3014;region.r[0]=0x77;strings.service(region);
+            check(region.r[0]==2,"a 0x104 console reports region 2 (UC2)");
+            auto saved_capability=*strings.kernel_objects->processes.at(1).capability;
+            strings.kernel_objects->processes.at(1).capability->at(0)=0;region.r[15]=0x3014;strings.service(region);
+            check(region.r[0]==0x80010058u,"only system programs read the region");
+            *strings.kernel_objects->processes.at(1).capability=saved_capability;
+            Machine storeless;storeless.imports.emplace(0x3014,Import{0x3014,0x23a10d9b,0xbec3f77a,"sceRegMgrSrvGetRegion"});
+            initialize_process_auth(storeless,0x2800000000008005ull);std::array<uint8_t,32> storeless_capability{};storeless_capability[0]=0x40;
+            initialize_process_capability(storeless,storeless_capability);
+            Cpu none;none.r[15]=0x3014;blocked=false;try{storeless.service(none);}catch(const Fault&){blocked=true;}
+            check(blocked,"a console without a D10 store has no region to report");
+        }
         auto call4=[&](uint32_t pc,uint32_t a,uint32_t b,uint32_t d,uint32_t e){call.r[15]=pc;call.r[0]=a;call.r[1]=b;call.r[2]=d;call.r[3]=e;strings.service(call);return call.r[0];};
         auto put=[&](uint32_t at,const std::string& value){std::memcpy(strings.ptr(at,uint32_t(value.size()),true),value.data(),value.size());};
         auto bytes=[&](uint32_t at,uint32_t size){return std::string(reinterpret_cast<const char*>(strings.ptr(at,size)),size);};

@@ -66,7 +66,7 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
         }
         if(!records.eof()||kernel.registry_attributes.size()!=kernel.registry.size()+kernel.registry_strings.size())throw Fault("registry attributes do not cover the store");
     }
-    kernel.registry_store=file;
+    kernel.registry_store=file;kernel.registry_product_code=product;
 }
 // Runtime form written by psvn.py after hash checks: "psvn-idstorage 1", then "<leaf> absent|<1024 hex>" lines.
 static void load_idstorage(Machine& machine,const std::string& file){
@@ -1275,6 +1275,19 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             write(r[2],count,4);
         }
         module_list_queries++;module_list_type=type;module_list_matches=uint32_t(ids.size());module_list_returned=count;
+    }
+    else if(im.library==0x23a10d9bu&&im.nid==0xbec3f77au){
+        // sceRegMgrSrvGetRegion, RegMgr 3.74 0x8100d524 -> 0x8100bc2c: arguments are ignored; a non-system caller gets
+        // 0x80010058. The result is the region number computed at init by 0x81005264 from ksceSblAimgrGetProductCode
+        // (tbb 0x81005288), held at 0x8101a560; 0x8102b9e4 is only ever 0 or that computation's error. Retail codes
+        // block both region setters (0x800d001e) and DbRestore recomputes the same number.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            static constexpr std::array<uint32_t,11> regions{1,2,5,6,4,10,3,7,8,9,13};
+            const auto product=kernel_objects->registry_product_code;
+            if(product<0x103||product>0x10d)fault(r[15],im.nid,"region needs the console's retail product code from the D10 store");
+            result=regions[product-0x103];
+        }
     }
     else if(im.library==0x32a0442eu&&im.nid==0xd6c643b5u){
         // AppMgr 3.74 0x81037b80: system caller, 24-byte parameters, two slots.

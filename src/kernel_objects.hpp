@@ -61,6 +61,8 @@ struct KernelObjects {
     // AppMgr 3.74 bss 0x81083de8: the current user's two digits, filled once from the registry (0x810158e8).
     std::optional<std::string> appmgr_user_digits;
     std::optional<std::string> registry_store;
+    // Retail product code (0x103-0x10d) named by the D10 store header; ksceSblAimgrGetProductCode on this console.
+    uint32_t registry_product_code=0;
     // RegMgr 3.74 record field 3 (access class) and field 4 (console-mode mask) of each store key; D38 adds field 0
     // (type: 0 integer, 1 string), field 1 (size, the NUL included for strings) and field 2 (RAM-cache flag).
     struct RegistryAttributes {uint16_t access;uint8_t modes;uint8_t type=0;uint16_t size=4;bool cached=false;};

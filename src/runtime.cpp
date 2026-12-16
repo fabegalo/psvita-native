@@ -1148,7 +1148,8 @@ void latch_overlays(Machine& m){
         auto& pending=k.pending_overlay[head];
         if(!pending||pending->latch>m.microseconds)continue;
         if(k.display_owner[head][1]!=pending->owner)m.fault(0,head,"IFTU overlay ownership changed before latch");
-        k.active_overlay[head]=pending;
+        // A disabled plane (base 0) leaves no overlay to compose.
+        if(pending->base)k.active_overlay[head]=pending;else k.active_overlay[head].reset();
         if(!head){
             m.framebuffer=pending->base;m.pitch=pending->pitch;m.width=pending->width;m.height=pending->height;
         }
@@ -4067,8 +4068,18 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             fault(r[15],head,"unsupported internal display head, plane or ownership");
         // Display 3.74 0x810041b8 accepts 24- and 28-byte descriptors; a 24-byte one
         // uses scanout word 0x100000, which a 28-byte one carries at +0x18 (0x81004542).
-        const auto size=a?read(a,4):0;
-        if(!a||!opt||read(opt,4)!=1||(size!=24&&size!=28)||read(opt+4,4)!=size||read(a+12,4)!=0||(size==28&&read(a+24,4)!=0x100000u)){
+        if(!a){
+            // Syscall 0x810078b8 copies the 16-byte option and no descriptor; core 0x810041b8 -> 0x81004628 records base,
+            // pitch, size and format 0 (scanout 0x100000) for the plane. With sync 1 that applies at the next vblank
+            // and the plane shows nothing. The immediate form (0x810048b6) is not audited.
+            if(!opt||read(opt,4)!=1)fault(r[15],head,"immediate internal framebuffer disable is not audited");
+            latch_overlays(*this);
+            if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
+            k.pending_overlay[head]=KernelObjects::Overlay{pid,0,0,0,0,(microseconds/16667+1)*16667};
+        }
+        else{
+        const auto size=read(a,4);
+        if(!opt||read(opt,4)!=1||(size!=24&&size!=28)||read(opt+4,4)!=size||read(a+12,4)!=0||(size==28&&read(a+24,4)!=0x100000u)){
             char reason[176];
             std::snprintf(reason,sizeof reason,"unsupported internal framebuffer format or timing (option %08x %08x, size %u, format %08x, scanout %08x)",
                           opt?read(opt,4):0,opt?read(opt+4,4):0,size,a?read(a+12,4):0,size==28?read(a+24,4):0x100000u);
@@ -4081,6 +4092,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         latch_overlays(*this);
         if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
         k.pending_overlay[head]=KernelObjects::Overlay{pid,base,stride,w,h,(microseconds/16667+1)*16667};
+        }
     }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
         if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");

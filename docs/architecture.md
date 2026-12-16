@@ -643,7 +643,10 @@ caching rejected alpha values before returning Display's error and identical
 retry behavior. VSH inversion retains each head's raw setting after its original
 permission check. DriverUser 3.74 +0x4230 submits an internal descriptor through
 the original wrapper. Each head latches its own overlay on the existing vblank
-grid. The panel supports a sole owned full-alpha overlay (2, 256) with full-range
+grid. A null descriptor with sync 1 (0x810078b8 -> 0x810041b8 -> 0x81004628)
+records base 0 for the plane: at the next vblank it turns the plane off, and
+the panel shows nothing until another descriptor arrives. The immediate form
+stops. The panel supports a sole owned full-alpha overlay (2, 256) with full-range
 RGB and optional inversion. The full-range path is a compatibility choice,
 not a measured panel calibration. Other merge modes, simultaneous base and
 overlay, additional color matrices and external output remain unverified.

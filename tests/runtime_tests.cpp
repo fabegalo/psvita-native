@@ -1594,6 +1594,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.write(0x1800,24,4);ipc.write(0x1824,24,4);
     apps.display_owner[0][0]=2;blocked=false;try{compose_panel(ipc);}catch(const Fault&){blocked=true;}
     check(blocked,"a second owned plane cannot be dropped");apps.display_owner[0][0]=-1;
+    {
+        // Display 3.74 0x810078b8 -> 0x810041b8 with a null descriptor: base 0 for the plane, applied at the next vblank.
+        ipc.microseconds+=16667;latch_overlays(ipc);
+        auto disable=[&](uint32_t sync){ipc.write(0x1820,sync,4);ipc.write(0x1824,0,4);endpoint.r[15]=0x32ec;endpoint.r[0]=0;endpoint.r[1]=1;endpoint.r[2]=0;endpoint.r[3]=0x1820;
+            ipc.service(endpoint);return endpoint.r[0];};
+        blocked=false;try{disable(0);}catch(const Fault&){blocked=true;}
+        check(blocked&&apps.active_overlay[0]&&!apps.pending_overlay[0],"the immediate disable stops");
+        check(!disable(1)&&apps.pending_overlay[0]&&!apps.pending_overlay[0]->base&&apps.active_overlay[0]&&ipc.framebuffer==0x1900,"a null descriptor stays pending until vblank");
+        ipc.microseconds+=16667;ipc.present();
+        check(!apps.active_overlay[0]&&!apps.pending_overlay[0]&&!ipc.framebuffer,"at vblank the plane is off and the panel shows nothing");
+        ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);
+        check(!submit(0,0x1900)&&(ipc.microseconds+=16667,latch_overlays(ipc),apps.active_overlay[0]&&ipc.framebuffer==0x1900),"a later descriptor turns the plane back on");
+    }
     ipc.imports.emplace(0x320e,Import{0x320e,1,1,"sceCtrlSetButtonRemappingInfo"});
     apps.ctrl_remapping_enabled=true;endpoint.r[15]=0x320e;endpoint.r[0]=0x1600;blocked=false;
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");

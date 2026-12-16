@@ -374,6 +374,20 @@ fail (0x800d001e) and DbRestore recomputes the same number. Without a store it s
 and then calls Sysmem `ksceSblAimgrIsTest` (0x8101f1f4). That compares the
 big-endian product code with 0x100 (TEST). The answer comes from the same store
 header, so the UC2 retail console is not TEST. Without a store it stops.
+IsTool and IsDEX compare the code with 0x101 and 0x102 (0x8101f210, 0x8101f230).
+IsCEX (0x8101f28c) is true for 0x103..0x111, except a 0x103 unit whose
+sub-code is 0x10 with word 0x24 (0x8101f24c). UC2 is therefore CEX, and a 0x103
+code stops because its sub-code is not modeled.
+
+The other VSH Sbl queries also come from approved state:
+- VshBridge's QafMgr queries keep the system-program denial, then read the KBL
+  QA flags. Sysmem reads them at KBL param +0x20 (0x8101f8e4), the same bytes
+  SblSsMgr caches. KeepCoreFile is byte 15 bit 0. ShowTitleUpgradeInfo,
+  FakeACInstall and LiblocationChangeModel share 0x8101f0a4: byte 6 bit 1.
+- `vshSblUtMgrHasComTestFlag` reads byte 0x81013a61, which only the token
+  parser writes. It therefore follows D40.
+- `vshSblSsIsDevelopmentMode` (0x81001da4) gives 0 to non-system callers.
+  Otherwise ACMgr returns `ksceKernelCheckDipsw(159)`.
 
 ### D11 — console wall clock
 

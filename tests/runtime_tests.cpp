@@ -2790,6 +2790,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ka.registry_store="store";ka.registry_product_code=0x104;check(is_test()==0,"the UC2 retail product code is not TEST");
         ka.registry_product_code=0x100;check(is_test()==1,"product code 0x100 is TEST");
         ka.registry_product_code=0x101;check(is_test()==0,"TOOL is not TEST");
+        auto query=[&](uint32_t at,uint32_t nid,const char* name){alarm.imports.emplace(at,Import{at,0x35c5acd4,nid,name});alarm_cpu.r[15]=at;alarm.service(alarm_cpu);return alarm_cpu.r[0];};
+        check(query(0x301c,0x1,"vshSblAimgrIsTool")==1&&query(0x3020,0x2,"vshSblAimgrIsDEX")==0,"TOOL and DEX follow product codes 0x101 and 0x102");
+        ka.registry_product_code=0x104;check(query(0x3024,0x3,"vshSblAimgrIsCEX")==1&&query(0x301c,0x1,"vshSblAimgrIsTool")==0,"UC2 0x104 is CEX, not TOOL");
+        ka.registry_product_code=0x112;check(query(0x3024,0x3,"vshSblAimgrIsCEX")==0,"CEX ends at 0x111");
+        ka.registry_product_code=0x103;blocked=false;try{query(0x3024,0x3,"vshSblAimgrIsCEX");}catch(const Fault&){blocked=true;}
+        check(blocked,"J1 CEX depends on an unmodeled product sub-code and stops");
+        ka.registry_product_code=0x104;
+        check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==0&&query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==0,"retail QA flags allow neither");
+        ka.qa_flags[15]=1;ka.qa_flags[6]=2;
+        check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==1&&query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==1&&
+              query(0x3030,0x6,"vshSblQafMgrIsAllowShowTitleUpgradeInfo")==1&&query(0x3034,0x7,"vshSblQafMgrIsAllowLiblocationChangeModel")==1,
+              "KeepCoreFile reads QA byte 15 bit 0; the other three QA byte 6 bit 1");
+        ka.qa_flags[6]=1;check(query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==0,"only bit 1 of QA byte 6 counts");
+        ka.qa_flags[15]=0;ka.qa_flags[6]=0;
+        ka.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});
+        check(query(0x3038,0x8,"vshSblUtMgrHasComTestFlag")==0,"an absent token leaves the COM test flag clear");ka.tm0_absent.reset();
+        check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==0,"retail DIP 159 clear: not development mode");
+        ka.dip_switches[159/32]|=1u<<(159%32);check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==1,"DIP 159 selects development mode");
+        ka.processes.at(1).capability->at(0)=0;check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==0,"non-system callers get 0, not a denial");
+        check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==0x80010058u,"QA queries keep the VSH denial");
+        ka.dip_switches[159/32]&=~(1u<<(159%32));ka.processes.at(1).capability->at(0)=0x40;
         ka.registry_store=saved_store;ka.registry_product_code=saved_code;ka.processes.at(1).capability->at(0)=0;
     }
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});

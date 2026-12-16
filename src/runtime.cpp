@@ -2570,7 +2570,12 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(*process.power_clocks)[n=="scePowerGetBusClockFrequency"?0:n=="scePowerGetArmClockFrequency"?1:n=="scePowerGetGpuXbarClockFrequency"?2:3];
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblUtMgrHasStoreFlag"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
+    else if(n=="vshSblSsIsDevelopmentMode"){
+        // VshBridge 3.74 0x81001da4: a non-system caller gets IsSystemProgram's 0; otherwise ACMgr 0x81000b8c returns
+        // ksceKernelCheckDipsw(159).
+        result=is_system_program(*this,c,im.nid)?(kernel_objects->dip_switches[159/32]>>(159%32))&1u:0u;
+    }
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"||n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag"||n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel"||n=="vshSblQafMgrIsAllowKeepCoreFile"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -2739,13 +2744,26 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             }
         }
         // VshBridge 3.74 0x81001d44: after the system-program check, ksceSblUtMgrHasStoreFlag() != 0 (D40 token state).
-        else if(n=="vshSblUtMgrHasStoreFlag")result=update_token_flag(*this,c,im.nid)?1u:0u;
-        else if(n=="vshSblAimgrIsTest"){
-            // VshBridge 3.74 0x81001670 -> Sysmem ksceSblAimgrIsTest 0x8101f1f4: the big-endian product code at
-            // 0x810375b6 equals 0x100 (TEST). The product code is the D10 store header's.
+        // VshBridge 3.74 0x81001d14: ksceSblUtMgrHasComTestFlag() != 0; SblPostSsMgr's byte 0x81013a61 (0x8100b890) is
+        // written only inside the token parser (0x8100b3d0..0x8100b4e0), so it follows the D40 token state.
+        else if(n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag")result=update_token_flag(*this,c,im.nid)?1u:0u;
+        else if(n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"){
+            // VshBridge 3.74 0x81001670/0x8100169c/0x810016c8/0x810016f4 -> Sysmem 0x8101f1f4/0x8101f210/0x8101f230/
+            // 0x8101f28c on the big-endian product code at 0x810375b6 (the D10 store header's): TEST 0x100, TOOL 0x101,
+            // DEX 0x102. CEX is 0x103..0x111 except code 0x103 with sub-code 0x10 and word 0x24 (0x8101f24c).
             if(!kernel_objects->registry_store)fault(r[15],im.nid,"product code needs the console's D10 registry store");
-            result=kernel_objects->registry_product_code==0x100u?1u:0u;
+            const uint32_t product=kernel_objects->registry_product_code;
+            if(n=="vshSblAimgrIsCEX"){
+                if(product==0x103u)fault(r[15],im.nid,"CEX for product code 0x103 needs its product sub-code, which is not modeled");
+                result=product-0x103u<=14u?1u:0u;
+            }else result=product==(n=="vshSblAimgrIsTest"?0x100u:n=="vshSblAimgrIsTool"?0x101u:0x102u)?1u:0u;
         }
+        // VshBridge 3.74 0x81001b30/0x81001b04/0x81001c90 call Sysmem QafMgr 0x8101f0a4 (KBL QA byte 6 bit 1) and
+        // 0x81001b5c calls ksceSblQafMgrIsAllowKeepCoreFile 0x8101f124 (QA byte 15 bit 0). Sysmem reads the QA flags at
+        // KBL param +0x20 (0x8101f8e4: sysroot +0x6c), the same bytes SblSsMgr caches.
+        else if(n=="vshSblQafMgrIsAllowKeepCoreFile")result=kernel_objects->qa_flags[15]&1u;
+        else if(n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel")
+            result=(kernel_objects->qa_flags[6]>>1)&1u;
         else if(n=="vshPowerGetWakeupFactor"){
             if(!kernel_objects->wakeup_factor)fault(r[15],im.nid,"console wakeup factor is unspecified; an explicit startup descriptor is required");
             result=*kernel_objects->wakeup_factor;

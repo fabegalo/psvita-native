@@ -1918,8 +1918,30 @@ Transfers:
 - A try call that moves nothing returns 0x80028222 (full) or 0x80028223 (empty).
 - The moved count is written to the result pointer.
 
-Nothing waits on a pipe yet: a blocking send that cannot complete stops, as do
-blocking receives and the asynchronous mode 0x10.
+A blocking receive (0x8102ad74, core 0x8101456c) allows modes 0x111. It
+behaves as follows:
+- It first drains the ring into its vectors, even under WAIT_ALL, and writes the
+  received count.
+- It returns 0 once WAIT_ALL is complete, or as soon as ASAP has any data.
+- Otherwise it queues, in arrival order or by priority with attribute 0x2.
+
+A sender (core 0x81013dfc) serves the queued receivers first, in order:
+- It copies straight into their vectors and updates each receiver's count.
+- A WAIT_ALL receiver that is still short stays queued; the other receivers wake
+  with 0.
+- Only the remainder goes into the ring, so the ring is empty while receivers
+  wait.
+
+A receive that times out returns 0x80028005 with no time left, and keeps what it
+already received.
+
+The following stop because they are not modelled:
+- a blocking send that cannot complete (queued senders);
+- a queued peeking receiver;
+- a higher-priority receiver passing an unserved queued one;
+- a zero timeout;
+- deleting a pipe with receivers waiting;
+- the asynchronous mode 0x10.
 
 ### Shared runtime execution
 

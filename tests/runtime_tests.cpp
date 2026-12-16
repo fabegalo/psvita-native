@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -870,7 +870,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto creator=[&](const char* name){std::memcpy(ipc.ptr(0x1e00,std::strlen(name)+1,true),name,std::strlen(name)+1);endpoint.r[15]=0x3040;endpoint.r[0]=0x1e00;ipc.service(endpoint);return endpoint.r[0];};
         check(creator("pipe")==ipc.kernel_objects->thread_process.at(ipc.current)&&creator("absent")==0x8002450au,"the creator id is the creating process");
         // ThreadMgr 3.74 vector transfers 0x8102ac94 / 0x8102ad2c / 0x8102ae0c over the byte ring.
-        const std::vector<std::string> transfers={"_sceKernelSendMsgPipeVector","_sceKernelTrySendMsgPipeVector","_sceKernelTryReceiveMsgPipeVector","sceKernelCloseMsgPipe"};
+        const std::vector<std::string> transfers={"_sceKernelSendMsgPipeVector","_sceKernelTrySendMsgPipeVector","_sceKernelTryReceiveMsgPipeVector","sceKernelCloseMsgPipe","_sceKernelReceiveMsgPipeVector"};
         for(unsigned i=0;i<transfers.size();i++)ipc.imports.emplace(0x3050+i*16,Import{0x3050+i*16,0x859a24b1,0x100+i,transfers[i]});
         auto transfer=[&](unsigned call,uint32_t uid,uint32_t address,uint32_t size,uint32_t mode,uint32_t count=1){
             ipc.write(0x1d00,address,4);ipc.write(0x1d04,size,4);ipc.write(0x1d10,mode,4);ipc.write(0x1d14,0x1d20,4);ipc.write(0x1d18,0,4);ipc.write(0x1d20,0xdead,4);
@@ -887,6 +887,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(transfer(2,pipe_uid,0x1c40,4,0)==0&&transfer(1,pipe_uid,0x1c00,8,0)==0&&ipc.read(0x1d20,4)==4,"ASAP moves what fits");
         blocked=false;try{transfer(0,pipe_uid,0x1c00,8,1);}catch(const Fault&){blocked=true;}check(blocked,"a send that must wait stops");
         ipc.kernel_objects->message_pipes.at(int(pipe_uid)).used=0;
+        {
+            // ThreadMgr 3.74 blocking receive 0x8102ad74 -> core 0x8101456c, served by senders (core 0x81013dfc) straight
+            // into the queued receiver's vectors before the ring.
+            // The pipe has attribute 0x2 (priority receivers); the sender ranks below the receiver, so it never passes it.
+            const int caller=ipc.current,sender=ipc.create_thread(0x2001,4096,0x70),receiver=ipc.create_thread(0x2001,4096,0x60);ipc.current=sender;
+            auto receive=[&](uint32_t size,uint32_t mode,uint32_t timeout_address=0){
+                ipc.current=receiver;ipc.write(0x1d40,0x1c80,4);ipc.write(0x1d44,size,4);ipc.write(0x1d50,mode,4);ipc.write(0x1d54,0x1d60,4);ipc.write(0x1d58,timeout_address,4);
+                Cpu rc;rc.r[15]=0x3090;rc.r[14]=0x4000;rc.r[0]=pipe_uid;rc.r[1]=0x1d40;rc.r[2]=1;rc.r[3]=0x1d50;ipc.service(rc);ipc.current=sender;return rc;};
+            auto& queued=ipc.kernel_objects->pipe_receivers;auto& ring=ipc.kernel_objects->message_pipes.at(int(pipe_uid));
+            receive(8,1);
+            check(ipc.threads.at(receiver).state==Thread::waiting&&!ipc.read(0x1d60,4)&&queued.at(receiver).remaining==8,"a WAIT_ALL receive on an empty ring queues");
+            check(transfer(2,pipe_uid,0x1c40,4,0)==0x80028223u,"a try-receive behind a queued receiver fails");
+            check(transfer(1,pipe_uid,0x1c00,5,0)==0&&ipc.read(0x1d20,4)==5&&ipc.read(0x1d60,4)==5&&!ring.used&&ipc.threads.at(receiver).state==Thread::waiting,
+                  "a send goes straight to the receiver, which stays queued until WAIT_ALL is complete");
+            check(transfer(0,pipe_uid,0x1c00,5,1)==0&&ipc.read(0x1d20,4)==5&&ring.used==2&&ipc.read(0x1d60,4)==8&&ipc.threads.at(receiver).state==Thread::ready,
+                  "the rest of a send fills the ring once the receiver is complete");
+            check(ipc.read(0x1c80,4)==0x43424140&&ipc.read(0x1c84,4)==0x42414044,"the receiver gets the bytes in send order");
+            auto resumed=receive(8,1);check(!resumed.r[0]&&resumed.r[15]==0x4000&&!queued.contains(receiver),"the woken receiver returns 0");
+            auto asap=receive(8,0);check(!asap.r[0]&&ipc.read(0x1d60,4)==2&&ipc.read(0x1c80,2)==0x4443&&!ring.used,"an ASAP receive takes what the ring holds");
+            ipc.write(0x1d70,500,4);ipc.microseconds=1000;receive(4,1,0x1d70);
+            ipc.microseconds=1499;expire_pipe_waits(ipc);check(ipc.threads.at(receiver).state==Thread::waiting,"no early pipe expiry");
+            ipc.microseconds=1500;expire_pipe_waits(ipc);auto expired=receive(4,1,0x1d70);
+            check(expired.r[0]==0x80028005u&&!ipc.read(0x1d70,4)&&!queued.contains(receiver),"an expired receive returns 0x80028005 with no time left");
+            ipc.threads.at(receiver).state=Thread::exited;ipc.threads.at(sender).state=Thread::exited;ipc.current=caller;
+        }
         endpoint.r[15]=0x3080;endpoint.r[0]=handle;ipc.service(endpoint);
         check(!endpoint.r[0]&&!ipc.kernel_objects->message_pipe_handles.contains(int(handle))&&!ipc.kernel_objects->message_pipes.at(int(pipe_uid)).opens,"closing the opened pipe handle releases it");std::memset(ipc.ptr(0x1e00,0x40,true),0,0x40);
     }

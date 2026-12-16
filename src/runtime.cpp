@@ -844,6 +844,13 @@ void expire_cond_waits(Machine& m){
         waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
     }
 }
+// A receiver whose deadline passes leaves with 0x80028005 and no time left; what it already received stays consumed.
+void expire_pipe_waits(Machine& m){
+    for(auto& [id,waiter]:m.kernel_objects->pipe_receivers){
+        if(!waiter.deadline||waiter.woken||waiter.expired||m.microseconds<waiter.deadline)continue;
+        waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
+    }
+}
 void expire_semaphore_waits(Machine& m){
     for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
         if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
@@ -2096,26 +2103,56 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         KernelObjects::MessagePipe pipe{name,r[1],r[2],process_id(*this,c),caller,std::vector<uint8_t>(size_t(capacity))};
         int uid=next_id++;kernel_objects->message_pipes.emplace(uid,std::move(pipe));kernel_objects->pipe_bytes+=uint32_t(capacity);result=uint32_t(uid);
     }
-    else if(n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelTrySendMsgPipeVector"||n=="_sceKernelTryReceiveMsgPipeVector"){
-        // ThreadMgr 3.74 syscalls 0x8102ac94 / 0x8102ad2c / 0x8102ae0c: copy 16 option bytes {mode, pResult,
-        // pTimeout}, translate the handle (0xc0028221), then the bodies 0x81015004 / 0x810165e8 / 0x81016d30.
-        // The pipe is a byte ring (obj+0x38): WAIT_ALL (bit 0) moves everything or nothing, ASAP moves
-        // what fits, and receive bit 0x100 peeks. Nobody can wait on a pipe here, so the queued sender
-        // and receiver paths never apply; a send that would block stops.
-        const bool send=n!="_sceKernelTryReceiveMsgPipeVector",blocking=n=="_sceKernelSendMsgPipeVector";
+    else if(n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelTrySendMsgPipeVector"||n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector"){
+        // ThreadMgr 3.74 syscalls 0x8102ac94 / 0x8102ad2c / 0x8102ae0c / 0x8102ad74: copy 16 option bytes {mode, pResult,
+        // pTimeout}, translate the handle (0xc0028221), then the cores 0x81013dfc (send), 0x810165e8 (try send),
+        // 0x81016d30 (try receive) and 0x8101456c (receive). The pipe is a byte ring (obj+0x38): WAIT_ALL (bit 0) needs the
+        // whole request, ASAP takes what is there, and receive bit 0x100 peeks.
+        // A blocking receive drains the ring into its vectors, writes *pResult, and returns once WAIT_ALL is complete or
+        // ASAP got anything; otherwise it queues with what it has (pipe+0x5c == 2). A sender first serves the queued
+        // receivers in order (sender -> receiver, updating their *pResult; a short WAIT_ALL receiver stays queued, the
+        // others wake with 0), then puts the rest in the ring. So the ring is empty while receivers wait. Queued senders
+        // (a send that would block) are not modelled and stop.
+        const bool receive=n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector",send=!receive;
+        const bool blocking=n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector";
+        auto& receivers=kernel_objects->pipe_receivers;
+        auto queued=[&](int uid){
+            std::vector<int> ids;for(auto& [id,w]:receivers)if(w.pipe==uid&&!w.woken&&!w.expired)ids.push_back(id);
+            const bool priority=kernel_objects->message_pipes.at(uid).attributes&2;
+            std::sort(ids.begin(),ids.end(),[&](int a,int b){auto& x=receivers.at(a);auto& y=receivers.at(b);
+                return priority&&x.priority!=y.priority?x.priority<y.priority:x.sequence<y.sequence;});
+            return ids;
+        };
+        // Copy into a receiver's vectors from its position on.
+        auto deliver=[&](KernelObjects::PipeReceiver& w,uint32_t count,const std::function<uint8_t()>& next){
+            for(uint32_t i=0;i<count;i++){
+                while(w.index<w.parts.size()&&w.offset>=w.parts[w.index].second){w.index++;w.offset=0;}
+                write(w.parts[w.index].first+w.offset++,next(),1);
+            }
+            w.remaining-=count;
+            if(w.result_address){ptr(w.result_address,4,true);write(w.result_address,w.total-w.remaining,4);}
+        };
+        auto waiting=receivers.find(current);
+        if(receive&&blocking&&waiting!=receivers.end()){
+            auto ended=waiting->second;
+            if(!ended.woken&&!ended.expired)fault(r[15],im.nid,"pipe receiver resumed without delivery or expiry");
+            if(ended.timeout_address)write(ended.timeout_address,ended.expired?0:ended.left,4);
+            receivers.erase(waiting);finish_service(c,ended.expired?0x80028005u:0);
+        }
+        else{
         ptr(r[3],16);const uint32_t mode=read(r[3],4),result_address=read(r[3]+4,4),timeout=read(r[3]+8,4);
         auto opened=kernel_objects->message_pipe_handles.find(int(r[0]));
         const int uid=opened==kernel_objects->message_pipe_handles.end()?int(r[0]):opened->second;
         auto found=kernel_objects->message_pipes.find(uid);
-        const uint32_t allowed=blocking?0x11u:send?0x1u:0x101u;
+        const uint32_t allowed=blocking?(send?0x11u:0x111u):send?0x1u:0x101u;
         if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
         else if(!r[1])result=0x80020006u;
         else if(!r[2])result=0x8002000fu;
         else if(mode&~allowed)result=0x80020010u;
-        else if(mode&0x10)fault(r[15],im.nid,"asynchronous message pipe send is not implemented");
+        else if(mode&0x10)fault(r[15],im.nid,"asynchronous message pipe transfers are not implemented");
         else{
             auto& pipe=found->second;const uint32_t capacity=uint32_t(pipe.buffer.size());
-            if(blocking&&timeout)ptr(timeout,4);
+            uint32_t timeout_value=0;if(blocking&&timeout){ptr(timeout,4);timeout_value=read(timeout,4);}
             uint64_t total=0;std::vector<std::pair<uint32_t,uint32_t>> parts;
             for(uint32_t i=0;i<r[2]&&!result;i++){
                 ptr(r[1]+i*8,8);const uint32_t address=read(r[1]+i*8,4),size=read(r[1]+i*8+4,4);
@@ -2123,26 +2160,67 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                 else if(size>capacity||(total+=size)>capacity)result=0x8002000bu;
                 else parts.emplace_back(address,size);
             }
-            if(!result){
-                const uint32_t free=capacity-pipe.used;
-                uint32_t moved=send?((mode&1)?(free>=total?uint32_t(total):0):std::min<uint32_t>(free,uint32_t(total)))
-                                   :((mode&1)?(pipe.used>=total?uint32_t(total):0):std::min<uint32_t>(pipe.used,uint32_t(total)));
-                if(total&&!moved){
-                    if(blocking)fault(r[15],im.nid,"message pipe send must wait for room; pipe waits are not implemented");
-                    result=send?0x80028222u:0x80028223u;
+            const auto queue=queued(uid);
+            if(!queue.empty()&&pipe.used)fault(r[15],im.nid,"message pipe ring holds data while receivers wait");
+            if(result){}
+            else if(send){
+                uint64_t wanting=0;for(int id:queue)wanting+=receivers.at(id).remaining;
+                const uint32_t to_receivers=uint32_t(std::min<uint64_t>(total,wanting)),leftover=uint32_t(total)-to_receivers,free=capacity-pipe.used;
+                const uint32_t to_ring=(mode&1)?(free>=leftover?leftover:0):std::min(free,leftover);
+                const bool done=(mode&1)?to_receivers+to_ring==total:(!total||to_receivers+to_ring);
+                if(!done){
+                    if(blocking)fault(r[15],im.nid,"message pipe send must wait for room; queued senders are not modelled");
+                    result=0x80028222u;
                 }else{
-                    uint32_t offset=send?(pipe.head+pipe.used)%capacity:pipe.head,left=moved;
-                    for(auto [address,size]:parts){
-                        for(uint32_t i=0;i<size&&left;i++,left--){
-                            if(send)pipe.buffer[offset]=uint8_t(read(address+i,1));else write(address+i,pipe.buffer[offset],1);
-                            offset=(offset+1)%capacity;
-                        }
+                    size_t part=0;uint32_t offset=0;
+                    auto next=[&]{while(offset>=parts[part].second){part++;offset=0;}return uint8_t(read(parts[part].first+offset++,1));};
+                    uint32_t left=to_receivers;
+                    for(int id:queue){
+                        if(!left)break;
+                        auto& w=receivers.at(id);const uint32_t count=std::min(left,w.remaining);deliver(w,count,next);left-=count;
+                        if((w.mode&1)&&w.remaining)break; // stays queued, partially served
+                        auto& thread=threads.at(id);w.woken=true;thread.state=Thread::ready;
+                        if(w.deadline){w.left=uint32_t(w.deadline>microseconds?w.deadline-microseconds:0);thread.wake=0;}
                     }
-                    if(send)pipe.used+=moved;
-                    else if(!(mode&0x100)){pipe.used-=moved;pipe.head=offset;}
-                    if(result_address){ptr(result_address,4,true);write(result_address,moved,4);}
+                    uint32_t at=(pipe.head+pipe.used)%capacity;
+                    for(uint32_t i=0;i<to_ring;i++){pipe.buffer[at]=next();at=(at+1)%capacity;}
+                    pipe.used+=to_ring;
+                    if(result_address){ptr(result_address,4,true);write(result_address,to_receivers+to_ring,4);}
                 }
             }
+            else{
+                KernelObjects::PipeReceiver w{uid,mode,parts,uint32_t(total),uint32_t(total),result_address,blocking?threads.at(current).priority:0,blocking?kernel_objects->lw_sequence++:0};
+                bool must_queue=false;
+                if(!queue.empty()){
+                    // A queued receiver is ahead: TryReceive fails (0x80028223) and Receive queues behind it, unless attribute 0x2
+                    // lets a strictly higher priority caller pass an unserved head (pipe+0x4c clear).
+                    auto& head=receivers.at(queue.front());
+                    if((pipe.attributes&2)&&head.remaining==head.total&&threads.at(current).priority<head.priority)
+                        fault(r[15],im.nid,"priority receive bypass of queued receivers is not modelled");
+                    if(!blocking)result=0x80028223u;else must_queue=true;
+                }
+                else{
+                    // TryReceive WAIT_ALL moves all or nothing; Receive always takes what the ring holds.
+                    const uint32_t take=(mode&1)&&!blocking?(pipe.used>=total?uint32_t(total):0):std::min<uint32_t>(pipe.used,uint32_t(total));
+                    if(!blocking&&total&&!take)result=0x80028223u;
+                    else{
+                        uint32_t at=pipe.head;
+                        deliver(w,take,[&]{const uint8_t byte=pipe.buffer[at];at=(at+1)%capacity;return byte;});
+                        if(!(mode&0x100)){pipe.used-=take;pipe.head=at;}
+                        if(!total&&result_address){ptr(result_address,4,true);write(result_address,0,4);}
+                        must_queue=blocking&&total&&((mode&1)?w.remaining>0:take==0);
+                    }
+                }
+                if(must_queue&&!result){
+                    if(mode&0x100)fault(r[15],im.nid,"a queued peeking receiver re-reads sender data; not modelled");
+                    if(timeout&&!timeout_value)fault(r[15],im.nid,"zero pipe timeout depends on the unaudited deadline helper 0x8101ade0");
+                    if(result_address){ptr(result_address,4,true);write(result_address,w.total-w.remaining,4);}
+                    w.timeout_address=timeout;w.deadline=timeout?microseconds+timeout_value:0;
+                    auto& thread=threads.at(current);if(timeout)thread.wake=w.deadline;
+                    receivers[current]=std::move(w);thread.state=Thread::waiting;c.exclusive=false;service_redirected=true;
+                }
+            }
+        }
         }
     }
     else if(n=="sceKernelDeleteMsgPipe"||n=="sceKernelGetMsgPipeInfo"||n=="_sceKernelGetMsgPipeInfo"){
@@ -2150,6 +2228,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         if(kernel_objects->message_pipe_handles.contains(int(r[0]))||(n=="sceKernelDeleteMsgPipe"&&found!=kernel_objects->message_pipes.end()&&found->second.opens))
             fault(r[15],im.nid,"info or deletion through an opened message pipe is not audited");
         if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
+        else if(n=="sceKernelDeleteMsgPipe"&&std::any_of(kernel_objects->pipe_receivers.begin(),kernel_objects->pipe_receivers.end(),[&](auto& w){return w.second.pipe==found->first;}))
+            fault(r[15],im.nid,"deleting a message pipe with queued receivers is not modelled");
         else if(n=="sceKernelDeleteMsgPipe"){kernel_objects->pipe_bytes-=uint32_t(found->second.buffer.size());kernel_objects->message_pipes.erase(found);}
         else{
             uint32_t size;
@@ -2160,6 +2240,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             auto& pipe=found->second;std::memset(ptr(r[1],60,true),0,60);write(r[1],60,4);write(r[1]+4,r[0],4);
             std::memcpy(ptr(r[1]+8,uint32_t(pipe.name.size()),true),pipe.name.data(),pipe.name.size());
             write(r[1]+40,pipe.attributes,4);write(r[1]+44,uint32_t(pipe.buffer.size()),4);write(r[1]+48,uint32_t(pipe.buffer.size())-pipe.used,4);
+            // 0x810136e4: queued senders at +0x34 and receivers at +0x38.
+            write(r[1]+56,uint32_t(std::count_if(kernel_objects->pipe_receivers.begin(),kernel_objects->pipe_receivers.end(),[&](auto& w){return w.second.pipe==found->first&&!w.second.woken&&!w.second.expired;})),4);
         }
     }
     else if(n=="sceKernelCreateEventFlag"||n=="_sceKernelCreateEventFlag"){
@@ -4529,6 +4611,7 @@ static void run_ready(Machine& machine,unsigned budget){
     expire_semaphore_waits(machine);
     expire_mutex_waits(machine);
     expire_cond_waits(machine);
+    expire_pipe_waits(machine);
     expire_event_flag_waits(machine);
     finish_module_starts(machine);
     int selected=0;

@@ -540,6 +540,16 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+Blocking message-pipe receive. The `runtime-tests` cover:
+- queueing on an empty ring;
+- a try-receive failing behind a queued receiver;
+- a send delivered straight to the receiver, which stays queued until WAIT_ALL
+  is complete;
+- the rest of a send filling the ring;
+- byte order and the received counts;
+- ASAP taking what the ring holds;
+- expiry with 0x80028005.
+
 Condition variables. The `runtime-tests` cover:
 - creation checks;
 - release and re-acquisition of the mutex, including the recursive owner and

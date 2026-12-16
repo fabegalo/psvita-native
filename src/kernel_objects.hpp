@@ -291,6 +291,12 @@ struct KernelObjects {
         uint32_t head=0;  // ring read offset (ThreadMgr obj+0x40 relative to the base)
     };
     std::map<int,MessagePipe> message_pipes;
+    // ThreadMgr 3.74 receivers queued on a pipe (wait type 0x40000, core 0x8101456c): the vectors, the position reached,
+    // the bytes still wanted and the user size pointer the senders update. Order: arrival, or priority with attribute 0x2.
+    struct PipeReceiver {int pipe;uint32_t mode;std::vector<std::pair<uint32_t,uint32_t>> parts;uint32_t total,remaining;
+        uint32_t result_address;int priority;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;
+        size_t index=0;uint32_t offset=0;bool woken=false,expired=false;uint32_t left=0;};
+    std::map<int,PipeReceiver> pipe_receivers;
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.
     std::map<int,int> message_pipe_handles;
     std::map<int,int> semaphore_handles; // sceKernelOpenSema handle -> creator UID

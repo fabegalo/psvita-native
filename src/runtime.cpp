@@ -2611,9 +2611,12 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                 else if(slot==slots.end())result=0x800d0027u;
                 else if((*slot)->categories.size()==5)result=0x800d0026u;
                 else{
-                    // RegMgr matches one key or a category's key range in its full key tree; only store keys are known here.
-                    auto prefix=category+"/";auto key=kernel_objects->registry.lower_bound(prefix);
-                    if(!kernel_objects->registry.count(category)&&(key==kernel_objects->registry.end()||key->first.compare(0,prefix.size(),prefix)))fault(r[15],im.nid,("registry callback category has no key in the console store: "+category).c_str());
+                    // RegMgr matches one key or a category's key range in its full key tree; only store keys, integer
+                    // and D38 string alike, are known here.
+                    const auto prefix=category+"/";
+                    auto known=[&](const auto& values){auto key=values.lower_bound(prefix);
+                        return values.count(category)||(key!=values.end()&&!key->first.compare(0,prefix.size(),prefix));};
+                    if(!known(kernel_objects->registry)&&!known(kernel_objects->registry_strings))fault(r[15],im.nid,("registry callback category has no key in the console store: "+category).c_str());
                     (*slot)->categories.push_back(category);result=0;
                 }
             }

@@ -2166,6 +2166,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(add_category(100,0x6000)==0x800d0026u&&model_query.kernel_objects->registry_callbacks[0]->categories.size()==5,"registry callback holds at most five categories");
     std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/NOPE\0",13);blocked=false;try{add_category(101,0x6000);}catch(const Fault&){blocked=true;}
     check(blocked&&model_query.kernel_objects->registry_callbacks[1]->categories.size()==1,"category without store keys stops");
+    model_query.kernel_objects->registry_strings["/CONFIG/NP/country"]="us";
+    std::memcpy(model_query.ptr(0x6000,19,true),"/CONFIG/NP/country",19);
+    check(add_category(102,0x6000)==0&&model_query.kernel_objects->registry_callbacks[2]->categories==std::vector<std::string>{"/CONFIG/NP/country"},"a D38 string key can be watched");
+    std::memcpy(model_query.ptr(0x6000,11,true),"/CONFIG/NP",11);
+    check(add_category(102,0x6000)==0,"a category holding only string keys can be watched");
+    model_query.kernel_objects->registry_strings.clear();model_query.kernel_objects->registry_callbacks[2]->categories={""};
     model_query.imports.emplace(0x30a0,Import{0x30a0,0xc436f916,0xce84fe2f,"sceRegMgrStartCallback"});
     auto start_callback=[&](uint32_t uid){model_cpu.r[15]=0x30a0;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
     check(start_callback(116)==0x800d0027u&&start_callback(101)==1&&model_query.kernel_objects->registry_callbacks[1]->started&&model_query.kernel_objects->registry_callbacks[1]->categories.size()==1,"started registry callback keeps its categories and returns its slot");

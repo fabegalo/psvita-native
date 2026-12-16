@@ -315,8 +315,9 @@ RegMgr notification follows 3.74. `sceKernelCreateCallback` binds a callback to
 its creating thread. RegMgr has 16 slots: RegisterCallback fills the next slot
 and returns its index. AddRegistryCallback watches up to five keys or categories,
 and StartCallback marks the slot started. With no category, starting watches
-every key. A watched category with no key in the store stops, because only
-store keys are known.
+every key. Integer and D38 string keys both count as store keys. A watched
+category with no key of either type in the store stops, because only store
+keys are known.
 
 Key attributes come from RegMgr 3.74's record parser. Field 0 is the type,
 field 1 the size, field 3 the access class and field 4 the console-mode mask.

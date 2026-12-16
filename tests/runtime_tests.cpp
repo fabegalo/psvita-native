@@ -2389,13 +2389,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call4(0x3008,0x1000,0x1020,0x2000,0)==0x800d000bu&&strings.read(0x2000,4)==0xaaaaaaaau,"the integer API on a string key is a type mismatch");
         check(call4(0x3000,0x1000,0x10e0,0x2000,16)==0x800d0015u,"access class 0 string keys are not readable by name");
         fill();
-        for(auto [category,name,size,reason]:std::array<std::tuple<uint32_t,uint32_t,uint32_t,const char*>,3>{{
-            {0x1000,0x10c0,16,"bytes past a shorter stored value come from RegMgr scratch and stop"},
-            {0x1000,0x1020,0x900,"a clamped 0x800-byte read past the stored value stops"},
-            {0x1060,0x1080,3,"a RAM-cached string key stops"}}}){
-            blocked=false;try{call4(0x3000,category,name,0x2000,size);}catch(const Fault&){blocked=true;}
-            check(blocked&&bytes(0x2000,16)==std::string(16,'x'),reason);
-        }
+        // Pool 0x8102c9b0: a refused SetKeyStr still copied its bytes in, and GetKeyStr returns `size` bytes of the pool.
+        put(0x2a00,"abcdefghijklmnop");
+        check(call4(0x3004,0x1000,0x1020,0x2a00,16)==0x800d001du&&strings.kernel_objects->registry_pool[15]=='p',"SetKeyStr copies its bytes into the RegMgr pool before the core checks");
+        check(call4(0x3000,0x1000,0x10c0,0x2000,16)==0&&bytes(0x2000,17)==std::string("AB\0",3)+"defghijklmnop"+"x","bytes past a shorter stored value are the pool's earlier contents");
+        check(call4(0x3000,0x1000,0x1020,0x2000,0x900)==0&&bytes(0x2000,17)==std::string(17,'\0')&&bytes(0x2000+0x7ff,2)==std::string("\0x",2),
+              "a size of 0x800 or more is clamped and copies the whole pool");
+        fill();
+        blocked=false;try{call4(0x3000,0x1060,0x1080,0x2000,3);}catch(const Fault&){blocked=true;}
+        check(blocked&&bytes(0x2000,16)==std::string(16,'x'),"a RAM-cached string key stops");
         strings.kernel_objects->callbacks.emplace(200,KernelObjects::Callback{"cb",0x8001,0,1});
         strings.kernel_objects->registry_callbacks[0]=KernelObjects::RegistryCallback{200,{""},true};
         auto& notified=strings.kernel_objects->callbacks.at(200).notify_count;
@@ -2432,6 +2434,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         entry(0,0x10a0,0,4,0x2000);check(call4(0x300c,0x1060,0x3100,1,0)==0x800d000bu,"an integer entry for a string key is a type mismatch");
         entry(0,0x1040,1,4,0x2000);check(call4(0x300c,0x1000,0x3100,1,0)==0x800d000bu,"a string entry for an integer key is a type mismatch");
         entry(0,0x10a0,1,0x401,0x2000);entry(1,0x10a0,1,0x400,0x2000);check(call4(0x300c,0x1060,0x3100,2,0)==0x800d000cu,"string entries share one 0x800-byte pool");
+        check(strings.kernel_objects->registry_pool[0x3f]=='y'&&strings.kernel_objects->registry_pool[0x400]==strings.read(0x2400,1),"an entry copied in before a later failure stays in the pool");
         entry(0,0x10a0,1,3,0);check(call4(0x300c,0x1060,0x3100,1,0)==0x800d0004u,"a string entry needs a buffer");
         put(0x2000,std::string("sp\0",3));entry(0,0x10a0,1,3,0x2000);
         check(call4(0x3010,0x1060,0x3100,1,0)==0&&read_file(file).find("str /CONFIG/NP/env 737000\n")!=std::string::npos&&notified==3,"SetKeys writes a string entry to the store");

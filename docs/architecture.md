@@ -1536,11 +1536,20 @@ Implementation:
   - it swaps in the new store in one durable rename.
   An interrupted migration resumes. A different `.v2` file is never
   overwritten.
-- **Stops.** Three cases stop because they are not modelled:
+- **Pool.** The scratch is RegMgr's user data pool 0x8102c9b0: 0x800 bytes of
+  bss, zero at boot. Each console models it once. These calls write it:
+  - SetKeyStr copies `size` bytes in before its core checks (0x8100c8b6);
+  - the GetKeys/SetKeys copy-in places each string entry at its running offset
+    and keeps entries copied before a later failure;
+  - reads write the stored length at the entry's position.
+  GetKeyStr therefore returns `size` bytes of the pool, whatever earlier string
+  calls left past the stored value. The other syscalls that use the pool (the
+  binary and SystemParam/Utility string calls) are not implemented and stop.
+- **Stops.** Two cases stop because they are not modelled:
   - RAM-cached and class-0x1000 string keys, whose slots' boot state is not
     audited;
-  - GetKeyStr past the stored length, which returns stale scratch;
-  - a SetKeyStr equality test that would compare stale scratch.
+  - a SetKeyStr equality test that would compare stale bytes of the separate
+    scratch at 0x81019160.
 
 ### Named kernel objects
 

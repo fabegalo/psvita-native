@@ -55,6 +55,9 @@ struct KernelObjects {
     std::map<std::string,uint32_t> registry;
     // D38 string values of the same store: the exact bytes RegMgr holds (stored length, NULs included).
     std::map<std::string,std::string> registry_strings;
+    // RegMgr 3.74 user data pool 0x8102c9b0 (0x800 bytes of bss, zero at boot): string syscalls copy caller bytes in and
+    // stored values through it, and GetKeyStr copies `size` bytes of it out, so its earlier contents are visible (D38).
+    std::array<uint8_t,0x800> registry_pool{};
     // AppMgr 3.74 bss 0x81083de8: the current user's two digits, filled once from the registry (0x810158e8).
     std::optional<std::string> appmgr_user_digits;
     std::optional<std::string> registry_store;

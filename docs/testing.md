@@ -533,8 +533,10 @@ The `runtime-tests` cover:
   write and persistence across sessions;
 - GetKeys/SetKeys string entries, the shared 0x800-byte pool and the caller's
   bytes past the stored length;
-- the cases that stop: stale scratch, RAM-cached keys and malformed typed store
-  or attribute records.
+- the RegMgr pool: refused SetKeyStr bytes, the shorter-value tail returned by
+  GetKeyStr, the 0x800 clamp and copy-ins left by a failing GetKeys;
+- the cases that stop: equality over stale scratch, RAM-cached keys and
+  malformed typed store or attribute records.
 
 The offline inventory also reads the `sceKernelBootimageEntries` export from the
 converted bootimage and validates its directory, bounded embedded ELFs, canonical

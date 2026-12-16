@@ -807,30 +807,57 @@ def registry_manifest(path,product_code=None):
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
         keys=registry_defaults.invariant_keys(settings,product_code)
         resolved,_=registry_defaults.integer_parameters(elf,info,settings,**tables,product_code=product_code)
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,
-                    attributes=registry_defaults.key_attributes(settings,keys,product_code))
+        strings=registry_defaults.string_keys(settings,product_code)
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,
+                    attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings],product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
+def _replace_durable(path,data):
+    temporary=path.with_suffix('.tmp')
+    with temporary.open('wb') as output:
+        output.write(data);output.flush();os.fsync(output.fileno())
+    os.replace(temporary,path)
+
+
 def registry_store(path,registry):
-    """D10: create the console store once from verified defaults; never overwrite it."""
+    """D10/D38: create the console store once from verified defaults; never overwrite it.
+
+    Records are "int <path> <u32>" and "str <path> <hex>", where the hex is the exact bytes RegMgr stores (D38). An
+    integer-only version 2 store from the same defaults is migrated once: every integer record is kept as it is (user
+    settings and the initialisation state included), the string defaults are added, and the old store stays beside it
+    as <name>.v2. The new store replaces the old one in a single durable rename.
+    """
     path=path.resolve()
     if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console registry store must remain in ignored local storage')
-    header=f'psvn-registry 2 {registry["source_sha256"]} {registry["product_code"]:#x}'
+    identity=f'{registry["source_sha256"]} {registry["product_code"]:#x}'
+    header=f'psvn-registry 3 {identity}'
+    strings=''.join(f'str {key} {value.hex()}\n' for key,value in registry['strings'])
     if path.exists():
-        with path.open('rb') as f:first=f.readline(128).decode('ascii','replace').rstrip('\r\n')
-        if first!=header:raise ContentError('console registry store was created from other firmware defaults or product code; migration is not implemented')
+        data=path.read_bytes()
+        first=data.split(b'\n',1)[0].decode('ascii','replace').rstrip('\r')
+        if first==header:return path
+        if first!=f'psvn-registry 2 {identity}':
+            raise ContentError('console registry store was created from other firmware defaults or product code; migration is not implemented')
+        lines=data.decode('ascii').split('\n')[1:]
+        if lines and lines[-1]=='':lines.pop()
+        if any(not line.startswith('int ') for line in lines):raise ContentError('version 2 registry store holds a record that is not an integer')
+        stored={line.split(' ')[1] for line in lines}
+        if any(key in stored for key,_ in registry['strings']):raise ContentError('version 2 registry store already names a string key')
+        # An interrupted migration left the same copy behind; a different one is never overwritten.
+        keep=path.with_name(path.name+'.v2')
+        if keep.exists() and keep.read_bytes()!=data:raise ContentError(f'{keep.name} already exists with other content; it is never overwritten')
+        if not keep.exists():_replace_durable(keep,data)
+        _replace_durable(path,(header+'\n'+''.join(line+'\n' for line in lines)+strings).encode('ascii'))
         return path
     path.parent.mkdir(parents=True,exist_ok=True)
-    temporary=path.with_suffix('.tmp')
-    temporary.write_bytes((header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])).encode('ascii'))
-    temporary.replace(path)
+    _replace_durable(path,(header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])+strings).encode('ascii'))
     return path
 
 
 def registry_attributes(path,registry):
     """Session copy of the firmware-derived RegMgr attributes for the store keys; regenerated on every run."""
-    path.write_bytes((f'psvn-registry-attributes 1 {registry["source_sha256"]}\n'+''.join(f'{key} {access} {modes}\n' for key,access,modes in registry['attributes'])).encode('ascii'))
+    path.write_bytes((f'psvn-registry-attributes 2 {registry["source_sha256"]}\n'+''.join(f'{key} {kind} {size} {access} {modes} {cached}\n' for key,kind,size,access,modes,cached in registry['attributes'])).encode('ascii'))
     return path
 
 

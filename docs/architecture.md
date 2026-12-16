@@ -360,8 +360,8 @@ entry, plus the integer size 4 (0x800d000c).
 - Writes of equal values neither persist nor notify.
 
 Each callback slot is notified once per changed key, with the index of its first
-matching watch as the argument (0x8102b8e0). String and binary entries stop
-because the D10 store holds integers only.
+matching watch as the argument (0x8102b8e0). String entries follow D38; binary
+entries stop.
 
 ### D11 — console wall clock
 
@@ -1444,6 +1444,88 @@ The implementation:
   rmdir.
 - Unestablished FAT16 branches stop: directory growth, a root set that only
   partly fits, gap writes, sync, and the buffer cache ioctl.
+
+### D38 — String values in the D10 registry (approved 2026-12-15)
+
+SceShell reads `/CONFIG/NET/primary_dns_for_3g` with `sceRegMgrGetKeyStr`, and
+the D10 store held integers only. The maintainer approved extending D10 itself:
+- **One registry.** D10 stays the only registry per console, shared by every
+  process and launch path. The D37 `vd0:registry` guard stays, and no second
+  representation is introduced.
+- **Typed values.** Values are typed, as integers and strings now, and the store
+  can take binary values later.
+- **Audited behaviour.** RegMgr 3.74 is audited for string types, encoding,
+  maximum lengths, termination, buffer checks, permissions and error codes.
+  Then `sceRegMgrGetKeyStr` and `sceRegMgrSetKeyStr` are implemented, and so are
+  string entries in GetKeys/SetKeys where they are verified.
+- **Defaults.** Defaults come only from the user's firmware, with the model,
+  product code, region overlays and attributes applied. The current PCH-1000
+  UC2 configuration is kept.
+- **Migration.** An integer-only store is migrated in one transaction. User
+  settings and the initialisation state are kept.
+- **Unchanged behaviour.** Persistence, volatile attributes, callbacks, process
+  isolation and recovery from interrupted writes stay as they are.
+- **Nothing fabricated.** No string, user name, network credential, console
+  identity or unresolved default is made up. An empty string is valid only
+  where the firmware establishes it.
+
+Audit of RegMgr 3.74 strings:
+- **Overlays.** REG-BAS creates records (0x81000f20). A region section re-parses
+  all 17 fields into the existing record (0x81001ffe), so the whole record is
+  replaced. The only string overlay is `/CONFIG/NP/env` in DEX/TOL, which retail
+  never applies.
+- **Defaults.** Field 2 is the RAM-cache flag. Field 14 selects the default
+  source (0x81000220):
+  - 1: the field 15 text plus NUL, stored as strlen+1 bytes;
+  - 0 with text "0": the key size of zero bytes (0x810001cc);
+  - 0x80: a user name generated on the console (0x8100bf38).
+  Every integer has field 14 = 1. Field 1, the size, includes the NUL, and
+  bytes are opaque: no encoding is checked.
+- **GetKeyStr** (0x8100c908; category, name, buffer, size):
+  1. system program (0x80010058);
+  2. buffer, then name and category NULL (0x800d0004);
+  3. the 256/26-byte name limits (0x800d000a/0x800d0014);
+  4. size clamped to 0x800;
+  5. class (0x800d0015), mode (0x800d000e), type (0x800d000b), and key size
+     over `size` (0x800d000c).
+  It copies all `size` bytes out of kernel scratch. Bytes past the stored length
+  are stale scratch, and cached keys read `size` bytes of RAM slots.
+- **SetKeyStr** (0x8100c80c):
+  1. names NULL;
+  2. the name limits;
+  3. buffer NULL or size over 0x7c0 (0x800d0004);
+  4. type (0x800d000b), size 0 or over the key size (0x800d000c), no NUL within
+     `size` (0x800d001d).
+  It stores exactly `size` bytes, bytes after the NUL included. An equal value
+  is neither written nor notified. Persistence and callbacks are as for
+  integers.
+- **Mismatched type.** The integer API on a string key, and the reverse, return
+  0x800d000b.
+- **GetKeys/SetKeys.** String entries add their sizes to a 0x800-byte pool
+  (0x800d000c), need a buffer (0x800d0004), and copy the caller's bytes in. A
+  Get therefore returns the stored length over the caller's own bytes.
+
+Implementation:
+- **Defaults.** `registry_defaults.string_keys` resolves the non-ranged string
+  keys of REG-BAS plus the retail region section. UC2 gives 65 keys. Most are
+  key-size zero bytes; ten have text: the location, `PSP`, `us`, `np`, `en` and
+  `account00`..`15`. Generated user names stay absent, and reading one stops.
+- **Store.** The store becomes `psvn-registry 3`. It adds
+  `str <path> <hex of the stored bytes>` records beside the `int` records.
+- **Attributes.** The attributes file becomes version 2, adding type, size and
+  the RAM-cache flag.
+- **Migration.** `psvn.py` migrates a version 2 store from the same defaults
+  once:
+  - it writes `registry.txt.v2` with fsync;
+  - it keeps every integer record verbatim and adds the string defaults;
+  - it swaps in the new store in one durable rename.
+  An interrupted migration resumes. A different `.v2` file is never
+  overwritten.
+- **Stops.** Three cases stop because they are not modelled:
+  - RAM-cached and class-0x1000 string keys, whose slots' boot state is not
+    audited;
+  - GetKeyStr past the stored length, which returns stale scratch;
+  - a SetKeyStr equality test that would compare stale scratch.
 
 ### Named kernel objects
 

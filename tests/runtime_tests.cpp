@@ -1619,9 +1619,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     }
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
-    const std::string header="psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";
-    for(std::string bad:{std::string("psvn-registry 2 x\n"),std::string("psvn-registry 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"),
-        std::string("psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x102\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
+    const std::string header="psvn-registry 3 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";
+    for(std::string bad:{std::string("psvn-registry 3 x\n"),std::string("psvn-registry 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\nint /A/b 1\n"),
+        std::string("psvn-registry 3 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x102\n"),header+std::string("int /A/b 1\nint /A/b 2\n"),
+        header+std::string("int /A/b 1\nstr /A/b 00\n"),header+std::string("str /A/b 0\n"),header+std::string("str /A/b 0G\n"),header+std::string("str /A/b 4142\nstr /A/b 00\n"),
+        header+"str /A/b "+std::string(2*0x7c1,'0')+"\n",
         header+std::string("int /A/b 4294967296\n"),header+std::string("int A/b 1\n"),header+std::string("str /A/b x\n")}){
         Machine invalid;blocked=false;
         try{load_registry_store(invalid,store(bad.c_str()),"");}catch(const Fault&){blocked=true;}
@@ -1877,10 +1879,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(blocked&&model_query.read(0x4090,4)==0x78787878u,"a named registry read with no backing store preserves its output");
     auto attributes=[](const char* text){std::ofstream("registry-attributes-test.txt",std::ios::binary)<<text;return std::string("registry-attributes-test.txt");};
     const std::string keys="int /CONFIG/SYSTEM/initialize 7\nint /CONFIG/SYSTEM/launch_check 0\nint /CONFIG/SPECIFIC/idu_mode 0\nint /REGISTRY/region_no 4\n";
-    const std::string digest="psvn-registry-attributes 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
-    const std::string records="/CONFIG/SYSTEM/initialize 32 0\n/CONFIG/SYSTEM/launch_check 32 44\n/CONFIG/SPECIFIC/idu_mode 4096 15\n/REGISTRY/region_no 0 0\n";
-    for(std::string bad:{"psvn-registry-attributes 1 "+std::string(64,'f')+"\n"+records,digest+"/CONFIG/SYSTEM/initialize 32 0\n",digest+records+"/CONFIG/X/y 32 0\n",digest+records+"/CONFIG/SYSTEM/initialize 32 0\n",
-        digest+"/CONFIG/SYSTEM/initialize 65536 0\n/CONFIG/SYSTEM/launch_check 32 44\n/CONFIG/SPECIFIC/idu_mode 4096 15\n/REGISTRY/region_no 0 0\n"}){
+    const std::string digest="psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    const std::string records="/CONFIG/SYSTEM/initialize 0 4 32 0 0\n/CONFIG/SYSTEM/launch_check 0 4 32 44 0\n/CONFIG/SPECIFIC/idu_mode 0 4 4096 15 0\n/REGISTRY/region_no 0 4 0 0 0\n";
+    const std::string rest="/CONFIG/SYSTEM/launch_check 0 4 32 44 0\n/CONFIG/SPECIFIC/idu_mode 0 4 4096 15 0\n/REGISTRY/region_no 0 4 0 0 0\n";
+    for(std::string bad:{"psvn-registry-attributes 2 "+std::string(64,'f')+"\n"+records,digest+"/CONFIG/SYSTEM/initialize 0 4 32 0 0\n",digest+records+"/CONFIG/X/y 0 4 32 0 0\n",
+        digest+records+"/CONFIG/SYSTEM/initialize 0 4 32 0 0\n",digest+"/CONFIG/SYSTEM/initialize 0 4 65536 0 0\n"+rest,digest+"/CONFIG/SYSTEM/initialize 1 4 32 0 0\n"+rest,
+        digest+"/CONFIG/SYSTEM/initialize 0 8 32 0 0\n"+rest,digest+"/CONFIG/SYSTEM/initialize 0 4 32 0 2\n"+rest,"psvn-registry-attributes 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"+records}){
         Machine invalid;blocked=false;
         try{load_registry_store(invalid,store((header+keys).c_str()),attributes(bad.c_str()));}catch(const Fault&){blocked=true;}
         check(blocked,"registry attributes must match the store digest and cover each key once");
@@ -2310,6 +2314,104 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         slots[2]->categories={""};
         (*owner.capability)[0]=0;check(get_keys(0x6000,1)==0x80010058u&&set_keys(0x6000,1)==0x80010058u,"only system programs may use the SDK syscalls");
         owner.capability=saved;
+    }
+    {
+        // D38 RegMgr 3.74 string keys: sceRegMgrGetKeyStr 0x8100c908, sceRegMgrSetKeyStr 0x8100c80c and string entries of
+        // GetKeys/SetKeys, over the one typed console store.
+        const std::string file="registry-strings-test.txt",attribute_file="registry-strings-attributes-test.txt";
+        const std::string dns="str /CONFIG/NET/primary_dns_for_3g "+std::string(32,'0')+"\n";
+        const std::string text=header+"int /CONFIG/NET/flag 5\n"+dns+"str /CONFIG/NP/country 757300\nstr /CONFIG/NP/env 6e7000\nstr /CONFIG/NET/short 414200\nstr /CONFIG/NET/hidden 00\n";
+        const std::string attribute_text="psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n/CONFIG/NET/flag 0 4 32 0 0\n"
+            "/CONFIG/NET/primary_dns_for_3g 1 16 32 0 0\n/CONFIG/NP/country 1 3 16 0 1\n/CONFIG/NP/env 1 3 32 0 0\n/CONFIG/NET/short 1 16 32 0 0\n/CONFIG/NET/hidden 1 1 0 0 0\n";
+        auto write_file=[](const std::string& name,const std::string& data){std::ofstream(name,std::ios::binary|std::ios::trunc)<<data;};
+        auto read_file=[](const std::string& name){std::ifstream input(name,std::ios::binary);return std::string((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());};
+        for(auto [store_bad,attributes_bad]:std::array<std::pair<std::string,std::string>,4>{{
+            {text,"psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n/CONFIG/NET/flag 1 4 32 0 0\n"},
+            {header+dns,"psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n/CONFIG/NET/primary_dns_for_3g 0 4 32 0 0\n"},
+            {header+dns,"psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n/CONFIG/NET/primary_dns_for_3g 1 15 32 0 0\n"},
+            {header+dns,"psvn-registry-attributes 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n/CONFIG/NET/primary_dns_for_3g 1 1985 32 0 0\n"}}}){
+            write_file(file,store_bad);write_file(attribute_file,attributes_bad);Machine invalid;blocked=false;
+            try{load_registry_store(invalid,file,attribute_file);}catch(const Fault&){blocked=true;}
+            check(blocked,"string attributes must name a string record whose stored bytes fit the key size");
+        }
+        write_file(file,text);write_file(attribute_file,attribute_text);
+        Machine strings;Cpu call;strings.map(0x1000,0x4000,6);
+        initialize_process_auth(strings,0x2800000000008005ull);std::array<uint8_t,32> string_capability{};initialize_process_capability(strings,string_capability);
+        strings.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        load_registry_store(strings,file,attribute_file);
+        strings.imports.emplace(0x3000,Import{0x3000,0xc436f916,0xe188382f,"sceRegMgrGetKeyStr"});
+        strings.imports.emplace(0x3004,Import{0x3004,0xc436f916,0x41d320c5,"sceRegMgrSetKeyStr"});
+        strings.imports.emplace(0x3008,Import{0x3008,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
+        strings.imports.emplace(0x300c,Import{0x300c,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
+        strings.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x34e550da,"sceRegMgrSetKeys"});
+        auto call4=[&](uint32_t pc,uint32_t a,uint32_t b,uint32_t d,uint32_t e){call.r[15]=pc;call.r[0]=a;call.r[1]=b;call.r[2]=d;call.r[3]=e;strings.service(call);return call.r[0];};
+        auto put=[&](uint32_t at,const std::string& value){std::memcpy(strings.ptr(at,uint32_t(value.size()),true),value.data(),value.size());};
+        auto bytes=[&](uint32_t at,uint32_t size){return std::string(reinterpret_cast<const char*>(strings.ptr(at,size)),size);};
+        put(0x1000,std::string("/CONFIG/NET\0",12));put(0x1020,std::string("primary_dns_for_3g\0",19));put(0x1040,std::string("flag\0",5));
+        put(0x1060,std::string("/CONFIG/NP\0",11));put(0x1080,std::string("country\0",8));put(0x10a0,std::string("env\0",4));
+        put(0x10c0,std::string("short\0",6));put(0x10e0,std::string("hidden\0",7));put(0x1100,std::string(26,'n'));
+        const auto fill=[&]{put(0x2000,std::string(0x900,'x'));};
+        fill();
+        check(call4(0x3000,0x1000,0x1020,0,16)==0x800d0004u&&call4(0x3000,0x1000,0,0x2000,16)==0x800d0004u&&call4(0x3000,0,0x1020,0x2000,16)==0x800d0004u,"GetKeyStr rejects null buffer, name and category");
+        check(call4(0x3000,0x1000,0x1100,0x2000,16)==0x800d0014u,"GetKeyStr keeps the 26-byte name limit");
+        check(call4(0x3000,0x1000,0x1020,0x2000,15)==0x800d000cu&&bytes(0x2000,16)==std::string(16,'x'),"a buffer smaller than the key size fails without truncating or writing");
+        check(call4(0x3000,0x1000,0x1020,0x2000,16)==0&&bytes(0x2000,17)==std::string(16,'\0')+"x","a key-size buffer receives the stored bytes, the zero-filled default included");
+        fill();
+        check(call4(0x3000,0x1000,0x1040,0x2000,16)==0x800d000bu&&bytes(0x2000,4)=="xxxx","the string API on an integer key is a type mismatch");
+        strings.write(0x2000,0xaaaaaaaau,4);
+        check(call4(0x3008,0x1000,0x1020,0x2000,0)==0x800d000bu&&strings.read(0x2000,4)==0xaaaaaaaau,"the integer API on a string key is a type mismatch");
+        check(call4(0x3000,0x1000,0x10e0,0x2000,16)==0x800d0015u,"access class 0 string keys are not readable by name");
+        fill();
+        for(auto [category,name,size,reason]:std::array<std::tuple<uint32_t,uint32_t,uint32_t,const char*>,3>{{
+            {0x1000,0x10c0,16,"bytes past a shorter stored value come from RegMgr scratch and stop"},
+            {0x1000,0x1020,0x900,"a clamped 0x800-byte read past the stored value stops"},
+            {0x1060,0x1080,3,"a RAM-cached string key stops"}}}){
+            blocked=false;try{call4(0x3000,category,name,0x2000,size);}catch(const Fault&){blocked=true;}
+            check(blocked&&bytes(0x2000,16)==std::string(16,'x'),reason);
+        }
+        strings.kernel_objects->callbacks.emplace(200,KernelObjects::Callback{"cb",0x8001,0,1});
+        strings.kernel_objects->registry_callbacks[0]=KernelObjects::RegistryCallback{200,{""},true};
+        auto& notified=strings.kernel_objects->callbacks.at(200).notify_count;
+        put(0x2000,std::string("10.0.0.1\0zzzzzzzzzzzzzzz",24));
+        check(call4(0x3004,0x1000,0x1020,0,9)==0x800d0004u&&call4(0x3004,0x1000,0x1020,0x2000,0x7c1)==0x800d0004u,"SetKeyStr rejects a null buffer and sizes over 0x7c0");
+        check(call4(0x3004,0x1000,0x1020,0x2000,0)==0x800d000cu&&call4(0x3004,0x1000,0x1020,0x2000,17)==0x800d000cu,"SetKeyStr rejects size 0 and sizes over the key size");
+        check(call4(0x3004,0x1000,0x1020,0x2009,8)==0x800d001du,"SetKeyStr rejects a value without a NUL within its size");
+        check(call4(0x3004,0x1000,0x1040,0x2000,4)==0x800d000bu&&call4(0x3004,0x1000,0x10e0,0x2000,1)==0x800d0015u,"SetKeyStr checks access class and type");
+        check(read_file(file)==text&&!notified,"rejected string writes change neither the store nor callbacks");
+        write_file(file+".tmp","partial");
+        check(call4(0x3004,0x1000,0x1020,0x2000,9)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/primary_dns_for_3g")==std::string("10.0.0.1\0",9)&&notified==1,
+              "SetKeyStr stores exactly `size` bytes and notifies once");
+        check(read_file(file).find("str /CONFIG/NET/primary_dns_for_3g 31302e302e302e3100\nstr /CONFIG/NP/country")!=std::string::npos&&!std::filesystem::exists(file+".tmp"),
+              "the store record holds the exact bytes and replaces a leftover interrupted write");
+        const auto written=read_file(file);
+        check(call4(0x3004,0x1000,0x1020,0x2000,9)==0&&read_file(file)==written&&notified==1,"an equal value is neither written nor notified");
+        blocked=false;try{call4(0x3004,0x1000,0x1020,0x2000,11);}catch(const Fault&){blocked=true;}
+        check(blocked&&read_file(file)==written&&notified==1,"equality over stale RegMgr scratch bytes stops");
+        put(0x2000,std::string("1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",16));
+        check(call4(0x3004,0x1000,0x1020,0x2000,16)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/primary_dns_for_3g").size()==16&&notified==2,
+              "a longer value replaces a shorter one, bytes after the NUL included");
+        {
+            Machine next;load_registry_store(next,file,attribute_file);
+            check(next.kernel_objects->registry_strings.at("/CONFIG/NET/primary_dns_for_3g")==std::string("1",1)+std::string(15,'\0')&&next.kernel_objects->registry.at("/CONFIG/NET/flag")==5,
+                  "string values persist across sessions beside integer values");
+        }
+        // GetKeys/SetKeys string entries: {0x10, name, type 1, size, buffer}.
+        auto entry=[&](unsigned i,uint32_t name,uint16_t type,uint16_t size,uint32_t buffer){
+            strings.write(0x3100+16*i,0x10,4);strings.write(0x3104+16*i,name,4);strings.write(0x3108+16*i,type,2);strings.write(0x310a+16*i,size,2);strings.write(0x310c+16*i,buffer,4);};
+        put(0x2000,std::string(0x40,'y'));
+        entry(0,0x10a0,1,8,0x2000);
+        check(call4(0x300c,0x1060,0x3100,1,0)==0&&bytes(0x2000,9)==std::string("np\0yyyyyy",9),"GetKeys returns the stored length over the caller's own bytes");
+        entry(0,0x10a0,1,2,0x2000);check(call4(0x300c,0x1060,0x3100,1,0)==0x800d000cu,"GetKeys rejects an entry smaller than the key size");
+        entry(0,0x10a0,0,4,0x2000);check(call4(0x300c,0x1060,0x3100,1,0)==0x800d000bu,"an integer entry for a string key is a type mismatch");
+        entry(0,0x1040,1,4,0x2000);check(call4(0x300c,0x1000,0x3100,1,0)==0x800d000bu,"a string entry for an integer key is a type mismatch");
+        entry(0,0x10a0,1,0x401,0x2000);entry(1,0x10a0,1,0x400,0x2000);check(call4(0x300c,0x1060,0x3100,2,0)==0x800d000cu,"string entries share one 0x800-byte pool");
+        entry(0,0x10a0,1,3,0);check(call4(0x300c,0x1060,0x3100,1,0)==0x800d0004u,"a string entry needs a buffer");
+        put(0x2000,std::string("sp\0",3));entry(0,0x10a0,1,3,0x2000);
+        check(call4(0x3010,0x1060,0x3100,1,0)==0&&read_file(file).find("str /CONFIG/NP/env 737000\n")!=std::string::npos&&notified==3,"SetKeys writes a string entry to the store");
+        entry(0,0x10a0,1,0,0x2000);check(call4(0x3010,0x1060,0x3100,1,0)==0x800d000cu,"SetKeys rejects a zero-size string entry");
+        put(0x2000,"spx");entry(0,0x10a0,1,3,0x2000);check(call4(0x3010,0x1060,0x3100,1,0)==0x800d001du&&notified==3,"SetKeys rejects a string entry without a NUL");
+        strings.kernel_objects->processes.at(1).capability->at(0)=0;
+        check(call4(0x3000,0x1000,0x1020,0x2000,16)==0x80010058u&&call4(0x3004,0x1000,0x1020,0x2000,16)==0x80010058u,"only system programs may use the string syscalls");
     }
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");

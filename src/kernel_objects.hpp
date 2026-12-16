@@ -53,11 +53,14 @@ struct KernelObjects {
     bool idu_mode=false;
     // D10 console registry: integer values by full key path, loaded from the persistent store.
     std::map<std::string,uint32_t> registry;
+    // D38 string values of the same store: the exact bytes RegMgr holds (stored length, NULs included).
+    std::map<std::string,std::string> registry_strings;
     // AppMgr 3.74 bss 0x81083de8: the current user's two digits, filled once from the registry (0x810158e8).
     std::optional<std::string> appmgr_user_digits;
     std::optional<std::string> registry_store;
-    // RegMgr 3.74 record field 3 (access class) and field 4 (console-mode mask) of each store key.
-    struct RegistryAttributes {uint16_t access;uint8_t modes;};
+    // RegMgr 3.74 record field 3 (access class) and field 4 (console-mode mask) of each store key; D38 adds field 0
+    // (type: 0 integer, 1 string), field 1 (size, the NUL included for strings) and field 2 (RAM-cache flag).
+    struct RegistryAttributes {uint16_t access;uint8_t modes;uint8_t type=0;uint16_t size=4;bool cached=false;};
     std::map<std::string,RegistryAttributes> registry_attributes;
     std::map<uint32_t,std::string> registry_parameters;
     std::map<int,int> thread_process{{1,1}};

@@ -518,6 +518,24 @@ an empty FAT16 volume of the labelled virtual profile only when the partition an
 
 They do not certify FAT16 on-disk compatibility.
 
+D38 registry strings. The regressions cover:
+- string defaults selected by field 14, including region overlays and generated
+  user names, which stay absent;
+- type 2 attribute records;
+- the one-time, resumable migration of a version 2 integer store, which keeps
+  every integer and never overwrites a different `.v2` backup
+  (`tests/test_registry_defaults.py`).
+
+The `runtime-tests` cover:
+- GetKeyStr/SetKeyStr null pointers, name limits, buffer and size checks, type
+  mismatches in both directions, access classes and the system-program gate;
+- exact stored bytes, equal-value writes, callbacks, a leftover interrupted
+  write and persistence across sessions;
+- GetKeys/SetKeys string entries, the shared 0x800-byte pool and the caller's
+  bytes past the stored length;
+- the cases that stop: stale scratch, RAM-cached keys and malformed typed store
+  or attribute records.
+
 The offline inventory also reads the `sceKernelBootimageEntries` export from the
 converted bootimage and validates its directory, bounded embedded ELFs, canonical
 device paths and nonoverlapping payloads. It never discovers modules by scanning

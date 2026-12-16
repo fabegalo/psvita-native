@@ -2559,6 +2559,48 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         owner.capability=saved;
     }
     {
+        // RegMgr 3.74 binary keys (store version 4): sceRegMgrGetKeyBin 0x8100cb08 reads like GetKeyStr with entry type 2;
+        // cached keys are a write-through copy of the database, so they read the stored value.
+        const std::string file="registry-binary-test.txt",attribute_file="registry-binary-attributes-test.txt";
+        const std::string digest="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const std::string v4="psvn-registry 4 "+digest+" 0x104\n";
+        const std::string text=v4+"int /CONFIG/NP/flag 1\nstr /CONFIG/NP/env 6e7000\nbin /CONFIG/NP/account_id 0102030405060708\nbin /CONFIG/NP/blob 0000\n";
+        const std::string attribute_text="psvn-registry-attributes 2 "+digest+"\n/CONFIG/NP/flag 0 4 32 0 0\n/CONFIG/NP/env 1 3 32 0 0\n"
+            "/CONFIG/NP/account_id 2 8 16 0 1\n/CONFIG/NP/blob 2 4 32 0 0\n";
+        auto write_file=[](const std::string& name,const std::string& data){std::ofstream(name,std::ios::binary|std::ios::trunc)<<data;};
+        for(auto [store_bad,attributes_bad]:std::array<std::pair<std::string,std::string>,3>{{
+            {"psvn-registry 3 "+digest+" 0x104\nbin /CONFIG/NP/blob 00\n","psvn-registry-attributes 2 "+digest+"\n/CONFIG/NP/blob 2 4 32 0 0\n"},
+            {v4+"str /CONFIG/NP/blob 00\n","psvn-registry-attributes 2 "+digest+"\n/CONFIG/NP/blob 2 4 32 0 0\n"},
+            {v4+"bin /CONFIG/NP/blob 00\n","psvn-registry-attributes 2 "+digest+"\n/CONFIG/NP/blob 1 4 32 0 0\n"}}}){
+            write_file(file,store_bad);write_file(attribute_file,attributes_bad);Machine invalid;blocked=false;
+            try{load_registry_store(invalid,file,attribute_file);}catch(const Fault&){blocked=true;}
+            check(blocked,"binary records exist only in version 4 stores and only with binary attributes");
+        }
+        write_file(file,text);write_file(attribute_file,attribute_text);
+        Machine bins;Cpu call;bins.map(0x1000,0x4000,6);
+        initialize_process_auth(bins,0x2800000000008005ull);std::array<uint8_t,32> capability{};initialize_process_capability(bins,capability);
+        bins.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        load_registry_store(bins,file,attribute_file);
+        bins.imports.emplace(0x3000,Import{0x3000,0xc436f916,0x0b98d646,"sceRegMgrGetKeyBin"});
+        bins.imports.emplace(0x3004,Import{0x3004,0xc436f916,0xe188382f,"sceRegMgrGetKeyStr"});
+        auto put=[&](uint32_t at,const std::string& value){for(size_t i=0;i<=value.size();i++)bins.write(at+uint32_t(i),i<value.size()?uint8_t(value[i]):0,1);};
+        put(0x1000,"/CONFIG/NP");put(0x1100,"account_id");put(0x1200,"blob");put(0x1300,"env");put(0x1400,"flag");
+        auto get=[&](uint32_t import,uint32_t name,uint32_t size){
+            for(uint32_t i=0;i<16;i++)bins.write(0x2000+i,0xee,1);
+            call.r[15]=import;call.r[0]=0x1000;call.r[1]=name;call.r[2]=0x2000;call.r[3]=size;bins.service(call);return call.r[0];};
+        check(get(0x3000,0x1100,8)==0&&bins.read(0x2000,4)==0x04030201u&&bins.read(0x2004,4)==0x08070605u&&bins.read(0x2008,1)==0xee,
+              "a cached binary key reads its stored bytes (write-through RAM copy)");
+        blocked=false;try{get(0x3000,0x1100,9);}catch(const Fault&){blocked=true;}
+        check(blocked,"a cached read past its RAM slot reaches neighbouring slots, which are not modelled");
+        check(get(0x3000,0x1100,7)==0x800d000cu,"a buffer smaller than the key size fails");
+        check(get(0x3000,0x1200,6)==0&&bins.read(0x2000,2)==0&&bins.read(0x2002,4)==0x06050403u&&bins.read(0x2006,1)==0xee,
+              "an uncached binary key copies `size` bytes of the pool: its stored bytes, then what the last read left");
+        check(get(0x3000,0x1300,8)==0x800d000bu&&get(0x3004,0x1200,8)==0x800d000bu&&get(0x3000,0x1400,8)==0x800d000bu,"string, integer and binary types are not interchangeable");
+        call.r[15]=0x3000;call.r[0]=0x1000;call.r[1]=0x1100;call.r[2]=0;call.r[3]=8;bins.service(call);check(call.r[0]==0x800d0004u,"a NULL buffer fails first");
+        bins.kernel_objects->processes.at(1).capability->at(0)=0;check(get(0x3000,0x1100,8)==0x80010058u,"only system programs read binary keys");
+        std::remove(file.c_str());std::remove(attribute_file.c_str());
+    }
+    {
         // D38 RegMgr 3.74 string keys: sceRegMgrGetKeyStr 0x8100c908, sceRegMgrSetKeyStr 0x8100c80c and string entries of
         // GetKeys/SetKeys, over the one typed console store.
         const std::string file="registry-strings-test.txt",attribute_file="registry-strings-attributes-test.txt";

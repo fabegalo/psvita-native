@@ -809,8 +809,9 @@ def registry_manifest(path,product_code=None):
         keys=registry_defaults.invariant_keys(settings,product_code)
         resolved,_=registry_defaults.integer_parameters(elf,info,settings,**tables,product_code=product_code)
         strings=registry_defaults.string_keys(settings,product_code)
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,
-                    attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings],product_code))
+        binaries=registry_defaults.binary_keys(settings,product_code)
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
+                    attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings]+[path for path,_ in binaries],product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -824,35 +825,40 @@ def _replace_durable(path,data):
 def registry_store(path,registry):
     """D10/D38: create the console store once from verified defaults; never overwrite it.
 
-    Records are "int <path> <u32>" and "str <path> <hex>", where the hex is the exact bytes RegMgr stores (D38). An
-    integer-only version 2 store from the same defaults is migrated once: every integer record is kept as it is (user
-    settings and the initialisation state included), the string defaults are added, and the old store stays beside it
-    as <name>.v2. The new store replaces the old one in a single durable rename.
+    Records are "int <path> <u32>", "str <path> <hex>" and "bin <path> <hex>", the hex being the exact bytes RegMgr stores
+    (D38; binary keys, version 4). A version 3 store, or an integer-only version 2 store, from the same defaults is
+    migrated once: every record is kept as it is (user settings and the initialisation state included), the defaults of
+    the types it predates are added, and the old store stays beside it as <name>.v2 or <name>.v3. The new store replaces
+    the old one in a single durable rename.
     """
     path=path.resolve()
     if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console registry store must remain in ignored local storage')
     identity=f'{registry["source_sha256"]} {registry["product_code"]:#x}'
-    header=f'psvn-registry 3 {identity}'
+    header=f'psvn-registry 4 {identity}'
     strings=''.join(f'str {key} {value.hex()}\n' for key,value in registry['strings'])
+    binaries=''.join(f'bin {key} {value.hex()}\n' for key,value in registry.get('binaries',[]))
     if path.exists():
         data=path.read_bytes()
         first=data.split(b'\n',1)[0].decode('ascii','replace').rstrip('\r')
         if first==header:return path
-        if first!=f'psvn-registry 2 {identity}':
+        version=next((v for v in (2,3) if first==f'psvn-registry {v} {identity}'),None)
+        if version is None:
             raise ContentError('console registry store was created from other firmware defaults or product code; migration is not implemented')
         lines=data.decode('ascii').split('\n')[1:]
         if lines and lines[-1]=='':lines.pop()
-        if any(not line.startswith('int ') for line in lines):raise ContentError('version 2 registry store holds a record that is not an integer')
+        allowed=('int ',) if version==2 else ('int ','str ')
+        if any(not line.startswith(allowed) for line in lines):raise ContentError(f'version {version} registry store holds a record of a type it predates')
         stored={line.split(' ')[1] for line in lines}
-        if any(key in stored for key,_ in registry['strings']):raise ContentError('version 2 registry store already names a string key')
+        added=(registry['strings'] if version==2 else [])+registry.get('binaries',[])
+        if any(key in stored for key,_ in added):raise ContentError(f'version {version} registry store already names a key it predates')
         # An interrupted migration left the same copy behind; a different one is never overwritten.
-        keep=path.with_name(path.name+'.v2')
+        keep=path.with_name(path.name+f'.v{version}')
         if keep.exists() and keep.read_bytes()!=data:raise ContentError(f'{keep.name} already exists with other content; it is never overwritten')
         if not keep.exists():_replace_durable(keep,data)
-        _replace_durable(path,(header+'\n'+''.join(line+'\n' for line in lines)+strings).encode('ascii'))
+        _replace_durable(path,(header+'\n'+''.join(line+'\n' for line in lines)+(strings if version==2 else '')+binaries).encode('ascii'))
         return path
     path.parent.mkdir(parents=True,exist_ok=True)
-    _replace_durable(path,(header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])+strings).encode('ascii'))
+    _replace_durable(path,(header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])+strings+binaries).encode('ascii'))
     return path
 
 

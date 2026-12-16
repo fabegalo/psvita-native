@@ -96,6 +96,30 @@ def string_keys(settings,product_code=None):
     return keys
 
 
+def binary_keys(settings,product_code=None):
+    """Binary keys (record type 2) and the bytes RegMgr 3.74 stores for them on first boot. The default source is the same
+    for every type (0x81000164 accepts types 0..2): source 0 fills the key size with the record value (memset 0x8102ba00,
+    value <= 0xff). Other sources (e.g. 129, a generated serial) are not reproduced and stay unresolved, as do ranged paths."""
+    if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
+    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
+    keys=[]
+    for path,rows in sorted(settings.items()):
+        if 'REG-BAS' not in rows or '-' in path:continue
+        applied=[rows.get(section,rows['REG-BAS'])] if section else list(rows.values())
+        if any(fields[0]!='2' for fields in applied):continue
+        values=set()
+        for fields in applied:
+            size,source,text=int(fields[1]),fields[14],fields[15]
+            if not 0<size<=0x7c0:raise psvn.ContentError('binary registry key size outside the RegMgr record limits')
+            if source!='0':values.add(None);continue
+            if not re.fullmatch(r'[0-9]+',text) or int(text)>0xff:raise psvn.ContentError('binary registry default value is not a byte')
+            values.add(bytes([int(text)])*size)
+        if len(values)!=1 or None in values:continue
+        if not re.fullmatch(r'/[A-Za-z0-9_/]+',path) or len(path)>282:raise psvn.ContentError('unsupported registry key path')
+        keys.append((path,values.pop()))
+    return keys
+
+
 def key_records(settings,paths,product_code=None):
     """D38 attribute records: type, size, access class, console-mode mask and RAM-cache flag (fields 0, 1, 3, 4, 2)."""
     section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
@@ -105,7 +129,7 @@ def key_records(settings,paths,product_code=None):
         applied={(int(fields[0]),int(fields[1]),int(fields[3]),int(fields[4]),int(fields[2])) for fields in ([rows.get(section,rows['REG-BAS'])] if section else rows.values())}
         if len(applied)!=1:raise psvn.ContentError('registry key attributes differ between overlays')
         kind,size,access,modes,cached=applied.pop()
-        if kind not in (0,1) or not 0<size<=0x7c0 or not 0<=access<=0xffff or not 0<=modes<=0xff or cached not in (0,1):raise psvn.ContentError('registry key attributes out of range')
+        if kind not in (0,1,2) or not 0<size<=0x7c0 or not 0<=access<=0xffff or not 0<=modes<=0xff or cached not in (0,1):raise psvn.ContentError('registry key attributes out of range')
         records.append((path,kind,size,access,modes,cached))
     return records
 

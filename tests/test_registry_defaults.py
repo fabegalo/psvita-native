@@ -210,8 +210,8 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             store=Path(directory)/'console'/'registry.txt';record=dict(source_sha256='ab'*32,product_code=0x104,keys=keys,strings=[('/CONFIG/NP/env',b'np\0')])
             self.assertEqual(psvn.registry_store(store,record),store.resolve())
-            self.assertEqual(store.read_text(),f'psvn-registry 3 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 4294967295\nstr /CONFIG/NP/env 6e7000\n')
-            store.write_text(f'psvn-registry 3 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 1\nstr /CONFIG/NP/env 737000\n')
+            self.assertEqual(store.read_text(),f'psvn-registry 4 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 4294967295\nstr /CONFIG/NP/env 6e7000\n')
+            store.write_text(f'psvn-registry 4 {"ab"*32} 0x104\nint /CONFIG/ACCESSIBILITY/large_text 1\nstr /CONFIG/NP/env 737000\n')
             psvn.registry_store(store,record)
             self.assertIn('large_text 1\nstr /CONFIG/NP/env 737000\n',store.read_text())
             with self.assertRaisesRegex(ValueError,'other firmware'):psvn.registry_store(store,dict(record,source_sha256='cd'*32))
@@ -241,7 +241,7 @@ class RegistryDefaultsChecks(unittest.TestCase):
             old=f'psvn-registry 2 {"ab"*32} 0x104\nint /CONFIG/SYSTEM/initialize 1\nint /CONFIG/X/user 7\n'
             store.write_text(old)
             psvn.registry_store(store,record)
-            self.assertEqual(store.read_text(),f'psvn-registry 3 {"ab"*32} 0x104\nint /CONFIG/SYSTEM/initialize 1\nint /CONFIG/X/user 7\nstr /CONFIG/NP/env 6e7000\n')
+            self.assertEqual(store.read_text(),f'psvn-registry 4 {"ab"*32} 0x104\nint /CONFIG/SYSTEM/initialize 1\nint /CONFIG/X/user 7\nstr /CONFIG/NP/env 6e7000\n')
             self.assertEqual((Path(directory)/'registry.txt.v2').read_text(),old)
             migrated=store.read_text();psvn.registry_store(store,record);self.assertEqual(store.read_text(),migrated)
             # An interrupted migration (backup written, store still version 2) resumes; another backup is never overwritten.
@@ -255,6 +255,32 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):psvn.registry_store(store,record)
                 self.assertEqual(store.read_text(),bad)
                 self.assertFalse((Path(directory)/'registry.txt.v2').exists())
+
+    def test_binary_defaults_and_version_3_store_migration(self):
+        def key(name,size,source,value,kind=2):
+            return f'/1/{name}='+':'.join([str(kind),str(size),'1','16']+['0']*10+[str(source),value])+':\n'
+        base='[BASE\n1=CONFIG/\n2=account\n3=serial\n4=filled\n5=bad\n'
+        settings=registry.defaults(encode(base+'[REG-BAS\n'+key(2,8,0,'0')+key(3,32,129,'0')+key(4,3,0,'171')),KEY)
+        self.assertEqual(registry.binary_keys(settings,0x104),[('/CONFIG/account',bytes(8)),('/CONFIG/filled',b'\xab'*3)])
+        self.assertNotIn('/CONFIG/serial',dict(registry.binary_keys(settings,0x104)),'a generated serial is never fabricated')
+        self.assertEqual(registry.key_records(settings,['/CONFIG/account'],0x104),[('/CONFIG/account',2,8,16,0,1)])
+        for bad in (key(5,3,0,'256'),key(5,3,0,'x'),key(5,0x7c1,0,'0')):
+            with self.assertRaises(psvn.ContentError):registry.binary_keys(registry.defaults(encode(base+'[REG-BAS\n'+bad),KEY),0x104)
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store=Path(directory)/'registry.txt'
+            record=dict(source_sha256='ab'*32,product_code=0x104,keys=[('/CONFIG/SYSTEM/initialize',0)],strings=[('/CONFIG/NP/env',b'np\0')],binaries=[('/CONFIG/NP/account_id',bytes(8))])
+            old=f'psvn-registry 3 {"ab"*32} 0x104\nint /CONFIG/SYSTEM/initialize 1\nstr /CONFIG/NP/env 737000\n'
+            store.write_text(old);psvn.registry_store(store,record)
+            self.assertEqual(store.read_text(),f'psvn-registry 4 {"ab"*32} 0x104\nint /CONFIG/SYSTEM/initialize 1\nstr /CONFIG/NP/env 737000\nbin /CONFIG/NP/account_id 0000000000000000\n')
+            self.assertEqual((Path(directory)/'registry.txt.v3').read_text(),old)
+            migrated=store.read_text();psvn.registry_store(store,record);self.assertEqual(store.read_text(),migrated)
+            for bad in (old+'bin /CONFIG/NP/account_id 00\n',old.replace('str /CONFIG/NP/env','bin /CONFIG/NP/env')):
+                (Path(directory)/'registry.txt.v3').unlink(missing_ok=True);store.write_text(bad)
+                with self.assertRaises(ValueError):psvn.registry_store(store,record)
+                self.assertEqual(store.read_text(),bad)
+            store.unlink();psvn.registry_store(store,record)
+            self.assertTrue(store.read_text().endswith('str /CONFIG/NP/env 6e7000\nbin /CONFIG/NP/account_id 0000000000000000\n'))
 
     def test_invalid_paths_layout_and_table_ranges(self):
         with self.assertRaisesRegex(ValueError,'unknown name'):self.values(config().replace('/1/2/3=','/1/9/3='))

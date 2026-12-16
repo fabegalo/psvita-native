@@ -540,6 +540,14 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+Binary registry keys. `tests/test_registry_defaults.py` extracts the binary
+defaults (source 0 fill; generated serials stay unresolved) and migrates a
+version 3 store once, keeping its values. The `runtime-tests` check:
+- `bin` records only in version 4 stores, and only with binary attributes;
+- a cached key reads its stored bytes and stops past its slot;
+- the size, type and permission errors;
+- an uncached read copying stale pool bytes past the stored value.
+
 D40 update token. `tests/test_registry_defaults.py` checks the `files.txt`
 validation: relative paths only, `absent` only, unique, and no declarations on
 a tm0 whose `vtrm` is absent. The `runtime-tests` cover:

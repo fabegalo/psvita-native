@@ -1616,9 +1616,29 @@ Implementation:
   GetKeyStr therefore returns `size` bytes of the pool, whatever earlier string
   calls left past the stored value. The other syscalls that use the pool (the
   binary and SystemParam/Utility string calls) are not implemented and stop.
+- **Binary keys** (store version 4, `bin <path> <hex>`):
+  - The reset writer takes defaults the same way for types 0..2 (0x81000164).
+    Source 0 fills the key size with the record's byte value. Other sources,
+    such as a generated serial (129), stay unresolved.
+  - Version 3 and 2 stores migrate once: every record is kept, the binary
+    defaults are added, and the old file stays as `.v3`/`.v2`. For example,
+    `/CONFIG/NP/account_id` starts as eight zero bytes.
+  - `sceRegMgrGetKeyBin` (0x8100cb08 -> 0x810076cc) does the GetKeyStr checks
+    and copy-out, with entry type 2 for core 0x81004b58. Stored binary and
+    string values read alike (0x810127d2). `sceRegMgrSetKeyBin` and binary
+    GetKeys/SetKeys entries are not implemented and stop.
+- **RAM-cached keys.** Record field 2 selects a cache kind (rec+0x15), and
+  rec+0x12 bit 0x20 marks the copy valid.
+  - String and binary keys get a slot in the 0x800-byte pool at 0x8101a690.
+  - At boot, RegMgr opens the registry and preloads every cached key from it
+    (0x81005554 -> 0x81002f54). Writes go to the database and then to the slot
+    (0x81002d4c, 0x8100445c), so the cache is a write-through copy and its
+    value is the store's.
+  - A cached read copies the caller's `size` bytes from the slot (0x810009ca).
+    When `size` exceeds the key size, those bytes reach neighbouring slots,
+    whose layout is not modelled, so such reads stop.
 - **Stops.** Two cases stop because they are not modelled:
-  - RAM-cached and class-0x1000 string keys, whose slots' boot state is not
-    audited;
+  - class-0x1000 keys, and cached string reads and writes;
   - a SetKeyStr equality test that would compare stale bytes of the separate
     scratch at 0x81019160.
 

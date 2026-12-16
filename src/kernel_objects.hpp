@@ -53,7 +53,8 @@ struct KernelObjects {
     bool idu_mode=false;
     // D10 console registry: integer values by full key path, loaded from the persistent store.
     std::map<std::string,uint32_t> registry;
-    // D38 string values of the same store: the exact bytes RegMgr holds (stored length, NULs included).
+    // D38 string and binary values of the same store: the exact bytes RegMgr holds (stored length, NULs included); the
+    // attribute type (1 string, 2 binary) tells them apart.
     std::map<std::string,std::string> registry_strings;
     // RegMgr 3.74 user data pool 0x8102c9b0 (0x800 bytes of bss, zero at boot): string syscalls copy caller bytes in and
     // stored values through it, and GetKeyStr copies `size` bytes of it out, so its earlier contents are visible (D38).

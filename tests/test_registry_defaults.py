@@ -95,6 +95,25 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'invalid partition map'):psvn.console_emmc(store,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_emmc(Path(directory).parents[2]/'emmc',output)
 
+    def test_console_tm0_declares_only_absent_relative_files(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            store,emmc,output=Path(directory)/'tm0',Path(directory)/'emmc',Path(directory)/'tm0.txt'
+            self.assertEqual(psvn.console_tm0(store,emmc,output),'')
+            store.mkdir();(store/'files.txt').write_text('psvn-tm0-files 1\nutoken/utoken.dat absent\n')
+            self.assertEqual(psvn.console_tm0(store,emmc,output),str(output))
+            self.assertEqual(output.read_text(),'psvn-tm0 1\nutoken/utoken.dat absent\n')
+            for bad in ('utoken/utoken.dat present','utoken/utoken.dat','/utoken.dat absent','utoken//x absent','../x absent',
+                        'tm0:utoken absent','a\\b absent','utoken absent\nutoken absent','x'*65+' absent'):
+                (store/'files.txt').write_text(f'psvn-tm0-files 1\n{bad}\n')
+                with self.assertRaisesRegex(ValueError,'invalid tm0 line'):psvn.console_tm0(store,emmc,output)
+            (store/'files.txt').write_text('psvn-tm0-files 2\n')
+            with self.assertRaisesRegex(ValueError,'unsupported tm0 manifest'):psvn.console_tm0(store,emmc,output)
+            (store/'files.txt').write_text('psvn-tm0-files 1\nutoken/utoken.dat absent\n')
+            emmc.mkdir();(emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\nvtrm absent\n')
+            with self.assertRaisesRegex(ValueError,'vtrm partition is declared absent'):psvn.console_tm0(store,emmc,output)
+            with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_tm0(Path(directory).parents[2]/'tm0',emmc,output)
+
     def test_console_ur0_starts_empty_once_and_is_never_reinitialised(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

@@ -540,6 +540,14 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+D40 update token. `tests/test_registry_defaults.py` checks the `files.txt`
+validation: relative paths only, `absent` only, unique, and no declarations on
+a tm0 whose `vtrm` is absent. The `runtime-tests` cover:
+- an undeclared token stops, and so does declaring an unrelated path;
+- an absent file or `utoken` directory leaves NP test off;
+- QA byte 15 bit 0 alone turns it on;
+- an unmounted tm0 behaves like an absent token.
+
 D39 overlays and redirect drives. The `runtime-tests` cover, on a temporary ur0:
 - WorkDirMount(0xc8): the missing-slot, id-gate and unaudited-id cases, the
   created `ur0:temp/sqlite`, the generated names, the repeat call

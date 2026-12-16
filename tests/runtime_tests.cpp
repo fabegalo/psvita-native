@@ -2688,6 +2688,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(model_cpu.r[0]==uint32_t((flags>>1)&1),"remote sysmodule loading follows QA flag byte 13 bit 1");
     }
     model_query.kernel_objects->qa_flags[13]=0;
+    {
+        // D40: SblSsMgr 3.74 IsAllowNpTest = QA byte 15 bit 0, else SblPostSsMgr's NP-test UT flag from tm0:utoken/utoken.dat.
+        auto& kq=*model_query.kernel_objects;
+        model_query.imports.emplace(0x302c,Import{0x302c,0x756b7e89,0xa9ebcbac,"sceSblQafMgrIsAllowNpTest"});
+        auto np_test=[&]{model_cpu.r[15]=0x302c;model_query.service(model_cpu);return model_cpu.r[0];};
+        kq.tm0_absent.reset();kq.emmc_absent.reset();blocked=false;try{np_test();}catch(const Fault&){blocked=true;}
+        check(blocked,"an undeclared tm0 update token stops");
+        kq.tm0_absent.emplace(std::set<std::string>{"other/file"});blocked=false;try{np_test();}catch(const Fault&){blocked=true;}
+        check(blocked,"declaring another tm0 path says nothing about the token");
+        kq.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});
+        check(np_test()==0,"an absent token leaves the NP-test UT flag clear");
+        kq.tm0_absent.emplace(std::set<std::string>{"utoken"});
+        check(np_test()==0,"an absent utoken directory has no token either");
+        kq.qa_flags[15]=1;check(np_test()==1,"QA byte 15 bit 0 allows NP test without the token");
+        kq.qa_flags[15]=0xfe;check(np_test()==0,"only bit 0 of QA byte 15 counts");
+        kq.qa_flags[15]=0;kq.tm0_absent.reset();kq.emmc_absent.emplace(std::set<std::string>{"vtrm"});
+        check(np_test()==0,"an unmounted tm0 (vtrm absent) fails the open as well and leaves the flag clear");
+        kq.emmc_absent.reset();
+    }
     model_query.imports.emplace(0x3020,Import{0x3020,1,3,"vshSblAimgrIsDolce"});
     for(uint32_t flags:{0u,1u,0x1000000u,0x1000001u}){
         model_query.kernel_objects->dip_switches[4]=flags;model_cpu.r[15]=0x3020;model_cpu.r[1]=0xdeadbeef;model_query.service(model_cpu);

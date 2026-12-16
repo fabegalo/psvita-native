@@ -242,6 +242,7 @@ def main():
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
+    parser.add_argument('--tm0',type=Path,default=LOCAL/'consoles/pch-1000/tm0',help='console tm0 contents (D40): files.txt with files declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
     parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
     parser.add_argument('--ur0-partition-offset',type=lambda value:int(value,0),help='virtual storage profile (D35) of a new ur0: partition start in 512-byte sectors')
@@ -921,6 +922,29 @@ def console_emmc(directory,output):
     return str(output)
 
 
+def console_tm0(directory,emmc,output):
+    """D40: files the maintainer declares absent from the console's tm0 (exFAT on SdStor `vtrm`). Nothing is imported."""
+    directory=directory.resolve()
+    if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('console tm0 declarations must remain in ignored local storage')
+    manifest=directory/'files.txt'
+    if not manifest.is_file():return ''
+    if manifest.stat().st_size>4096:raise ContentError('tm0 manifest outside budget')
+    lines=manifest.read_bytes().decode('ascii').splitlines()
+    if not lines or lines[0].split()!=['psvn-tm0-files','1']:raise ContentError('unsupported tm0 manifest')
+    absent=[]
+    for line in lines[1:]:
+        fields=line.split()
+        if not fields:continue
+        parts=fields[0].split('/') if len(fields)==2 else []
+        if (len(fields)!=2 or fields[1]!='absent' or len(fields[0])>64 or fields[0] in absent or len(absent)>=16 or
+            not all(part and part not in ('.','..') and all(0x20<ord(ch)<0x7f and ch not in ':\\' for ch in part) for part in parts)):
+            raise ContentError(f'invalid tm0 line (only unique relative paths declared absent): {line}')
+        absent.append(fields[0])
+    if absent and 'vtrm' in (declared_absent(emmc) or ()):raise ContentError('tm0 files are declared for a console whose vtrm partition is declared absent')
+    output.write_bytes(('psvn-tm0 1\n'+''.join(f'{path} absent\n' for path in sorted(absent))).encode('ascii'))
+    return str(output)
+
+
 def console_ur0(directory,emmc,offset=None,sectors=None):
     """D34/D35: the console's writable ur0 partition (exFAT on SdStor `user`).
 
@@ -1098,6 +1122,7 @@ def prepare(args,elf,info):
         command.append(console_vs0(args.vs0,args.firmware_inventory) if args.vs0 else '')
         command.append(console_ur0(args.ur0,args.emmc,args.ur0_partition_offset,args.ur0_partition_sectors))
         command.append(console_vd0(args.vd0,args.emmc,args.vd0_partition_offset,args.vd0_partition_sectors))
+        command.append(console_tm0(args.tm0,args.emmc,folder/'tm0.txt'))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

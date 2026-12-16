@@ -1681,6 +1681,41 @@ runtime models each layer in shared code, over the one D34 ur0.
   exists before the guest asks for it. SqliteVsh, livespace_db and SceShell
   create their own files.
 
+### D40 — Console update token absent from tm0 (approved 2026-12-16)
+
+SceShell asks `sceSblQafMgrIsAllowNpTest`. In SblSsMgr 3.74 (0x810008c4 ->
+0x810007a4), bit 0 of QA flag byte 15 allows NP test. Otherwise the result is
+`ksceSysrootUtMgrHasNpTestFlag() != 0`. That calls the hook SblPostSsMgr
+installs at start (0x8100b6b4, before it reads any token), which returns its
+flag byte 0x81013a62.
+
+Only a token read at start sets that byte (0x8100b2fe, 0x8100b312). SblPostSsMgr
+opens `tm0:utoken/utoken.dat` (0x8100b5d8):
+- Any open error becomes 0x80010002.
+- The caller (0x8100b6da -> 0x8100b70c) then frees its buffer and returns 0, so
+  start continues with every UT flag still zero.
+- tm0 is exFAT on SdStor `vtrm` (IoFileMgr's mount table). A console whose D14
+  map declares `vtrm` absent has no tm0, so the open fails with 0x80010013. A
+  mounted tm0 without the file fails with 0x80010002. Both leave the flag clear.
+
+The maintainer declared the token absent for the virtual PCH-1000 retail
+profile. `psvn.py run --tm0` (default `.local/consoles/pch-1000/tm0/`) reads
+`files.txt`:
+- The first line is `psvn-tm0-files 1`.
+- Each further line is a unique relative path followed by `absent`, at most 16
+  lines.
+- Declaring files in a tm0 whose `vtrm` is declared absent is refused.
+- The runtime form is `psvn-tm0 1`.
+
+How the result is derived. Nothing hardcodes it: it is the QA bit or the
+derived flag.
+- A declared `utoken/utoken.dat`, or `utoken` itself, means the open fails, so
+  the flag is clear.
+- An undeclared token stops.
+- No token is created, read or verified. A real token would need utoken_sm
+  verification, which is not implemented. A later legitimate import would
+  replace the declaration.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary

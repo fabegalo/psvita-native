@@ -183,6 +183,8 @@ struct KernelObjects {
     std::map<int,BlockView> block_views;
     // D14 read-only internal partition map: SdStor partitions the maintainer declared absent.
     std::optional<std::set<std::string>> emmc_absent;
+    // D40: relative tm0 paths the console declares absent (tm0 is exFAT on SdStor vtrm); unset when undeclared.
+    std::optional<std::set<std::string>> tm0_absent;
     // D34 writable internal user partition (ur0:), shared by every process of this console.
     std::optional<WritableMount> ur0;
     // D37 writable vsh data partition (vd0:, FAT16 on sdstor0:int-lp-ign-vshdata), shared by every process of this console.

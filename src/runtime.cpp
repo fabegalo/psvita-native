@@ -87,13 +87,13 @@ static void load_idstorage(Machine& machine,const std::string& file){
     if(!input.eof())throw Fault("console IdStorage read failed");
 }
 // Runtime forms written by psvn.py after validation: "psvn-emmc 1" with "<partition> absent" lines (D14),
-// and "psvn-media 1" with "<slot> empty" lines (D13).
-static void load_declarations(std::optional<std::set<std::string>>& names,const std::string& file,const char* magic_name,const char* state){
+// "psvn-media 1" with "<slot> empty" lines (D13) and "psvn-tm0 1" with "<path> absent" lines (D40).
+static void load_declarations(std::optional<std::set<std::string>>& names,const std::string& file,const char* magic_name,const char* state,size_t longest=16){
     std::ifstream input(file,std::ios::binary);std::string magic,name,value;unsigned version=0;
     if(!(input>>magic>>version)||magic!=magic_name||version!=1)throw Fault("unsupported console declaration store");
     names.emplace();
     while(input>>name){
-        if(!(input>>value)||value!=state||name.size()>16||names->size()>=16||!names->insert(name).second)throw Fault("invalid console declaration record");
+        if(!(input>>value)||value!=state||name.size()>longest||names->size()>=16||!names->insert(name).second)throw Fault("invalid console declaration record");
     }
     if(!input.eof())throw Fault("console declaration store read failed");
 }
@@ -1439,6 +1439,20 @@ void app_mount_teardown(Machine& m,Cpu& c,uint32_t nid,int pid){
         app_mount_release(m,c,nid,*mount);fios_remove_overlay(m,pid,mount->overlay);mount=mounts.erase(mount);
     }
 }
+// D40: SblPostSsMgr 3.74 start reads the update token once. It installs its UT hooks (0x8100b69c..0x8100b6b4) and
+// then opens tm0:utoken/utoken.dat (0x8100b5d8). Any open error becomes 0x80010002, and the caller (0x8100b6da ->
+// 0x8100b70c) frees the buffer and returns 0, so every UT flag keeps its zero initial value. The NP-test hook
+// (0x8100b01c) returns flag byte 0x81013a62, which only a read token sets (0x8100b2fe, 0x8100b312). tm0 is exFAT on
+// SdStor vtrm: a console whose map declares vtrm absent has no tm0 (open 0x80010013), and a mounted tm0 without the
+// file gives 0x80010002. A token that exists would need utoken_sm verification, which is not implemented.
+static bool update_token_np_test(Machine& m,Cpu& c,uint32_t nid){
+    auto& k=*m.kernel_objects;
+    const bool unmounted=k.emmc_absent&&k.emmc_absent->contains("vtrm");
+    const bool absent=k.tm0_absent&&(k.tm0_absent->contains("utoken")||k.tm0_absent->contains("utoken/utoken.dat"));
+    if(!unmounted&&!absent)m.fault(c.r[15],nid,"console tm0 update token (tm0:utoken/utoken.dat) is not declared (D40); reading or verifying one is not implemented");
+    // Either open error (0x80010013 or 0x80010002) leaves flag byte 0x81013a62 at zero.
+    return false;
+}
 bool Machine::service(Cpu& c){
     const uint32_t address=c.r[15]&~1u;
     if(service_pages_keys!=imports.size()+bindings.size()){
@@ -2444,6 +2458,11 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         thread.wake=microseconds+std::max(200u,r[0]);thread.state=Thread::waiting;
     }
     // SblSsMgr 3.74 0x810007e4: bit 1 of cached QA flag byte 13.
+    else if(n=="sceSblQafMgrIsAllowNpTest"){
+        // SblSsMgr 3.74 0x810008c4 -> 0x810007a4: QA flag byte 15 bit 0 allows it; otherwise the result is
+        // ksceSysrootUtMgrHasNpTestFlag() != 0, which calls the hook SblPostSsMgr installs at start (0x8100b6b4).
+        result=(kernel_objects->qa_flags[15]&1u)||update_token_np_test(*this,c,im.nid)?1u:0u;
+    }
     else if(n=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")result=(kernel_objects->qa_flags[13]>>1)&1u;
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
@@ -4379,6 +4398,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
         if(ur0.volume.fat16())throw Fault("ur0 metadata does not describe an exFAT volume (D35)");
         m.kernel_objects->ur0=std::move(ur0);
     }
+    if(argc>15&&argv[15][0])load_declarations(m.kernel_objects->tm0_absent,argv[15],"psvn-tm0","absent",64);
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);
         if(!vd0.volume.fat16())throw Fault("vd0 metadata does not describe a FAT16 volume (D37)");

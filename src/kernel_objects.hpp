@@ -182,6 +182,9 @@ struct KernelObjects {
     std::optional<WritableMount> ur0;
     // D37 writable vsh data partition (vd0:, FAT16 on sdstor0:int-lp-ign-vshdata), shared by every process of this console.
     std::optional<WritableMount> vd0;
+    // GcAuthMgr 3.74 Adhoc BB224 session context (0x81014b00): 20 of the 64 hardware random bytes SblSsMgr 0xac57f4f0
+    // returns at the first AdhocBB224Init; set once per boot, kernel-private.
+    std::optional<std::array<uint8_t,20>> gcauth_adhoc_bb224;
     // IoFileMgr 3.74 SceVfsFile objects on ur0: the entry key, file->flags (open flags & 0x4103)
     // and the file position. Descriptors share the kernel handle namespace.
     // registered/locked mirror file[0x27]/file[0x26] of the flock core 0x81003214; locked stays unknown until a lock call succeeds.

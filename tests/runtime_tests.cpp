@@ -2085,6 +2085,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(random(0,4,4)==0x80010016u&&random(0x6390,4,0x41)==0x8002710bu&&model_query.read(0x6390,4)==0xaaaaaaaa,"random output and option length are checked first");
         check(random(0x6390,0x41,8)==0x80010016u&&model_query.read(0x6390,4)==0&&model_query.read(0x6394,4)==0&&model_query.read(0x6398,4)==0xaaaaaaaa,"refused fill still copies the zeroed buffer");
         {
+            // GcAuthMgr 3.74 AdhocBB224Init: one kernel-private random session context per boot, idempotent.
+            model_query.imports.emplace(0x3114,Import{0x3114,0x7b13bcf7,0x5ab126a7,"_sceSblGcAuthMgrAdhocBB224Init"});
+            auto& context=model_query.kernel_objects->gcauth_adhoc_bb224;
+            model_query.write(0x6390,0xaaaaaaaau,4);model_cpu.r[15]=0x3114;model_cpu.r[0]=0x6390;model_query.service(model_cpu);
+            check(model_cpu.r[0]==0&&context&&model_query.read(0x6390,4)==0xaaaaaaaau,"the first init keeps a kernel-private context and writes no user memory");
+            const auto first=*context;model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+            model_cpu.r[15]=0x3114;model_query.service(model_cpu);
+            check(model_cpu.r[0]==0&&*context==first,"a later init by any caller returns 0 and keeps the context");
+            model_query.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        }
+        {
             // SceNetPs 3.74 global control 0x14: four random bytes for libnet's generator seed.
             model_query.imports.emplace(0x3118,Import{0x3118,0xb2a5c920,0xea0c1b71,"sceNetSyscallControl"});
             auto control=[&](uint32_t fd,uint32_t cmd,uint32_t buffer,uint32_t length){

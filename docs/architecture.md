@@ -1324,6 +1324,21 @@ disconnected and never touches the host network.
 - **Future host bridge.** The stack keeps one interface boundary, so optional
   host networking can be added later. That needs its own decision.
 
+**NetCtl adhoc authentication (GcAuthMgr 3.74).** sceNetCtlInit calls
+`_sceSblGcAuthMgrAdhocBB224Init` and stops with 0x804121af if the result is
+negative.
+- **Path.** The syscall (0x8100a470 -> 0x81007d60) ignores its arguments and
+  checks no caller.
+- **Body.** Under its mutex it returns 0 when the context flag (0x81014ac8) is
+  set. Otherwise it zeroes 0x81014ac0 and keeps 20 bytes of SblSsMgr 0xac57f4f0
+  at 0x81014b00. That call is 0x81003bb8: 64 hardware random bytes, the same
+  generator SblSsMgr seeds its DRBG from.
+- **Runtime.** The runtime keeps that kernel-private context once per boot. The
+  host CSPRNG stands in for the hardware RNG, as it does for
+  `_sceKernelGetRandomNumber`. No user memory is written.
+- **Not modelled.** The other Adhoc BB224 syscalls that read the context are
+  not modelled.
+
 **Audit (SceNetPs 3.74).**
 - **Descriptors.** One table of 1024 sockets (0x81031854) serves the whole
   console. The fd is the table index. Non-game processes take 128–1023

@@ -2275,6 +2275,17 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(length)std::memcpy(ptr(r[0],length,true),buffer.data(),length);
         }
     }
+    else if(n=="_sceSblGcAuthMgrAdhocBB224Init"){
+        // GcAuthMgr 3.74 syscall 0x8100a470 -> 0x81007d60: arguments unused, no caller check. Under mutex 0x810149c0, an
+        // initialised context returns 0; the first call zeroes 0x81014ac0 and keeps 20 bytes of SblSsMgr 0xac57f4f0
+        // (0x81003bb8: 64 hardware random bytes, host CSPRNG here as for _sceKernelGetRandomNumber) at 0x81014b00.
+        if(!kernel_objects->gcauth_adhoc_bb224){
+            std::random_device device;std::array<uint8_t,20> context{};
+            for(auto& byte:context)byte=uint8_t(device());
+            kernel_objects->gcauth_adhoc_bb224=context;
+        }
+        result=0;
+    }
     else if(n=="sceNetSyscallControl"){
         // SceNetPs 3.74 0x810068b0: pool headroom (0x81005708, -55) and a kernel buffer of len bytes (-12) come first;
         // the module-start "SceNetPs" pool is 1 MiB and nothing else has allocated from it here. fd < 0 goes to the

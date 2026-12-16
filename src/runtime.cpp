@@ -1441,11 +1441,12 @@ void app_mount_teardown(Machine& m,Cpu& c,uint32_t nid,int pid){
 }
 // D40: SblPostSsMgr 3.74 start reads the update token once. It installs its UT hooks (0x8100b69c..0x8100b6b4) and
 // then opens tm0:utoken/utoken.dat (0x8100b5d8). Any open error becomes 0x80010002, and the caller (0x8100b6da ->
-// 0x8100b70c) frees the buffer and returns 0, so every UT flag keeps its zero initial value. The NP-test hook
-// (0x8100b01c) returns flag byte 0x81013a62, which only a read token sets (0x8100b2fe, 0x8100b312). tm0 is exFAT on
+// 0x8100b70c) frees the buffer and returns 0, so every UT flag keeps its zero initial value. Only the token parser
+// (0x8100b13c, called solely at 0x8100b706) writes them: the NP-test hook (0x8100b01c) returns byte 0x81013a62
+// (set at 0x8100b2fe, 0x8100b312) and ksceSblUtMgrHasStoreFlag (0x8100b89c) byte 0x81013951 (0x8100b23c). tm0 is exFAT on
 // SdStor vtrm: a console whose map declares vtrm absent has no tm0 (open 0x80010013), and a mounted tm0 without the
 // file gives 0x80010002. A token that exists would need utoken_sm verification, which is not implemented.
-static bool update_token_np_test(Machine& m,Cpu& c,uint32_t nid){
+static bool update_token_flag(Machine& m,Cpu& c,uint32_t nid){
     auto& k=*m.kernel_objects;
     const bool unmounted=k.emmc_absent&&k.emmc_absent->contains("vtrm");
     const bool absent=k.tm0_absent&&(k.tm0_absent->contains("utoken")||k.tm0_absent->contains("utoken/utoken.dat"));
@@ -2461,7 +2462,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     else if(n=="sceSblQafMgrIsAllowNpTest"){
         // SblSsMgr 3.74 0x810008c4 -> 0x810007a4: QA flag byte 15 bit 0 allows it; otherwise the result is
         // ksceSysrootUtMgrHasNpTestFlag() != 0, which calls the hook SblPostSsMgr installs at start (0x8100b6b4).
-        result=(kernel_objects->qa_flags[15]&1u)||update_token_np_test(*this,c,im.nid)?1u:0u;
+        result=(kernel_objects->qa_flags[15]&1u)||update_token_flag(*this,c,im.nid)?1u:0u;
     }
     else if(n=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")result=(kernel_objects->qa_flags[13]>>1)&1u;
     else if(n=="sceKernelGetThreadId")result=current;
@@ -2569,7 +2570,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(*process.power_clocks)[n=="scePowerGetBusClockFrequency"?0:n=="scePowerGetArmClockFrequency"?1:n=="scePowerGetGpuXbarClockFrequency"?2:3];
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblUtMgrHasStoreFlag"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -2737,6 +2738,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                 k.rtc_date_format=r[0];k.rtc_time_format=r[1];k.rtc_time_zone_minutes=int32_t(r[2]);k.rtc_dst_minutes=int32_t(r[3]);
             }
         }
+        // VshBridge 3.74 0x81001d44: after the system-program check, ksceSblUtMgrHasStoreFlag() != 0 (D40 token state).
+        else if(n=="vshSblUtMgrHasStoreFlag")result=update_token_flag(*this,c,im.nid)?1u:0u;
         else if(n=="vshPowerGetWakeupFactor"){
             if(!kernel_objects->wakeup_factor)fault(r[15],im.nid,"console wakeup factor is unspecified; an explicit startup descriptor is required");
             result=*kernel_objects->wakeup_factor;

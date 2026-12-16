@@ -1689,7 +1689,12 @@ SceShell asks `sceSblQafMgrIsAllowNpTest`. In SblSsMgr 3.74 (0x810008c4 ->
 installs at start (0x8100b6b4, before it reads any token), which returns its
 flag byte 0x81013a62.
 
-Only a token read at start sets that byte (0x8100b2fe, 0x8100b312). SblPostSsMgr
+Only the token parser sets that byte (0x8100b2fe, 0x8100b312), and it also
+sets the store flag byte 0x81013951 (0x8100b23c). `ksceSblUtMgrHasStoreFlag`
+(0x8100b89c) returns that byte. VshBridge's `vshSblUtMgrHasStoreFlag`
+(0x81001d44) first does the system-program check (0x80010058) and then returns
+`HasStoreFlag() != 0`. The parser (0x8100b13c) runs only after a token is read
+and verified (0x8100b706), so the token state below decides both flags. SblPostSsMgr
 opens `tm0:utoken/utoken.dat` (0x8100b5d8):
 - Any open error becomes 0x80010002.
 - The caller (0x8100b6da -> 0x8100b70c) then frees its buffer and returns 0, so

@@ -2767,6 +2767,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     alarm.imports.emplace(0x3010,Import{0x3010,1,2,"vshPowerGetWakeupFactor"});alarm_cpu.r[15]=0x3010;blocked=false;try{alarm.service(alarm_cpu);}catch(const Fault&){blocked=true;}check(blocked&&!alarm.kernel_objects->wakeup_factor,"missing console startup state cannot fabricate a wakeup cause");
     alarm.kernel_objects->wakeup_factor=0x87654321u;alarm_cpu.r[15]=0x3010;alarm_cpu.r[1]=0xdeadbeef;alarm.service(alarm_cpu);check(alarm_cpu.r[0]==0x87654321u&&alarm_cpu.r[1]==0xdeadbeef,"wakeup getter preserves the whole shared raw value without interpreting its bits");
     alarm.kernel_objects->processes.at(1).capability->at(0)=0;alarm_cpu.r[15]=0x3010;alarm.service(alarm_cpu);check(alarm_cpu.r[0]==0x80010058u,"wakeup query retains original VSH permission denial");
+    {
+        // D40: VshBridge 3.74 HasStoreFlag = system-program check, then SblPostSsMgr's store UT flag from the token.
+        auto& ka=*alarm.kernel_objects;alarm.imports.emplace(0x3014,Import{0x3014,0x35c5acd4,0x4a004b05,"vshSblUtMgrHasStoreFlag"});
+        auto store=[&]{alarm_cpu.r[15]=0x3014;alarm.service(alarm_cpu);return alarm_cpu.r[0];};
+        ka.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});
+        check(store()==0x80010058u,"the store flag query keeps the VSH system-program denial");
+        ka.processes.at(1).capability->at(0)=0x40;ka.tm0_absent.reset();blocked=false;try{store();}catch(const Fault&){blocked=true;}
+        check(blocked,"an undeclared update token leaves the store flag unknown");
+        ka.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});ka.qa_flags[15]=1;
+        check(store()==0,"an absent token leaves the store flag clear, independent of QA flags");
+        ka.qa_flags[15]=0;ka.tm0_absent.reset();ka.processes.at(1).capability->at(0)=0;
+    }
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

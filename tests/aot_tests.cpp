@@ -431,6 +431,9 @@ int main(){try{
     difference.r[15]=0x1534;difference.v[2]=3;difference.v[3]=0;difference.v[4]=5;difference.v[5]=1;
     reachable_code(reached,difference,1);
     if(difference.v[0]!=0xfffffffeu||difference.v[1]!=~0u)throw Fault("ARM VSUB.I32 wraps");
+    // ADDW/SUBW with Rn = PC are ADR T3/T2: Align(PC,4) +/- imm12, even at a halfword-aligned PC.
+    Cpu adr;adr.r[15]=0x153d;reachable_code(reached,adr,3);
+    if(adr.r[0]!=0x158du||adr.r[1]!=0x1541u)throw Fault("Thumb ADR.W must use the word-aligned PC");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

@@ -734,6 +734,13 @@ static std::string emit(const arm_insn& i) {
     case OP_MOVT:return D(i.rd,"("+R(i.rd)+"&65535u)|"+lit(i.imm<<16));
     case OP_MVN:return D(i.rd,"~("+operand(i)+")")+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
     case OP_ADD:case OP_SUB:case OP_ADC:case OP_SBC:case OP_CMP:case OP_CMN: {
+        // ARMv7 Thumb ADDW/SUBW (T4/T2 forms 0xf200/0xf2a0) with Rn = PC are ADR T3/T2: the base is Align(PC,4). The
+        // decoder reports them as ADD/SUB of r15, whose ordinary read is the unaligned PC.
+        if(i.mode==ARM_T32&&i.width==4&&(i.op==OP_ADD||i.op==OP_SUB)&&i.rn==15&&i.has_imm){
+            const uint32_t h1=i.raw>>16;
+            if((h1&0xfbf0)!=0xf200&&(h1&0xfbf0)!=0xf2a0)throw std::runtime_error("Thumb ADD/SUB of PC outside ADDW/SUBW is unpredictable");
+            return D(i.rd,lit(((i.addr+4)&~3u)+(i.op==OP_SUB?0u-i.imm:i.imm)));
+        }
         bool sub=i.op==OP_SUB||i.op==OP_SBC||i.op==OP_CMP;
         auto b=operand(i);if(sub)b="~("+b+")";
         auto carry=(i.op==OP_ADC||i.op==OP_SBC)?"((c.cpsr>>29)&1)":(sub?"1u":"0u");

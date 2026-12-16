@@ -839,6 +839,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&ipc.next_id==next_uid,"unsupported duplicate publication cannot fabricate another object");
     ipc.write(0x1200,56,4);blocked=false;try{pipe_info();}catch(const Fault&){blocked=true;}check(blocked,"unimplemented partial pipe info stops");
     {
+        // ThreadMgr 3.74 0x81015d10: user attributes within 0x98f, as SceNetCtl's SceNetAdhocAuthMbx (0x10c, 0x200 bytes).
+        const char mailbox[]="SceNetAdhocAuthMbx";std::memcpy(ipc.ptr(0x1400,sizeof mailbox,true),mailbox,sizeof mailbox);
+        ipc.write(0x1100,0x200,4);endpoint.r[15]=0x3000;endpoint.r[0]=0x1400;endpoint.r[1]=0x40;endpoint.r[2]=0x10c;endpoint.r[3]=0x1100;ipc.service(endpoint);
+        const auto mailbox_uid=endpoint.r[0];auto& created=ipc.kernel_objects->message_pipes.at(int(mailbox_uid));
+        check(created.attributes==0x10c&&created.buffer.size()==4096,"attribute 0x10c creates a page-rounded unpublished pipe");
+        ipc.write(0x1200,60,4);endpoint.r[15]=0x3010;endpoint.r[0]=mailbox_uid;endpoint.r[1]=0x1300;endpoint.r[2]=0x1200;blocked=false;
+        try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked,"info of an unpublished pipe stops on the unaudited 0x4000 bit");
+        for(uint32_t attributes:{0x1083u,0x210u}){
+            endpoint.r[15]=0x3000;endpoint.r[0]=0x1400;endpoint.r[1]=0x40;endpoint.r[2]=attributes;endpoint.r[3]=0x1100;blocked=false;
+            try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked,"attributes outside 0x98f stop");
+        }
+        endpoint.r[15]=0x3020;endpoint.r[0]=mailbox_uid;ipc.service(endpoint);
+        check(!endpoint.r[0]&&!ipc.kernel_objects->message_pipes.contains(int(mailbox_uid)),"the unpublished pipe is deleted");
+        ipc.write(0x1100,37,4);ipc.write(0x1200,60,4);
+    }
+    {
         // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 over the SysMem published-name lookup 0x81002708.
         ipc.imports.emplace(0x3030,Import{0x3030,0x859a24b1,0x0e1cb9f6,"sceKernelOpenMsgPipe"});
         auto open_pipe=[&](const char* name){if(name)std::memcpy(ipc.ptr(0x1e00,std::strlen(name)+1,true),name,std::strlen(name)+1);

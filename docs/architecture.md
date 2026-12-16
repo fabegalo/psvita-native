@@ -1619,6 +1619,19 @@ use the same deadline and write-back scheme:
 - A zero timeout stops: its immediate path keeps the single-waiter ownership,
   and the boundary case depends on the sysroot version.
 
+CreateMsgPipe (core 0x81015d10) accepts user attributes within 0x98f
+(0x81015d52); other bits return 0x8002000e. The attributes live only in
+obj[0x20]:
+- 0x01 and 0x02 order the sender and receiver queues;
+- 0x80 publishes the name;
+- 0x100 auto-clears kernel event bits for event-API waiters;
+- nothing in ThreadMgr reads 0x04 or 0x08.
+
+SceNetCtl's `SceNetAdhocAuthMbx` (0x10c, 0x200 bytes) is therefore an ordinary
+FIFO page-sized ring that cannot be opened by name. GetMsgPipeInfo on an
+unpublished pipe stops: its attributes may gain 0x4000 from the creating thread
+(thread[0xa8] bit 14), which is not audited.
+
 Message pipes are byte rings (obj+0x38), with no message boundaries. The vector
 syscalls (Send 0x8102ac94, TrySend 0x8102ad2c, TryReceive 0x8102ae0c) check, in
 order:

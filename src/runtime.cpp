@@ -1536,7 +1536,10 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
         if(n=="_sceKernelCreateMsgPipeWithLR"){ptr(r[3],16);size=read(r[3],4);options=read(r[3]+4,4);caller=read(r[3]+8,4);}
         else options=read(r[13],4);
         uint64_t capacity=(uint64_t(size)+4095)&~4095ull;
-        if(name.empty()||name.size()>31||r[1]!=0x40||(r[2]&~0x8fu)||options||!capacity||capacity>128*1024*1024||kernel_objects->pipe_bytes+capacity>128*1024*1024)
+        // ThreadMgr 3.74 core 0x81015d10 accepts user attributes within 0x98f (0x81015d52). Only obj[0x20] keeps them:
+        // 0x01/0x02 order the queues, 0x80 publishes the name, 0x100 auto-clears kernel event bits (event API only)
+        // and nothing in ThreadMgr reads 0x04/0x08. SceNetCtl's "SceNetAdhocAuthMbx" uses 0x10c.
+        if(name.empty()||name.size()>31||r[1]!=0x40||(r[2]&~0x98fu)||options||!capacity||capacity>128*1024*1024||kernel_objects->pipe_bytes+capacity>128*1024*1024)
             fault(r[15],im.nid,"message pipe name/type/attributes/options/allocation outside supported contract");
         if(r[2]&0x80)for(auto&[uid,existing]:kernel_objects->message_pipes)if((existing.attributes&0x80)&&existing.name==name)
             fault(r[15],im.nid,"duplicate published message pipe name requires namespace lifetime support");
@@ -1602,6 +1605,8 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             uint32_t size;
             if(n=="_sceKernelGetMsgPipeInfo"){ptr(r[2],8);size=read(r[2],4);}else size=read(r[1],4);
             if(size!=60)fault(r[15],im.nid,"partial message pipe info layout is not implemented");
+            // An unpublished pipe's attributes may have gained 0x4000 from the creating thread (thread[0xa8] bit 14), not audited.
+            if(!(found->second.attributes&0x80))fault(r[15],im.nid,"info of an unpublished message pipe is not audited");
             auto& pipe=found->second;std::memset(ptr(r[1],60,true),0,60);write(r[1],60,4);write(r[1]+4,r[0],4);
             std::memcpy(ptr(r[1]+8,uint32_t(pipe.name.size()),true),pipe.name.data(),pipe.name.size());
             write(r[1]+40,pipe.attributes,4);write(r[1]+44,uint32_t(pipe.buffer.size()),4);write(r[1]+48,uint32_t(pipe.buffer.size())-pipe.used,4);

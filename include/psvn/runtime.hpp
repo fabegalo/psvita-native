@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -44,7 +45,7 @@ struct Machine;
 struct KernelObjects;
 enum class ProcessBudget {unspecified,full_game,other};
 enum class StartupContext {unspecified,direct_entry};
-enum class ModuleState {mapped,starting,started,failed};
+enum class ModuleState {mapped,starting,started,failed,loaded};
 struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     uint32_t code_base=0,code_size=0;void(*execute)(Machine&,Cpu&,unsigned)=nullptr;
     bool dependency=false;ModuleState state=ModuleState::mapped;uint64_t instructions=0;
@@ -53,6 +54,12 @@ struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
 struct Machine {
     Gxm gxm;
     std::vector<Region> memory;
+    // Indices of recently hit regions. Mappings never overlap, so a cached index is valid whenever its region still
+    // contains the access; it is checked on every use and never trusted across map/unmap.
+    std::array<size_t,4> recent_regions{};
+    // True whenever some thread may hold an exclusive monitor (load_exclusive is the only setter); lets ordinary
+    // writes skip the monitor scan when none is held.
+    bool exclusive_outstanding=false;
     std::map<int,Thread> threads;
     std::vector<Module> modules;
     std::map<uint32_t,Import> imports;
@@ -70,6 +77,7 @@ struct Machine {
     int current=1,next_id=2;
     uint32_t next_memory=0x90000000;
     uint64_t microseconds=0,frames=0,pcm_frames=0,input_reads=0,nonzero_pcm=0;
+    uint64_t idle_host_microseconds=0; // host time the scheduler slept with no ready thread (diagnostics only)
     uint64_t input_nonzero_reads=0;
     uint32_t seen_buttons=0;
     uint64_t exclusive_loads=0,exclusive_successes=0,exclusive_failures=0,barriers=0;
@@ -98,6 +106,12 @@ struct Machine {
     uint32_t allocate_cdram(uint32_t size,uint32_t flags=6);
     [[noreturn]] void fault(uint32_t pc,uint32_t raw,const char* reason);
     bool service(Cpu& c);
+    bool service_call(Cpu& c);
+    // Pages (4 KiB) that hold an import or binding stub. imports and bindings only grow, so the filter is rebuilt
+    // whenever their combined size changes; a clear bit proves the address is neither, a set bit takes the full lookup.
+    std::vector<uint64_t> service_pages;size_t service_pages_keys=size_t(-1);
+    // Host time and call count per import address (diagnostics only).
+    std::unordered_map<uint32_t,std::pair<uint64_t,uint64_t>> service_host_time;
     // A service may call a guest function on the calling thread; `next` runs when it
     // returns and must either call_guest again or finish_service. Both mark the
     // service as already returned, so its own result is ignored.

@@ -585,7 +585,9 @@ same application table. For the declared shell, the 0x80-byte status
 (0x81002a6c) is built from the slot reset (0x81002968) plus declaration. The name,
 app ID, PID, type flag, the +0x138 byte 2 and the two orientation words come from
 the model; every other field is a reset zero that no implemented service changes.
-Other registered applications still stop. Retail watchdog checks run every 15 guest seconds and expire only
+Other registered applications still stop. `sceAppMgrIsPidShellAndCrashed`
+(0x81032645 -> 0x81009cec) checks no caller; declaration leaves the shell in state 0x10, and every path that
+changes that state is unimplemented and stops, so it returns 0. Retail watchdog checks run every 15 guest seconds and expire only
 when the last refresh is more than 30 seconds old. Development-mode expiry stops
 on its unaudited registry policy. The original 3.74 session passes declaration with one shell entry in each list.
 The per-application user-drive mount list starts empty, matching the reserved
@@ -867,6 +869,33 @@ start, so they are not restricted until module_start returns. The module list
 runs newest first. Paths without a prepared original stop. So do nonzero flags,
 options, repeated opens of a loaded module, failed or nonresident starts, unload
 and TLS providers.
+
+`_sceKernelLoadModule` and `_sceKernelStartModule` split the same path into two
+calls (ModuleMgr 3.74 0x81007c78 and 0x81007cc8). LibKernel passes the load arguments
+unchanged and packs the start's {flags, option, status}.
+
+Load:
+- Only the option's size word is copied.
+- Flags other than 0 and 0x10 return 0x8002000a before the path is read.
+- A path of 0x400 bytes or more returns 0x8002d01f.
+- An option size other than 4 returns 0x80020005, and a user "host0:" path returns 0x8002d01c.
+- The load-class gate (process +0x1a & 0x30) is set only by syscall 0x6ced1f63,
+  which no 3.74 firmware image imports, so every process loads unrestricted.
+- The loaded module receives its UID and heads the module list.
+- Its exports and imports are linked only by start (0x81001c2a/0x81001c34), so
+  its code stays unreachable until then.
+
+Start:
+- Flags other than 0 return 0x8002000a; a null status returns 0x80020005; an option
+  size other than 0x10 returns 0x80020005.
+- Another process's module returns 0x8002d017; any thread of the owner may start it.
+- A started module returns 0x8002d014.
+- A non-null status is cleared and written back whatever the result.
+- Success returns 0 and stores module_start's return.
+
+Load flag 0x10, repeated loads, unknown UIDs and starts of modules not loaded this
+way stop. Original SceShell reaches these calls through Paf's module helper
+(0x8104722a) for vs0:vsh/shell/livespace_db.suprx.
 
 System-module IDs come from the original SceSysmodule 3.74 image named by the
 same inventory. Its ELF hash is checked, and it replaces manual `--system-module`
@@ -1666,7 +1695,11 @@ native C++ generated from their original ARM/Thumb instructions. It owns one
 application thread and separate dependency-initialization threads, memory regions,
 module identities/imports/native export bindings, per-thread TLS, uncontended
 mutex state, display, raw audio and controls. Generated execution dispatches by
-prepared PC/mode to static native statements. The runtime contains no decoder,
+prepared PC/mode to static native statements. Before each instruction it asks whether the PC is an import
+or binding stub; a bitmap of the 4 KiB pages that hold one answers most queries without a map lookup, and
+guest memory accesses try the last regions used before scanning every mapping. Neither changes behavior.
+The stop evidence records host time per served import, drawing and idle scheduling; they are diagnostics,
+not guest time. The runtime contains no decoder,
 compiler or interpreter/JIT fallback. Unknown instructions, imports, addresses
 and protected executable writes stop with local evidence. The emitter is own code;
 only the pinned MIT decoder is adopted from vitarecomp.

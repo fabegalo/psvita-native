@@ -1431,6 +1431,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               apps.shell_events.size()==1,"orientation changes coalesce with activation");
         check(app_call(get_orientation,0)==0x80802016&&!app_call(get_orientation,0x1500)&&
               ipc.read(0x1500,4)==1,"global orientation is independent of activation");
+        // sceAppMgrIsPidShellAndCrashed 0x81009cec: no caller check; the running declared shell (state 0x10) is not crashed.
+        constexpr uint32_t crashed=0xc648ea9b;
+        capability.emplace();
+        check(!app_call(crashed,uint32_t(*apps.shell_pid))&&!app_call(crashed,77)&&!app_call(crashed,0xffffffffu),"a running shell and other pids are not a crashed shell");
+        (*capability)[0]=0x40;
         constexpr uint32_t app_mgr_state=0x55c60d20;
         std::memset(ipc.ptr(0x1500,0x81,true),0xaa,0x81);
         check(app_call(app_mgr_state,0)==0x80802016&&ipc.read(0x1500,4)==0xaaaaaaaa,"AppMgr state rejects null before privilege");
@@ -1633,6 +1638,58 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         Cpu call;call.r[0]=address;call.r[1]=0;call.r[3]=0x5200;call.r[13]=0x5600;call.r[15]=0x4000;
         blocked=false;try{opened.service(call);}catch(const Fault&){blocked=true;}check(blocked,reason);
     }
+    // D33: a load by path gives a UID and a module-list entry without module_start or reachable
+    // code (ModuleMgr 3.74 0x81007c78); the start that follows (0x81007cc8) runs module_start.
+    Machine loading;loading.map(0x5000,4096,6);bool load_checked=false;unsigned load_starts=0;
+    loading.modules.push_back(Module{"own-image",0x1001,{}});
+    loading.modules.push_back(Module{"own-loaded",0x2001,{}});loading.modules.back().dependency=true;
+    register_module_path(loading,1,"vs0:vsh/shell/own_db.suprx",true);
+    const char load_path[]="vs0:vsh/shell/own_db.suprx";for(unsigned i=0;i<sizeof load_path;i++)loading.write(0x5100+i,uint8_t(load_path[i]),1);
+    const char host_path[]="host0:own_db.suprx";for(unsigned i=0;i<sizeof host_path;i++)loading.write(0x5180+i,uint8_t(host_path[i]),1);
+    for(unsigned i=0;i<0x400;i++)loading.write(0x5600+i,'a',1);
+    loading.write(0x5000,0xa5,1);loading.write(0x5200,4,4);loading.write(0x5300,0x10,4);
+    loading.imports.emplace(0x4000,Import{0x4000,1,0xb4c5ef9e,"_sceKernelLoadModule"});loading.imports.emplace(0x4010,Import{0x4010,1,2,"sceKernelGetModuleList"});
+    loading.imports.emplace(0x4020,Import{0x4020,1,0x72cd301f,"_sceKernelStartModule"});
+    auto& loaded_module=loading.modules[1];
+    loading.native=[&](Machine& m,Cpu& cpu,unsigned){
+        auto listed=[&]{Cpu query;query.r[15]=0x4010;query.r[0]=0;query.r[1]=0;m.service(query);return query.r[0];};
+        auto load=[&](uint32_t path,uint32_t flags,uint32_t option){cpu.r[0]=path;cpu.r[1]=flags;cpu.r[2]=option;cpu.r[14]=0x1001;cpu.r[15]=0x4000;m.service(cpu);return cpu.r[0];};
+        auto start=[&](uint32_t uid,uint32_t flags,uint32_t option,uint32_t status,uint32_t lr){
+            m.write(0x5280,flags,4);m.write(0x5284,option,4);m.write(0x5288,status,4);m.write(0x5320,0xdeadbeef,4);
+            cpu.r[0]=uid;cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5280;cpu.r[14]=lr;cpu.r[15]=0x4020;m.service(cpu);return cpu.r[0];};
+        if(cpu.r[15]==0x1001){
+            check(loaded_module.state==ModuleState::mapped&&!loaded_module.uid&&listed()==1,"a module named only by a later load is not loaded at boot");
+            check(load(0x5100,1,0x5200)==0x8002000au&&load(0x5100,0x20,0x5200)==0x8002000au,"load flags other than 0 and 0x10 fail before the path is read");
+            check(load(0x5600,0,0x5200)==0x8002d01fu,"a load path of 0x400 bytes fails");
+            m.write(0x5200,8,4);check(load(0x5100,0,0x5200)==0x80020005u,"a load option size other than 4 fails");m.write(0x5200,4,4);
+            check(load(0x5180,0,0x5200)==0x8002d01cu&&loaded_module.state==ModuleState::mapped,"a user load from host0 fails");
+            bool stopped=false;try{load(0x5100,0x10,0x5200);}catch(const Fault&){stopped=true;}check(stopped,"load flag 0x10 is not audited and stops");
+            const auto uid=load(0x5100,0,0x5200);
+            check(uid==uint32_t(loaded_module.uid)&&loaded_module.state==ModuleState::loaded&&!loaded_module.initialized()&&listed()==2,"load returns the UID and lists the module without starting it");
+            Cpu newest;newest.r[15]=0x4010;newest.r[0]=0;newest.r[1]=0x5500;newest.r[2]=0x5400;m.write(0x5400,4,4);m.service(newest);
+            check(m.read(0x5500,4)==uid,"the loaded module heads the module list");
+            stopped=false;try{load(0x5100,0,0);}catch(const Fault&){stopped=true;}check(stopped,"a repeated load is not audited and stops");
+            check(start(uid,1,0x5300,0x5320,0x1001)==0x8002000au&&m.read(0x5320,4)==0,"start flags fail and the status is still cleared");
+            check(start(uid,0,0x5300,0,0x1001)==0x80020005u,"start requires a status");
+            m.write(0x5300,4,4);check(start(uid,0,0x5300,0x5320,0x1001)==0x80020005u,"a start option size other than 0x10 fails");m.write(0x5300,0x10,4);
+            m.kernel_objects->module_loader_process[1]=99;
+            check(start(uid,0,0x5300,0x5320,0x1001)==0x8002d017u&&loaded_module.state==ModuleState::loaded,"another process cannot start the module");
+            m.kernel_objects->module_loader_process[1]=int(m.kernel_objects->thread_process.at(1));
+            stopped=false;try{start(0x7777,0,0x5300,0x5320,0x1001);}catch(const Fault&){stopped=true;}check(stopped,"an unknown start UID stops");
+            start(uid,0,0x5300,0x5320,0x1003);
+            check(m.threads.at(1).state==Thread::waiting&&loaded_module.state==ModuleState::starting,"start waits for module_start");
+            m.write(0x5000,0xbad,4);
+        }else if(cpu.r[15]==0x2001){
+            check(cpu.r[0]==1&&m.read(cpu.r[1],1)==0xa5,"module_start receives the start arguments");
+            load_starts++;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;
+        }else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
+        else if(cpu.r[15]==0x1003){
+            check(cpu.r[0]==0&&m.read(0x5320,4)==0&&loaded_module.initialized(),"start returns 0 and stores module_start's return");
+            check(start(uint32_t(loaded_module.uid),0,0,0x5320,0x1001)==0x8002d014u,"a started module cannot start again");
+            load_checked=true;m.running=false;
+        }else throw Fault("unexpected module-load PC");
+    };
+    loading.run(0x1001,1);check(load_checked&&load_starts==1,"original load then start runs module_start once");
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};
     const std::string header="psvn-registry 3 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 0x104\n";

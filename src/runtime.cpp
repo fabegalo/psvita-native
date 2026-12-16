@@ -154,7 +154,7 @@ static bool demand_module(const Machine& machine,size_t index){
 }
 static bool begin_module_start(Machine&,Cpu&,size_t,KernelObjects::ModuleStart);
 static bool continue_system_load(Machine&,Cpu&,KernelObjects::ModuleStart);
-static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";default:return "failed";}}
+static const char* module_state(ModuleState state){switch(state){case ModuleState::mapped:return "mapped";case ModuleState::starting:return "starting";case ModuleState::started:return "started";case ModuleState::loaded:return "loaded";default:return "failed";}}
 static uint32_t process_id(Machine& m,Cpu& c){
     auto owner=m.kernel_objects->thread_process.find(m.current);
     if(owner==m.kernel_objects->thread_process.end()||!m.kernel_objects->processes.contains(owner->second))m.fault(c.r[15],0,"current guest thread has no registered process");
@@ -944,7 +944,21 @@ void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data
     for(auto& r:memory)if(uint64_t(base)<uint64_t(r.base)+r.size&&uint64_t(r.base)<uint64_t(base)+size)throw Fault("overlapping memory mapping");
     Region r{base,size,flags,std::vector<uint8_t>(size)};if(count)std::memcpy(r.data.data(),data,count);memory.push_back(std::move(r));
 }
-uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){auto thread=threads.find(current);uint32_t pc=thread==threads.end()?0:thread->second.cpu.r[15];for(auto& r:memory)if(a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size){
+uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
+    const auto contains=[&](const Region& r){return a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size;};
+    Region* hit=nullptr;
+    for(size_t i=0;i<recent_regions.size()&&!hit;i++){
+        const size_t index=recent_regions[i];
+        if(index<memory.size()&&contains(memory[index])){
+            hit=&memory[index];
+            if(i){std::rotate(recent_regions.begin(),recent_regions.begin()+ptrdiff_t(i),recent_regions.begin()+ptrdiff_t(i)+1);}
+        }
+    }
+    if(!hit)for(size_t index=0;index<memory.size();index++)if(contains(memory[index])){
+        hit=&memory[index];std::rotate(recent_regions.begin(),recent_regions.end()-1,recent_regions.end());recent_regions[0]=index;break;
+    }
+    const auto pc_of=[&]{auto thread=threads.find(current);return thread==threads.end()?0u:thread->second.cpu.r[15];};
+    if(hit){auto& r=*hit;const uint32_t pc=(write&&!(r.flags&2))||r.data.empty()?pc_of():0u;
     if(!write&&timer_base&&r.base==timer_base){auto h=static_cast<Host*>(host);auto ticks=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count());std::memcpy(r.data.data(),&ticks,8);}
     if(write&&!(r.flags&2))fault(pc,a,"write to protected memory; executable changes require offline AOT invalidation");
     if(r.data.empty()){
@@ -954,16 +968,23 @@ uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){auto thread=threads.find
         }
         fault(pc,a,"memory block view lost its backing");
     }
-    if(write&&n)for(auto&[id,t]:threads)if(id!=current&&t.cpu.exclusive&&uint64_t(a)<uint64_t(t.cpu.exclusive_address&~31u)+32&&uint64_t(t.cpu.exclusive_address&~31u)<uint64_t(a)+n)t.cpu.exclusive=false;
+    if(write&&n&&exclusive_outstanding){
+        bool held=false;
+        for(auto&[id,t]:threads){
+            if(id!=current&&t.cpu.exclusive&&uint64_t(a)<uint64_t(t.cpu.exclusive_address&~31u)+32&&uint64_t(t.cpu.exclusive_address&~31u)<uint64_t(a)+n)t.cpu.exclusive=false;
+            held|=t.cpu.exclusive;
+        }
+        exclusive_outstanding=held;
+    }
     if(!write&&!(r.flags&4))throw Fault("memory is not readable");return r.data.data()+a-r.base;}
-    fault(pc,a,"unmapped guest memory");
+    fault(pc_of(),a,"unmapped guest memory");
 }
 uint32_t Machine::read(uint32_t a,unsigned n){auto p=ptr(a,n);uint32_t v=0;for(unsigned j=0;j<n;j++)v|=uint32_t(p[j])<<(j*8);return v;}
 void Machine::write(uint32_t a,uint32_t v,unsigned n){auto p=ptr(a,n,true);for(unsigned j=0;j<n;j++)p[j]=uint8_t(v>>(j*8));}
 uint64_t Machine::load_exclusive(Cpu& cpu,uint32_t address,unsigned bytes){
     if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes||(timer_base&&address>=timer_base&&address<timer_base+4096))fault(cpu.r[15],address,"unsupported exclusive load size/alignment/device");
     uint64_t value=read(address,bytes==8?4:bytes);if(bytes==8)value|=uint64_t(read(address+4,4))<<32;
-    cpu.exclusive=true;cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
+    cpu.exclusive=true;exclusive_outstanding=true;cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
 }
 uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint64_t value){
     if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes)fault(cpu.r[15],address,"unsupported exclusive store size/alignment");
@@ -1028,7 +1049,18 @@ static void write_frame(const Machine& m){
                 <<" pc=0x"<<thread.cpu.r[15]<<" lr=0x"<<thread.cpu.r[14]<<" sp=0x"<<thread.cpu.r[13]
                 <<" service="<<(service!=imports.end()?service->second.name:std::string("-"))<<std::dec<<"\n";
     }
-    evidence<<"guest_microseconds="<<microseconds<<"\n";
+    {
+        std::vector<std::pair<uint64_t,uint32_t>> costly;uint64_t total=0,calls=0;
+        for(const auto& [address,account]:service_host_time){costly.emplace_back(account.first,address);total+=account.first;calls+=account.second;}
+        std::sort(costly.rbegin(),costly.rend());
+        evidence<<std::dec<<"host_service_microseconds="<<total<<" service_calls="<<calls<<"\n";
+        for(size_t i=0;i<costly.size()&&i<12;i++){
+            const auto service=imports.find(costly[i].second);const auto& account=service_host_time.at(costly[i].second);
+            evidence<<"host_service="<<(service!=imports.end()?service->second.name:std::string("bound"))<<std::hex<<" address=0x"<<costly[i].second<<std::dec
+                    <<" microseconds="<<account.first<<" calls="<<account.second<<"\n";
+        }
+    }
+    evidence<<"guest_microseconds="<<microseconds<<" host_draw_microseconds="<<gxm.draw_host_microseconds<<" host_idle_microseconds="<<idle_host_microseconds<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
     record_startup(evidence,*kernel_objects);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
@@ -1144,7 +1176,24 @@ static uint32_t open_named_block(Machine& m,Cpu& cpu){
     k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner});
     return uid;
 }
-bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
+bool Machine::service(Cpu& c){
+    const uint32_t address=c.r[15]&~1u;
+    if(service_pages_keys!=imports.size()+bindings.size()){
+        service_pages.assign((1u<<20)/64,0);
+        for(const auto& entry:imports)service_pages[(entry.first>>12)>>6]|=uint64_t(1)<<((entry.first>>12)&63);
+        for(const auto& entry:bindings)service_pages[(entry.first>>12)>>6]|=uint64_t(1)<<((entry.first>>12)&63);
+        service_pages_keys=imports.size()+bindings.size();
+    }
+    if(!(service_pages[(address>>12)>>6]>>((address>>12)&63)&1))return false;
+    const auto start=std::chrono::steady_clock::now();
+    const bool handled=service_call(c);
+    if(handled){
+        auto& account=service_host_time[address];
+        account.first+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());account.second++;
+    }
+    return handled;
+}
+bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
     if(n=="sceRegMgrSystemParamGetInt"||n=="sceRegMgrUtilityGetInt"){
@@ -1747,6 +1796,72 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
             if(!begin_module_start(*this,c,found->first,std::move(open))&&status)write(status,0,4);
             result=uint32_t(module.uid);
         }
+    }
+    else if(im.nid==0xb4c5ef9eu&&n=="_sceKernelLoadModule"){
+        // LibKernel 3.74 0x8100a6e8 passes path, flags and option unchanged. ModuleMgr 3.74
+        // 0x81007c78 copies only the option's size word, then 0x81008148 accepts flags 0 and 0x10
+        // (0x8002000a) before the path copy (0x8002d01f from 0x400 bytes). The core 0x810021ec,
+        // shared with open, rejects an option size other than 4 (0x80020005) and "host0:" without
+        // the kernel load flag (0x8002d01c). Its load-class gate (process +0x1a & 0x30) is only set
+        // by syscall 0x6ced1f63 (0x81008848 -> 0x81003708), which no 3.74 firmware image imports,
+        // so every process loads unrestricted. A loaded module (state 1) gets its UID and heads the
+        // process module list (0x810017a6), but exports and imports are linked only by start
+        // (0x81001c2a/0x81001c34), so its code stays unreachable until then.
+        const uint32_t path_address=r[0],flags=r[1],option=r[2];
+        uint32_t option_size=0;if(option)option_size=read(option,4);
+        auto stop=[&](const char* reason){fault(r[15],im.nid,(std::string(reason)+": "+string(path_address)).c_str());};
+        if(flags&~0x10u)result=0x8002000au;
+        else{
+            uint32_t length=0;while(length<0x400&&read(path_address+length,1))length++;
+            if(length>=0x400)result=0x8002d01fu;
+            else if(option&&option_size!=4)result=0x80020005u;
+            else if(string(path_address).starts_with("host0:"))result=0x8002d01cu;
+            else{
+                if(flags)stop("module load flag 0x10 is not audited");
+                const std::string path=string(path_address);
+                auto& paths=kernel_objects->module_paths;
+                auto found=std::find_if(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;});
+                // Only prepared originals load; a path without one is a filesystem load outside D33.
+                if(found==paths.end())stop("module load path has no prepared original module");
+                auto& module=modules.at(found->first);
+                if(module.state!=ModuleState::mapped)stop("repeated load of a loaded module is not audited");
+                module.uid=next_id++;module.state=ModuleState::loaded;
+                kernel_objects->module_loader_process[found->first]=int(process_id(*this,c));
+                result=uint32_t(module.uid);
+            }
+        }
+    }
+    else if(im.nid==0x72cd301fu){
+        // LibKernel 3.74 0x8100a6f0 packs {flags, option, status} for ModuleMgr 3.74 0x81007cc8:
+        // the 16-byte block and a non-null 16-byte option are copied in; a non-null status is
+        // zeroed and copied back whatever the result. 0x8100221c: flags other than 0 -> 0x8002000a,
+        // a null status -> 0x80020005; core 0x8100286c: option size other than 0x10 -> 0x80020005,
+        // a module of another process -> 0x8002d017 (no thread check); state 1 starts, a started
+        // module -> 0x8002d014. Start returns 0 and stores module_start's return in the status.
+        ptr(r[3],16);const uint32_t flags=read(r[3],4),option=read(r[3]+4,4),status=read(r[3]+8,4);
+        uint32_t option_size=0;if(option){ptr(option,16);option_size=read(option,4);}
+        if(status)ptr(status,4,true);
+        auto module=std::find_if(modules.begin(),modules.end(),[&](const auto& entry){return entry.uid>0&&uint32_t(entry.uid)==r[0];});
+        if(module==modules.end())fault(r[15],r[0],"module start of an unknown UID is not audited");
+        const auto index=size_t(module-modules.begin());
+        auto owner=kernel_objects->module_loader_process.find(index);
+        if(flags)result=0x8002000au;
+        else if(!status)result=0x80020005u;
+        else if(option&&option_size!=0x10)result=0x80020005u;
+        else if(owner==kernel_objects->module_loader_process.end())fault(r[15],r[0],"start of a module not loaded by sceKernelLoadModule is not audited");
+        else if(owner->second!=int(process_id(*this,c)))result=0x8002d017u;
+        else if(module->state==ModuleState::started)result=0x8002d014u;
+        else if(module->state!=ModuleState::loaded)fault(r[15],r[0],"module start in this lifecycle state is not audited");
+        else{
+            if(r[1]>65536)fault(r[15],r[0],"module start arguments exceed copy budget");
+            if(r[1])ptr(r[2],r[1]);
+            write(status,0,4);
+            KernelObjects::ModuleStart start;start.caller=current;start.result_address=status;
+            if(r[1]){auto bytes=ptr(r[2],r[1]);start.arguments.assign(bytes,bytes+r[1]);}
+            begin_module_start(*this,c,index,std::move(start));
+            result=0;
+        }
+        if(result&&status)write(status,0,4);
     }
     else if(n=="sceKernelChangeThreadPriority"){
         // ThreadMgr 3.74 0x8102c58c -> 0x81003cdc: uid 0 names the current thread; relative
@@ -2685,6 +2800,14 @@ bool Machine::service(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bi
                 k.shell_events.push_back({0x11});
             }
         }
+    }
+    else if(im.library==0x8af17416u&&im.nid==0xc648ea9bu){
+        // sceAppMgrIsPidShellAndCrashed, AppMgr 3.74 0x81032645 -> 0x81009cec: no caller check, the pid by value. Under the
+        // AppMgr mutex, the shell slot (0x810032c8: its pid recorded at 0x8104f028) whose pid equals the argument answers
+        // state (+0xac0 & 0xff0) != 0x10; otherwise 0. Declaration stores 0x12 (0x81003262), and every path that changes it
+        // (abort 0x200/0x700, terminate/exit 0x80, 0x800, suspend 0x20) is not implemented and stops before it runs, so a
+        // declared, running shell answers 0.
+        result=0;
     }
     else if(im.library==0x8af17416u&&(im.nid==0xfb67babdu||im.nid==0xe0dadf51u)){
         // 0x81014a84, 0x81014b00, 0x81035afc: only count refreshes the
@@ -3718,7 +3841,7 @@ void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(c.r[15]==host_thread_address){gxm_display_step(*this,c);budget--;continue;}
     uint32_t pc=c.r[15]&~1u;auto module=std::find_if(modules.begin(),modules.end(),[&](auto& m){return m.execute&&pc>=m.code_base&&uint64_t(pc)<uint64_t(m.code_base)+m.code_size;});
     if(module==modules.end())fault(c.r[15],0,"AOT_MISS: no prepared module owns entry/mode");
-    if(module->state==ModuleState::mapped||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
+    if(module->state==ModuleState::mapped||module->state==ModuleState::loaded||module->state==ModuleState::failed)fault(c.r[15],uint32_t(module->uid),"prepared module entry used before an original start request");
     if(kernel_objects->native_batch)fault(c.r[15],0,"nested host native dispatch is not implemented");
     auto before=c.instructions;kernel_objects->native_batch=KernelObjects::NativeBatch{size_t(module-modules.begin()),&c,before};
     try{module->execute(*this,c,budget);}catch(...){module->instructions+=c.instructions-before;kernel_objects->native_batch.reset();throw;}
@@ -3828,7 +3951,11 @@ static void run_ready(Machine& machine,unsigned budget){
         if(!selected||thread.priority<machine.threads.at(selected).priority||
             (thread.priority==machine.threads.at(selected).priority&&((id>machine.current&&selected<=machine.current)||((id>machine.current)==(selected>machine.current)&&id<selected))))selected=id;
     }
-    if(!selected){std::this_thread::sleep_for(std::chrono::milliseconds(1));return;}
+    if(!selected){
+        const auto start=std::chrono::steady_clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        machine.idle_host_microseconds+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());
+        return;
+    }
     if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
 }

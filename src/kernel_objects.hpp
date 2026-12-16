@@ -227,6 +227,8 @@ struct KernelObjects {
     struct ModuleStart {std::size_t module=0;int caller=0;uint32_t result_address=0,caller_result=0;
         uint32_t system_id=0;bool system=false,return_uid=false;std::vector<std::size_t> remaining;std::vector<uint8_t> arguments;};
     std::map<int,ModuleStart> module_starts;
+    // Process that loaded a module through sceKernelLoadModule (ModuleMgr object +0x1c), by module index.
+    std::map<std::size_t,int> module_loader_process;
     // SceSysmodule 3.74 IDs whose whole module list is prepared, in load order, with the
     // process reference count of the ID.
     struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};

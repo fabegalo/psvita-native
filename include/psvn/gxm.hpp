@@ -41,6 +41,7 @@ struct Gxm {
     uint32_t next_sync_object=0;
     uint64_t fills=0,copies=0,pixels=0,finishes=0;
     uint64_t scenes=0,draws=0,vertices=0,fragments=0,displayed=0;
+    uint64_t draw_host_microseconds=0; // host time spent rasterising draws (diagnostics only)
     // Display queue: one guest thread runs the application's callback for each entry in order.
     struct DisplayEntry {uint32_t slot,old_sync,new_sync;};
     std::deque<DisplayEntry> display_queue;

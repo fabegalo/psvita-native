@@ -1,3 +1,4 @@
+#include <chrono>
 #include <psvn/runtime.hpp>
 #include "kernel_objects.hpp"
 #include <algorithm>
@@ -125,7 +126,14 @@ uint32_t blend_u8(uint32_t info,uint32_t source,uint32_t destination){
     return result;
 }
 
+static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count);
 void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count){
+    const auto start=std::chrono::steady_clock::now();
+    struct Account {Machine& m;std::chrono::steady_clock::time_point start;
+        ~Account(){m.gxm.draw_host_microseconds+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());}} account{m,start};
+    rasterise_draw(m,c,ctx,primitive,index_format,indices,count);
+}
+static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count){
     auto& gxm=m.gxm;auto& context=gxm.contexts.at(ctx);
     auto stop=[&](const char* reason){m.fault(c.r[15],ctx,reason);};
     if(primitive!=0&&primitive!=0x0c000000)stop("GXM primitive type is not implemented");

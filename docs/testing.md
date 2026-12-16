@@ -247,6 +247,8 @@ identity. Registered modules remain mapped until an original load request suppli
 their start arguments. The caller cannot observe success before the initializer
 returns. Own regressions cover argument copying, a waiting initializer, callee-saved
 caller state, actual completion/output, ordered lists and repeated load references.
+A separate load-then-start regression covers the load and start error order, the UID and module-list
+entry before module_start, the status written on failure, another process's start and a repeated start.
 They do not certify firmware UI.
 Every `--module` must lie in an extracted firmware tree whose `inventory.json`
 records its path and hash. That record and the root's preload-inhibit word decide

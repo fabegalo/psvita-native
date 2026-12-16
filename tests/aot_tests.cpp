@@ -434,6 +434,14 @@ int main(){try{
     // ADDW/SUBW with Rn = PC are ADR T3/T2: Align(PC,4) +/- imm12, even at a halfword-aligned PC.
     Cpu adr;adr.r[15]=0x153d;reachable_code(reached,adr,3);
     if(adr.r[0]!=0x158du||adr.r[1]!=0x1541u)throw Fault("Thumb ADR.W must use the word-aligned PC");
+    // VSHL (register): vshl.u64 d17,d16,d18 then vshl.s32 d1,d2,d3; only each lane's low byte is the signed amount.
+    Cpu shifts;shifts.r[15]=0x1549;shifts.v[32]=1;shifts.v[33]=0x80000000u;shifts.v[36]=0x123456fdu;shifts.v[37]=0x7fffffffu;
+    shifts.v[4]=0x80000000u;shifts.v[5]=0x10u;shifts.v[6]=0xfcu;shifts.v[7]=0x12345602u;
+    reachable_code(reached,shifts,2);
+    if(shifts.v[34]!=0||shifts.v[35]!=0x10000000u)throw Fault("Thumb VSHL.U64 by a negative register amount shifts right logically");
+    if(shifts.v[2]!=0xf8000000u||shifts.v[3]!=0x40u)throw Fault("Thumb VSHL.S32 by register: arithmetic right and left lanes");
+    shifts.r[15]=0x154d;shifts.v[6]=0xe0u;shifts.v[7]=0x20u;reachable_code(reached,shifts,1);
+    if(shifts.v[2]!=~0u||shifts.v[3]!=0)throw Fault("Thumb VSHL.S32 amounts beyond the lane width fill with the sign");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

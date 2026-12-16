@@ -474,6 +474,24 @@ static std::string emit(const arm_insn& i) {
             static const char* expressions[]={"n&v","n&~v","n|v","n|~v","n^v","(d&n)|(~d&v)","(d&~v)|(n&v)","(d&v)|(n&~v)"};
             return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t d=c.v["+lit(dest*2)+"+j],n=c.v["+lit(left*2)+"+j],v=c.v["+lit(right*2)+"+j];c.v["+lit(dest*2)+"+j]="+expressions[operation]+";}}";
         }
+        // VSHL (register), ARMv7-AR A8.8.396: each lane of Dm/Qm shifts by the signed low byte of the matching lane of
+        // Dn/Qn; negative amounts shift right (arithmetic for .S), and amounts at or beyond the lane width saturate to 0/sign.
+        if((w&(i.mode==ARM_T32?0xef800f10u:0xfe800f10u))==(i.mode==ARM_T32?0xef000400u:0xf2000400u)){
+            unsigned dest=((w>>12)&15)|((w>>18)&16),value=(w&15)|((w>>1)&16),amount=((w>>16)&15)|((w>>3)&16),count=(w&64)?2:1;
+            unsigned width=8u<<((w>>20)&3);bool is_signed=!(w&(i.mode==ARM_T32?1u<<28:1u<<24));
+            if(count==2&&((dest|value|amount)&1))throw std::runtime_error("invalid NEON shift register quad group");
+            auto mask=width==64?std::string("~uint64_t(0)"):std::to_string((uint64_t(1)<<width)-1)+"ull";
+            auto pair=[&](unsigned r){return "uint64_t(c.v["+lit(r*2)+"])|(uint64_t(c.v["+lit(r*2+1)+"])<<32)";};
+            std::string s="{uint64_t in[2]={"+pair(value)+","+(count==2?pair(value+1):std::string("0"))+"},by[2]={"+pair(amount)+","+(count==2?pair(amount+1):std::string("0"))+"};"
+                "for(unsigned bank=0;bank<"+lit(count)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(width)+"){"
+                "uint64_t e=(in[bank]>>lane)&"+mask+";int s=int8_t(uint8_t(by[bank]>>lane));uint64_t r;"
+                "if(s>=0)r=s>="+lit(width)+"?0:(e<<s)&"+mask+";"
+                "else{unsigned k=unsigned(-s);"+(is_signed?
+                    "int64_t x=int64_t(e<<"+lit(64-width)+")>>"+lit(64-width)+";r=uint64_t(k>="+lit(width)+"?(x<0?-1:0):x>>k)&"+mask+";":
+                    "r=k>="+lit(width)+"?0:e>>k;")+"}"
+                "out|=r<<lane;}c.v["+lit(dest*2)+"+bank*2]=uint32_t(out);c.v["+lit(dest*2+1)+"+bank*2]=uint32_t(out>>32);}}";
+            return s;
+        }
         unsigned immediate=((w>>16)&63)|((w>>1)&64);
         bool right=i.mode==ARM_T32?(w&0xef800f10u)==0xef800010u:(w&0xfe800f10u)==0xf2800010u;
         bool vector_shift=right||(i.mode==ARM_T32?(w&0xff800f10u)==0xef800510u:(w&0xff800f10u)==0xf2800510u);

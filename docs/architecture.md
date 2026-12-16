@@ -1761,6 +1761,40 @@ derived flag.
 
 ### Named kernel objects
 
+ThreadMgr 3.74 condition variables are bound to a mutex.
+
+**Create** (`_sceKernelCreateCond` 0x8102aacc -> 0x810200c4) checks, in order:
+- name NULL: 0x80020006;
+- an invalid mutex UID: 0xC0028141;
+- user attributes outside 0x2080: 0x8002000E;
+- option size above 4: 0x8002000B;
+- 2048 conds per process: 0xC002450D.
+
+Attribute 0x2000 queues waiters by priority, then by arrival; otherwise by
+arrival only.
+
+**Wait** (0x8101fab4) fixes the deadline first. It then releases one level of
+the mutex (0x8100ee78); a mutex that reaches zero goes to its head waiter.
+- Woken by a signal (0) or by the timeout (0x80028005), the thread takes the
+  mutex back with count 1 (0x8100ec00), under the same rule as Lock.
+- If it cannot take the mutex, it queues for it with no timeout and returns once
+  the mutex is handed to it.
+- The time left is recorded at the signal.
+
+**Signal, SignalAll and SignalTo** never check the mutex:
+- Signal wakes the queue head, and SignalAll every waiter; with no waiter both
+  return 0.
+- SignalTo checks thread 0 and the caller (0x80028022) and unknown threads
+  (0xC0028021).
+
+**Stops.** The following stop because they are not modelled:
+- a SignalTo target that is not waiting (its result depends on the process SDK
+  version);
+- openable conds;
+- waits by a non-owner of the mutex;
+- zero timeouts;
+- deleting a cond with waiters, or a mutex with bound conds.
+
 ThreadMgr 3.74 opens objects by name through SysMem's published dictionary
 (0x81002708). Only objects created with attribute 0x80 are published there, and
 any process may open them.

@@ -540,6 +540,14 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+Condition variables. The `runtime-tests` cover:
+- creation checks;
+- release and re-acquisition of the mutex, including the recursive owner and
+  queueing behind a held mutex;
+- Signal, SignalAll and SignalTo;
+- expiry with 0x80028005 and the time left kept at the signal;
+- delete.
+
 Binary registry keys. `tests/test_registry_defaults.py` extracts the binary
 defaults (source 0 fill; generated serials stay unresolved) and migrates a
 version 3 store once, keeping its values. The `runtime-tests` check:

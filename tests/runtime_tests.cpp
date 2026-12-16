@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -1842,6 +1842,54 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!lock(b,700,1,0x1100)&&locks.mutexes.at(700).owner==b,"a zero timeout takes an unowned mutex");
         locks.threads.at(b).state=Thread::exited;stopped=false;try{lock(a,700,1);}catch(const Fault&){stopped=true;}
         check(stopped,"waiting on a mutex held by an exited thread stops before the unimplemented exit release");
+    }
+    {
+        // ThreadMgr 3.74 condition variables (create 0x810200c4, wait 0x8101fab4, signal 0x8102044c/0x81020588/0x810206e0):
+        // one mutex level released while waiting, the mutex re-taken (or queued for) with count 1 after the wake.
+        Machine conds;conds.map(0x1000,4096,6);
+        conds.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0xcc14fa59,"_sceKernelCreateCond"});
+        conds.imports.emplace(0x3004,Import{0x3004,0x859a24b1,0x040795c7,"_sceKernelWaitCond"});
+        conds.imports.emplace(0x3008,Import{0x3008,0x859a24b1,0x6ed2e2dc,"sceKernelSignalCond"});
+        conds.imports.emplace(0x300c,Import{0x300c,0x859a24b1,0xc2e7ac22,"sceKernelSignalCondAll"});
+        conds.imports.emplace(0x3010,Import{0x3010,0x859a24b1,0x1269f4ec,"sceKernelSignalCondTo"});
+        conds.imports.emplace(0x3014,Import{0x3014,0x859a24b1,0x879e6ebd,"sceKernelDeleteCond"});
+        conds.imports.emplace(0x3018,Import{0x3018,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
+        const int a=conds.create_thread(0x2001,4096,0x60),b=conds.create_thread(0x2001,4096,0x60),d=conds.create_thread(0x2001,4096,0x50);
+        conds.mutexes[800]=Machine::Mutex{a,1,true,"m",0x2,0};
+        for(uint32_t i=0;i<5;i++)conds.write(0x1000+i,i<4?"cond"[i]:0,1);
+        Cpu call;
+        auto svc=[&](int thread,uint32_t at,uint32_t r0,uint32_t r1=0,uint32_t r2=0,uint32_t r3=0){
+            conds.current=thread;call.r[15]=at;call.r[14]=0x4000;call.r[0]=r0;call.r[1]=r1;call.r[2]=r2;call.r[3]=r3;conds.service(call);return call.r[0];};
+        check(svc(a,0x3000,0,0,800)==0x80020006u&&svc(a,0x3000,0x1000,0,999)==0xc0028141u&&svc(a,0x3000,0x1000,1,800)==0x8002000eu,
+              "cond creation checks the name, the mutex UID, then the attributes");
+        conds.write(0x1100,8,4);check(svc(a,0x3000,0x1000,0,800,0x1100)==0x8002000bu,"cond options are a single size word");
+        const uint32_t cv=svc(a,0x3000,0x1000,0,800);check(int32_t(cv)>0&&conds.kernel_objects->conds.at(int(cv)).name=="cond","a cond binds to its mutex");
+        check(svc(a,0x3004,999)==0xc00281a1u&&svc(a,0x3008,999)==0xc00281a1u,"unknown conds fail with 0xC00281A1");
+        bool stopped=false;try{svc(b,0x3004,cv);}catch(const Fault&){stopped=true;}check(stopped,"waiting without owning the mutex stops on its unaudited error form");
+        auto& mutex=conds.mutexes.at(800);
+        svc(a,0x3004,cv);check(conds.threads.at(a).state==Thread::waiting&&!mutex.owner,"waiting releases the mutex and blocks");
+        conds.mutexes.at(800).owner=b;conds.mutexes.at(800).count=2;
+        svc(b,0x3004,cv);check(conds.threads.at(b).state==Thread::waiting&&mutex.owner==b&&mutex.count==1,"a recursive owner keeps the mutex while it waits");
+        check(svc(d,0x3008,cv)==0&&conds.threads.at(a).state==Thread::ready&&conds.threads.at(b).state==Thread::waiting,"Signal wakes the first waiter only");
+        svc(a,0x3004,cv);check(conds.threads.at(a).state==Thread::waiting&&conds.kernel_objects->cond_waiters.at(a).relocking&&conds.kernel_objects->mutex_waiters.at(a).count==1,
+              "a woken waiter queues for the held mutex with count 1");
+        check(svc(d,0x3008,cv)==0,"a second Signal wakes the next waiter");
+        conds.current=b;Cpu resume;resume.r[15]=0x3004;resume.r[14]=0x4000;resume.r[0]=cv;conds.service(resume);
+        check(resume.r[0]==0&&mutex.owner==b&&mutex.count==2,"a recursive owner counts the mutex back up and returns 0");
+        conds.current=b;Cpu release;release.r[15]=0x3018;release.r[14]=0x4000;release.r[0]=800;release.r[1]=2;conds.service(release);
+        check(mutex.owner==a&&mutex.count==1&&conds.threads.at(a).state==Thread::ready,"the unlock hands the mutex to the re-locking waiter");
+        check(svc(a,0x3004,cv)==0&&!conds.kernel_objects->cond_waiters.contains(a),"the waiter returns 0 holding the mutex");
+        check(svc(d,0x3008,cv)==0&&svc(d,0x300c,cv)==0,"signals without waiters return 0");
+        // Timed wait: expiry returns 0x80028005 with no time left; a signal records the time left.
+        conds.write(0x1200,500,4);conds.microseconds=1000;svc(a,0x3004,cv,0x1200);
+        conds.microseconds=1500;expire_cond_waits(conds);check(conds.threads.at(a).state==Thread::ready,"an expired cond wait wakes");
+        check(svc(a,0x3004,cv,0x1200)==0x80028005u&&!conds.read(0x1200,4)&&mutex.owner==a,"expiry returns 0x80028005 holding the mutex again");
+        conds.write(0x1200,500,4);svc(a,0x3004,cv,0x1200);conds.microseconds=1700;
+        check(svc(d,0x3010,cv,a)==0&&svc(a,0x3004,cv,0x1200)==0&&conds.read(0x1200,4)==300,"SignalTo wakes that waiter and the time left is kept");
+        check(svc(d,0x3010,cv,0)==0x80028022u&&svc(d,0x3010,cv,d)==0x80028022u&&svc(d,0x3010,cv,9999)==0xc0028021u,"SignalTo checks the target thread");
+        svc(a,0x3004,cv);stopped=false;try{svc(d,0x3014,cv);}catch(const Fault&){stopped=true;}check(stopped,"deleting a cond with waiters stops");
+        svc(d,0x300c,cv);svc(a,0x3004,cv);
+        check(svc(a,0x3014,cv)==0&&!conds.kernel_objects->conds.contains(int(cv))&&svc(a,0x3014,cv)==0xc00281a1u,"an idle cond is deleted once");
     }
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};

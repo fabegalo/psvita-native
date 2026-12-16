@@ -821,6 +821,29 @@ void expire_mutex_waits(Machine& m){
         hand_off_mutex(m,waiter.mutex);
     }
 }
+// ThreadMgr 3.74 condition waits: the queue head by priority (attribute 0x2000) or arrival; Signal wakes it with 0.
+static Thread* cond_head(Machine& m,int uid){
+    Thread* selected=nullptr;const KernelObjects::CondWaiter* best=nullptr;const bool priority=m.kernel_objects->conds.at(uid).attributes&0x2000;
+    for(auto& [id,waiter]:m.kernel_objects->cond_waiters){
+        if(waiter.cond!=uid||waiter.signalled||waiter.expired)continue;
+        if(!best||(priority&&waiter.priority<best->priority)||((!priority||waiter.priority==best->priority)&&waiter.sequence<best->sequence)){
+            selected=&m.threads.at(id);best=&waiter;
+        }
+    }
+    return selected;
+}
+// The time left is recorded at the signal (0x8101b032); re-taking the mutex afterwards does not consume it.
+static void signal_cond_waiter(Machine& m,Thread& thread){
+    auto& waiter=m.kernel_objects->cond_waiters.at(thread.id);
+    waiter.signalled=true;thread.state=Thread::ready;
+    if(waiter.deadline){waiter.remaining=uint32_t(waiter.deadline>m.microseconds?waiter.deadline-m.microseconds:0);thread.wake=0;}
+}
+void expire_cond_waits(Machine& m){
+    for(auto& [id,waiter]:m.kernel_objects->cond_waiters){
+        if(!waiter.deadline||waiter.signalled||waiter.expired||waiter.relocking||m.microseconds<waiter.deadline)continue;
+        waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
+    }
+}
 void expire_semaphore_waits(Machine& m){
     for(auto& [id,waiter]:m.kernel_objects->sema_waiters){
         if(!waiter.deadline||waiter.granted||waiter.expired||m.microseconds<waiter.deadline)continue;
@@ -1788,7 +1811,117 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         else if(v.owner!=current||r[1]>uint32_t(v.count))fault(r[15],im.nid,"mutex ownership mismatch");
         else{v.count-=int(r[1]);if(!v.count){v.owner=0;hand_off_mutex(*this,uid);}}
     }
-    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");mutexes.erase(found);}
+    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");
+        // The mutex destroy hook (0x8100dbd2) wakes the waiters of every bound cond with 0x800281A2 and unbinds them.
+        if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
+            fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
+        mutexes.erase(found);}
+    else if(n=="_sceKernelCreateCond"){
+        // ThreadMgr 3.74 _sceKernelCreateCond 0x8102aacc (name, attributes, mutex UID, option): the option size word is copied
+        // first; name NULL 0x80020006; the name is copied up to 0x20 bytes with no termination check; an invalid mutex UID
+        // 0xC0028141. Core 0x810200c4: user attributes outside 0x2080 0x8002000E; openable (0x80) conds depend on the
+        // process SDK version (0xCAE820B2); option size > 4 0x8002000B; 2048 conds per process 0xC002450D.
+        uint32_t option_size=0;if(r[3]){ptr(r[3],4);option_size=read(r[3],4);}
+        const uint32_t pid=process_id(*this,c);const int mutex=mutex_uid(*this,r[2]);
+        if(!r[0])result=0x80020006u;
+        else if(!mutexes.contains(mutex)){
+            if(r[1]&~0x2080u||(r[3]&&option_size>4))fault(r[15],im.nid,"error precedence of a non-mutex UID with other invalid cond arguments is not modelled");
+            result=0xc0028141u;
+        }
+        else if(r[1]&~0x2080u)result=0x8002000eu;
+        else if(r[1]&0x80)fault(r[15],im.nid,"openable conds depend on the process SDK version, which is not modelled");
+        else if(r[3]&&option_size>4)result=0x8002000bu;
+        else if(std::count_if(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.process==pid;})>=0x800)result=0xc002450du;
+        else{
+            std::string name;for(uint32_t i=0;i<0x20;i++){const auto ch=char(read(r[0]+i,1));if(!ch)break;name+=ch;}
+            const int id=next_id++;kernel_objects->conds[id]={name,r[1],mutex,pid};result=uint32_t(id);
+        }
+    }
+    else if(n=="_sceKernelWaitCond"){
+        // ThreadMgr 3.74 _sceKernelWaitCond 0x8102ab20 -> core 0x8101fab4: the timeout word is copied in and back on every
+        // exit; unknown cond 0xC00281A1. The deadline is fixed first, then one level of the bound mutex is released
+        // (0x8100ee78): a caller that does not own it fails with an unaudited TPIDRURO error form; at zero the mutex goes to
+        // its head waiter. Woken with 0 (signal) or 0x80028005 (timeout), the thread re-takes the mutex (0x8100ec00):
+        // owned again by itself (recursive) it counts up; free with no waiter, or with attribute 0x2000 outranking the
+        // head, it takes it; otherwise it queues as a mutex waiter with count 1 and no timeout.
+        auto& waiters=kernel_objects->cond_waiters;auto waiting=waiters.find(current);
+        auto finish=[&](const KernelObjects::CondWaiter& ended){
+            const uint32_t code=ended.expired?0x80028005u:0;
+            if(ended.timeout_address)write(ended.timeout_address,ended.expired?0:ended.remaining,4);
+            waiters.erase(current);finish_service(c,code);
+        };
+        if(waiting!=waiters.end()){
+            auto ended=waiting->second;
+            if(ended.relocking){
+                auto handed=kernel_objects->mutex_waiters.find(current);
+                if(handed==kernel_objects->mutex_waiters.end()||!handed->second.granted)fault(r[15],im.nid,"cond waiter resumed without the mutex hand-off");
+                kernel_objects->mutex_waiters.erase(handed);finish(ended);
+            }
+            else{
+                if(!ended.signalled&&!ended.expired)fault(r[15],im.nid,"cond waiter resumed without a signal or expiry");
+                const int uid=kernel_objects->conds.at(ended.cond).mutex;auto& mutex=mutexes.at(uid);
+                auto head=mutex_head(*this,uid);
+                if(mutex.owner==current){
+                    if(uint64_t(mutex.count)+1>0x7fffffffu)fault(r[15],uid,"recursive mutex count overflow on cond re-lock");
+                    mutex.count++;finish(ended);
+                }
+                else if(!mutex.owner&&(!head||((mutex.attributes&0x2000)&&threads.at(current).priority<head->priority))){mutex.owner=current;mutex.count=1;finish(ended);}
+                else{
+                    waiting->second.relocking=true;
+                    kernel_objects->mutex_waiters[current]={uid,1,threads.at(current).priority,kernel_objects->lw_sequence++,0,0};
+                    threads.at(current).state=Thread::waiting;c.exclusive=false;service_redirected=true;
+                }
+            }
+        }
+        else{
+            uint32_t timeout=0;if(r[1]){ptr(r[1],4,true);timeout=read(r[1],4);}
+            auto cond=kernel_objects->conds.find(int(r[0]));
+            if(cond==kernel_objects->conds.end()){if(r[1])write(r[1],timeout,4);result=0xc00281a1u;}
+            else{
+                auto mutex=mutexes.find(cond->second.mutex);
+                if(mutex==mutexes.end())fault(r[15],im.nid,"cond bound to a deleted mutex is not modelled");
+                if(mutex->second.owner!=current)fault(r[15],im.nid,"waiting on a cond without owning its mutex has an unaudited error form");
+                if(r[1]&&!timeout)fault(r[15],im.nid,"zero cond timeout depends on the unaudited deadline helper 0x8101ade0");
+                const uint64_t deadline=microseconds+timeout;
+                if(!--mutex->second.count){mutex->second.owner=0;hand_off_mutex(*this,mutex->first);}
+                waiters[current]={cond->first,threads.at(current).priority,kernel_objects->lw_sequence++,r[1],r[1]?deadline:0};
+                auto& thread=threads.at(current);if(r[1])thread.wake=deadline;
+                thread.state=Thread::waiting;c.exclusive=false;service_redirected=true;
+            }
+        }
+    }
+    else if(n=="sceKernelSignalCond"||n=="sceKernelSignalCondAll"){
+        // ThreadMgr 3.74 0x8102044c / 0x81020588: no mutex check; Signal wakes the queue head, SignalAll every waiter,
+        // each with 0; with no waiter both return 0. Unknown cond 0xC00281A1.
+        if(!kernel_objects->conds.contains(int(r[0])))result=0xc00281a1u;
+        else if(n=="sceKernelSignalCond"){if(auto head=cond_head(*this,int(r[0])))signal_cond_waiter(*this,*head);}
+        else while(auto head=cond_head(*this,int(r[0])))signal_cond_waiter(*this,*head);
+    }
+    else if(n=="sceKernelSignalCondTo"){
+        // ThreadMgr 3.74 0x8102da44 -> 0x810206e0: thread 0 0x80028022; unknown cond 0xC00281A1; unknown thread 0xC0028021;
+        // the caller 0x80028022; a waiting target wakes with 0. A target not waiting returns 0x80028022 or 0 by the
+        // process SDK version (0xCAE820B2), which is not modelled.
+        auto target=threads.find(int(r[1]));
+        if(!r[1])result=0x80028022u;
+        else if(!kernel_objects->conds.contains(int(r[0])))result=0xc00281a1u;
+        else if(target==threads.end()||target->second.state==Thread::exited)result=0xc0028021u;
+        else if(int(r[1])==current)result=0x80028022u;
+        else{
+            auto waiter=kernel_objects->cond_waiters.find(int(r[1]));
+            if(waiter==kernel_objects->cond_waiters.end()||waiter->second.cond!=int(r[0])||waiter->second.signalled||waiter->second.expired)
+                fault(r[15],im.nid,"SignalCondTo a thread that is not waiting depends on the process SDK version");
+            signal_cond_waiter(*this,target->second);
+        }
+    }
+    else if(n=="sceKernelDeleteCond"){
+        // ThreadMgr 3.74 0x8102d8a8: a non-cond UID 0xC00281A1; closing the last reference runs the destroy hook 0x8101f8b0,
+        // which wakes cond waiters with 0x800281A4 (without the mutex).
+        auto cond=kernel_objects->conds.find(int(r[0]));
+        if(cond==kernel_objects->conds.end())result=0xc00281a1u;
+        else if(std::any_of(kernel_objects->cond_waiters.begin(),kernel_objects->cond_waiters.end(),[&](auto& w){return w.second.cond==cond->first;}))
+            fault(r[15],im.nid,"deleting a cond with waiters is not modelled");
+        else kernel_objects->conds.erase(cond);
+    }
     else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
         uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
         if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||option||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count/options unsupported");
@@ -4395,6 +4528,7 @@ static void run_ready(Machine& machine,unsigned budget){
     expire_timers(machine);
     expire_semaphore_waits(machine);
     expire_mutex_waits(machine);
+    expire_cond_waits(machine);
     expire_event_flag_waits(machine);
     finish_module_starts(machine);
     int selected=0;

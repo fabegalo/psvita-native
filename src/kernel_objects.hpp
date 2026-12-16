@@ -273,6 +273,14 @@ struct KernelObjects {
     struct MutexWaiter {int mutex;uint32_t count;int priority;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;
         bool granted=false,expired=false;uint32_t remaining=0;};
     std::map<int,MutexWaiter> mutex_waiters;
+    // ThreadMgr 3.74 condition variables bound to a mutex (core 0x810200c4); waiters queue by priority then arrival with
+    // attribute 0x2000, arrival otherwise. A signalled or expired waiter re-takes the mutex with count 1 and no timeout
+    // (0x8100ec00) before it returns 0 or 0x80028005; `relocking` marks that second phase.
+    struct Cond {std::string name;uint32_t attributes;int mutex;uint32_t process;};
+    std::map<int,Cond> conds;
+    struct CondWaiter {int cond;int priority;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;
+        bool signalled=false,expired=false,relocking=false;uint32_t remaining=0;};
+    std::map<int,CondWaiter> cond_waiters;
     std::map<uint32_t,LwCond> lwconds;
     struct MessagePipe {
         std::string name;

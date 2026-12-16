@@ -1168,10 +1168,11 @@ unchanged and always copies `min(strnlen(kbuf)+1, 0x124)` bytes out:
   `\` to `/`, collapses runs of separators and drops a trailing one, so
   `ur0:user/00/x.db` becomes `ur0:/user/00/x.db`. Nothing checks the file or
   the mount.
-- Every overlay comes from AppMgr process setup (0x8101f7ac): `dev: ->
-  invalid:` for ten devices, unless ACMgr 0x5f9af49c returns 1. It does for an
-  auth id class other than 0x2f/0x21 with attribute byte 0x10 bit 6 clear, which
-  is SceShell's case.
+- AppMgr process setup (0x8101f7ac) adds `dev: -> invalid:` for ten devices,
+  unless ACMgr 0x5f9af49c returns 1. It does for an auth id class other than
+  0x2f/0x21 with attribute byte 0x10 bit 6 clear, which is SceShell's case.
+  The only other overlays are AppMgr's own mounts (D39), which substitute after
+  normalisation; a result that does not fit is 0x80820018.
 - Stops: other processes, `.` components, `host0:`, device-less or
   device-root paths, and any other untraced normaliser branch.
 
@@ -1586,6 +1587,83 @@ Implementation:
     audited;
   - a SetKeyStr equality test that would compare stale bytes of the separate
     scratch at 0x81019160.
+
+### D39 — FIOS overlays and PFS redirect drives on ur0 (approved 2026-12-16)
+
+SqliteVsh, loaded by SceShell's livespace_db, asks AppMgr for a work directory
+with `_sceAppMgrWorkDirMount(0xc8)` and keeps its temporary SQLite files below
+the returned name. The firmware builds that name from three layers. This
+runtime models each layer in shared code, over the one D34 ur0.
+
+- **FIOS overlays.** One list per console holds the records of every process.
+  It is ordered by `order`, and a new record goes before equal orders. Ids come
+  from one counter from 1 and are never reused. `dst` and `src` are stored
+  normalised (`dev:` becomes `dev:/`). Errors (Fios2 0x81000a50):
+  - type above 3 is 0x8082001a;
+  - a normalised path of 0x124 bytes or more is 0x80820005;
+  - more than 64 records below order 0x80, or 0x80 records for one process,
+    is 0x80820019.
+  Removing an unknown id is 0x8082001a.
+- **Resolution** (0x8100135c). The path is normalised, then the caller's
+  records are walked once in list order. A match is a byte-exact,
+  case-sensitive `dst` prefix at a component boundary. It substitutes, and the
+  scan continues on the new path. Only OPAQUE (type 0) is implemented: the
+  TRANSLUCENT, WRITABLE and NEWER types probe the target and stop.
+- **Where resolution applies.** `_sceAppMgrGetRawPath` resolves, and so do the
+  IoFileMgr user path services. Those are open, getstat, mkdir, remove, rmdir,
+  sync, and both paths of rename. Each copies the user path once (0x400 bytes)
+  and resolves it before its own checks. A path whose device names no overlay
+  of the caller keeps its bytes, so every earlier service result is unchanged.
+- **PFS redirect drive** (PfsMgr kscePfsMount2 0x810000d0). Only mode 0x15
+  exists: a pass-through to its source, without a cipher or metadata files.
+  - IoFileMgr sees the drive as `<drive>0:`. `PD<h>d0:/X` becomes
+    `ur0:/temp/sqlite/X`, so every alias reaches the same D34 entries. Files
+    therefore keep one identity, one descriptor table, one flock record,
+    ACMgr attributes, durability and persistence.
+  - A drive holds 16 approved auth ids. A duplicate is 0x80010011 and a full
+    list is 0x8001001c.
+  - Mount errors: a drive of 0 or more than 0x1f bytes, or a source over 62
+    bytes, is 0x80010016. An existing drive is 0x80010011.
+  - Unmounting an unknown drive is 0x80010013.
+  - An access by an unapproved auth id below level 0x80 would be 0x80010001.
+    It stops, because the IoFileMgr result is not traced.
+  - Other modes stop: AppDataMount's 0x16, the protected and encrypted modes,
+    and 0x28. So does an unmount while a file below the source is open.
+- **WorkDirMount(0xc8)** (AppMgr 0x81033d74, core 0x8101deb0, engine
+  0x81019e94). It needs the caller's application slot (0x80801002), and only
+  the declared shell slot's flags are audited.
+  - It creates `ur0:temp` and `ur0:temp/sqlite` with mode 6 under permission
+    0x80 when missing. EEXIST continues; any other error returns.
+  - The name is `td` plus 12 lowercase hex digits plus `:`. A second call from
+    the same process approves the caller again and returns 0x80800003 with the
+    existing name.
+  - A global node, keyed by id and source, holds up to 16 user auth ids
+    (0x8080001e when full). A new node mounts drive `PD` plus 12 hex digits plus
+    `d` in mode 0x15. It approves the caller and auth ids 0x2800000000000001,
+    0x2800000000007001 and 0x280000000000002d.
+  - It then adds an OPAQUE overlay of order 0x81 from `td<h>:` to `PD<h>d0:`.
+    If that fails, the mount is released.
+  - Random bytes come from the host CSPRNG, standing in for
+    ksceSblRngPseudoRandomNumber. The 16-byte name is copied out zeroed on
+    failure and whatever the result.
+  - The id gate is 0xc8..0xce with mask 0x5f (otherwise 0x80800001). Ids other
+    than 0xc8 stop: their sources, prefixes and the 0xca memory-card check are
+    not audited.
+- **Umount** (`_sceAppMgrUmount` 0x81034228, core 0x81019294). It copies 16
+  name bytes: a null name is 0x80800001, a missing slot 0x80801002, and an
+  unknown name 0x80800002.
+  - It drops the caller's auth id from the node. The last user unmounts the
+    drive: 0 or 0x80010013 frees the node, and any other error restores the
+    slot and is returned.
+  - It then removes the overlay and the process node.
+- **Process exit.** Exit runs the AppMgr teardown (0x81018470), which releases
+  only that process's mounts and overlays.
+- **Unmounted names.** A `td<h>` name outside the caller's overlays, or a
+  `PD<h>d0` device with no drive, misses IoFileMgr's case-sensitive mount
+  lookup: 0x80010013. Getstat still copies out a zeroed stat.
+- **Nothing is created in advance.** No database, directory or mount result
+  exists before the guest asks for it. SqliteVsh, livespace_db and SceShell
+  create their own files.
 
 ### Named kernel objects
 

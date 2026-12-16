@@ -197,6 +197,21 @@ struct KernelObjects {
     struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
         std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
+    // D39 FIOS 3.74 overlays (Fios2 0x81000a50): one list ascending by order, a new entry before equal orders; ids
+    // come from one counter from 1 and are never reused. dst and src are stored normalised ("dev:" -> "dev:/").
+    struct FiosOverlay {uint32_t id;uint8_t type,order;int pid;std::string dst,src;};
+    std::vector<FiosOverlay> fios_overlays;
+    uint32_t fios_next_overlay=1;
+    // D39 PfsMgr 3.74 drives by name ("PD<hex>d"); IoFileMgr knows each as "<name>0:". Only the redirect mode 0x15
+    // exists here: a pass-through to `source` on the one D34 ur0, with up to 16 approved auth ids.
+    struct PfsDrive {std::string source;uint32_t mode;std::vector<uint64_t> approved;};
+    std::map<std::string,PfsDrive> pfs_drives;
+    // D39 AppMgr 3.74 mounts: global nodes (bss 0x81083748) by id and source with up to 16 user auth ids, and the
+    // per-process nodes ("td<hex>:" names, the overlay id and the global node's drive).
+    struct AppMountGlobal {uint32_t id;std::string source,drive;std::vector<uint64_t> users;};
+    std::vector<AppMountGlobal> app_mount_globals;
+    struct AppMount {int pid;uint32_t id;std::string name,drive;uint32_t overlay;uint64_t authid;};
+    std::vector<AppMount> app_mounts;
     // IoFileMgr 3.74 flock records, one per file identity: the single owner process and its level
     // (0 none, 1 shared, 2 reserved, 3 exclusive). The last close of the file drops the record.
     struct FileLock {uint32_t owner;int level=0;};

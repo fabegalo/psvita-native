@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -1288,6 +1288,86 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(remove("ur0:friends/db-journal")==0x80010002u,"other access levels are refused");
         (*capability)[0]=0x80;
         check(remove("ur0:friends/db-journal")==0&&!k.ur0->find({"friends","db-journal"}),"level 0x80 shares the system table");
+        {
+            // D39: AppMgr 3.74 WorkDirMount(0xc8) -> PfsMgr redirect drive (mode 0x15) on ur0:/temp/sqlite plus a FIOS OPAQUE overlay
+            // "td<hex>:" -> "PD<hex>d0:" of order 0x81 for the caller; sceAppMgrUmount and process teardown undo both.
+            (*capability)[0]=0x40;auto& self=k.processes.at(1);const auto auth=self.auth_id;const auto attribute=self.attribute;
+            self.auth_id=0x2800000000000001ull;self.attribute.emplace();
+            auto work=[&](uint32_t id,uint32_t out){std::memset(ipc.ptr(0x30a00,16,true),0xaa,16);return call("_sceAppMgrWorkDirMount",{id,out,0x1234});};
+            auto umount=[&](const std::string& name){std::memset(ipc.ptr(0x30b00,16,true),0,16);std::memcpy(ipc.ptr(0x30b00,16,true),name.data(),std::min<size_t>(name.size(),16));
+                return call("_sceAppMgrUmount",{0x30b00});};
+            auto put=[&](const std::string& path){std::memcpy(ipc.ptr(0x30000,uint32_t(path.size()+1),true),path.c_str(),path.size()+1);};
+            auto getstat=[&](const std::string& path){put(path);std::memset(ipc.ptr(0x30300,0x58,true),0xaa,0x58);return call("_sceIoGetstat",{0x30000,0x30300});};
+            auto raw=[&](const std::string& path){put(path);std::memset(ipc.ptr(0x30100,0x130,true),'x',0x130);
+                endpoint.r[15]=0x3f48;endpoint.r[0]=0x30000;endpoint.r[1]=0x30100;endpoint.r[2]=0x101;endpoint.r[3]=0x30200;ipc.service(endpoint);return endpoint.r[0];};
+            check(work(0xc8,0x30a00)==0x80801002u&&!ipc.read(0x30a00,4)&&!k.ur0->find({"temp"}),"a process without an application slot is 0x80801002 with a zeroed name");
+            k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"main"};k.shell_pid=1;
+            check(work(0xc7,0x30a00)==0x80800001u&&work(0xcd,0x30a00)==0x80800001u&&work(0xcf,0x30a00)==0x80800001u&&!ipc.read(0x30a00,4),"ids outside the 0xc8..0xce mask are 0x80800001");
+            bool stopped=false;try{work(0xc9,0x30a00);}catch(const Fault&){stopped=true;}
+            check(stopped&&k.app_mounts.empty()&&k.pfs_drives.empty(),"unaudited work-directory ids stop");
+            check(work(0xc8,0)==0&&k.app_mounts.size()==1&&k.ur0->find({"temp","sqlite"})&&k.ur0->find({"temp","sqlite"})->attribute==6,
+                  "a null name buffer still mounts and creates ur0:temp/sqlite with mode 6");
+            std::string name=k.app_mounts.front().name,drive=k.app_mounts.front().drive;
+            check(work(0xc8,0x30a00)==0x80800003u&&ipc.string(0x30a00)==name&&k.app_mounts.size()==1,"a second mount of the id returns 0x80800003 with the existing name");
+            check(name.size()==15&&name.starts_with("td")&&name.back()==':'&&drive.size()==15&&drive.starts_with("PD")&&drive.back()=='d'&&
+                  std::all_of(name.begin()+2,name.end()-1,[](char ch){return std::isxdigit(uint8_t(ch))&&!std::isupper(uint8_t(ch));}),"names are td/PD with 12 lowercase hex digits");
+            const auto& overlay=k.fios_overlays.front();const auto& pfs=k.pfs_drives.at(drive);
+            check(k.fios_overlays.size()==1&&!overlay.type&&overlay.order==0x81&&overlay.pid==1&&overlay.dst==name+"/"&&overlay.src==drive+"0:/"&&
+                  pfs.source=="ur0:/temp/sqlite"&&pfs.mode==0x15&&pfs.approved==std::vector<uint64_t>{0x2800000000000001ull,0x2800000000007001ull,0x280000000000002dull},
+                  "one OPAQUE overlay of order 0x81 and a mode 0x15 drive approved for the caller and the three AppMgr auth ids");
+            // Aliases: the overlay name, the drive and ur0 reach one entry, one descriptor table and one lock record.
+            const auto file=name+"/livearea.db";
+            const auto fd=open(file.c_str(),0x203);
+            check(int(fd)>0&&call("sceIoWrite",{fd,0x30800,data("sql")})==3&&k.ur0->find({"temp","sqlite","livearea.db"})&&k.ur0->find({"temp","sqlite","livearea.db"})->size==3,
+                  "a file created through the mount name lands in ur0:temp/sqlite");
+            const auto alias=open((drive+"0:/livearea.db").c_str(),0x1),direct=open("ur0:TEMP/sqlite/LIVEAREA.DB",0x1);
+            check(k.writable_handles.at(int(fd)).identity()==k.writable_handles.at(int(alias)).identity()&&k.writable_handles.at(int(alias)).identity()==k.writable_handles.at(int(direct)).identity(),
+                  "the mount name, the PFS drive and ur0 share one file identity");
+            auto flock=[&](uint32_t descriptor,uint32_t mode){return call("sceIoFlockForSystem",{descriptor,mode,0x12345678,0});};
+            check(flock(fd,0x101)==0&&flock(alias,0x101)==0&&flock(fd,0x104)==0&&flock(alias,0x104)==0x80010010u&&flock(direct,0x110)==0&&k.file_locks.size()==1,"a reserved lock through one alias is the record of every alias");
+            check(call("sceIoRead",{direct,0x30900,3})==3&&std::memcmp(ipc.ptr(0x30900,3),"sql",3)==0,"data written through the mount reads back through ur0");
+            for(auto descriptor:{fd,alias,direct})call("sceIoClose",{descriptor});
+            check(getstat(name+"/livearea.db")==0&&ipc.read(0x30308,4)==3&&getstat(drive+"0:")==0&&ipc.read(0x30300,4)==0x1006,"getstat resolves files and the drive root is the source directory");
+            stopped=false;try{getstat(name);}catch(const Fault&){stopped=true;}
+            check(stopped,"resolving a bare mount name is an untraced normalisation and stops");
+            check(!raw(name+"/x.db")&&ipc.string(0x30100)==drive+"0:/x.db"&&!raw(name.substr(0,14)+"z:x")&&ipc.string(0x30100)==name.substr(0,14)+"z:/x"&&
+                  !raw("TD"+name.substr(2)+"/x")&&ipc.string(0x30100)=="TD"+name.substr(2,12)+":/x","GetRawPath substitutes the caller's overlay case-sensitively at a device boundary");
+            std::string tmp=name+"/x.db-journal";
+            check(!getstat(name+"/livearea.db")&&getstat(tmp)==0x80010002u,"a missing name under the mount is ENOENT, as SqliteVsh's temp-name loop expects");
+            put(tmp);std::memcpy(ipc.ptr(0x30600,0x40,true),(name+"/y.db").c_str(),name.size()+6);
+            call("sceIoClose",{open(tmp.c_str(),0x203)});
+            check(call("_sceIoRename",{0x30000,0x30600})==0&&k.ur0->find({"temp","sqlite","y.db"})&&!k.ur0->find({"temp","sqlite","x.db-journal"}),"rename resolves both paths");
+            put(name+"/y.db");check(call("_sceIoRemove",{0x30000})==0&&!k.ur0->find({"temp","sqlite","y.db"}),"remove resolves through the mount");
+            check(mkdir((name+"/dir").c_str(),6)==0&&k.ur0->find({"temp","sqlite","dir"})&&[&]{put(name+"/dir");return call("_sceIoRmdir",{0x30000});}()==0&&!k.ur0->find({"temp","sqlite","dir"}),
+                  "mkdir and rmdir resolve through the mount");
+            // Isolation: another process has no overlay, so the mount name is an unknown device there.
+            k.processes[2]=self;k.thread_process[ipc.current]=2;
+            check(getstat(name+"/livearea.db")==0x80010013u&&!raw(name+"/x")&&ipc.string(0x30100)==name+"/x","another process does not see the overlay");
+            check(work(0xc8,0x30a00)==0x80801002u&&umount(name)==0x80801002u,"a process without an application slot cannot mount or unmount");
+            self.auth_id=0x2f00000000000099ull;k.processes[2].auth_id=0x2f00000000000099ull;
+            stopped=false;try{getstat(drive+"0:/livearea.db");}catch(const Fault&){stopped=true;}
+            check(stopped,"a redirect access by an unapproved auth id below level 0x80 stops");
+            self.auth_id=0x2800000000000001ull;k.thread_process[ipc.current]=1;k.processes.erase(2);
+            // Invalid requests and unmount.
+            check(call("_sceAppMgrUmount",{0})==0x80800001u&&umount("tdffffffffffff:")==0x80800002u&&umount(name.substr(0,14))==0x80800002u,"a null, unknown or short name is refused");
+            const auto counter=k.fios_next_overlay;
+            check(umount(name)==0&&k.app_mounts.empty()&&k.fios_overlays.empty()&&k.pfs_drives.empty()&&k.app_mount_globals.empty(),"umount releases the drive, the overlay and the node");
+            check(getstat(name+"/livearea.db")==0x80010013u&&getstat(drive+"0:/livearea.db")==0x80010013u&&umount(name)==0x80800002u,"after umount both names are unknown devices");
+            check(WritableMount::open(base/"ur0",fold_ascii).find({"temp","sqlite","livearea.db"})&&WritableMount::open(base/"ur0",fold_ascii).find({"temp","sqlite","livearea.db"})->size==3,
+                  "the database persists on ur0 after umount");
+            check(work(0xc8,0x30a00)==0&&ipc.string(0x30a00)!=name&&k.fios_overlays.front().id==counter&&getstat(ipc.string(0x30a00)+"/livearea.db")==0,
+                  "a new mount has a new name, a fresh overlay id and the same data");
+            const auto held=open((ipc.string(0x30a00)+"/livearea.db").c_str(),0x1);
+            stopped=false;try{umount(ipc.string(0x30a00));}catch(const Fault&){stopped=true;}
+            check(stopped&&k.app_mounts.size()==1,"unmounting with a file open under the drive stops");
+            call("sceIoClose",{held});
+            // Process exit teardown (AppMgr 0x81018470) releases only the exiting pid's mounts.
+            k.app_mounts.push_back(KernelObjects::AppMount{7,0xc8,"td000000000000:","",0,0});
+            app_mount_teardown(ipc,endpoint,0,1);
+            check(k.app_mounts.size()==1&&k.app_mounts.front().pid==7&&k.fios_overlays.empty()&&k.pfs_drives.empty()&&k.app_mount_globals.empty(),"teardown releases the pid's drive and overlay");
+            k.app_mounts.clear();
+            k.applications[0].reset();k.shell_pid.reset();self.auth_id=auth;self.attribute=attribute;
+        }
         capability=saved;k.rtc_base_tick.reset();
         k.ur0.reset();fs::remove_all(base);
     }

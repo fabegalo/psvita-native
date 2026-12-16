@@ -253,7 +253,16 @@ static const WritableMount::Entry* exfat_find(Machine& m,Cpu& c,uint32_t nid,con
 // The generic parse 0x81004718 looks the device up among mounts (0x81009e94) and fails with
 // 0x80010013 at 0x81004a30 when none matches. ux0 and gro0 are mounted only from a present card
 // (D13); a slot declared empty leaves them unmounted.
+// D39: "td<12 hex>" names exist only as AppMgr FIOS overlay targets and are never IoFileMgr devices, and "PD<12 hex>d0" is
+// the device of a PfsMgr drive that only this runtime's redirect mounts create. Outside an overlay of the caller and the
+// drive table, IoFileMgr's case-sensitive mount lookup misses them.
+static bool released_mount_device(Machine& m,const std::string& device){
+    auto hex=[&](size_t from){return std::all_of(device.begin()+ptrdiff_t(from),device.begin()+ptrdiff_t(from+12),[](char ch){return std::isdigit(uint8_t(ch))||(ch>='a'&&ch<='f');});};
+    if(device.size()==14&&device.starts_with("td")&&hex(2))return true;
+    return device.size()==16&&device.starts_with("PD")&&hex(2)&&device.ends_with("d0")&&!m.kernel_objects->pfs_drives.contains(device.substr(0,15));
+}
 static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,const std::string& device){
+    if(released_mount_device(m,device))return 0x80010013u;
     const char* slot=device=="ux0"?"mcd":device=="gro0"?"gcd":nullptr;
     if(!slot)return std::nullopt;
     const auto& empty=m.kernel_objects->media_empty;
@@ -1205,6 +1214,206 @@ static uint32_t open_named_block(Machine& m,Cpu& cpu){
     k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner});
     return uid;
 }
+// ---- D39: FIOS overlays, PFS redirect drives and AppMgr work-directory mounts ----
+// FIOS 3.74 normaliser 0x8100014c mode 2, traced for an alphanumeric device followed by plain components: separators
+// ('/' or '\\') collapse and one follows the colon.
+static std::string fios_normalise(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
+    const auto colon=path.find(':');
+    if(colon==std::string::npos||colon==0||colon>=0x10||colon==5||
+       !std::all_of(path.begin(),path.begin()+ptrdiff_t(colon),[](char ch){return std::isalnum(uint8_t(ch));}))
+        m.fault(c.r[15],nid,("FIOS path normalisation is not audited: "+path).c_str());
+    std::string normal=path.substr(0,colon+1);
+    bool separator=true; // a virtual separator follows the colon
+    for(size_t i=colon+1;i<path.size();i++){
+        const char ch=path[i];
+        if(ch=='/'||ch=='\\'){separator=true;continue;}
+        if(separator&&ch=='.')m.fault(c.r[15],nid,("FIOS dot component normalisation is not audited: "+path).c_str());
+        if(separator){normal+='/';separator=false;}
+        normal+=ch;
+    }
+    // 0x81000440 turns an overlay's bare "dev:" into "dev:/"; a device root as a path to resolve is not traced.
+    if(normal.size()==colon+1)m.fault(c.r[15],nid,("FIOS normalisation of a device root is not audited: "+path).c_str());
+    return normal;
+}
+// FIOS 3.74 ksceFiosKernelOverlayAddForProcess core 0x81000a50 for a privileged caller: type above 3 is 0x8082001a, a
+// normalised path of 0x124 bytes or more 0x80820005, and more than 64 low-order (< 0x80) entries or a full view (0x80)
+// 0x80820019. There is no duplicate check.
+static uint32_t fios_add_overlay(Machine& m,int pid,uint8_t type,uint8_t order,const std::string& dst,const std::string& src,uint32_t& id){
+    auto& overlays=m.kernel_objects->fios_overlays;id=0;
+    if(type>3)return 0x8082001au;
+    if(dst.size()>=0x124||src.size()>=0x124)return 0x80820005u;
+    const auto mine=std::count_if(overlays.begin(),overlays.end(),[&](const auto& o){return o.pid==pid;});
+    const auto low=std::count_if(overlays.begin(),overlays.end(),[&](const auto& o){return o.pid==pid&&o.order<0x80;});
+    if((order<0x80&&low>=64)||mine>=0x80)return 0x80820019u;
+    auto at=std::find_if(overlays.begin(),overlays.end(),[&](const auto& o){return o.order>=order;});
+    id=m.kernel_objects->fios_next_overlay++;
+    overlays.insert(at,KernelObjects::FiosOverlay{id,type,order,pid,dst,src});
+    return 0;
+}
+// FIOS 3.74 RemoveForProcess 0x81000c48: an unknown id is 0x8082001a.
+static uint32_t fios_remove_overlay(Machine& m,int pid,uint32_t id){
+    auto& overlays=m.kernel_objects->fios_overlays;
+    auto found=std::find_if(overlays.begin(),overlays.end(),[&](const auto& o){return o.pid==pid&&o.id==id;});
+    if(found==overlays.end())return 0x8082001au;
+    overlays.erase(found);return 0;
+}
+// FIOS 3.74 resolver 0x8100135c after normalisation: one pass in list order, byte-exact and case-sensitive prefix
+// matches at a component boundary; each match substitutes and the scan continues on the new path. OPAQUE (type 0) is
+// pure substitution; the probing types stop. A result of max bytes or more is 0x80820018.
+static uint32_t fios_substitute(Machine& m,Cpu& c,uint32_t nid,int pid,std::string& path,uint32_t max){
+    for(const auto& overlay:m.kernel_objects->fios_overlays){
+        if(overlay.pid!=pid||path.compare(0,overlay.dst.size(),overlay.dst))continue;
+        if(overlay.dst.back()!='/'&&path.size()>overlay.dst.size()&&path[overlay.dst.size()]!='/')continue;
+        if(overlay.type)m.fault(c.r[15],nid,"TRANSLUCENT, WRITABLE and NEWER FIOS overlays are not implemented");
+        std::string rest=path.substr(overlay.dst.size()),out=overlay.src;
+        if(!rest.empty()){
+            if(out.back()=='/'&&rest.front()=='/')rest.erase(0,1);
+            else if(out.back()!='/'&&rest.front()!='/')out+='/';
+            out+=rest;
+        }
+        if(out.size()>=max)return 0x80820018u;
+        path=out;
+    }
+    return 0;
+}
+// PfsMgr 3.74 kscePfsApprove 0x810003f0: 16 auth ids per drive, a duplicate 0x80010011, a full list 0x8001001c.
+static uint32_t pfs_approve(Machine& m,Cpu& c,uint32_t nid,const std::string& drive,uint64_t authid){
+    auto found=m.kernel_objects->pfs_drives.find(drive);
+    if(found==m.kernel_objects->pfs_drives.end())m.fault(c.r[15],nid,"PFS approval of an unknown drive is not audited");
+    auto& approved=found->second.approved;
+    if(std::find(approved.begin(),approved.end(),authid)!=approved.end())return 0x80010011u;
+    if(approved.size()>=16)return 0x8001001cu;
+    approved.push_back(authid);return 0;
+}
+// PfsMgr 3.74 kscePfsMount 0x8100051c -> kscePfsMount2 0x810000d0, then approves the caller. Drive length 1..0x1f and a
+// source within 62 bytes (else 0x80010016); an existing drive is 0x80010011. Only the redirect mode 0x15 (class
+// PFS_REDIRECT_INF, vfsMountForPFS with the source as the covered vnode, no cipher) is implemented.
+static uint32_t pfs_mount(Machine& m,Cpu& c,uint32_t nid,const std::string& source,const std::string& drive,uint64_t authid,uint32_t mode){
+    if(drive.empty()||drive.size()>0x1f||source.size()>62)return 0x80010016u;
+    if(m.kernel_objects->pfs_drives.contains(drive))return 0x80010011u;
+    if(mode!=0x15)m.fault(c.r[15],mode,"PFS mount modes other than the 0x15 redirect drive are not implemented");
+    m.kernel_objects->pfs_drives.emplace(drive,KernelObjects::PfsDrive{source,mode,{}});
+    return pfs_approve(m,c,nid,drive,authid);
+}
+// PfsMgr 3.74 kscePfsUnmount: an unknown drive is 0x80010013, otherwise a non-forced vfsUmountForPFS.
+static uint32_t pfs_unmount(Machine& m,Cpu& c,uint32_t nid,const std::string& drive){
+    auto found=m.kernel_objects->pfs_drives.find(drive);
+    if(found==m.kernel_objects->pfs_drives.end())return 0x80010013u;
+    // Descriptors opened through the drive are ur0 descriptors here; the non-forced unmount with files open is not audited.
+    VfsPath source;parse_vfs_path(found->second.source,source);
+    const auto prefix=m.kernel_objects->ur0?m.kernel_objects->ur0->key(source.components)+"/":std::string();
+    for(const auto& [fd,handle]:m.kernel_objects->writable_handles)
+        if(handle.device=="ur0"&&handle.key.starts_with(prefix))m.fault(c.r[15],nid,"PFS unmount with files open under its source is not audited");
+    m.kernel_objects->pfs_drives.erase(found);return 0;
+}
+// D39: IoFileMgr user path services resolve through ksceFiosKernelOverlayResolveSync, then reach a PFS redirect drive
+// ("<drive>0:") whose operations pass to the same entries of the D34 ur0. A path whose device names no overlay of the
+// caller keeps its bytes, as before; a redirect access needs an approved auth id or access level 0x80.
+static std::string resolve_user_path(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
+    const int pid=int(process_id(m,c));
+    const auto colon=path.find(':');
+    std::string resolved=path;
+    if(colon!=std::string::npos&&std::any_of(m.kernel_objects->fios_overlays.begin(),m.kernel_objects->fios_overlays.end(),
+        [&](const auto& o){return o.pid==pid&&!o.dst.compare(0,colon+1,path,0,colon+1);})){
+        resolved=fios_normalise(m,c,nid,path);
+        if(fios_substitute(m,c,nid,pid,resolved,0x400))m.fault(c.r[15],nid,"FIOS resolution errors on IoFileMgr paths are not audited");
+    }
+    const auto at=resolved.find(':');
+    if(at==std::string::npos||at<2||resolved[at-1]!='0')return resolved;
+    auto drive=m.kernel_objects->pfs_drives.find(resolved.substr(0,at-1));
+    if(drive==m.kernel_objects->pfs_drives.end())return resolved;
+    const auto& process=m.kernel_objects->processes.at(pid);
+    const auto& approved=drive->second.approved;
+    if((!process.auth_id||std::find(approved.begin(),approved.end(),*process.auth_id)==approved.end())&&syscall_access_level(m,c,nid)!=0x80)
+        m.fault(c.r[15],nid,"PFS redirect access without an approved auth id (0x80010001) is not audited at the IoFileMgr result");
+    const auto rest=resolved.substr(at+1);
+    return drive->second.source+(rest.empty()||rest.front()=='/'?rest:"/"+rest);
+}
+// AppMgr 3.74 global release 0x81015f78: the caller's auth id leaves the node; the last user unmounts the drive, where
+// 0 or 0x80010013 frees the node and any other error restores the slot.
+static uint32_t app_mount_release(Machine& m,Cpu& c,uint32_t nid,const KernelObjects::AppMount& mount){
+    auto& globals=m.kernel_objects->app_mount_globals;
+    auto node=std::find_if(globals.begin(),globals.end(),[&](const auto& g){return g.drive==mount.drive;});
+    if(node==globals.end())return 0;
+    auto user=std::find(node->users.begin(),node->users.end(),mount.authid);
+    if(user!=node->users.end())node->users.erase(user);
+    if(!node->users.empty())return 0;
+    const auto error=pfs_unmount(m,c,nid,node->drive);
+    if(error&&error!=0x80010013u){node->users.push_back(mount.authid);return error;}
+    globals.erase(node);return 0;
+}
+static std::string random_hex_name(const char* prefix,char suffix){
+    std::random_device rng;std::string name=prefix;char digits[3];
+    for(int i=0;i<6;i++){std::snprintf(digits,sizeof digits,"%02x",unsigned(rng()&0xff));name+=digits;}
+    return name+suffix;
+}
+// AppMgr 3.74 WorkDirMount core 0x8101deb0 for id 0xc8 and mount engine 0x81019e94 with a generated name.
+static uint32_t work_dir_mount(Machine& m,Cpu& c,uint32_t nid,uint32_t id,std::array<uint8_t,16>& out){
+    auto& k=*m.kernel_objects;const int pid=int(process_id(m,c));
+    auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
+    if(app==k.applications.end())return 0x80801002u; // 0x8101e250
+    // The shell's declared slot keeps entry+0x6e8 bits 0x10/0x20 clear: no media-mount limit or busy check.
+    if(app!=k.applications.begin()||!k.shell_pid||*k.shell_pid!=pid)m.fault(c.r[15],id,"WorkDirMount flags of non-shell applications are not audited");
+    // 0x81019698("ur0:temp/sqlite", 1): getstat, then mkdir "ur0:temp" and "ur0:temp/sqlite" with mode 6 under permission
+    // 0x80 (the shell's level-0x40 table); EEXIST continues and any other error returns.
+    if(!k.ur0)m.fault(c.r[15],id,"WorkDirMount needs the D34 ur0");
+    if(!exfat_find(m,c,nid,*k.ur0,{"temp","sqlite"}))
+        for(const char* directory:{"ur0:temp","ur0:temp/sqlite"})
+            if(auto error=vfs_mkdir(m,c,nid,directory,6);error&&error!=0x80010011u)return error;
+    // 0x8101a834: "td" + 12 hex digits of ksceSblRngPseudoRandomNumber + ':'.
+    const std::string name=random_hex_name("td",':');
+    const uint64_t authid=k.processes.at(pid).auth_id.value_or(0);
+    if(!authid)m.fault(c.r[15],id,"WorkDirMount caller has no auth id");
+    // A node of this process for the id returns its existing name with 0x80800003 after approving the caller again.
+    for(const auto& mount:k.app_mounts)if(mount.pid==pid&&mount.id==id){
+        std::memcpy(out.data(),mount.name.c_str(),std::min<size_t>(mount.name.size()+1,16));
+        if(mount.drive.empty())return 0x80800003u;
+        const auto error=pfs_approve(m,c,nid,mount.drive,authid);
+        return int32_t(error)>=0||error==0x80010011u?0x80800003u:error;
+    }
+    const std::string source="ur0:/temp/sqlite";
+    auto node=std::find_if(k.app_mount_globals.begin(),k.app_mount_globals.end(),[&](const auto& g){return g.id==id&&g.source==source;});
+    if(node!=k.app_mount_globals.end()){
+        if(node->users.size()>=16)return 0x8080001eu;
+        node->users.push_back(authid);
+        if(auto error=pfs_approve(m,c,nid,node->drive,authid);error&&error!=0x80010011u)m.fault(c.r[15],error,"PFS approval failure on a shared work-directory node is not audited");
+    }else{
+        // 0x8101a516: drive "PD" + 12 hex digits + 'd'; 0x8101ad56: ids 0xc8..0xcf mount in mode 0x15.
+        const std::string drive=random_hex_name("PD",'d');
+        if(auto error=pfs_mount(m,c,nid,source,drive,authid,0x15))return error;
+        for(uint64_t approved:{0x2800000000000001ull,0x2800000000007001ull,0x280000000000002dull})
+            if(auto error=pfs_approve(m,c,nid,drive,approved);error&&error!=0x80010011u){pfs_unmount(m,c,nid,drive);return error;}
+        k.app_mount_globals.push_back(KernelObjects::AppMountGlobal{id,source,drive,{authid}});
+        node=std::prev(k.app_mount_globals.end());
+    }
+    // 0x81014e10: OPAQUE overlay of order 0x81, "td<hex>:" -> "<drive>0:", both normalised.
+    KernelObjects::AppMount mount{pid,id,name,node->drive,0,authid};
+    const std::string dst=name+"/",src=node->drive+"0:/";
+    if(auto error=fios_add_overlay(m,pid,0,0x81,dst,src,mount.overlay)){app_mount_release(m,c,nid,mount);return error;}
+    k.app_mounts.push_back(mount);
+    std::memcpy(out.data(),name.c_str(),name.size()+1);
+    return 0;
+}
+// AppMgr 3.74 ksceAppMgrUmount 0x81019294 -> 0x810191c4: release, then the overlay, then the process node.
+static uint32_t app_umount(Machine& m,Cpu& c,uint32_t nid,const std::array<char,17>& name){
+    auto& k=*m.kernel_objects;const int pid=int(process_id(m,c));
+    auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
+    if(app==k.applications.end())return 0x80801002u;
+    if(app!=k.applications.begin()||!k.shell_pid||*k.shell_pid!=pid)m.fault(c.r[15],nid,"Umount busy checks of non-shell applications are not audited");
+    auto mount=std::find_if(k.app_mounts.begin(),k.app_mounts.end(),[&](const auto& a){return a.pid==pid&&!std::strncmp(a.name.c_str(),name.data(),16);});
+    if(mount==k.app_mounts.end())return 0x80800002u;
+    if(auto error=app_mount_release(m,c,nid,*mount))return error;
+    fios_remove_overlay(m,pid,mount->overlay);
+    k.app_mounts.erase(mount);return 0;
+}
+// AppMgr 3.74 process teardown 0x81018470: every mount of the pid is released and its overlay removed, results ignored.
+void app_mount_teardown(Machine& m,Cpu& c,uint32_t nid,int pid){
+    auto& mounts=m.kernel_objects->app_mounts;
+    for(auto mount=mounts.begin();mount!=mounts.end();){
+        if(mount->pid!=pid){++mount;continue;}
+        app_mount_release(m,c,nid,*mount);fios_remove_overlay(m,pid,mount->overlay);mount=mounts.erase(mount);
+    }
+}
 bool Machine::service(Cpu& c){
     const uint32_t address=c.r[15]&~1u;
     if(service_pages_keys!=imports.size()+bindings.size()){
@@ -1225,6 +1434,17 @@ bool Machine::service(Cpu& c){
 bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
+    // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
+    // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
+    // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
+    std::array<std::string,2> io_path;std::array<bool,2> io_terminated{};
+    if(n=="sceIoOpen"||n=="_sceIoOpen"||n=="_sceIoGetstat"||n=="_sceIoMkdir"||n=="_sceIoRemove"||n=="_sceIoRmdir"||n=="_sceIoSync"||n=="_sceIoRename")
+        for(unsigned k=0;k<(n=="_sceIoRename"?2u:1u);k++){
+            if(!r[k])continue;
+            for(unsigned i=0;i<0x400;i++){auto byte=read(r[k]+i,1);if(!byte){io_terminated[k]=true;break;}io_path[k]+=char(byte);}
+            if(io_terminated[k])io_path[k]=resolve_user_path(*this,c,im.nid,io_path[k]);
+        }
+    auto user_path=[&](unsigned k){return r[k]?io_path[k]:string(r[k]);};
     if(n=="sceRegMgrSystemParamGetInt"||n=="sceRegMgrUtilityGetInt"){
         auto parameter=kernel_objects->registry_parameters.find(r[0]);
         if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified firmware binding; explicit setting context is required");
@@ -3105,8 +3325,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // (FIOS resolve, identity without overlays) -> ksceIoRemove 0x81000a58, whose 0x81011ee8 check
         // rejects a path with neither ':' nor a leading '/' (the empty string included) with 0x80010016.
         if(!r[0])fault(r[15],im.nid,"null remove path is not audited");
-        std::string path;bool terminated=false;
-        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        std::string path=io_path[0];bool terminated=io_terminated[0];
         VfsPath target;
         if(!terminated)result=0x8002710bu;
         else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
@@ -3117,8 +3336,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // IoFileMgr 3.74 _sceIoRmdir 0x81001e35: the user side of remove (0x400-byte copy, unterminated 0x8002710b, FIOS
         // identity), then ksceIoRmdir 0x81000b58 with the 0x81011ee8 check (neither ':' nor a leading '/': 0x80010016).
         if(!r[0])fault(r[15],im.nid,"null rmdir path is not audited");
-        std::string path;bool terminated=false;
-        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        std::string path=io_path[0];bool terminated=io_terminated[0];
         VfsPath target;
         if(!terminated)result=0x8002710bu;
         else if(!path.starts_with('/')&&path.find(':')==std::string::npos)result=0x80010016u;
@@ -3129,8 +3347,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // IoFileMgr 3.74 0x81002145: 0x400-byte device copy (unterminated: 0x8002710b), user core 0x81016a70 (process
         // gate, FIOS identity), ksceIoSync 0x81000ea1 with the 0x81011ee8 check (NULL 0x8001000e, neither ':' nor a
         // leading '/' 0x80010016), worker 0x810075c8: the parse result is returned when the path has no component.
-        std::string path;bool terminated=!r[0];
-        if(r[0])for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        std::string path=io_path[0];bool terminated=!r[0]||io_terminated[0];
         VfsPath target;
         if(!terminated)result=0x8002710bu;
         else if(!r[0])result=0x8001000eu;
@@ -3144,9 +3361,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // resolves both through FIOS (identity without overlays), and ksceIoRename 0x81000cf0 pre-checks only the old
         // path with 0x81011ee8 (neither ':' nor a leading '/': 0x80010016).
         if(!r[0]||!r[1])fault(r[15],im.nid,"null rename path is not audited");
-        auto copy=[&](uint32_t at,std::string& out){for(unsigned i=0;i<0x400;i++){auto byte=read(at+i,1);if(!byte)return true;out+=char(byte);}return false;};
-        std::string from,to;
-        if(!copy(r[0],from)||!copy(r[1],to))result=0x8002710bu;
+        const std::string& from=io_path[0];const std::string& to=io_path[1];
+        if(!io_terminated[0]||!io_terminated[1])result=0x8002710bu;
         else if(!from.starts_with('/')&&from.find(':')==std::string::npos)result=0x80010016u;
         else result=vfs_rename(*this,c,im.nid,from,to);
     }
@@ -3198,6 +3414,23 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                 else if(!result)write_registry_int(*this,path,attributes.access&~0x6000u,read(entry+0xc,4));
             }
         }
+    }
+    else if(n=="_sceAppMgrWorkDirMount"){
+        // _sceAppMgrWorkDirMount 0x81033d74: r2 is never read. The 16-byte kernel name starts zeroed and is copied out
+        // whatever the result when the buffer is not null. Gate 0x8101ec20: ids 0xc8..0xce with mask 0x5f (0x80800001),
+        // 0xca first needs ksceSblACMgrIsAllowMsMount (0x80800009).
+        const uint32_t id=r[0];std::array<uint8_t,16> name{};
+        if(id==0xca)fault(r[15],id,"WorkDirMount 0xca (ux0:pspemu) memory-card permission is not audited");
+        else if(id-0xc8u>6||!((0x5fu>>(id-0xc8u))&1))result=0x80800001u;
+        else if(id!=0xc8)fault(r[15],id,"WorkDirMount ids other than 0xc8 (ur0:temp/sqlite) are not audited");
+        else result=work_dir_mount(*this,c,im.nid,id,name);
+        if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
+    }
+    else if(n=="_sceAppMgrUmount"){
+        // _sceAppMgrUmount 0x81034228 copies exactly 16 bytes of the mount name, then ksceAppMgrUmount 0x81019294:
+        // null 0x80800001, no application 0x80801002, no node whose first 16 name bytes match 0x80800002.
+        if(!r[0])result=0x80800001u;
+        else{std::array<char,17> mount{};std::memcpy(mount.data(),ptr(r[0],16),16);result=app_umount(*this,c,im.nid,mount);}
     }
     else if(n=="_sceAppMgrAppDataMount"){
         // AppMgr 3.74 0x81033cdc -> 0x8103214c -> 0x8101deb0. The 16-byte mount name buffer starts
@@ -3252,28 +3485,15 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                     if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"FIOS overlay resolution for a non-system program is not audited");
                     // AppMgr process setup 0x8101f7ac adds "dev: -> invalid:" overlays unless ACMgr 0x5f9af49c
                     // returns 1 at 0x81000182: auth id class neither 0x2f nor 0x21 and attribute byte 0x10 bit 6 clear.
-                    // This runtime adds no other FIOS overlay.
+                    // AppMgr's own mounts add the D39 overlays below.
                     const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
                     const auto cls=uint32_t(process.auth_id.value_or(0)>>32)&0xfff00000u;
                     if(!process.auth_id||!process.attribute||cls==0x2f000000u||cls==0x21000000u||((*process.attribute)[0x10]&0x40))
                         fault(r[15],im.nid,"FIOS device restriction overlays for this process are not audited");
-                    // Normaliser 0x8100014c mode 2, traced for "dev:" followed by plain components only.
-                    const auto colon=path->find(':');
-                    if(colon==std::string::npos||colon==0||colon>=0x10||colon==5||colon+1==path->size()||
-                       !std::all_of(path->begin(),path->begin()+colon,[](char ch){return std::isalnum(uint8_t(ch));}))
-                        fault(r[15],im.nid,("FIOS path normalisation is not audited: "+*path).c_str());
-                    std::string normal=path->substr(0,colon+1);
-                    bool separator=true; // a virtual separator follows the colon
-                    for(size_t i=colon+1;i<=path->size();i++){
-                        const char ch=i<path->size()?(*path)[i]:'\0';
-                        if(ch=='/'||ch=='\\'){separator=true;continue;}
-                        if(separator&&ch=='.')fault(r[15],im.nid,("FIOS dot component normalisation is not audited: "+*path).c_str());
-                        if(!ch)break;
-                        if(separator){normal+='/';separator=false;}
-                        normal+=ch;
-                    }
-                    if(normal.size()==colon+1)fault(r[15],im.nid,("FIOS normalisation of a device root is not audited: "+*path).c_str());
+                    std::string normal=fios_normalise(*this,c,im.nid,*path);
+                    // D39: the caller's overlays substitute after normalisation; a result of max bytes or more is 0x80820018.
                     if(normal.size()>=max)status=0x80820005u;
+                    else if(auto error=fios_substitute(*this,c,im.nid,int(process_id(*this,c)),normal,max))status=error;
                     else{out=normal;status=0;}
                 }
                 const auto count=std::min<size_t>(out.size()+1,0x124);
@@ -3431,15 +3651,15 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     // IoFileMgr 3.74, 0x81011ee8 (open): before VFS lookup, a path without
     // a device separator must start with '/'. This includes the empty string.
     else if((n=="sceIoOpen"||n=="_sceIoOpen")&&[&]{
-        const auto path=string(r[0]);
+        const auto path=user_path(0);
         return path.size()<0x400&&!path.starts_with('/')&&path.find(':')==std::string::npos;
     }()){
         result=0x80010016u;
     }
-    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&string(r[0]).rfind("sdstor0:",0)==0){
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&user_path(0).rfind("sdstor0:",0)==0){
         // D14: the SdStor 3.74 lookup vop (0x810032e1) returns 0x80010013 when the eMMC partition table has no such partition;
         // IoFileMgr open (0x81001b29, 0x81016274, 0x81002cc0) passes it through. The generic VFS walk 0x81008b35 is not audited.
-        const auto path=string(r[0]);const std::string prefix="sdstor0:int-lp-ign-";
+        const auto path=user_path(0);const std::string prefix="sdstor0:int-lp-ign-";
         if(path.rfind(prefix,0))fault(r[15],im.nid,("SdStor device name is not audited: "+path).c_str());
         const auto partition=path.substr(prefix.size());
         if(!kernel_objects->emmc_absent)fault(r[15],im.nid,"console has no internal partition map (D14)");
@@ -3447,9 +3667,9 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=0x80010013u;
     }
     else if((n=="_sceIoGetstat"||n=="_sceIoOpen"||n=="sceIoOpen")&&
-            (string(r[0]).starts_with("sa0:")||string(r[0]).starts_with("vs0:"))){
+            (user_path(0).starts_with("sa0:")||user_path(0).starts_with("vs0:"))){
         auto& k=*kernel_objects;
-        const auto path=string(r[0]);
+        const auto path=user_path(0);
         const bool vs0=path.starts_with("vs0:");
         auto& files=vs0?k.vs0:k.sa0;
         if(files.empty())fault(r[15],im.nid,vs0?"vs0 installation missing (D30)":"sa0 installation missing (D19)");
@@ -3478,15 +3698,13 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     else if(n=="_sceIoMkdir"){
         // IoFileMgr 3.74 0x81001da1 copies at most 0x400 bytes; an unterminated path is 0x8002710b.
         if(!r[0])fault(r[15],im.nid,"null mkdir path is not audited");
-        std::string path;bool terminated=false;
-        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        std::string path=io_path[0];bool terminated=io_terminated[0];
         // No FIOS overlay is ever added in this runtime, so ksceFiosKernelOverlayResolveSync keeps the path.
         result=terminated?vfs_mkdir(*this,c,im.nid,path,r[1]):0x8002710bu;
     }
-    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&r[0]&&[&]{VfsPath target;return !parse_vfs_path(string(r[0]),target)&&(writable_device(target.device)||target.device=="ux0"||target.device=="gro0");}()){
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&r[0]&&[&]{VfsPath target;return !parse_vfs_path(user_path(0),target)&&(writable_device(target.device)||target.device=="ux0"||target.device=="gro0"||released_mount_device(*this,target.device));}()){
         // IoFileMgr 3.74 _sceIoOpen 0x81001b29: the path copy is limited to 0x400 bytes; r3 is never read.
-        std::string path;bool terminated=false;
-        for(unsigned i=0;i<0x400;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}path+=char(byte);}
+        std::string path=io_path[0];bool terminated=io_terminated[0];
         result=terminated?vfs_open(*this,c,im.nid,path,r[1],r[2]):0x8002710bu;
     }
     else if((n=="sceIoRead"||n=="sceIoWrite"||n=="_sceIoPread"||n=="_sceIoPwrite"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"
@@ -3697,7 +3915,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
         // sdstor0:gcd-lp-ign-gamero (0x8101de1c); an empty slot leaves them unmounted.
-        const auto path=string(r[0]);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
+        const auto path=user_path(0);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
+        const bool released=path.find(':')!=std::string::npos&&released_mount_device(*this,path.substr(0,path.find(':')));
         VfsPath target;
         if(!slot&&!parse_vfs_path(path,target)&&writable_device(target.device)&&!target.components.empty()){
             // D34: worker 0x81006874 walks every component (0x81004bb8 flag 3): a missing or read-refused entry is
@@ -3733,9 +3952,9 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             }
             if(r[1])std::memcpy(ptr(r[1],0x58,true),stat.data(),0x58);
         }
-        else if(!slot)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
+        else if(!slot&&!released)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
         else{
-        if(!kernel_objects->media_empty||!kernel_objects->media_empty->contains(slot))fault(r[15],im.nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
+        if(!released&&(!kernel_objects->media_empty||!kernel_objects->media_empty->contains(slot)))fault(r[15],im.nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
         if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
         result=0x80010013u;
         }
@@ -3743,7 +3962,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32
         if(n=="_sceIoOpen")ptr(r[3],8);
-        auto path=string(r[0]);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,("filesystem device/mount unsupported: "+path+" flags="+std::to_string(r[1])).c_str());
+        auto path=user_path(0);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,("filesystem device/mount unsupported: "+path+" flags="+std::to_string(r[1])).c_str());
         auto h=static_cast<Host*>(host);result=next_id++;h->files[int(result)]=(r[1]&3)==1?stdin:stdout;
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
@@ -3791,6 +4010,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         if(kernel_objects->power_locks)fault(r[15],im.nid,"process exit with power locks requires original power/process-storage cleanup");
         // D36 SceNetPs exit handler 0x810019bc closes the pid's sockets, then frees its P2P context and node.
         const uint32_t pid=process_id(*this,c);std::erase_if(kernel_objects->net.sockets,[&](const auto& s){return s.second.owner==pid;});
+        // D39 AppMgr teardown 0x81018470 releases the pid's mounts and removes their overlays.
+        app_mount_teardown(*this,c,im.nid,int(pid));
         kernel_objects->processes.at(int(pid)).net.reset();
         for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }

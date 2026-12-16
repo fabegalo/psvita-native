@@ -540,6 +540,21 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+D39 overlays and redirect drives. The `runtime-tests` cover, on a temporary ur0:
+- WorkDirMount(0xc8): the missing-slot, id-gate and unaudited-id cases, the
+  created `ur0:temp/sqlite`, the generated names, the repeat call
+  (0x80800003), and the drive's mode and approvals;
+- aliasing: the mount name, the drive and ur0 share one file identity, one
+  descriptor's data and one flock record;
+- open, getstat, mkdir, rmdir, remove and both rename paths through the mount;
+- GetRawPath substitution: case-sensitive, and only at a device boundary;
+- isolation: another process sees no overlay, gets 0x80010013, and cannot
+  mount or unmount;
+- the unapproved-auth-id stop, and the umount errors and releases;
+- persistence after umount, a fresh name and overlay id on remount, the stop
+  for an unmount with a file open, and process-exit teardown limited to its own
+  pid.
+
 The offline inventory also reads the `sceKernelBootimageEntries` export from the
 converted bootimage and validates its directory, bounded embedded ELFs, canonical
 device paths and nonoverlapping payloads. It never discovers modules by scanning

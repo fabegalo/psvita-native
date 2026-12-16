@@ -2570,7 +2570,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(*process.power_clocks)[n=="scePowerGetBusClockFrequency"?0:n=="scePowerGetArmClockFrequency"?1:n=="scePowerGetGpuXbarClockFrequency"?2:3];
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblUtMgrHasStoreFlag"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblUtMgrHasStoreFlag"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -2740,6 +2740,12 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         }
         // VshBridge 3.74 0x81001d44: after the system-program check, ksceSblUtMgrHasStoreFlag() != 0 (D40 token state).
         else if(n=="vshSblUtMgrHasStoreFlag")result=update_token_flag(*this,c,im.nid)?1u:0u;
+        else if(n=="vshSblAimgrIsTest"){
+            // VshBridge 3.74 0x81001670 -> Sysmem ksceSblAimgrIsTest 0x8101f1f4: the big-endian product code at
+            // 0x810375b6 equals 0x100 (TEST). The product code is the D10 store header's.
+            if(!kernel_objects->registry_store)fault(r[15],im.nid,"product code needs the console's D10 registry store");
+            result=kernel_objects->registry_product_code==0x100u?1u:0u;
+        }
         else if(n=="vshPowerGetWakeupFactor"){
             if(!kernel_objects->wakeup_factor)fault(r[15],im.nid,"console wakeup factor is unspecified; an explicit startup descriptor is required");
             result=*kernel_objects->wakeup_factor;

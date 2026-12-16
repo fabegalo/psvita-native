@@ -370,6 +370,10 @@ at init (0x81005264) from ksceSblAimgrGetProductCode through the table at 0x8100
 0x103-0x10d give 1, 2, 5, 6, 4, 10, 3, 7, 8, 9 and 13. The product code is the store
 header's, so the PCH-1000 UC2 console reports 2. On retail codes both region setters
 fail (0x800d001e) and DbRestore recomputes the same number. Without a store it stops.
+`vshSblAimgrIsTest` (VshBridge 0x81001670) also does the system-program check
+and then calls Sysmem `ksceSblAimgrIsTest` (0x8101f1f4). That compares the
+big-endian product code with 0x100 (TEST). The answer comes from the same store
+header, so the UC2 retail console is not TEST. Without a store it stops.
 
 ### D11 — console wall clock
 

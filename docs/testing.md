@@ -549,7 +549,8 @@ a tm0 whose `vtrm` is absent. The `runtime-tests` cover:
 - an unmounted tm0 behaves like an absent token.
 - `vshSblUtMgrHasStoreFlag` keeps its system-program denial, stops when the
   token is undeclared, and stays clear for an absent token even with QA flags
-  set.
+  set. `vshSblAimgrIsTest` keeps the same denial, stops without a
+  store, and is true only for product code 0x100.
 
 D39 overlays and redirect drives. The `runtime-tests` cover, on a temporary ur0:
 - WorkDirMount(0xc8): the missing-slot, id-gate and unaudited-id cases, the

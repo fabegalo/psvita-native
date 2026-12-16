@@ -2779,6 +2779,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(store()==0,"an absent token leaves the store flag clear, independent of QA flags");
         ka.qa_flags[15]=0;ka.tm0_absent.reset();ka.processes.at(1).capability->at(0)=0;
     }
+    {
+        // VshBridge 3.74 IsTest: system-program check, then Sysmem's product code == 0x100 from the D10 store header.
+        auto& ka=*alarm.kernel_objects;alarm.imports.emplace(0x3018,Import{0x3018,0x35c5acd4,0xa357d6cc,"vshSblAimgrIsTest"});
+        auto is_test=[&]{alarm_cpu.r[15]=0x3018;alarm.service(alarm_cpu);return alarm_cpu.r[0];};
+        const auto saved_store=ka.registry_store;const auto saved_code=ka.registry_product_code;
+        check(is_test()==0x80010058u,"IsTest keeps the VSH system-program denial");
+        ka.processes.at(1).capability->at(0)=0x40;ka.registry_store.reset();blocked=false;try{is_test();}catch(const Fault&){blocked=true;}
+        check(blocked,"IsTest without a console store stops");
+        ka.registry_store="store";ka.registry_product_code=0x104;check(is_test()==0,"the UC2 retail product code is not TEST");
+        ka.registry_product_code=0x100;check(is_test()==1,"product code 0x100 is TEST");
+        ka.registry_product_code=0x101;check(is_test()==0,"TOOL is not TEST");
+        ka.registry_store=saved_store;ka.registry_product_code=saved_code;ka.processes.at(1).capability->at(0)=0;
+    }
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");

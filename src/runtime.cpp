@@ -99,6 +99,18 @@ static void load_declarations(std::optional<std::set<std::string>>& names,const 
     }
     if(!input.eof())throw Fault("console declaration store read failed");
 }
+// D41 system software version record: `psvn-system-version 1`, `version 0x<8 hex>`, `source pup|snvs`, `firmware-sha256 <64 hex>`.
+void load_system_version(Machine& m,const std::string& file){
+    std::ifstream input(file,std::ios::binary);std::string magic,key[3],value[3];unsigned version=0;
+    if(!(input>>magic>>version)||magic!="psvn-system-version"||version!=1)throw Fault("unsupported system software version record");
+    for(int i=0;i<3;i++)if(!(input>>key[i]>>value[i]))throw Fault("incomplete system software version record");
+    std::string extra;if(input>>extra||!input.eof())throw Fault("unexpected system software version record content");
+    auto hex=[](const std::string& text,size_t digits){return text.size()==digits&&std::all_of(text.begin(),text.end(),[](char ch){return std::isxdigit(uint8_t(ch))&&!std::isupper(uint8_t(ch));});};
+    if(key[0]!="version"||value[0].size()!=10||value[0].compare(0,2,"0x")||!hex(value[0].substr(2),8)||key[1]!="source"||(value[1]!="pup"&&value[1]!="snvs")||
+       key[2]!="firmware-sha256"||!hex(value[2],64))throw Fault("invalid system software version record");
+    m.kernel_objects->system_version=uint32_t(std::stoul(value[0].substr(2),nullptr,16));
+    m.kernel_objects->system_version_source=value[1];m.kernel_objects->system_version_firmware=value[2];
+}
 // Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
 static void persist_registry_record(const std::string& file,const char* type,const std::string& path,const std::string& value){
     std::ifstream input(file,std::ios::binary);std::string data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
@@ -1823,6 +1835,20 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
             fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
         mutexes.erase(found);}
+    else if(n=="sceKernelGetSystemSwVersion"){
+        // SceModulemgr 3.74 0x810086e4: only the size word is copied in, then 0x81003d10 accepts size 0x28 alone
+        // (0x80020005) and copies the 0x28-byte cache filled once from ksceKernelSysrootGetSystemSwVersion (D41):
+        // {size, "%d.%02d" of the BCD major/minor in 0x1c zeroed bytes, the version word, 0}.
+        if(!r[0])fault(r[15],im.nid,"the copy-in error for a NULL system version buffer is not audited");
+        ptr(r[0],4);
+        if(read(r[0],4)!=0x28)result=0x80020005u;
+        else if(!kernel_objects->system_version)fault(r[15],im.nid,"the console's system software version is not determined (D41)");
+        else{
+            const uint32_t v=*kernel_objects->system_version;char text[0x1c]{};
+            std::snprintf(text,sizeof text,"%u.%02u",(v>>28)*10+((v>>24)&0xf),((v>>20)&0xf)*10+((v>>16)&0xf));
+            std::memcpy(ptr(r[0]+4,0x1c,true),text,0x1c);write(r[0]+0x20,v,4);write(r[0]+0x24,0,4);
+        }
+    }
     else if(n=="_sceKernelCreateCond"){
         // ThreadMgr 3.74 _sceKernelCreateCond 0x8102aacc (name, attributes, mutex UID, option): the option size word is copied
         // first; name NULL 0x80020006; the name is copied up to 0x20 bytes with no termination check; an invalid mutex UID
@@ -4672,7 +4698,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>16)throw Fault("unexpected runtime arguments");
+    if(argc>17)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -4688,6 +4714,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
         m.kernel_objects->ur0=std::move(ur0);
     }
     if(argc>15&&argv[15][0])load_declarations(m.kernel_objects->tm0_absent,argv[15],"psvn-tm0","absent",64);
+    if(argc>16&&argv[16][0])load_system_version(m,argv[16]);
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);
         if(!vd0.volume.fat16())throw Fault("vd0 metadata does not describe a FAT16 volume (D37)");

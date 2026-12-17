@@ -114,6 +114,36 @@ class RegistryDefaultsChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'vtrm partition is declared absent'):psvn.console_tm0(store,emmc,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_tm0(Path(directory).parents[2]/'tm0',emmc,output)
 
+    def test_console_system_version_from_the_bound_pup(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            base=Path(directory);saved=psvn.LOCAL;psvn.LOCAL=base
+            try:
+                def pup(word,text):
+                    # An owned PUP container: header, one entry table record for version.txt (0x100) and its text.
+                    head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,word,1)
+                    return bytes(head)+struct.pack('<4Q',0x100,0xa0,len(text),0)+text
+                def bind(data):
+                    source=base/'PSVUPDAT.PUP';source.write_bytes(data);digest=hashlib.sha256(data).hexdigest()
+                    (base/'catalog').mkdir(exist_ok=True);(base/'catalog'/(digest+'.json')).write_text(json.dumps(dict(source=str(source))))
+                    inventory=base/'inventory.json';inventory.write_text(json.dumps(dict(pup_sha256=digest)));return inventory,digest
+                snvs,output=base/'snvs',base/'system-version.txt'
+                inventory,digest=bind(pup(0x0008b9e803650000,b'3.65\n'))
+                self.assertEqual(psvn.console_system_version(snvs,None,output),'')
+                self.assertEqual(psvn.console_system_version(snvs,inventory,output),str(output))
+                self.assertEqual(output.read_text(),f'psvn-system-version 1\nversion 0x03650000\nsource pup\nfirmware-sha256 {digest}\n')
+                inventory,_=bind(pup(0x03740000,b'3.73\n'))
+                with self.assertRaisesRegex(ValueError,'disagrees with its version.txt'):psvn.console_system_version(snvs,inventory,output)
+                inventory,_=bind(pup(0x037a0000,b'3.7a\n'))
+                with self.assertRaisesRegex(ValueError,'not BCD'):psvn.console_system_version(snvs,inventory,output)
+                inventory,_=bind(pup(0x03740000,b'3.74\n'));(base/'PSVUPDAT.PUP').write_bytes(pup(0x03740000,b'3.74\n')+b'x')
+                with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):psvn.console_system_version(snvs,inventory,output)
+                inventory.write_text(json.dumps(dict(pup_sha256='0'*64)))
+                with self.assertRaisesRegex(ValueError,'not cataloged'):psvn.console_system_version(snvs,inventory,output)
+                snvs.mkdir()
+                with self.assertRaisesRegex(ValueError,'SNVS'):psvn.console_system_version(snvs,inventory,output)
+            finally:psvn.LOCAL=saved
+
     def test_console_ur0_starts_empty_once_and_is_never_reinitialised(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

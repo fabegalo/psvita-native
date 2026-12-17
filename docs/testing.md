@@ -566,6 +566,20 @@ version 3 store once, keeping its values. The `runtime-tests` check:
 - the size, type and permission errors;
 - an uncached read copying stale pool bytes past the stored value.
 
+D41 system software version.
+
+`tests/test_registry_defaults.py` builds an owned PUP container and checks:
+- the header word is recorded with its provenance;
+- a non-BCD word, a word that disagrees with version.txt, a changed PUP
+  (SHA-256), an uncataloged PUP and an SNVS import all stop.
+
+The `runtime-tests` cover:
+- the 0x28 size check (0x80020005, buffer untouched);
+- an undetermined version stopping;
+- malformed records being refused;
+- the provenance kept;
+- the exact result layout (BCD string, zero padding, raw word, 0).
+
 D40 update token. `tests/test_registry_defaults.py` checks the `files.txt`
 validation: relative paths only, `absent` only, unique, and no declarations on
 a tm0 whose `vtrm` is absent. The `runtime-tests` cover:

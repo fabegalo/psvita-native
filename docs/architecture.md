@@ -1759,6 +1759,40 @@ derived flag.
   verification, which is not implemented. A later legitimate import would
   replace the declaration.
 
+### D41 — Console system software version (approved 2026-12-17)
+
+`sceKernelGetSystemSwVersion` (SceModulemgr 0x810086e4) copies in the size
+word only. The kernel function 0x81003d10 accepts size 0x28 alone and returns
+0x80020005 for any other size. It copies a 0x28-byte cache, filled once from
+`ksceKernelSysrootGetSystemSwVersion` (sysroot+0x398):
+- +0x00: the size;
+- +0x04: `"%d.%02d"` of the BCD major and minor (top 16 bits), in 0x1c
+  zeroed bytes;
+- +0x20: the version word;
+- +0x24: 0.
+
+On hardware, SceSblUpdateMgr registers that callback. It reads Syscon NVS
+record 1, and falls back to its own constant when the read fails.
+
+The word is one value per logical console, shared by all processes. `psvn.py`
+determines it in this order:
+1. Authentic SNVS data imported from the console (`--snvs`). Its record
+   decoding is not audited yet, so an import stops.
+2. Otherwise, the version of the firmware PUP the console was converted from.
+   The PUP is found through `inventory.json`'s `pup_sha256` and the catalog
+   record, and its SHA-256 is re-verified. The header word (+0x10, low 32
+   bits) must be BCD and agree with the PUP's version.txt (entry 0x100,
+   through the same parser as `inspect`).
+3. Anything else stops: the runtime faults on the call rather than assume a
+   version.
+
+The run gets `system-version.txt`, with the word, its source (`pup` or `snvs`)
+and the firmware SHA-256. The runtime faults on a malformed record.
+
+Nothing hardcodes a version: a newer converted PUP yields its own word without
+any source change. SNVS contents and any other Syscon state are not fabricated.
+A NULL buffer stops, because its copy-in error is not audited.
+
 ### Named kernel objects
 
 ThreadMgr 3.74 condition variables are bound to a mutex.

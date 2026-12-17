@@ -242,6 +242,7 @@ def main():
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
+    parser.add_argument('--snvs',type=Path,default=LOCAL/'consoles/pch-1000/snvs',help='authentic Syscon NVS data imported from the console (D41); its absence selects the firmware PUP version')
     parser.add_argument('--tm0',type=Path,default=LOCAL/'consoles/pch-1000/tm0',help='console tm0 contents (D40): files.txt with files declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots (D13): slots.txt with slots declared empty')
     parser.add_argument('--ur0',type=Path,default=LOCAL/'consoles/pch-1000/ur0',help='console writable ur0 partition (D34): partition tree, with ur0.entries metadata beside it')
@@ -282,6 +283,59 @@ def main():
     prepare(args,elf,info)
 
 
+def pup_metadata(path,head,length):
+    """The PUP entry table, its version.txt (entry 0x100) and the header's system software version word (+0x10)."""
+    count=u64(head,0x18)
+    if not 0<count<=128:raise ContentError('unsupported PUP entry count')
+    info=dict(format='Vita PUP',entries=[],system_version=u64(head,0x10)&0xffffffff)
+    with path.open('rb') as f:
+        f.seek(0x80);table=f.read(count*32)
+        for i in range(count):
+            ident,off,size,flags=struct.unpack('<4Q',span(table,i*32,32))
+            if off>length or size>length-off:raise ContentError('PUP entry outside file')
+            info['entries'].append(dict(id=ident,offset=off,size=size,flags=flags))
+            if ident==0x100:
+                f.seek(off);info['version']=f.read(min(size,128)).rstrip(b'\0\r\n').decode('ascii','strict')
+    return info
+
+
+def bcd_version(word):
+    """Firmware 3.74 SceSblUpdateMgr / SceModulemgr encoding: major and minor as BCD bytes in the top 16 bits."""
+    nibbles=[(word>>shift)&0xf for shift in (28,24,20,16)]
+    if any(n>9 for n in nibbles):raise ContentError(f'system software version {word:#010x} is not BCD')
+    return f'{nibbles[0]*10+nibbles[1]}.{nibbles[2]}{nibbles[3]}'
+
+
+def console_system_version(snvs,inventory,output):
+    """D41: the logical console's installed system software version (sysroot+0x398, SceSblUpdateMgr).
+    1. Authentic SNVS data imported from the console (record 1) when present: its decoding is not audited, so it stops.
+    2. Otherwise the version of the firmware PUP the console was converted from, read from the PUP header word and
+       cross-checked against its version.txt, bound to the PUP SHA-256.
+    3. Anything else stops: no version is assumed."""
+    if snvs.exists():raise ContentError('imported SNVS data: the SceSblUpdateMgr record decoding is not audited (D41)')
+    if not inventory:return ''
+    if inventory.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
+    try:digest=json.loads(inventory.read_bytes())['pup_sha256']
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
+    if not isinstance(digest,str) or len(digest)!=64 or any(ch not in '0123456789abcdef' for ch in digest):
+        raise ContentError('firmware inventory has no PUP SHA-256')
+    record=LOCAL/'catalog'/(digest+'.json')
+    if not record.is_file():raise ContentError('the firmware PUP is not cataloged; its system software version is unknown (D41)')
+    try:source=Path(json.loads(record.read_bytes())['source'])
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid PUP catalog record: {exc}') from exc
+    if not source.is_file():raise ContentError('the cataloged firmware PUP is missing; its system software version is unknown (D41)')
+    with source.open('rb') as f:
+        head=f.read(4096);f.seek(0)
+        if hashlib.file_digest(f,'sha256').hexdigest()!=digest:raise ContentError('firmware PUP SHA-256 mismatch (D41)')
+    if head[:6]!=b'SCEUF\0':raise ContentError('firmware source is not a Vita PUP')
+    metadata=pup_metadata(source,head,source.stat().st_size)
+    word=metadata['system_version']
+    if metadata.get('version')!=bcd_version(word):
+        raise ContentError(f'PUP header version {word:#010x} disagrees with its version.txt {metadata.get("version")!r} (D41)')
+    output.write_bytes(f'psvn-system-version 1\nversion {word:#010x}\nsource pup\nfirmware-sha256 {digest}\n'.encode('ascii'))
+    return str(output)
+
+
 def inspect_container(args):
     initial=args.source.stat()
     with args.source.open('rb') as f:
@@ -303,17 +357,7 @@ def inspect_container(args):
     if package is not None:
         info.update(package)
     else:
-        count=u64(head,0x18)
-        if not 0<count<=128:raise ContentError('unsupported PUP entry count')
-        info.update(format='Vita PUP',entries=[])
-        with args.source.open('rb') as f:
-            f.seek(0x80);table=f.read(count*32)
-            for i in range(count):
-                ident,off,size,flags=struct.unpack('<4Q',span(table,i*32,32))
-                if off>initial.st_size or size>initial.st_size-off:raise ContentError('PUP entry outside file')
-                info['entries'].append(dict(id=ident,offset=off,size=size,flags=flags))
-                if ident==0x100:
-                    f.seek(off);info['version']=f.read(min(size,128)).rstrip(b'\0\r\n').decode('ascii','strict')
+        info.update(pup_metadata(args.source,head,initial.st_size))
     if args.command=='import':
         catalog=LOCAL/'catalog';catalog.mkdir(parents=True,exist_ok=True)
         (catalog/(digest+'.json')).write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
@@ -1129,6 +1173,7 @@ def prepare(args,elf,info):
         command.append(console_ur0(args.ur0,args.emmc,args.ur0_partition_offset,args.ur0_partition_sectors))
         command.append(console_vd0(args.vd0,args.emmc,args.vd0_partition_offset,args.vd0_partition_sectors))
         command.append(console_tm0(args.tm0,args.emmc,folder/'tm0.txt'))
+        command.append(console_system_version(args.snvs,args.firmware_inventory,folder/'system-version.txt'))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

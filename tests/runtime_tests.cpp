@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void load_system_version(Machine&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -1915,6 +1915,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         svc(a,0x3004,cv);stopped=false;try{svc(d,0x3014,cv);}catch(const Fault&){stopped=true;}check(stopped,"deleting a cond with waiters stops");
         svc(d,0x300c,cv);svc(a,0x3004,cv);
         check(svc(a,0x3014,cv)==0&&!conds.kernel_objects->conds.contains(int(cv))&&svc(a,0x3014,cv)==0xc00281a1u,"an idle cond is deleted once");
+    }
+    {
+        // D41: SceModulemgr 3.74 sceKernelGetSystemSwVersion (0x810086e4 / 0x81003d10) over the console's version record.
+        Machine version;version.map(0x1000,4096,6);
+        version.imports.emplace(0x3000,Import{0x3000,0xeaed1616,0x5182e212,"sceKernelGetSystemSwVersion"});
+        Cpu call;auto query=[&](uint32_t address){call.r[15]=0x3000;call.r[14]=0x4000;call.r[0]=address;version.service(call);return call.r[0];};
+        for(uint32_t i=0;i<0x28;i+=4)version.write(0x1100+i,0xaaaaaaaau,4);
+        version.write(0x1100,0x24,4);check(query(0x1100)==0x80020005u&&version.read(0x1104,4)==0xaaaaaaaau,"only a 0x28-byte buffer is accepted, untouched otherwise");
+        version.write(0x1100,0x28,4);bool stopped=false;try{query(0x1100);}catch(const Fault&){stopped=true;}
+        check(stopped,"an undetermined console version stops instead of being assumed");
+        const std::string record="system-version-test.txt";
+        auto load=[&](const std::string& text){std::ofstream(record,std::ios::binary)<<text;bool failed=false;try{load_system_version(version,record);}catch(const Fault&){failed=true;}return !failed;};
+        const std::string firmware(64,'a');
+        check(!load("psvn-system-version 1\nversion 0x3740000\nsource pup\nfirmware-sha256 "+firmware+"\n")&&
+              !load("psvn-system-version 1\nversion 0x03740000\nsource guess\nfirmware-sha256 "+firmware+"\n")&&
+              !load("psvn-system-version 1\nversion 0x03740000\nsource pup\nfirmware-sha256 abc\n")&&
+              !load("psvn-system-version 1\nversion 0x03740000\nsource pup\nfirmware-sha256 "+firmware+"\nextra 1\n"),"malformed version records are refused");
+        check(load("psvn-system-version 1\nversion 0x03650011\nsource pup\nfirmware-sha256 "+firmware+"\n")&&version.kernel_objects->system_version==0x03650011u&&
+              version.kernel_objects->system_version_source=="pup"&&version.kernel_objects->system_version_firmware==firmware,"the record keeps the word and its provenance");
+        std::remove(record.c_str());
+        check(!query(0x1100)&&version.read(0x1100,4)==0x28&&std::string(reinterpret_cast<const char*>(version.ptr(0x1104,0x1c)))=="3.65"&&
+              !version.read(0x1104+5,4)&&!version.read(0x111c,4)&&version.read(0x1120,4)==0x03650011u&&!version.read(0x1124,4),
+              "the 0x28-byte result holds the BCD string, zero padding, the raw word and 0");
+        version.kernel_objects->system_version=0x10000000u;query(0x1100);
+        check(std::string(reinterpret_cast<const char*>(version.ptr(0x1104,0x1c)))=="10.00","the major uses both BCD nibbles");
     }
     Machine settings;settings.map(0x1000,4096,6);Cpu parameter;
     auto store=[](const char* text){std::ofstream("registry-test.txt",std::ios::binary)<<text;return std::string("registry-test.txt");};

@@ -186,6 +186,9 @@ struct KernelObjects {
     std::optional<std::set<std::string>> emmc_absent;
     // D40: relative tm0 paths the console declares absent (tm0 is exFAT on SdStor vtrm); unset when undeclared.
     std::optional<std::set<std::string>> tm0_absent;
+    // D41: the logical console's installed system software version word (SceSblUpdateMgr's sysroot+0x398 callback),
+    // shared by every process, and where it came from (an SNVS import or the firmware PUP, bound to its SHA-256).
+    std::optional<uint32_t> system_version;std::string system_version_source,system_version_firmware;
     // D34 writable internal user partition (ur0:), shared by every process of this console.
     std::optional<WritableMount> ur0;
     // D37 writable vsh data partition (vd0:, FAT16 on sdstor0:int-lp-ign-vshdata), shared by every process of this console.

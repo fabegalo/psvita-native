@@ -1163,6 +1163,13 @@ static void write_frame(const Machine& m){
                 <<" pc=0x"<<thread.cpu.r[15]<<" lr=0x"<<thread.cpu.r[14]<<" sp=0x"<<thread.cpu.r[13]
                 <<" service="<<(service!=imports.end()?service->second.name:std::string("-"))<<std::dec<<"\n";
     }
+    // Threads parked on a kernel lwmutex or lwcond: the work area's owner, count and kernel waiter count.
+    for(const auto& [id,waiter]:kernel_objects->lw_waiters){
+        evidence<<std::dec<<"lw_waiter thread="<<id<<std::hex<<" cond=0x"<<waiter.cond_uid<<" work=0x"<<waiter.mutex_work<<" count="<<std::dec<<waiter.count;
+        if(auto owner=lwmutexes.find(waiter.mutex_work);owner!=lwmutexes.end())
+            evidence<<" owner="<<read(waiter.mutex_work,4)<<" held="<<read(waiter.mutex_work+8,4)<<" waiters="<<read(waiter.mutex_work+4,4);
+        evidence<<"\n";
+    }
     {
         std::vector<std::pair<uint64_t,uint32_t>> costly;uint64_t total=0,calls=0;
         for(const auto& [address,account]:service_host_time){costly.emplace_back(account.first,address);total+=account.first;calls+=account.second;}

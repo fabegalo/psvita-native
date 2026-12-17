@@ -572,6 +572,11 @@ version 3 store once, keeping its values. The `runtime-tests` check:
 - the size, type and permission errors;
 - an uncached read copying stale pool bytes past the stored value.
 
+LwMutex names. The `runtime-tests` cover:
+- a 37-character name being truncated, not refused;
+- an empty name accepted;
+- a NULL name returning 0x80020006 (core 0x81022330).
+
 SceNetPs global control 0x20000019. The `runtime-tests` cover:
 - fewer than 12 bytes is -22;
 - a longer buffer is accepted;

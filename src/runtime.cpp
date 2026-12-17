@@ -1966,8 +1966,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
         uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
         if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||option||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count/options unsupported");
-        auto name=string(r[1]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid lwmutex name");
+        // ThreadMgr 3.74 core 0x81022330: a NULL name is 0x80020006 (0x810227a0) after the work-area, attribute, option and
+        // count checks; the name is copied with a 0x20-byte strncpy from user (0x81022528) into obj+0x40 and obj+0x5f is
+        // cleared, so a longer or empty name is kept, truncated to 31 characters.
+        if(!r[1])result=0x80020006u;
+        else{
+        for(uint32_t i=0;i<0x20&&read(r[1]+i,1);i++){}
         int uid=next_id++;std::memset(ptr(r[0],32,true),0,32);write(r[0],count?uint32_t(current):0,4);write(r[0]+8,count,4);write(r[0]+12,r[2],4);write(r[0]+16,uint32_t(uid),4);lwmutexes[r[0]]=uid;
+        }
     }
     else if(n=="sceKernelLockLwMutex"||n=="sceKernelUnlockLwMutex"){
         auto a=r[0];auto found=lwmutexes.find(a);if(found==lwmutexes.end()||read(a+16,4)!=uint32_t(found->second)||!r[1]||r[1]>0x7fffffffu||read(a+4,4))fault(r[15],im.nid,"invalid or contended lwmutex work area");

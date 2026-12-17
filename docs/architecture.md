@@ -1808,6 +1808,14 @@ A NULL buffer stops, because its copy-in error is not audited.
 
 ### Named kernel objects
 
+`__sceKernelCreateLwMutex` (core 0x81022330) checks the name after the
+work-area, attribute, option and count checks:
+- a NULL name returns 0x80020006;
+- otherwise it copies 0x20 bytes into obj+0x40 and clears obj+0x5f.
+
+Longer names (np_manager uses a 37-character one) are therefore truncated to 31
+characters, and empty names are kept.
+
 ThreadMgr 3.74 condition variables are bound to a mutex.
 
 **Create** (`_sceKernelCreateCond` 0x8102aacc -> 0x810200c4) checks, in order:

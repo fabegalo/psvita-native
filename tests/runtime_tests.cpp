@@ -644,6 +644,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     for(unsigned j=0;j<5;j++)kernel.write(0x1260+j,"lock"[j],1);kernel.write(0x1300,2,4);
     call.r[15]=0x3040;call.r[0]=0x1280;call.r[1]=0x1260;call.r[2]=2;call.r[3]=0x1300;kernel.service(call);
     check(kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&kernel.read(0x128c,4)==2&&kernel.read(0x1290,4)>0,"raw lwmutex creation initializes original guest work layout");
+    {
+        // Core 0x81022330 copies 0x20 name bytes and clears the 32nd: a long name (np_manager's 37-character
+        // "SceNpImpsUtilityForNpInfraSystemMutex") is truncated, an empty one kept and a NULL one is 0x80020006.
+        const char* long_name="SceNpImpsUtilityForNpInfraSystemMutex";
+        for(unsigned j=0;j<=std::strlen(long_name);j++)kernel.write(0x1340+j,long_name[j],1);
+        Cpu lw;lw.r[15]=0x3040;lw.r[14]=0x4000;lw.r[0]=0x13a0;lw.r[1]=0x1340;lw.r[2]=0x2000;lw.r[3]=0x1300;kernel.write(0x1300,0,4);kernel.service(lw);
+        check(kernel.read(0x13b0,4)>0&&kernel.lwmutexes.contains(0x13a0),"a name longer than 31 characters is truncated, not refused");
+        kernel.write(0x1380,0,1);lw.r[15]=0x3040;lw.r[0]=0x13c0;lw.r[1]=0x1380;kernel.service(lw);check(kernel.lwmutexes.contains(0x13c0),"an empty name is accepted");
+        lw.r[15]=0x3040;lw.r[0]=0x13e0;lw.r[1]=0;kernel.service(lw);check(lw.r[0]==0x80020006u&&!kernel.lwmutexes.contains(0x13e0),"a NULL name is 0x80020006");
+        kernel.lwmutexes.erase(0x13a0);kernel.lwmutexes.erase(0x13c0);
+    }
     kernel.write(0x1288,1,4);kernel.imports.emplace(0x3050,Import{0x3050,1,6,"sceKernelUnlockLwMutex"});call.r[15]=0x3050;call.r[0]=0x1280;call.r[1]=1;kernel.service(call);
     check(kernel.read(0x1280,4)==0&&kernel.read(0x1288,4)==0,"lwmutex HLE uses guest-updated work area as canonical state");
     kernel.imports.emplace(0x3070,Import{0x3070,1,8,"_sceKernelCreateLwCond"});

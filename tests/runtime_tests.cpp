@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void load_system_version(Machine&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -910,6 +910,32 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             ipc.microseconds=1499;expire_pipe_waits(ipc);check(ipc.threads.at(receiver).state==Thread::waiting,"no early pipe expiry");
             ipc.microseconds=1500;expire_pipe_waits(ipc);auto expired=receive(4,1,0x1d70);
             check(expired.r[0]==0x80028005u&&!ipc.read(0x1d70,4)&&!queued.contains(receiver),"an expired receive returns 0x80028005 with no time left");
+            // _sceKernelReceiveMsgPipeVectorCB 0x8102adc0: pending callbacks run first with the PC on the stub; a callback
+            // notification takes a queued receiver off the queue and it re-enters against the same deadline.
+            ipc.imports.emplace(0x30a0,Import{0x30a0,0x859a24b1,0x4dbf648e,"_sceKernelReceiveMsgPipeVectorCB"});
+            ipc.threads.at(receiver).state=Thread::ready;
+            auto receive_cb=[&](Cpu& rc,uint32_t size,uint32_t timeout_address=0){
+                ipc.current=receiver;ipc.write(0x1d40,0x1c80,4);ipc.write(0x1d44,size,4);ipc.write(0x1d50,1,4);ipc.write(0x1d54,0x1d60,4);ipc.write(0x1d58,timeout_address,4);
+                rc.r[15]=0x30a0;rc.r[14]=0x4000;rc.r[0]=pipe_uid;rc.r[1]=0x1d40;rc.r[2]=1;rc.r[3]=0x1d50;ipc.service(rc);ipc.current=sender;};
+            auto& callback=ipc.kernel_objects->callbacks[0x5000];callback=KernelObjects::Callback{"cb",0x2201,0x77,receiver};callback.notify_count=1;
+            Cpu rc;receive_cb(rc,4);
+            check(rc.r[15]==0x2201&&rc.r[3]==0x77&&!queued.contains(receiver)&&ipc.guest_frames.contains(receiver),"a pending callback runs before the receive");
+            {auto frame=std::move(ipc.guest_frames.at(receiver));ipc.guest_frames.erase(receiver);rc.r=frame.registers;ipc.current=receiver;ipc.service_redirected=false;
+             frame.next(ipc,rc,0);ipc.current=sender;}
+            check(ipc.service_redirected&&rc.r[15]==0x30a0&&!callback.notify_count,"the callback's return re-enters the receive on the stub");
+            ipc.service_redirected=false;
+            ipc.write(0x1d70,500,4);ipc.microseconds=2000;receive_cb(rc,4,0x1d70);
+            check(queued.at(receiver).callbacks&&queued.at(receiver).deadline==2500&&ipc.threads.at(receiver).state==Thread::waiting,"with nothing pending a CB receive queues");
+            ipc.microseconds=2100;notify_callback(ipc,callback,9,0xffffffffu,1);
+            check(queued.at(receiver).callback_woken&&ipc.threads.at(receiver).state==Thread::ready&&ipc.read(0x1d70,4)==400,"a notification wakes the receiver with the time left");
+            check(transfer(2,pipe_uid,0x1c40,4,0)==0x80028223u&&!ring.used,"a callback-woken receiver is no longer queued");
+            receive_cb(rc,4,0x1d70);check(rc.r[15]==0x2201&&!queued.contains(receiver),"the woken receiver runs its callback");
+            {auto frame=std::move(ipc.guest_frames.at(receiver));ipc.guest_frames.erase(receiver);rc.r=frame.registers;ipc.current=receiver;frame.next(ipc,rc,0);ipc.current=sender;}
+            ipc.service_redirected=false;ipc.current=receiver;rc.r[15]=0x30a0;ipc.write(0x1d70,400,4);ipc.service(rc);ipc.current=sender;
+            check(queued.at(receiver).deadline==2500,"the re-entered receive keeps the same absolute deadline");
+            check(transfer(1,pipe_uid,0x1c00,4,1)==0&&ipc.threads.at(receiver).state==Thread::ready,"a send completes the CB receiver");
+            receive_cb(rc,4,0x1d70);check(!rc.r[0]&&rc.r[15]==0x4000&&!queued.contains(receiver),"it returns 0 with no callbacks pending");
+            ipc.kernel_objects->callbacks.erase(0x5000);
             ipc.threads.at(receiver).state=Thread::exited;ipc.threads.at(sender).state=Thread::exited;ipc.current=caller;
         }
         endpoint.r[15]=0x3080;endpoint.r[0]=handle;ipc.service(endpoint);

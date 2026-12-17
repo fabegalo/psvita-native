@@ -301,7 +301,10 @@ struct KernelObjects {
     // the bytes still wanted and the user size pointer the senders update. Order: arrival, or priority with attribute 0x2.
     struct PipeReceiver {int pipe;uint32_t mode;std::vector<std::pair<uint32_t,uint32_t>> parts;uint32_t total,remaining;
         uint32_t result_address;int priority;uint64_t sequence;uint32_t timeout_address=0;uint64_t deadline=0;
-        size_t index=0;uint32_t offset=0;bool woken=false,expired=false;uint32_t left=0;};
+        size_t index=0;uint32_t offset=0;bool woken=false,expired=false;uint32_t left=0;
+        // The CB variant (0x8101533c with cb=1): a callback notification takes the receiver off the queue (0x800280a2);
+        // it runs its callbacks and re-enters the receive against the same absolute deadline.
+        bool callbacks=false,callback_woken=false;};
     std::map<int,PipeReceiver> pipe_receivers;
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.
     std::map<int,int> message_pipe_handles;

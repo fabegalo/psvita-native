@@ -617,7 +617,7 @@ static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::strin
 // RegMgr 3.74 integer write (0x8100445c): an equal value writes and notifies nothing; access class
 // 0x1000 keeps the value in RegMgr memory only. Otherwise the store is written, then each started
 // slot is notified once, with the index of its first matching watch (0xfffe, the key, or a category).
-static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source,uint32_t count);
+void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1);
 static void notify_registry_change(Machine& machine,const std::string& path);
 static void write_registry_int(Machine& machine,const std::string& path,unsigned access,uint32_t value){
     auto& kernel=*machine.kernel_objects;
@@ -714,13 +714,21 @@ static Thread* sema_waiter(Machine& m,int sema){
 }
 // ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
 // in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
-static void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source=0xffffffffu,uint32_t count=1){
+void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source,uint32_t count){
     callback.notify_id=source;callback.notify_count+=count;callback.notify_argument=argument;
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
     if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted&&!waiter->second.expired){
         // The timer cancel 0x8101afb8 writes the remaining time; the re-entered wait keeps that deadline.
         if(waiter->second.deadline)m.write(waiter->second.timeout_address,uint32_t(waiter->second.deadline>m.microseconds?waiter->second.deadline-m.microseconds:0),4);
         m.kernel_objects->sema_waiters.erase(waiter);auto& thread=m.threads.at(callback.thread);thread.wake=0;thread.state=Thread::ready;
+    }
+    auto receiver=m.kernel_objects->pipe_receivers.find(callback.thread);
+    if(receiver!=m.kernel_objects->pipe_receivers.end()&&receiver->second.callbacks&&!receiver->second.woken&&!receiver->second.expired&&!receiver->second.callback_woken){
+        // 0x800280a2 takes the receiver off the queue; one already partly served would need the dequeue hook 0x81013c30.
+        auto& w=receiver->second;
+        if(w.remaining!=w.total)throw Fault("callback wake of a partly served pipe receiver is not modelled");
+        if(w.timeout_address)m.write(w.timeout_address,uint32_t(w.deadline>m.microseconds?w.deadline-m.microseconds:0),4);
+        w.callback_woken=true;auto& thread=m.threads.at(callback.thread);thread.wake=0;thread.state=Thread::ready;
     }
 }
 // ThreadMgr 3.74 0x8100c110 runs the calling thread's notified callbacks as
@@ -859,7 +867,7 @@ void expire_cond_waits(Machine& m){
 // A receiver whose deadline passes leaves with 0x80028005 and no time left; what it already received stays consumed.
 void expire_pipe_waits(Machine& m){
     for(auto& [id,waiter]:m.kernel_objects->pipe_receivers){
-        if(!waiter.deadline||waiter.woken||waiter.expired||m.microseconds<waiter.deadline)continue;
+        if(!waiter.deadline||waiter.woken||waiter.expired||waiter.callback_woken||m.microseconds<waiter.deadline)continue;
         waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
     }
 }
@@ -2129,7 +2137,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         KernelObjects::MessagePipe pipe{name,r[1],r[2],process_id(*this,c),caller,std::vector<uint8_t>(size_t(capacity))};
         int uid=next_id++;kernel_objects->message_pipes.emplace(uid,std::move(pipe));kernel_objects->pipe_bytes+=uint32_t(capacity);result=uint32_t(uid);
     }
-    else if(n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelTrySendMsgPipeVector"||n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector"){
+    else if(n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelTrySendMsgPipeVector"||n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector"||
+            n=="_sceKernelReceiveMsgPipeVectorCB"){
         // ThreadMgr 3.74 syscalls 0x8102ac94 / 0x8102ad2c / 0x8102ae0c / 0x8102ad74: copy 16 option bytes {mode, pResult,
         // pTimeout}, translate the handle (0xc0028221), then the cores 0x81013dfc (send), 0x810165e8 (try send),
         // 0x81016d30 (try receive) and 0x8101456c (receive). The pipe is a byte ring (obj+0x38): WAIT_ALL (bit 0) needs the
@@ -2139,11 +2148,13 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // receivers in order (sender -> receiver, updating their *pResult; a short WAIT_ALL receiver stays queued, the
         // others wake with 0), then puts the rest in the ring. So the ring is empty while receivers wait. Queued senders
         // (a send that would block) are not modelled and stop.
-        const bool receive=n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector",send=!receive;
-        const bool blocking=n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector";
+        // _sceKernelReceiveMsgPipeVectorCB (0x8102adc0) runs the thread's pending callbacks first, then receives as above.
+        const bool callbacks=n=="_sceKernelReceiveMsgPipeVectorCB";
+        const bool receive=n=="_sceKernelTryReceiveMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector"||callbacks,send=!receive;
+        const bool blocking=n=="_sceKernelSendMsgPipeVector"||n=="_sceKernelReceiveMsgPipeVector"||callbacks;
         auto& receivers=kernel_objects->pipe_receivers;
         auto queued=[&](int uid){
-            std::vector<int> ids;for(auto& [id,w]:receivers)if(w.pipe==uid&&!w.woken&&!w.expired)ids.push_back(id);
+            std::vector<int> ids;for(auto& [id,w]:receivers)if(w.pipe==uid&&!w.woken&&!w.expired&&!w.callback_woken)ids.push_back(id);
             const bool priority=kernel_objects->message_pipes.at(uid).attributes&2;
             std::sort(ids.begin(),ids.end(),[&](int a,int b){auto& x=receivers.at(a);auto& y=receivers.at(b);
                 return priority&&x.priority!=y.priority?x.priority<y.priority:x.sequence<y.sequence;});
@@ -2159,12 +2170,19 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             if(w.result_address){ptr(w.result_address,4,true);write(w.result_address,w.total-w.remaining,4);}
         };
         auto waiting=receivers.find(current);
+        bool resumed=false;
         if(receive&&blocking&&waiting!=receivers.end()){
-            auto ended=waiting->second;
-            if(!ended.woken&&!ended.expired)fault(r[15],im.nid,"pipe receiver resumed without delivery or expiry");
-            if(ended.timeout_address)write(ended.timeout_address,ended.expired?0:ended.left,4);
-            receivers.erase(waiting);finish_service(c,ended.expired?0x80028005u:0);
+            auto ended=waiting->second;receivers.erase(waiting);
+            if(!ended.callback_woken){
+                if(!ended.woken&&!ended.expired)fault(r[15],im.nid,"pipe receiver resumed without delivery or expiry");
+                if(ended.timeout_address)write(ended.timeout_address,ended.expired?0:ended.left,4);
+                const uint32_t status=ended.expired?0x80028005u:0;
+                if(ended.callbacks)finish_after_callbacks(*this,c,status);else finish_service(c,status);
+                resumed=true;
+            }
         }
+        // Pending callbacks run with the PC on the import stub, so their return re-enters this receive.
+        if(resumed||(callbacks&&run_callback(*this,c,[](Machine& m,Cpu&,int){m.service_redirected=true;}))){}
         else{
         ptr(r[3],16);const uint32_t mode=read(r[3],4),result_address=read(r[3]+4,4),timeout=read(r[3]+8,4);
         auto opened=kernel_objects->message_pipe_handles.find(int(r[0]));
@@ -2241,7 +2259,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
                     if(mode&0x100)fault(r[15],im.nid,"a queued peeking receiver re-reads sender data; not modelled");
                     if(timeout&&!timeout_value)fault(r[15],im.nid,"zero pipe timeout depends on the unaudited deadline helper 0x8101ade0");
                     if(result_address){ptr(result_address,4,true);write(result_address,w.total-w.remaining,4);}
-                    w.timeout_address=timeout;w.deadline=timeout?microseconds+timeout_value:0;
+                    w.timeout_address=timeout;w.deadline=timeout?microseconds+timeout_value:0;w.callbacks=callbacks;
                     auto& thread=threads.at(current);if(timeout)thread.wake=w.deadline;
                     receivers[current]=std::move(w);thread.state=Thread::waiting;c.exclusive=false;service_redirected=true;
                 }
@@ -2267,7 +2285,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             std::memcpy(ptr(r[1]+8,uint32_t(pipe.name.size()),true),pipe.name.data(),pipe.name.size());
             write(r[1]+40,pipe.attributes,4);write(r[1]+44,uint32_t(pipe.buffer.size()),4);write(r[1]+48,uint32_t(pipe.buffer.size())-pipe.used,4);
             // 0x810136e4: queued senders at +0x34 and receivers at +0x38.
-            write(r[1]+56,uint32_t(std::count_if(kernel_objects->pipe_receivers.begin(),kernel_objects->pipe_receivers.end(),[&](auto& w){return w.second.pipe==found->first&&!w.second.woken&&!w.second.expired;})),4);
+            write(r[1]+56,uint32_t(std::count_if(kernel_objects->pipe_receivers.begin(),kernel_objects->pipe_receivers.end(),[&](auto& w){return w.second.pipe==found->first&&!w.second.woken&&!w.second.expired&&!w.second.callback_woken;})),4);
         }
     }
     else if(n=="sceKernelCreateEventFlag"||n=="_sceKernelCreateEventFlag"){

@@ -1982,6 +1982,16 @@ A sender (core 0x81013dfc) serves the queued receivers first, in order:
 A receive that times out returns 0x80028005 with no time left, and keeps what it
 already received.
 
+`_sceKernelReceiveMsgPipeVectorCB` (0x8102adc0, body 0x8101533c with cb=1)
+behaves the same, with callbacks:
+- It runs the thread's pending callbacks first. Their return re-enters the call
+  with the PC on the stub.
+- A callback notification takes a queued receiver off the queue (0x800280a2)
+  and writes the time left. The receiver runs its callbacks and re-enters
+  against the same absolute deadline.
+- A receiver that was already partly served when notified stops, because the
+  dequeue hook 0x81013c30 is not modelled.
+
 The following stop because they are not modelled:
 - a blocking send that cannot complete (queued senders);
 - a queued peeking receiver;

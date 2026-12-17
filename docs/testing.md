@@ -548,7 +548,13 @@ Blocking message-pipe receive. The `runtime-tests` cover:
 - the rest of a send filling the ring;
 - byte order and the received counts;
 - ASAP taking what the ring holds;
-- expiry with 0x80028005.
+- expiry with 0x80028005;
+- for the CB variant:
+  - callbacks pending before the receive;
+  - re-entry on the stub;
+  - a notification waking a queued receiver with the time left;
+  - the re-entered wait keeping its absolute deadline;
+  - a later send completing it.
 
 Condition variables. The `runtime-tests` cover:
 - creation checks;

@@ -239,7 +239,10 @@ struct KernelObjects {
     // Routes of the inet radix table rt_tables[2]: key, mask (absent for a host route), gateway, flags and interface.
     struct NetRoute {uint32_t key;std::optional<uint32_t> mask;uint32_t gateway,flags;std::string interface_name;uint32_t mtu;};
     struct NetStack {std::map<int,NetSocket> sockets;uint32_t nongame_cursor=0x37f,game_cursor=0x7f,control=0;
-        std::vector<NetInterface> interfaces{{"lo0",0x8008,1,0x81a8}};std::vector<NetRoute> routes;};
+        std::vector<NetInterface> interfaces{{"lo0",0x8008,1,0x81a8}};std::vector<NetRoute> routes;
+        // SceNetPs 3.74 per-thread records (list 0x810317d4+0x18, created on first use by 0x810002c0), keyed by the
+        // thread's GUID: +0x50 is the value global control 0x20000019 sets.
+        std::map<int,uint32_t> thread_flags;};
     NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};

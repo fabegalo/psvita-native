@@ -2441,6 +2441,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(control(0xffffffffu,0x20000020u,0,4)==uint32_t(-22)&&control(0xffffffffu,0x20000020u,0x6390,4)==0&&k.net.control==1&&model_query.read(0x6390,4)==1,
                 "global control 0x20000020 stores the console word and copies nothing out");
             k.net.control=0;
+            // Global 0x20000019 sets the calling process's thread record flag (+0x50); nothing is copied out.
+            for(auto [word,value]:{std::pair<uint32_t,uint32_t>{0x63a0,uint32_t(model_query.current)},{0x63a4,0},{0x63a8,1},{0x63ac,0xaaaaaaaau}})model_query.write(word,value,4);
+            check(control(0xffffffffu,0x20000019u,0x63a0,11)==uint32_t(-22)&&!k.net.thread_flags.contains(model_query.current),"fewer than 12 bytes is -22");
+            check(control(0xffffffffu,0x20000019u,0x63a0,16)==0&&k.net.thread_flags.at(model_query.current)==1&&model_query.read(0x63ac,4)==0xaaaaaaaau,
+                  "the flag is set for the named thread, longer buffers are accepted and nothing is copied out");
+            model_query.write(0x63a8,7,4);check(control(0xffffffffu,0x20000019u,0x63a0,12)==0&&k.net.thread_flags.at(model_query.current)==7,"any 32-bit value is kept");
+            model_query.write(0x63a0,0x7777,4);check(control(0xffffffffu,0x20000019u,0x63a0,12)==uint32_t(-22),"an unknown thread UID is -22");
+            k.net.thread_flags.clear();
             // D36 SceNetPs sockets: sceNetInit's type-6 socket, P2P key ioctl and close.
             model_query.imports.emplace(0x3700,Import{0x3700,0x2cbed2c6,0x81a120be,"sceNetSyscallSocket"});
             model_query.imports.emplace(0x3708,Import{0x3708,0x2cbed2c6,0x310f0725,"sceNetSyscallIoctl"});

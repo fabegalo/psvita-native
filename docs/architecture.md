@@ -1429,6 +1429,19 @@ negative.
   - close: frees the socket. The key and peer survive until the process ends.
 - **Global control 0x20000020.** It stores a console word (0x8103119c) and
   returns 0.
+- **Global control 0x20000019** (0x81008ad2) copies in its buffer and copies
+  nothing out:
+  - len below 12 is -22;
+  - word 0 is a thread UID; a failed `kscePUIDtoGUID` is -22;
+  - otherwise it sets +0x50 of that thread's SceNetPs record, created on first
+    use, to word 2 (any value), and returns 0.
+
+  Libnet's NID 0x9dbd2f60 sends {thread, 0, 0 or 1}, and SceShell's NP worker
+  threads exit when it fails. The flag is bookkeeping only: it creates no
+  interface, route or network state. The following stop:
+  - a NULL buffer;
+  - buffers above 0x800 bytes;
+  - a thread UID of another process.
 - **Loopback interface.** Module start attaches only lo0 (loopattach
   0x81010a84), with flags 0x8008 and the interface down. Network drivers attach
   the others. The 'i' ioctls run ifioctl on any socket type, with no privilege

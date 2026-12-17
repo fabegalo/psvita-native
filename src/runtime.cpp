@@ -3058,8 +3058,23 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         // Commands with 0x30000000 bits copy len bytes in (0x81005e28) and 0x2xxxxxxx ones copy nothing out.
         // Global 0x20000020 (0x81008d32) stores the first word in the console word 0x8103119c and returns 0.
         if(int32_t(r[0])>=0)fault(r[15],r[0],"SceNetPs socket control is not audited");
-        if(r[1]!=0x14&&r[1]!=0x20000020u)fault(r[15],r[1],"SceNetPs global control command is not audited");
-        if(!r[2]||r[3]<=3)result=uint32_t(-22);
+        // Global 0x20000019 (0x81008ad2): len > 11 (-22), then kscePUIDtoGUID(0, word 0) (-22 when it fails) and
+        // 0x810004c8 sets +0x50 of that thread's SceNetPs record, created on first use, to word 2 (any value); word 1 is
+        // ignored. libnet's NID 0x9dbd2f60 sends {thread, 0, 0 or 1}; SceShell's NP worker threads exit when it fails.
+        if(r[1]==0x20000019u){
+            if(!r[2])fault(r[15],r[1],"the copy-in error of a NULL SceNetPs control buffer is not audited");
+            if(r[3]>0x800)fault(r[15],r[3],"large SceNetPs control buffers depend on the unaudited pool headroom");
+            ptr(r[2],r[3]);
+            if(r[3]<=11)result=uint32_t(-22);
+            else{
+                const int thread=int(read(r[2],4));auto owner=kernel_objects->thread_process.find(thread);
+                if(!threads.contains(thread)||owner==kernel_objects->thread_process.end())result=uint32_t(-22);
+                else if(owner->second!=int(process_id(*this,c)))fault(r[15],r[1],"PUIDtoGUID of another process's thread UID is not audited");
+                else{kernel_objects->net.thread_flags[thread]=read(r[2]+8,4);result=0;}
+            }
+        }
+        else if(r[1]!=0x14&&r[1]!=0x20000020u)fault(r[15],r[1],"SceNetPs global control command is not audited");
+        else if(!r[2]||r[3]<=3)result=uint32_t(-22);
         else if(r[3]>4)fault(r[15],r[3],"SceNetPs control beyond 4 bytes uses unaudited kernel buffer bytes");
         else if(r[1]==0x20000020u){kernel_objects->net.control=read(r[2],4);result=0;}
         else{std::random_device device;const uint32_t value=device();std::memcpy(ptr(r[2],4,true),&value,4);result=0;}

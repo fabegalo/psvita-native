@@ -566,6 +566,13 @@ version 3 store once, keeping its values. The `runtime-tests` check:
 - the size, type and permission errors;
 - an uncached read copying stale pool bytes past the stored value.
 
+SceNetPs global control 0x20000019. The `runtime-tests` cover:
+- fewer than 12 bytes is -22;
+- a longer buffer is accepted;
+- the flag is set for the named thread, keeping any 32-bit value;
+- nothing is copied out;
+- an unknown thread UID is -22.
+
 D41 system software version.
 
 `tests/test_registry_defaults.py` builds an owned PUP container and checks:

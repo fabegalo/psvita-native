@@ -2987,7 +2987,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==1&&query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==1&&
               query(0x3030,0x6,"vshSblQafMgrIsAllowShowTitleUpgradeInfo")==1&&query(0x3034,0x7,"vshSblQafMgrIsAllowLiblocationChangeModel")==1,
               "KeepCoreFile reads QA byte 15 bit 0; the other three QA byte 6 bit 1");
+        check(query(0x3f38,0x72168c6e,"sceSblQafMgrIsAllowNpFullTest")==1,"NP full test reads QA byte 6 bit 1");
         ka.qa_flags[6]=1;check(query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==0,"only bit 1 of QA byte 6 counts");
+        check(query(0x3f38,0x72168c6e,"sceSblQafMgrIsAllowNpFullTest")==0,"NP full test ignores QA byte 6 bit 0");
         ka.qa_flags[15]=0;ka.qa_flags[6]=0;
         ka.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});
         check(query(0x3038,0x8,"vshSblUtMgrHasComTestFlag")==0,"an absent token leaves the COM test flag clear");ka.tm0_absent.reset();

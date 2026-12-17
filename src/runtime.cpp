@@ -2732,6 +2732,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(kernel_objects->qa_flags[15]&1u)||update_token_flag(*this,c,im.nid)?1u:0u;
     }
     else if(n=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")result=(kernel_objects->qa_flags[13]>>1)&1u;
+    // SblSsMgr 3.74 0x810008dc: bit 1 of cached QA flag byte 6, with no update token check.
+    else if(n=="sceSblQafMgrIsAllowNpFullTest")result=(kernel_objects->qa_flags[6]>>1)&1u;
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
     else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){

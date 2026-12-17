@@ -2996,6 +2996,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==0,"retail DIP 159 clear: not development mode");
         ka.dip_switches[159/32]|=1u<<(159%32);check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==1,"DIP 159 selects development mode");
         ka.processes.at(1).capability->at(0)=0;check(query(0x303c,0x9,"vshSblSsIsDevelopmentMode")==0,"non-system callers get 0, not a denial");
+        check(query(0x3f3c,0x7d4f8f83,"sceAppMgrIsDevelopmentMode")==1,"AppMgr reads DIP 159 without a caller check");
+        ka.dip_switches[159/32]&=~(1u<<(159%32));check(query(0x3f3c,0x7d4f8f83,"sceAppMgrIsDevelopmentMode")==0,"AppMgr: retail DIP 159 clear");
+        ka.dip_switches[159/32]|=1u<<(159%32);
         check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==0x80010058u,"QA queries keep the VSH denial");
         ka.dip_switches[159/32]&=~(1u<<(159%32));ka.processes.at(1).capability->at(0)=0x40;
         ka.registry_store=saved_store;ka.registry_product_code=saved_code;ka.processes.at(1).capability->at(0)=0;

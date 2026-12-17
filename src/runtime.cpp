@@ -2839,6 +2839,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(*process.power_clocks)[n=="scePowerGetBusClockFrequency"?0:n=="scePowerGetArmClockFrequency"?1:n=="scePowerGetGpuXbarClockFrequency"?2:3];
     }
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
+    // AppMgr 3.74 0x81032044 -> 0x81014cfc calls ksceSblACMgrIsDevelopmentMode (ACMgr 0x81000b8c) with no caller check.
+    else if(n=="sceAppMgrIsDevelopmentMode")result=(kernel_objects->dip_switches[159/32]>>(159%32))&1u;
     else if(n=="vshSblSsIsDevelopmentMode"){
         // VshBridge 3.74 0x81001da4: a non-system caller gets IsSystemProgram's 0; otherwise ACMgr 0x81000b8c returns
         // ksceKernelCheckDipsw(159).

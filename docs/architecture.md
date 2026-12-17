@@ -390,6 +390,8 @@ The other VSH Sbl queries also come from approved state:
   parser writes. It therefore follows D40.
 - `vshSblSsIsDevelopmentMode` (0x81001da4) gives 0 to non-system callers.
   Otherwise ACMgr returns `ksceKernelCheckDipsw(159)`.
+- `sceAppMgrIsDevelopmentMode` (AppMgr 0x81032044) calls the same ACMgr
+  function with no caller check.
 
 ### D11 — console wall clock
 

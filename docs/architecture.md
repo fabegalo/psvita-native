@@ -384,8 +384,19 @@ The other VSH Sbl queries also come from approved state:
   QA flags. Sysmem reads them at KBL param +0x20 (0x8101f8e4), the same bytes
   SblSsMgr caches. KeepCoreFile is byte 15 bit 0. ShowTitleUpgradeInfo,
   FakeACInstall and LiblocationChangeModel share 0x8101f0a4: byte 6 bit 1.
-- `sceSblQafMgrIsAllowNpFullTest` (SblSsMgr 0x810008dc) reads the cached byte 6
-  bit 1. Unlike NP test, it does not consult the update token.
+- SblSsMgr's single-bit user queries read one bit of the cached QA flags
+  (0x810065c8). Unlike NP test, none consults the update token:
+
+  | Query | Byte | Bit |
+  |---|---|---|
+  | KernelDebugForUser | 13 | 0 |
+  | AllDebugMenuDisplay | 12 | 1 |
+  | LimitedDebugMenuDisplay | 6 | 1 |
+  | MinimumDebugMenuDisplay | 15 | 0 |
+  | ScreenShotAlways | 6 | 1 |
+  | NonQAPup | 15 | 0 |
+  | ForceUpdate | 15 | 1 |
+  | NpFullTest | 6 | 1 |
 - `vshSblUtMgrHasComTestFlag` reads byte 0x81013a61, which only the token
   parser writes. It therefore follows D40.
 - `vshSblSsIsDevelopmentMode` (0x81001da4) gives 0 to non-system callers.

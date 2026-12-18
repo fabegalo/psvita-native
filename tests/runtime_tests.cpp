@@ -2990,6 +2990,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(query(0x3f38,0x72168c6e,"sceSblQafMgrIsAllowNpFullTest")==1,"NP full test reads QA byte 6 bit 1");
         ka.qa_flags[6]=1;check(query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==0,"only bit 1 of QA byte 6 counts");
         check(query(0x3f38,0x72168c6e,"sceSblQafMgrIsAllowNpFullTest")==0,"NP full test ignores QA byte 6 bit 0");
+        {
+            // SblSsMgr single-bit QA queries: each reads exactly its {byte, bit}.
+            const std::vector<std::tuple<const char*,uint32_t,unsigned,unsigned>> bits{
+                {"sceSblQafManagerIsAllowKernelDebugForUser",0x3f40,13,0},{"sceSblQafMgrIsAllowAllDebugMenuDisplay",0x3f44,12,1},
+                {"sceSblQafMgrIsAllowLimitedDebugMenuDisplay",0x3f48,6,1},{"sceSblQafMgrIsAllowMinimumDebugMenuDisplay",0x3f4c,15,0},
+                {"sceSblQafMgrIsAllowScreenShotAlways",0x3f50,6,1},{"sceSblQafMgrIsAllowNonQAPup",0x3f54,15,0},{"sceSblQafMgrIsAllowForceUpdate",0x3f58,15,1}};
+            const auto saved=ka.qa_flags;
+            for(auto [name,at,byte,bit]:bits){
+                ka.qa_flags.fill(0xff);ka.qa_flags[byte]&=uint8_t(~(1u<<bit));const bool clear=query(at,at,name)==0;
+                ka.qa_flags.fill(0);ka.qa_flags[byte]=uint8_t(1u<<bit);
+                check(clear&&query(at,at,name)==1,(std::string(name)+" reads only its QA bit").c_str());
+            }
+            ka.qa_flags=saved;
+        }
         ka.qa_flags[15]=0;ka.qa_flags[6]=0;
         ka.tm0_absent.emplace(std::set<std::string>{"utoken/utoken.dat"});
         check(query(0x3038,0x8,"vshSblUtMgrHasComTestFlag")==0,"an absent token leaves the COM test flag clear");ka.tm0_absent.reset();

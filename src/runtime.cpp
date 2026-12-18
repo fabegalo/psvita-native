@@ -2739,8 +2739,20 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         result=(kernel_objects->qa_flags[15]&1u)||update_token_flag(*this,c,im.nid)?1u:0u;
     }
     else if(n=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")result=(kernel_objects->qa_flags[13]>>1)&1u;
-    // SblSsMgr 3.74 0x810008dc: bit 1 of cached QA flag byte 6, with no update token check.
-    else if(n=="sceSblQafMgrIsAllowNpFullTest")result=(kernel_objects->qa_flags[6]>>1)&1u;
+    // SblSsMgr 3.74 user queries that only read one bit of the cached QA flags (0x810065c8), with no update token check:
+    // {byte, bit} per export address.
+    else if(static const std::map<std::string,std::pair<unsigned,unsigned>> qa_bits{
+                {"sceSblQafManagerIsAllowKernelDebugForUser",{13,0}}, // 0x810007c4
+                {"sceSblQafMgrIsAllowAllDebugMenuDisplay",{12,1}},    // 0x81000804
+                {"sceSblQafMgrIsAllowLimitedDebugMenuDisplay",{6,1}}, // 0x81000824
+                {"sceSblQafMgrIsAllowMinimumDebugMenuDisplay",{15,0}},// 0x81000844
+                {"sceSblQafMgrIsAllowScreenShotAlways",{6,1}},        // 0x81000864
+                {"sceSblQafMgrIsAllowNonQAPup",{15,0}},               // 0x81000884
+                {"sceSblQafMgrIsAllowForceUpdate",{15,1}},            // 0x810008a4
+                {"sceSblQafMgrIsAllowNpFullTest",{6,1}}};             // 0x810008dc
+            qa_bits.contains(n)){
+        auto [byte,bit]=qa_bits.at(n);result=(kernel_objects->qa_flags[byte]>>bit)&1u;
+    }
     else if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
     else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){

@@ -2,6 +2,13 @@
 
 ## Checks available now
 
+The CI builds with MSVC (`cmake -S . -B build -A x64`, then
+`cmake --build build --config Release` and `ctest -C Release`). MSVC stops at
+128 nested blocks, and an `else if` chain counts as nesting. The repository
+test `test_service_dispatch_stays_within_msvc_nesting` therefore fails when any
+brace scope in `src/*.cpp` reaches 64 `else` links. `service_call` reached 152 at
+0fb3615, which caused C1061.
+
 `python -m unittest discover -s tests -v` checks repository/dependency hashes,
 links and strict ELF/SELF boundaries, including inventory-only unsupported flags
 and variable imports. `cmake --build build --parallel 3` and

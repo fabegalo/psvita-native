@@ -41,6 +41,35 @@ def validate_lock(lock):
                     raise ValueError("Integrated license must have a SHA-256")
 
 
+def longest_else_chain(source):
+    """Most `else` links in one brace scope. MSVC counts each `else if` of a chain as a nested block and stops at 128
+    (C1061), which clang does not enforce."""
+    stack, longest, i, n = [0], 0, 0, len(source)
+    while i < n:
+        if source.startswith("//", i):
+            i = source.find("\n", i)
+            i = n if i < 0 else i
+            continue
+        if source.startswith("/*", i):
+            i = source.index("*/", i) + 2
+            continue
+        ch = source[i]
+        if ch in "\"'":
+            i += 1
+            while source[i] != ch:
+                i += 2 if source[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "{":
+            stack.append(0)
+        elif ch == "}":
+            longest = max(longest, stack.pop())
+        elif source.startswith("else", i) and not (source[i - 1].isalnum() or source[i - 1] == "_") and not (source[i + 4].isalnum() or source[i + 4] == "_"):
+            stack[-1] += 1
+        i += 1
+    return max(longest, *stack)
+
+
 class RepositoryChecks(unittest.TestCase):
     def test_lock(self):
         lock = json.loads((ROOT / "deps.lock.json").read_text(encoding="utf-8"))
@@ -87,6 +116,13 @@ class RepositoryChecks(unittest.TestCase):
                     path = (document.parent / target).resolve()
                     self.assertTrue(path.is_relative_to(ROOT), "Link escapes repository")
                     self.assertTrue(path.is_file(), "Local link target does not exist")
+
+    def test_service_dispatch_stays_within_msvc_nesting(self):
+        self.assertEqual(longest_else_chain("void f(){if(a){}else if(b){}else{}}"), 2)
+        self.assertEqual(longest_else_chain('void f(){/* else */ s="else"; // else\n}'), 0)
+        for path in sorted((ROOT / "src").glob("*.cpp")):
+            with self.subTest(path=path.name):
+                self.assertLess(longest_else_chain(path.read_text(encoding="utf-8")), 64)
 
     def test_runtime_has_no_host_network(self):
         # D36: the logical console's SceNetPs stack is internal; the runtime never opens host sockets.

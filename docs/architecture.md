@@ -2025,6 +2025,34 @@ The following stop because they are not modelled:
 
 ### Shared runtime execution
 
+How a service call is dispatched. `Machine::service_call` resolves bindings
+first, then the import at the PC, keeping its library and NID identity. It
+copies the D39 user paths and resolves them through FIOS once. It then offers
+the call to eight service groups, in the original branch order:
+1. modules;
+2. ThreadMgr objects;
+3. ThreadMgr scheduling;
+4. profile;
+5. network;
+6. AppMgr and RegMgr;
+7. libkernel and I/O;
+8. process and devices.
+
+Each group is a contiguous segment of the former single chain, moved verbatim.
+Branches that share an import name with extra conditions (`sceIoOpen`, for
+example) therefore keep their precedence. A group returns false when none of its
+branches matches, and the call then stops as an unimplemented import.
+
+A handled call ends in exactly one of these ways:
+- it leaves `result` for the shared epilogue, which writes r0 and returns to LR;
+- it sets `service_redirected` after `finish_service`, a wait or thread switch
+  that parks the PC on the import stub, or a guest callback (`call_guest`); the
+  epilogue then leaves PC, LR and the registers untouched;
+- it faults.
+
+Only `service_call` runs the epilogue. Keeping each group's chain short keeps
+MSVC below its block-nesting limit (C1061).
+
 The Windows runtime executes two unchanged VitaSDK homebrews through offline
 native C++ generated from their original ARM/Thumb instructions. It owns one
 application thread and separate dependency-initialization threads, memory regions,

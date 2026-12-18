@@ -488,6 +488,30 @@ the same guest state, close, return, save/reload and repeated cycles. Record whi
 threads/services run during suspension and verify clocks/audio/graphics at matched
 boundaries. A newly started app after returning to shell is a failed resume test.
 
+Reruns of the original Shell use a copy of the console profile:
+`.local/consoles/pch-1000-run`, passed with `--clock-store --registry-store
+--idstorage --emmc --snvs --tm0 --media --ur0 --vd0`.
+
+Last local run, 2026-12-17, MSVC/clang build at adfdf0f:
+- AppMgr's shell watchdog expired at 34.9 guest seconds and 23.9 million
+  instructions.
+- Guest time is the host clock (D11), and software GXM took 11.6 s of it.
+- The main thread was alive: 459 vblank waits and 670 controller reads.
+- The Shell had not yet reached its `sceAppMgrReceiveShellEventNum` refresh
+  loop.
+
+Next decision (not taken):
+- (a) Do not charge the guest clock for host time spent inside services that
+  are instantaneous or run in parallel hardware on the console, such as
+  software GXM rasterisation.
+- (b) Derive guest time from executed guest work, which is deterministic but
+  needs separate pacing for display and audio.
+- (c) Keep the host clock and make execution fast enough for the boot to fit in
+  AppMgr's 30 s.
+
+Disabling or extending the watchdog is excluded, since it would simulate a
+result.
+
 Console `ur0:` (D34): `run --ur0` (default `.local/consoles/pch-1000/ur0/`)
 creates an empty partition and `ur0.entries` only when both are absent. It refuses
 an incomplete partition and never repairs one. Own regressions cover:

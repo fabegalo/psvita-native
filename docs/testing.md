@@ -547,6 +547,17 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+Service dispatch contract. The `runtime-tests` cover:
+- a binding redirects the PC to its native export;
+- a normal completion writes r0 and returns to LR, with the other registers
+  untouched;
+- a wait parks the PC on the stub, writes no result and clears the redirect
+  flag;
+- an import that no group handles stops with the registers untouched.
+
+D41 is also checked across processes: a thread of another process reads the
+same console version.
+
 Blocking message-pipe receive. The `runtime-tests` cover:
 - queueing on an empty ring;
 - a try-receive failing behind a queued receiver;

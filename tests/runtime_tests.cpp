@@ -1954,6 +1954,28 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(svc(a,0x3014,cv)==0&&!conds.kernel_objects->conds.contains(int(cv))&&svc(a,0x3014,cv)==0xc00281a1u,"an idle cond is deleted once");
     }
     {
+        // Service dispatch contract (Machine::service_call over the eight service groups): bindings redirect the PC,
+        // a normal completion writes r0 and returns to LR, a wait leaves PC and registers on the stub with no result,
+        // and an import that no group handles stops without touching the registers.
+        Machine dispatch;dispatch.map(0x1000,4096,6);
+        dispatch.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x0fb972f9,"sceKernelGetThreadId"});
+        dispatch.imports.emplace(0x3010,Import{0x3010,0x859a24b1,0xdeadbeef,"sceTestServiceNoGroupHandles"});
+        dispatch.imports.emplace(0x3020,Import{0x3020,0x859a24b1,0x6d212bac,"_sceKernelWaitSema"});
+        dispatch.bindings.emplace(0x3030,0x2001);
+        const int waiter=dispatch.create_thread(0x2001,4096,0x60);dispatch.current=waiter;
+        Cpu call;call.r[15]=0x3000;call.r[14]=0x4001;call.r[1]=0x55;
+        check(dispatch.service(call)&&call.r[0]==uint32_t(waiter)&&call.r[15]==0x4001&&call.r[1]==0x55,"a normal completion writes r0 and returns to LR");
+        call.r[15]=0x3030;check(dispatch.service(call)&&call.r[15]==0x2001,"a binding redirects the PC to its native export");
+        call.r[15]=0x3010;call.r[0]=0x77;bool stopped=false;std::string reason;
+        try{dispatch.service(call);}catch(const Fault& error){stopped=true;reason=error.what();}
+        check(stopped&&reason.find("unimplemented import: sceTestServiceNoGroupHandles")!=std::string::npos&&call.r[0]==0x77&&call.r[15]==0x3010,
+              "an import no group handles stops with the registers untouched");
+        dispatch.semaphores[900]=Machine::Semaphore{"s",0,0,0,1};
+        call.r[15]=0x3020;call.r[14]=0x4001;call.r[0]=900;call.r[1]=1;call.r[2]=0;
+        check(dispatch.service(call)&&call.r[15]==0x3020&&call.r[0]==900&&dispatch.threads.at(waiter).state==Thread::waiting&&!dispatch.service_redirected,
+              "a wait parks the PC on the stub, writes no result and clears the redirect flag");
+    }
+    {
         // D41: SceModulemgr 3.74 sceKernelGetSystemSwVersion (0x810086e4 / 0x81003d10) over the console's version record.
         Machine version;version.map(0x1000,4096,6);
         version.imports.emplace(0x3000,Import{0x3000,0xeaed1616,0x5182e212,"sceKernelGetSystemSwVersion"});
@@ -1975,6 +1997,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!query(0x1100)&&version.read(0x1100,4)==0x28&&std::string(reinterpret_cast<const char*>(version.ptr(0x1104,0x1c)))=="3.65"&&
               !version.read(0x1104+5,4)&&!version.read(0x111c,4)&&version.read(0x1120,4)==0x03650011u&&!version.read(0x1124,4),
               "the 0x28-byte result holds the BCD string, zero padding, the raw word and 0");
+        {
+            // One version per logical console: a thread of another process reads the same word.
+            const int other=version.create_thread(0x2001,4096,0x60);version.kernel_objects->thread_process[other]=2;
+            const int saved=version.current;version.current=other;version.write(0x1100,0x28,4);
+            check(!query(0x1100)&&version.read(0x1120,4)==0x03650011u,"every process reads the console's version");version.current=saved;
+        }
         version.kernel_objects->system_version=0x10000000u;query(0x1100);
         check(std::string(reinterpret_cast<const char*>(version.ptr(0x1104,0x1c)))=="10.00","the major uses both BCD nibbles");
     }

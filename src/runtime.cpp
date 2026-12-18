@@ -1220,11 +1220,12 @@ uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint6
 }
 void Machine::memory_barrier(){std::atomic_thread_fence(std::memory_order_seq_cst);barriers++;}
 std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i++){auto c=read(a+i,1);if(!c)return s;s+=char(c);}throw Fault("guest string exceeds bound");}
-static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view){
+static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view,uint32_t alignment=4096){
     auto& memory=m.memory;
     auto& next_memory=m.next_memory;
     if(!size||size>128*1024*1024)throw Fault("invalid main memory allocation size");
-    uint64_t candidate=next_memory;
+    const uint64_t mask=uint64_t(alignment)-1;
+    uint64_t candidate=(uint64_t(next_memory)+mask)&~mask;
     while(candidate+size<=0xa0000000ull){
         auto overlap=std::find_if(memory.begin(),memory.end(),[&](const auto& region){
             return candidate<uint64_t(region.base)+region.size&&uint64_t(region.base)<candidate+size;
@@ -1236,7 +1237,7 @@ static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view)
             if(candidate==next_memory)next_memory=uint32_t((candidate+size+4095)&~uint64_t(4095));
             return uint32_t(candidate);
         }
-        candidate=(uint64_t(overlap->base)+overlap->size+4095)&~uint64_t(4095);
+        candidate=(uint64_t(overlap->base)+overlap->size+mask)&~mask;
     }
     throw Fault("allocation exceeds PCH-1000 main memory budget");
 }
@@ -1860,8 +1861,12 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             if(name.empty()||name.size()>31||kernel_objects->named_blocks.contains(name))fault(r[15],r[0],"ambiguous or invalid shared block name");
         }
         uint32_t a;
+        // Sysmem 3.74 virtual alignment (0x8100b9a4, round-up 0x8100b5b8) without an alignment option: the largest power
+        // of two not above the size, kept between the 4 KiB granule and 1 MiB.
+        uint32_t alignment=0x100000;
+        while(alignment>0x1000&&alignment>r[2])alignment>>=1;
         if(cdram)a=allocate_cdram(r[2]);
-        else a=allocate(r[2]);
+        else a=allocate_main(*this,r[2],6,false,alignment);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
         if(r[3]&&!plain_option){
             shared.source=id;

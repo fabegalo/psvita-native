@@ -758,6 +758,9 @@ with attr 0 or PHYCONT 0x200000; any other attribute stops.
   without an option, and no name is published.
 - SceShell allocates its SceScreenShotBuffer (0x0c208060, 0x1fe000 bytes) this
   way.
+- Main-memory blocks are virtually aligned as by 0x8100b9a4, without an
+  alignment option: the largest power of two not above the size, between 4 KiB
+  and 1 MiB.
 - Gap: the firmware's zero-fill policy reads an uninitialised stack word
   (0x810083bc). This affects option-less allocations too.
 

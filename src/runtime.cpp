@@ -1835,7 +1835,17 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if((!cdram&&!main_rw)||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/alignment unsupported");
         std::string name;
         KernelObjects::NamedBlock shared{};
-        if(r[3]){
+        // Sysmem 3.74 core 0x81008274 copies 0x14 option bytes, then dispatches on opt->size. A 0x14-byte option allows
+        // attr 0x4, 0x4000, 0x200000 and 0x1000000 (forbidden mask 0xfedfbffb). PHYCONT 0x200000 alone reads no other
+        // field and only makes 0x8100ac6c set block flag 0x100: one physically contiguous descriptor (0x8100a860), with
+        // the same type entry, partition, virtual alignment, UID and base as without an option, and no name published.
+        const bool plain_option=r[3]&&read(r[3],4)==0x14;
+        if(plain_option){
+            ptr(r[3],0x14);
+            const uint32_t attributes=read(r[3]+4,4);
+            if(!main_rw||(attributes&~0x200000u))fault(r[15],attributes,"memory block option other than PHYCONT on main memory is not audited");
+        }
+        if(r[3]&&!plain_option){
             // Sysmem 3.74 0x810085da copies the access mask and eight capability words.
             // 0x8100aca4 selects sharing. The 3.74 type table maps USER_MAIN_RW
             // to 0x0cb0d060 at 0x810292cc and CDRAM to 0x09c08060 at 0x8102921c.
@@ -1853,7 +1863,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(cdram)a=allocate_cdram(r[2]);
         else a=allocate(r[2]);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
-        if(r[3]){
+        if(r[3]&&!plain_option){
             shared.source=id;
             kernel_objects->named_blocks.emplace(name,shared);
         }

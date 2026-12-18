@@ -750,6 +750,17 @@ acquire process-owned UIDs mapping the same bytes. Close uses the FreeMemBlock
 path as at 0x81009d94. Writable views, conflicting registrations and owner
 teardown with outstanding views still stop explicitly.
 
+A 0x14-byte option on a main-memory type (Sysmem core 0x81008274) is accepted
+with attr 0 or PHYCONT 0x200000; any other attribute stops.
+- PHYCONT reads no other option field. Its only effect is block flag 0x100
+  (0x8100ac6c), so the backing is one physically contiguous range (0x8100a860).
+- The type entry, partition, virtual alignment, UID and base are the same as
+  without an option, and no name is published.
+- SceShell allocates its SceScreenShotBuffer (0x0c208060, 0x1fe000 bytes) this
+  way.
+- Gap: the firmware's zero-fill policy reads an uninitialised stack word
+  (0x810083bc). This affects option-less allocations too.
+
 ### D21 — GXM notification memory (approved 2026-12-13)
 
 Selective HLE models the notification allocation in the existing Machine rather

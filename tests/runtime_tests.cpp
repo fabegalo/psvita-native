@@ -564,6 +564,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(open(0x20)==0x80020005&&open(0x10)==0x8002450a,"Sysmem validates access before lookup");
         auto local=alloc(0);
         check(open(0x10)==0x8002450a&&!close(local),"a private label does not publish a named block");
+        // SceShell's SceScreenShotBuffer: a 0x14-byte option with PHYCONT 0x200000 is a private block, nothing published.
+        sys.write(0x1300,0x14,4);sys.write(0x1304,0x200000,4);sys.write(0x1308,0,4);sys.write(0x130c,0,4);sys.write(0x1310,0,4);
+        auto contiguous=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c208060,0x1fe000,0x1300);
+        check(int(contiguous)>0&&base(contiguous)&&k.named_blocks.empty()&&open(0x10)==0x8002450a&&!close(contiguous),"a PHYCONT option allocates a private block");
+        sys.write(0x1304,0x4,4);
+        bool option_stopped=false;try{call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c208060,0x1fe000,0x1300);}catch(const Fault&){option_stopped=true;}
+        check(option_stopped,"other 0x14-byte option attributes stop");
         sys.write(0x1100,64,4);sys.write(0x1104,0x4020,4);sys.write(0x1114,0x10,4);
         sys.write(0x1114,0x30,4);
         auto surface=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x09408060,0xc0000,0x1100);

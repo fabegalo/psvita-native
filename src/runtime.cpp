@@ -1530,21 +1530,23 @@ bool Machine::service(Cpu& c){
     }
     return handled;
 }
-bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
-    auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
-    auto& im=found->second;auto& n=im.name;auto&r=c.r;uint32_t result=0;
-    // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
-    // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
-    // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
-    std::array<std::string,2> io_path;std::array<bool,2> io_terminated{};
-    if(n=="sceIoOpen"||n=="_sceIoOpen"||n=="_sceIoGetstat"||n=="_sceIoMkdir"||n=="_sceIoRemove"||n=="_sceIoRmdir"||n=="_sceIoSync"||n=="_sceIoRename"||
-       n=="_sceIoDopen")
-        for(unsigned k=0;k<(n=="_sceIoRename"?2u:1u);k++){
-            if(!r[k])continue;
-            for(unsigned i=0;i<0x400;i++){auto byte=read(r[k]+i,1);if(!byte){io_terminated[k]=true;break;}io_path[k]+=char(byte);}
-            if(io_terminated[k])io_path[k]=resolve_user_path(*this,c,im.nid,io_path[k]);
-        }
-    auto user_path=[&](unsigned k){return r[k]?io_path[k]:string(r[k]);};
+// Service dispatch contract. service_call resolves bindings, then the import at the PC (identity: library and NID as
+// prepared), copies and FIOS-resolves the D39 user paths once, and offers the call to each group below in the original
+// chain order; the first group with a matching branch handles it and returns true, a group without one returns false.
+// A handled call ends in exactly one of these ways, and only service_call's epilogue resumes the caller:
+// - normal completion: the branch leaves its return code in `result`; the epilogue writes r0 and returns to LR;
+// - redirected: the branch already finished the call (finish_service), parked the thread on the import stub (waits,
+//   thread switches, re-entry after callbacks) or entered a guest callback (call_guest); service_redirected is set and
+//   the epilogue leaves PC, LR and the registers as the branch left them;
+// - failure: fault() throws, and nothing is written back.
+// No call matched by any group stops as an unimplemented import.
+struct Machine::ServiceCall {Import& import;std::array<std::string,2> io_path{};std::array<bool,2> io_terminated{};uint32_t result=0;};
+#define PSVN_SERVICE_LOCALS [[maybe_unused]] auto& im=call.import;[[maybe_unused]] auto& n=im.name;[[maybe_unused]] auto& r=c.r;\
+    [[maybe_unused]] uint32_t& result=call.result;[[maybe_unused]] auto& io_path=call.io_path;[[maybe_unused]] auto& io_terminated=call.io_terminated;\
+    [[maybe_unused]] auto user_path=[&](unsigned k){return r[k]?call.io_path[k]:string(r[k]);};
+// Service group 1/8: registry system parameters, SceSysmodule, GXM, libkernel registration, ModuleMgr and process parameters.
+bool Machine::services_modules(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
     if(n=="sceRegMgrSystemParamGetInt"||n=="sceRegMgrUtilityGetInt"){
         auto parameter=kernel_objects->registry_parameters.find(r[0]);
         if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified firmware binding; explicit setting context is required");
@@ -1710,7 +1712,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             if((*slot)->render_info)std::memcpy(ptr(r[1]+8,0x40,true),(*slot)->render_info->data(),0x40);
         }
     }
-    else if(n=="sceKernelAllocMemBlock"){
+    else return false;
+    return true;
+}
+
+// Service group 2/8: SysMem blocks, system version (D41), ThreadMgr mutexes, conds, lwmutexes, lwconds, semaphores, message pipes and event flag creation.
+bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
         bool main_rw=r[1]==0x0c20d060u||r[1]==0x0c208060u;
         if((!cdram&&!main_rw)||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/alignment unsupported");
@@ -2309,7 +2318,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
         int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
     }
-    else if(n=="_sceRtcGetCurrentTick"){
+    else return false;
+    return true;
+}
+
+// Service group 3/8: RTC, callbacks, threads, module open/load/start, kernel lwmutex/lwcond waits, timers, event flags, power and QA flags.
+bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="_sceRtcGetCurrentTick"){
         // RTC 3.74: UTC base tick + system time, copied out as 8 bytes; a null output reaches the kernel check.
         if(!r[0])result=0x80251001u;
         else{
@@ -2754,7 +2770,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             qa_bits.contains(n)){
         auto [byte,bit]=qa_bits.at(n);result=(kernel_objects->qa_flags[byte]>>bit)&1u;
     }
-    else if(n=="sceKernelGetThreadId")result=current;
+    else return false;
+    return true;
+}
+
+// Service group 4/8: thread/process ids, I/O priorities, AppMgr program queries, clocks, model and VshBridge console profile queries.
+bool Machine::services_profile(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
     else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){
         // IoFileMgr 3.74 0x8101819c / 0x81011a34: ordinary guest thread state, then ACMgr capability bits 2/3.
@@ -3073,7 +3096,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             }
         }
     }
-    else if(n=="_sceKernelGetRandomNumber"){
+    else return false;
+    return true;
+}
+
+// Service group 5/8: random numbers, GcAuthMgr, SceNetPs sockets and controls (D36/D37) and DIP switches.
+bool Machine::services_network(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="_sceKernelGetRandomNumber"){
         // SblSsMgr 3.74: copy the 8-byte option, fill a zeroed 64-byte buffer with `size` hardware random
         // bytes (host CSPRNG here), then copy option[0] bytes out even when the fill was refused.
         const uint32_t length=read(r[2],4);ptr(r[2],8);
@@ -3403,7 +3433,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         if(r[0]>0xff||(privileged&&!((*capability)[0]&0x40)))result=0x80021001u;
         else result=(kernel_objects->dip_switches[r[0]/32]>>(r[0]%32))&1u;
     }
-    else if(n=="_sceAppMgrConvertVs0UserDrivePath"){
+    else return false;
+    return true;
+}
+
+// Service group 6/8: AppMgr shell/display/mount/path services, RegMgr keys and IoFileMgr remove/rmdir/sync/rename.
+bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="_sceAppMgrConvertVs0UserDrivePath"){
         // AppMgr 3.74 0x81034440 copies options and the bounded input before core 0x81018120.
         ptr(r[3],16);std::string path;
         if(r[0])for(unsigned i=0;i<0x124;i++){auto byte=read(r[0]+i,1);if(!byte)break;path+=char(byte);}
@@ -3986,7 +4023,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         else application_status(*this,c,im.nid,size_t(slot),status);
         if(r[1])std::memcpy(ptr(r[1],128,true),status.data(),128);
     }
-    else if(n=="sceKernelIsGameBudget"){
+    else return false;
+    return true;
+}
+
+// Service group 7/8: budget, TLS, Clib, TTYs and IoFileMgr open/read/write/stat/devctl.
+bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(n=="sceKernelIsGameBudget"){
         if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
         // Processmgr 3.74 compares the calling process descriptor to its built-in full-game descriptor.
         result=process_budget==ProcessBudget::full_game;
@@ -4411,7 +4455,14 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
     }
-    else if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
+    else return false;
+    return true;
+}
+
+// Service group 8/8: process time, power locks, process/thread exit, display, controller and audio.
+bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
+    PSVN_SERVICE_LOCALS
+    if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
     else if(n=="sceKernelPowerLock"||n=="sceKernelPowerUnlock"){
         if(r[0]||!threads.contains(current))fault(r[15],im.nid,"unsupported power lock type/calling thread");
@@ -4568,10 +4619,29 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
         fault(r[15],im.nid,"host audio adapter unavailable");
 #endif
     }
+    else return false;
+    return true;
+}
+#undef PSVN_SERVICE_LOCALS
+bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
+    auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
+    auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
+    // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
+    // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
+    // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
+    auto& io_path=call.io_path;auto& io_terminated=call.io_terminated;
+    if(n=="sceIoOpen"||n=="_sceIoOpen"||n=="_sceIoGetstat"||n=="_sceIoMkdir"||n=="_sceIoRemove"||n=="_sceIoRmdir"||n=="_sceIoSync"||n=="_sceIoRename"||
+       n=="_sceIoDopen")
+        for(unsigned k=0;k<(n=="_sceIoRename"?2u:1u);k++){
+            if(!r[k])continue;
+            for(unsigned i=0;i<0x400;i++){auto byte=read(r[k]+i,1);if(!byte){io_terminated[k]=true;break;}io_path[k]+=char(byte);}
+            if(io_terminated[k])io_path[k]=resolve_user_path(*this,c,im.nid,io_path[k]);
+        }
+    if(services_modules(c,call)||services_threadmgr_objects(c,call)||services_threadmgr_scheduling(c,call)||services_profile(c,call)||services_network(c,call)||services_appmgr_registry(c,call)||services_libkernel_io(c,call)||services_process_devices(c,call)){}
     else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
     c.exclusive=false;
     if(service_redirected){service_redirected=false;return true;}
-    r[0]=result;r[15]=r[14];return true;
+    r[0]=call.result;r[15]=r[14];return true;
 }
 void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> arguments,GuestReturn next){
     if(!function)fault(c.r[15],0,"HLE service guest callback is null");

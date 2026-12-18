@@ -107,6 +107,16 @@ struct Machine {
     [[noreturn]] void fault(uint32_t pc,uint32_t raw,const char* reason);
     bool service(Cpu& c);
     bool service_call(Cpu& c);
+    // service_call offers each import to these groups in order (runtime.cpp states the handler contract).
+    struct ServiceCall;
+    bool services_modules(Cpu& c,ServiceCall& call);
+    bool services_threadmgr_objects(Cpu& c,ServiceCall& call);
+    bool services_threadmgr_scheduling(Cpu& c,ServiceCall& call);
+    bool services_profile(Cpu& c,ServiceCall& call);
+    bool services_network(Cpu& c,ServiceCall& call);
+    bool services_appmgr_registry(Cpu& c,ServiceCall& call);
+    bool services_libkernel_io(Cpu& c,ServiceCall& call);
+    bool services_process_devices(Cpu& c,ServiceCall& call);
     // Pages (4 KiB) that hold an import or binding stub. imports and bindings only grow, so the filter is rebuilt
     // whenever their combined size changes; a clear bit proves the address is neither, a set bit takes the full lookup.
     std::vector<uint64_t> service_pages;size_t service_pages_keys=size_t(-1);

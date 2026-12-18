@@ -2419,6 +2419,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30ec;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
     check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
           "without a network time update the kernel reports 0x80251002 and the 1980 tick");
+    model_query.imports.emplace(0x30f8,Import{0x30f8,0x3503487e,0xbf639b21,"_sceRtcGetCurrentDebugNetworkTick"});
+    model_cpu.r[15]=0x30f8;model_cpu.r[0]=0;model_query.service(model_cpu);check(model_cpu.r[0]==0x80251001u,"debug network tick rejects a null output");
+    model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30f8;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
+          "the debug network tick is unset as well: 0x80251002 and the 1980 tick");
     model_query.imports.emplace(0x30bc,Import{0x30bc,0x3503487e,0x0fc8ac41,"_sceRtcConvertLocalTimeToUtc"});
     auto to_utc=[&](uint32_t local,uint32_t utc){model_cpu.r[15]=0x30bc;model_cpu.r[0]=local;model_cpu.r[1]=utc;model_query.service(model_cpu);return model_cpu.r[0];};
     auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};

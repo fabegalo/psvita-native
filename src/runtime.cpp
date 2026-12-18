@@ -2458,11 +2458,12 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             uint64_t tick=*kernel_objects->rtc_base_tick+microseconds;ptr(r[0],8,true);write(r[0],uint32_t(tick),4);write(r[0]+4,uint32_t(tick>>32),4);
         }
     }
-    else if(n=="_sceRtcGetCurrentNetworkTick"){
-        // RTC 3.74 0x81006888 -> ksceRtcGetCurrentNetworkTick 0x81001be0. Module start (0x81001562)
-        // clears the network and debug-network valid flags (+0x78, +0xf0); only the vshbridge setters
-        // set them, and none is implemented, so both stay clear. The kernel then stores the 1980-01-01
-        // tick (literal 0x81001c98) and returns 0x80251002; the user wrapper copies it out regardless.
+    else if(n=="_sceRtcGetCurrentNetworkTick"||n=="_sceRtcGetCurrentDebugNetworkTick"){
+        // RTC 3.74 0x81006888 -> ksceRtcGetCurrentNetworkTick 0x81001be0 and 0x81006931 ->
+        // ksceRtcGetCurrentDebugNetworkTick 0x81001ca0. Module start (0x81001562) clears the network and
+        // debug-network valid flags (+0x78, +0xf0); only the vshbridge setters set them, and none is
+        // implemented, so both stay clear. Either kernel function then stores the 1980-01-01 tick (literals
+        // 0x81001c98, 0x81001d00) and returns 0x80251002; the user wrappers copy it out regardless.
         if(!r[0])result=0x80251001u;
         else{ptr(r[0],8,true);write(r[0],0xb3a14000u,4);write(r[0]+4,0x00dddef8u,4);result=0x80251002u;}
     }

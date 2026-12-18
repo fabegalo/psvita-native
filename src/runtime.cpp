@@ -1537,7 +1537,8 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
     // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
     // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
     std::array<std::string,2> io_path;std::array<bool,2> io_terminated{};
-    if(n=="sceIoOpen"||n=="_sceIoOpen"||n=="_sceIoGetstat"||n=="_sceIoMkdir"||n=="_sceIoRemove"||n=="_sceIoRmdir"||n=="_sceIoSync"||n=="_sceIoRename")
+    if(n=="sceIoOpen"||n=="_sceIoOpen"||n=="_sceIoGetstat"||n=="_sceIoMkdir"||n=="_sceIoRemove"||n=="_sceIoRmdir"||n=="_sceIoSync"||n=="_sceIoRename"||
+       n=="_sceIoDopen")
         for(unsigned k=0;k<(n=="_sceIoRename"?2u:1u);k++){
             if(!r[k])continue;
             for(unsigned i=0;i<0x400;i++){auto byte=read(r[k]+i,1);if(!byte){io_terminated[k]=true;break;}io_path[k]+=char(byte);}
@@ -4338,6 +4339,7 @@ bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(boun
             }
         }
     }
+    else if(n=="_sceIoDopen")fault(r[15],im.nid,("directory open is not implemented: "+user_path(0)).c_str());
     else if(n=="_sceIoGetstat"){
         // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is

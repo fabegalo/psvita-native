@@ -1454,6 +1454,55 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.ur0.reset();fs::remove_all(base);
     }
     {
+        // IoFileMgr 3.74 sceIoDopen/sceIoDread/sceIoDclose on the exFAT ur0 partition (SceShell lists ur0:shell/whats_new).
+        namespace fs=std::filesystem;
+        const auto base=fs::temp_directory_path()/("psvn-dir-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(base/"ur0");std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 0 64 512 1 40 2 3\nroot 1 3\nnext 1\n";
+        auto& k=*ipc.kernel_objects;k.ur0=WritableMount::open(base/"ur0",fold_ascii);
+        auto& capability=k.processes.at(1).capability;const auto saved=capability;capability.emplace();(*capability)[0]=0x40;
+        unsigned at=0x7600;
+        auto call=[&](const char* name,std::initializer_list<uint32_t> args){
+            ipc.imports.insert_or_assign(at,Import{at,1,1,name});unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
+            endpoint.r[15]=at;ipc.service(endpoint);at+=4;return endpoint.r[0];
+        };
+        auto path=[&](const char* text){std::memcpy(ipc.ptr(0x30000,uint32_t(std::strlen(text)+1),true),text,std::strlen(text)+1);return 0x30000u;};
+        auto stopped=[&](auto&& operation){try{operation();}catch(const Fault&){return true;}return false;};
+        auto dirent=[&]{std::memset(ipc.ptr(0x30400,0x160,true),0,0x160);return 0x30400u;};
+        check(call("_sceIoMkdir",{path("ur0:shell"),6})==0&&call("_sceIoMkdir",{path("ur0:shell/whats_new"),6})==0,"SceShell creates its directories");
+        const auto empty=call("_sceIoDopen",{path("ur0:shell/whats_new"),0});
+        check(int(empty)>0&&k.directory_handles.contains(int(empty)),"an existing directory opens to a descriptor");
+        check(call("_sceIoDread",{empty,dirent()})==0&&call("_sceIoDread",{empty,dirent()})==0&&
+              std::all_of(ipc.ptr(0x30400,0x160),ipc.ptr(0x30400,0x160)+0x160,[](uint8_t b){return !b;}),"an empty exFAT directory has no \".\" or \"..\" and ends at once");
+        check(call("_sceIoRmdir",{path("ur0:shell/whats_new")})==0x80010010u,"rmdir of a directory open through sceIoDopen is EBUSY");
+        check(call("sceIoDclose",{empty})==0&&!k.directory_handles.contains(int(empty))&&call("_sceIoRmdir",{path("ur0:shell/whats_new")})==0,"dclose frees the descriptor and rmdir then succeeds");
+        check(stopped([&]{call("_sceIoDread",{empty,dirent()});}),"a closed descriptor stops at the unaudited PUID error");
+        // Slot order: "zz" is created before "aa" and listed first; a removed entry leaves a gap that is skipped.
+        auto create=[&](const char* name){const auto fd=call("_sceIoOpen",{path(name),0x602,6,0});call("sceIoClose",{fd});};
+        create("ur0:shell/zz");create("ur0:shell/gone");create("ur0:shell/aa");
+        check(call("_sceIoRemove",{path("ur0:shell/gone")})==0,"a removed entry leaves its slots free");
+        const auto listing=call("_sceIoDopen",{path("ur0:shell"),0});
+        std::vector<std::string> names;
+        for(int i=0;i<4&&call("_sceIoDread",{listing,dirent()})==1;i++){
+            names.push_back(ipc.string(0x30458));
+            if(names.back()=="zz")check(ipc.read(0x30400,4)==0x2006&&!ipc.read(0x30404,4)&&!ipc.read(0x30408,4)&&ipc.read(0x30410,2)==2000,
+                                        "a file dirent carries st_mode, a cleared st_attr, its size and the exFAT generated time");
+        }
+        check((names==std::vector<std::string>{"zz","aa"}),"entries come in physical slot order without dot entries");
+        check(call("_sceIoDread",{listing,dirent()})==0,"after the last entry the listing stays at its end");
+        std::memset(ipc.ptr(0x30400,0x160,true),0xaa,0x160);
+        check(stopped([&]{call("_sceIoDread",{listing,0x30400});}),"the end over a non-zero dirent depends on the FIOS gate and stops");
+        const auto file=call("_sceIoOpen",{path("ur0:shell/aa"),1,6,0});
+        check(call("_sceIoDread",{file,dirent()})==0x80010014u&&call("sceIoDclose",{file})==0x80010014u&&k.writable_handles.contains(int(file)),
+              "a file descriptor is ENOTDIR for dread and dclose and stays open");
+        call("sceIoClose",{file});
+        check(stopped([&]{call("_sceIoDopen",{path("ur0:shell/missing"),0});})&&stopped([&]{call("_sceIoDopen",{path("ur0:shell/aa"),0});}),
+              "open errors stop until the FIOS dir-open translation is audited");
+        check(stopped([&]{call("_sceIoDopen",{path("ur0:"),0});}),"the mount root stops");
+        k.directory_handles.at(int(listing)).owner=2;
+        check(stopped([&]{call("sceIoDclose",{listing});}),"another process's directory descriptor stops");
+        k.directory_handles.clear();capability=saved;k.ur0.reset();fs::remove_all(base);
+    }
+    {
         // D37 vd0 (FAT16 on sdstor0:int-lp-ign-vshdata) through the same IoFileMgr paths, with the SceShell ifstat.bin
         // sequence (0x8121494e load, 0x81214a0c save) and the D10 registry guard.
         namespace fs=std::filesystem;

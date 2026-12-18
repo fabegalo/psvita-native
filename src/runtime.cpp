@@ -330,6 +330,25 @@ static bool acmgr_allows(Machine& m,Cpu& c,uint32_t nid,uint32_t attribute,uint3
 // device mode 0x106 converted at the mounting thread's level, | 0x10). Its attr & 7 is 4 at levels 0x40/0x80 and 1 at
 // 0x10/0x20; both grant mask 1 at every level and mask 3 only at system level, so 4 models either.
 static constexpr uint32_t mount_root_attribute=4;
+// exFAT 3.74 stat fill 0x81001af8, shared by getstat (vop 14) and dread: st_mode from ACMgr table 0x81002814 (attr&7)
+// with 0x1000 for a directory or 0x2000 for a file, st_size from the stream, and the times in whole seconds (the
+// in-memory node keeps no sub-second part): ctime Create, atime LastAccessed (only set at creation), mtime LastModified.
+// IoFileMgr's user paths (flag 0) clear st_attr; st_private stays as it was.
+static void exfat_stat(const WritableMount& mount,const WritableMount::Entry& entry,uint8_t* stat){
+    static constexpr std::array<uint32_t,8> modes{0x186,0x106,0x186,0x106,0x106,0x104,0x006,0x004};
+    const uint32_t mode=modes[entry.attribute&7]|(entry.directory?0x1000u:0x2000u),attribute=0;
+    // A directory's size is its stream DataLength: whole clusters, never shrinking (D35).
+    const uint64_t size=mount.data_length(entry);
+    // FAT16 (D37, loader 0x81012b9c): DOS times keep even seconds, the access time is the creation date at
+    // midnight, and no time zone applies. A FAT directory's size is its chain (new: one cluster, 0x8100896a).
+    const bool fat=mount.volume.fat16();
+    auto seconds=[&](uint64_t tick){return tick-tick%(fat?2000000:1000000);};
+    const auto accessed=fat?entry.created-entry.created%86400000000ull:entry.created;
+    std::memcpy(stat,&mode,4);std::memcpy(stat+4,&attribute,4);std::memcpy(stat+8,&size,8);
+    for(auto [offset,tick]:{std::pair{0x10,entry.created},std::pair{0x20,accessed},std::pair{0x30,entry.modified}}){
+        const auto date=sce_datetime(seconds(tick));std::memcpy(stat+offset,date.data(),16);
+    }
+}
 static uint32_t vfs_mkdir(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
@@ -438,8 +457,8 @@ static uint32_t vfs_remove(Machine& m,Cpu& c,uint32_t nid,const std::string& pat
 }
 // IoFileMgr 3.74 rmdir worker 0x810066cc on a writable mount: parse (no components: 0), walk (a missing or read-refused
 // directory is ENOENT, a file used as a directory ENOTDIR), parent ACMgr mask 3 (EACCES) before the target lookup
-// (missing or read-refused: ENOENT), a file is ENOTDIR. No directory is ever opened with sceIoDopen on these mounts, so
-// the EBUSY branch (0x81006776) cannot apply. exfatfs 0x81004fb8: any entry besides "." and ".." is ENOTEMPTY
+// (missing or read-refused: ENOENT), a file is ENOTDIR. A directory held open by sceIoDopen (vnode[0x94] > 0) is EBUSY
+// 0x80010010 (0x81006776). exfatfs 0x81004fb8: any entry besides "." and ".." is ENOTEMPTY
 // 0x8001005a (exFAT 0x8100ee4c, FAT 0x8100f4d4); otherwise the entry set is deleted and the clusters freed.
 static uint32_t vfs_rmdir(Machine& m,Cpu& c,uint32_t nid,const VfsPath& target){
     if(auto error=unmounted_media(m,c,nid,target.device))return *error;
@@ -458,6 +477,9 @@ static uint32_t vfs_rmdir(Machine& m,Cpu& c,uint32_t nid,const VfsPath& target){
     const auto* existing=exfat_find(m,c,nid,mount,target.components);
     if(!existing||!acmgr_allows(m,c,nid,existing->attribute,1))return 0x80010002u;
     if(!existing->directory)return 0x80010014u;
+    const auto& directories=m.kernel_objects->directory_handles;
+    if(std::any_of(directories.begin(),directories.end(),[&](const auto& h){return h.second.device==target.device&&h.second.key==mount.key(target.components);}))
+        return 0x80010010u;
     const auto prefix=mount.key(target.components)+'/';
     if(std::any_of(mount.entries.begin(),mount.entries.end(),[&](const auto& entry){return entry.first.starts_with(prefix);}))return 0x8001005au;
     mount.remove_directory(target.components);
@@ -518,6 +540,9 @@ static uint32_t vfs_rename(Machine& m,Cpu& c,uint32_t nid,const std::string& fro
     const auto old_key=mount.key(source.components),new_key=mount.key(target),old_identity=source.device+':'+old_key;
     for(const auto& [key,lock]:k.file_locks)
         if(key==old_identity||key.starts_with(old_identity+'/'))m.fault(c.r[15],nid,"renaming a file with a flock record (0x81003a2c/0x81003b88) is not audited");
+    for(const auto& [fd,directory]:k.directory_handles)
+        if(directory.device==source.device&&(directory.key==old_key||directory.key.starts_with(old_key+'/')))
+            m.fault(c.r[15],nid,"renaming a directory held open by sceIoDopen is not audited");
     mount.rename(source.components,target);
     for(auto& [fd,handle]:k.writable_handles)
         if(handle.device==source.device&&(handle.key==old_key||handle.key.starts_with(old_key+'/')))handle.key=new_key+handle.key.substr(old_key.size());
@@ -573,6 +598,91 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
     const int fd=m.next_id++;
     k.writable_handles.emplace(fd,KernelObjects::WritableHandle{mount.key(target.components),flags&0x4103u,0,process_id(m,c),false,std::nullopt,target.device});
     return uint32_t(fd);
+}
+// IoFileMgr 3.74 directory open (user layer 0x81016844, core 0x81002dfc). The core takes one of two branches on a word
+// (0x8102100c) that iofilemgr never stores and whose writer is not established: the VFS worker 0x81007248 through
+// ksceIoDopen, or FIOS dir-open (Fios2 0x810025fd), which resolves overlays itself and translates its own errors. Only
+// what both branches return alike is served: a successful open of an existing ur0 directory whose path no overlay
+// changes. Worker order: parse, walk every component (0x81004bb8 flag 6: missing or read-refused ENOENT, a file used
+// as a directory ENOTDIR), ACMgr read check of the target (ENOENT), a file target ENOTDIR; then the file object
+// (vnode[0x94]++, which makes rmdir EBUSY) and exfatfs dopen 0x8100916c, which starts the iterator at the first slot.
+// The descriptor comes from the same per-process space as files; the per-process limit is not modelled.
+static uint32_t vfs_dopen(Machine& m,Cpu& c,uint32_t nid,const std::string& raw,const std::string& path){
+    if(raw!=path)m.fault(c.r[15],nid,("directory open through a FIOS overlay depends on the unaudited FIOS gate: "+raw).c_str());
+    auto failed=[&](uint32_t error)->uint32_t{
+        char text[96];std::snprintf(text,sizeof text,"directory open error 0x%08x: the FIOS dir-open translation is not audited: ",error);
+        m.fault(c.r[15],nid,(text+path).c_str());
+    };
+    VfsPath target;
+    if(auto error=parse_vfs_path(path,target))return failed(error);
+    if(auto error=unmounted_media(m,c,nid,target.device))return failed(*error);
+    if(target.components.empty())m.fault(c.r[15],nid,("directory open of a mount root (parse result without components) is not audited: "+path).c_str());
+    auto& mount=writable_mount(m,c,nid,target,"directory open");
+    if(mount.volume.fat16())m.fault(c.r[15],nid,"FAT16 directory reads (0x8100f580) are not audited");
+    exfat_check_path(m,c,nid,target.components);
+    const WritableMount::Entry* entry=nullptr;
+    for(std::size_t depth=1;depth<=target.components.size();depth++){
+        entry=exfat_find(m,c,nid,mount,{target.components.begin(),target.components.begin()+depth});
+        if(!entry)return failed(0x80010002u);
+        if(depth<target.components.size()&&!entry->directory)return failed(0x80010014u);
+        if(!acmgr_allows(m,c,nid,entry->attribute,1))return failed(0x80010002u);
+    }
+    if(!entry->directory)return failed(0x80010014u);
+    const int fd=m.next_id++;
+    m.kernel_objects->directory_handles.emplace(fd,KernelObjects::DirectoryHandle{target.device,mount.key(target.components),0,process_id(m,c)});
+    return uint32_t(fd);
+}
+// IoFileMgr 3.74 sceIoDread (syscall 0x81001f25: 0x160-byte SceIoDirent copied in, then out whatever the result) and
+// sceIoDclose (0x81016871). A file descriptor reaches the worker (0x810073c8, 0x8100749c) with file[0] == 0: ENOTDIR on
+// both FIOS branches. exFAT dread 0x810093dc scans 32-byte slots from the cursor (0x8100ee4c): each entry set is one
+// entry, in physical slot order, and the 0x00 marker ends the listing (0, cursor kept); "." and ".." do not exist on
+// exFAT. An SCEDEL~ name whose node is still open (a silly-renamed file) is skipped. The entry fills st_* through
+// exfat_stat and the name at +0x58. The bytes it leaves (st_private, the rest of the name, d_private and the tail, and
+// the whole dirent at the end) keep the caller's bytes on the VFS branch but are cleared by the FIOS branch, so they are
+// served only when the caller's bytes are already zero. Dclose frees the iterator; the descriptor goes on success.
+static uint32_t vfs_directory(Machine& m,Cpu& c,uint32_t nid,bool read,int fd,uint32_t dirent){
+    auto& k=*m.kernel_objects;
+    const auto owner=process_id(m,c);
+    const auto handle=k.directory_handles.find(fd);
+    if(handle==k.directory_handles.end()){
+        const auto writable=k.writable_handles.find(fd);const auto asset=k.asset_handles.find(fd);
+        const bool file=(writable!=k.writable_handles.end()&&writable->second.owner==owner)||(asset!=k.asset_handles.end()&&asset->second.owner==owner);
+        if(!file)m.fault(c.r[15],nid,"directory service on a descriptor this process does not hold: the PUID error (0xC0010009) is not audited");
+        if(read&&!dirent)m.fault(c.r[15],nid,"null dirent is not audited");
+        if(read)m.ptr(dirent,0x160,true);
+        return 0x80010014u;
+    }
+    if(handle->second.owner!=owner)m.fault(c.r[15],nid,"directory service on another process's descriptor: the PUID error (0xC0010009) is not audited");
+    if(!read){k.directory_handles.erase(handle);return 0;}
+    if(!dirent)m.fault(c.r[15],nid,"null dirent is not audited");
+    auto& directory=handle->second;
+    auto& mount=*(directory.device=="ur0"?k.ur0:k.vd0);
+    uint8_t* out=m.ptr(dirent,0x160,true);
+    auto cleared=[&](size_t from,size_t to){return std::all_of(out+from,out+to,[](uint8_t b){return b==0;});};
+    const auto prefix=directory.key+'/';
+    for(;;){
+        const WritableMount::Entry* next=nullptr;
+        for(const auto& [key,entry]:mount.entries)
+            if(key.starts_with(prefix)&&key.find('/',prefix.size())==std::string::npos&&entry.slot>=directory.cursor&&(!next||entry.slot<next->slot))next=&entry;
+        if(!next){
+            if(!cleared(0,0x160))m.fault(c.r[15],nid,"end of directory over a non-zero dirent depends on the unaudited FIOS gate");
+            return 0;
+        }
+        const std::string name=next->path.substr(next->path.rfind('/')+1);
+        directory.cursor=next->slot+mount.entry_slots(name);
+        if(name.starts_with("SCEDEL~")){
+            const auto identity=directory.device+':'+prefix+mount.fold(name);
+            if(k.deferred_removals.contains(identity))continue;
+            m.fault(c.r[15],nid,("listing an SCEDEL~ entry with no open node (exfatfs 0x810032d8) is not audited: "+name).c_str());
+        }
+        if(!acmgr_allows(m,c,nid,next->attribute,1))m.fault(c.r[15],nid,("dread of an ACMgr-refused entry (0x8100010c skip) is not audited: "+name).c_str());
+        if(name.size()>=0x100)m.fault(c.r[15],nid,"dirent name of 256 bytes or more (0x8100462c) is not audited");
+        if(!cleared(0x40,0x58)||!cleared(0x58+name.size()+1,0x160))
+            m.fault(c.r[15],nid,"dread over a dirent with non-zero bytes it does not fill depends on the unaudited FIOS gate");
+        exfat_stat(mount,*next,out);
+        std::memcpy(out+0x58,name.data(),name.size());out[0x58+name.size()]=0;
+        return 1;
+    }
 }
 bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
     const auto& capability=machine.kernel_objects->processes.at(int(process_id(machine,cpu))).capability;
@@ -4383,7 +4493,12 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             }
         }
     }
-    else if(n=="_sceIoDopen")fault(r[15],im.nid,("directory open is not implemented: "+user_path(0)).c_str());
+    else if(n=="_sceIoDopen"){
+        // IoFileMgr 3.74 _sceIoDopen 0x81001ead copies at most 0x400 bytes (unterminated: 0x8002710b) and r1 is never read.
+        if(!r[0])fault(r[15],im.nid,"null directory path is not audited");
+        result=io_terminated[0]?vfs_dopen(*this,c,im.nid,string(r[0]),io_path[0]):0x8002710bu;
+    }
+    else if(n=="_sceIoDread"||n=="sceIoDclose")result=vfs_directory(*this,c,im.nid,n=="_sceIoDread",int(r[0]),r[1]);
     else if(n=="_sceIoGetstat"){
         // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
@@ -4394,10 +4509,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         if(!slot&&!parse_vfs_path(path,target)&&writable_device(target.device)&&!target.components.empty()){
             // D34: worker 0x81006874 walks every component (0x81004bb8 flag 3): a missing or read-refused entry is
             // 0x80010002, a file used as a directory 0x80010014. The zeroed stat is copied out on every result.
-            // exFAT vop [14] 0x81009ead then fills st_mode from ACMgr table 0x81002814 (attr&7) with 0x1000 for a
-            // directory or 0x2000 for a file, st_size from the stream, and the times in whole seconds (the
-            // in-memory node keeps no sub-second part): ctime Create, atime LastAccessed (only set at creation),
-            // mtime LastModified. The user path (flag 0) clears st_attr (0x81006936); st_private stays zero.
+            // exFAT vop [14] 0x81009ead then fills it through exfat_stat (0x81006936 clears st_attr); st_private stays zero.
             const auto& mount=writable_mount(*this,c,im.nid,target,"getstat");
             exfat_check_path(*this,c,im.nid,target.components);
             std::array<uint8_t,0x58> stat{};
@@ -4408,21 +4520,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
                 else if(depth<target.components.size()&&!entry->directory)result=0x80010014u; // exFAT 0x810033b8: ENOTDIR
                 else if(!acmgr_allows(*this,c,im.nid,entry->attribute,1))result=0x80010002u;
             }
-            if(!result){
-                static constexpr std::array<uint32_t,8> modes{0x186,0x106,0x186,0x106,0x106,0x104,0x006,0x004};
-                const uint32_t mode=modes[entry->attribute&7]|(entry->directory?0x1000u:0x2000u);
-                // A directory's size is its stream DataLength: whole clusters, never shrinking (D35).
-                const uint64_t size=mount.data_length(*entry);
-                // FAT16 (D37, loader 0x81012b9c): DOS times keep even seconds, the access time is the creation date at
-                // midnight, and no time zone applies. A FAT directory's size is its chain (new: one cluster, 0x8100896a).
-                const bool fat=mount.volume.fat16();
-                auto seconds=[&](uint64_t tick){return tick-tick%(fat?2000000:1000000);};
-                const auto accessed=fat?entry->created-entry->created%86400000000ull:entry->created;
-                std::memcpy(stat.data(),&mode,4);std::memcpy(stat.data()+8,&size,8);
-                for(auto [offset,tick]:{std::pair{0x10,entry->created},std::pair{0x20,accessed},std::pair{0x30,entry->modified}}){
-                    const auto date=sce_datetime(seconds(tick));std::memcpy(stat.data()+offset,date.data(),16);
-                }
-            }
+            if(!result)exfat_stat(mount,*entry,stat.data());
             if(r[1])std::memcpy(ptr(r[1],0x58,true),stat.data(),0x58);
         }
         else if(!slot&&!released)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());

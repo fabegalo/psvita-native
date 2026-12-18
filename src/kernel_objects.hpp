@@ -203,6 +203,10 @@ struct KernelObjects {
     struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
         std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
+    // IoFileMgr 3.74 directory descriptors (sceIoDopen) on an exFAT writable mount: the directory's entry key, the exFAT
+    // iterator cursor (the next 32-byte slot 0x8100ee4c reads) and the owning process. They share the descriptor namespace.
+    struct DirectoryHandle {std::string device,key;uint64_t cursor=0;uint32_t owner;};
+    std::map<int,DirectoryHandle> directory_handles;
     // Files removed while open (IoFileMgr 3.74 SCEDEL~ silly rename): identities whose last close deletes the entry.
     std::set<std::string> deferred_removals;
     // D39 FIOS 3.74 overlays (Fios2 0x81000a50): one list ascending by order, a new entry before equal orders; ids

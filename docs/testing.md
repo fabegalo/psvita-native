@@ -547,6 +547,15 @@ The `runtime-tests` cover:
 - the cases that stop: equality over stale scratch, RAM-cached keys and
   malformed typed store or attribute records.
 
+Directory listing on ur0. The `runtime-tests` cover:
+- an empty directory, which ends at once with no dot entries;
+- EBUSY for `rmdir` while the directory is open, and success after the close;
+- entries in slot order across a removed entry, with mode, cleared attribute,
+  size and time;
+- ENOTDIR for a file descriptor;
+- the stops: open errors, the mount root, a non-zero dirent at the end, and
+  descriptors the caller does not hold.
+
 Service dispatch contract. The `runtime-tests` cover:
 - a binding redirects the PC to its native export;
 - a normal completion writes r0 and returns to LR, with the other registers

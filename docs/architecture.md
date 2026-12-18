@@ -1159,6 +1159,55 @@ never reaches exFAT:
   - closing a registered descriptor that never locked successfully, whose
     file[0x26] starts unaudited.
 
+**Directory listing.** These are `_sceIoDopen` (0x81001ead, core
+0x81002dfc), `_sceIoDread` (0x81001f25) and `sceIoDclose` (0x81016871) on the
+exFAT ur0.
+
+The core picks one of two branches on a word (0x8102100c) that iofilemgr never
+stores and whose writer is not established:
+- the VFS worker (0x81007248, 0x810073c8, 0x8100749c);
+- FIOS dir-open (Fios2 0x810025fd), which resolves overlays itself, translates
+  its own errors and clears the dirent before every read.
+
+Only results that both branches return alike are served.
+
+**Open.**
+- The path is walked:
+  - a missing or read-refused component is ENOENT;
+  - a file used as a directory is ENOTDIR.
+- The target needs ACMgr read and must be a directory.
+- The descriptor shares the file descriptor space.
+- The open raises the vnode open count, so `rmdir` of an open directory is EBUSY
+  0x80010010 (0x81006776).
+- Every open error stops, because the FIOS translation is not audited. So do:
+  - a path that an overlay changes;
+  - a mount root;
+  - FAT16 vd0, whose walker 0x8100f580 is not audited.
+
+**Read.**
+- exfatfs 0x810093dc scans 32-byte slots from the iterator (0x8100ee4c). Each
+  entry set is one dirent, in physical slot order (the D34 `slot`).
+- Deleted slots are skipped, and the 0x00 marker ends the listing with 0.
+- exFAT has no "." or "..".
+- The dirent is 0x160 bytes:
+  - `st_*` are filled as for getstat, with `st_attr` cleared;
+  - the name, with its NUL, is at +0x58.
+- The other bytes keep the caller's on the VFS branch and are zero on the FIOS
+  branch. They are served only when the caller's bytes are already zero;
+  otherwise the read stops.
+- An `SCEDEL~` entry whose file is still open is skipped. A leftover with no
+  open node stops (exfatfs 0x810032d8).
+- These also stop:
+  - ACMgr-refused entries;
+  - names of 256 bytes or more.
+
+**Close and wrong descriptors.**
+- `sceIoDclose` frees the iterator and the descriptor.
+- A file descriptor of the caller is ENOTDIR for both read and close, and stays
+  open.
+- A descriptor the caller does not hold stops, because the PUID error
+  0xC0010009 is not audited.
+
 **Buffer cache ioctl.** vfsIoctl (0x810083b9, 0x81008184) handles 0x1001
 itself; exFAT never sees it. ksceVopOpen gives every ur0 file vnode a cache,
 because the mount flags 0x50002 have no NOBUF and the open flags miss
@@ -1172,7 +1221,7 @@ nothing else is visible. Other masks, other argument lengths and a unit above
 M with no writer stop.
 - Other sync flags, mode 0x1000000, and the ACMgr application-level permission
   check.
-- Directory listing, which is not audited yet.
+- Directory listing beyond the audited exFAT subset (see Directory listing).
 - Rename into or out of the partition root, onto a read-refused entry, to
   another device, or of a directory into its own subtree.
 - Descriptor limits, which are not modelled. Capacity follows D35.

@@ -272,7 +272,10 @@ struct KernelObjects {
     std::map<std::size_t,ModulePath> module_paths;
     struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
     // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
-    struct LwWaiter {uint32_t cond_uid,mutex_work,count;uint64_t sequence;};
+    struct LwWaiter {
+        uint32_t cond_uid,mutex_work,count;uint64_t sequence;
+        uint32_t timeout_address=0,remaining=0;uint64_t deadline=0;bool expired=false;
+    };
     std::map<int,LwWaiter> lw_waiters;uint64_t lw_sequence=0;
     // Threads blocked on a semaphore; `granted` marks tokens a signal already handed over.
     // A timed wait keeps the user timeout address and its absolute deadline in system-time microseconds.

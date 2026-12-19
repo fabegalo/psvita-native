@@ -811,7 +811,26 @@ static void lw_mutex_handoff(Machine& m,uint32_t work){
     auto thread=lw_waiter(m,0,work,m.read(work+12,4)&0x2000);
     if(!thread)m.fault(0,work,"lwmutex waiter count has no kernel waiter");
     m.write(work+4,m.read(work+4,4)-1,4);m.write(work,uint32_t(thread->id),4);m.write(work+8,m.kernel_objects->lw_waiters.at(thread->id).count,4);
+    const auto& waiter=m.kernel_objects->lw_waiters.at(thread->id);
+    if(waiter.timeout_address){
+        // ThreadMgr copies the timeout back only after taking the mutex again.
+        m.write(waiter.timeout_address,waiter.remaining,4);
+        thread->cpu.r[0]=waiter.expired?0x80028005u:0;
+    }
     m.kernel_objects->lw_waiters.erase(thread->id);thread->state=Thread::ready;
+}
+// ThreadMgr 3.74 0x81024094 waits on the condition. Signal and timeout
+// (0x8102412c) both enter the untimed mutex acquisition at 0x81024172.
+static void lw_relock(Machine& m,int id,bool expired){
+    auto& waiter=m.kernel_objects->lw_waiters.at(id);
+    waiter.cond_uid=0;waiter.expired=expired;
+    if(waiter.deadline){
+        waiter.remaining=waiter.deadline>m.microseconds?uint32_t(waiter.deadline-m.microseconds):0;
+        waiter.deadline=0;
+    }
+    const uint32_t work=waiter.mutex_work;
+    m.write(work+4,m.read(work+4,4)+1,4);
+    lw_mutex_handoff(m,work);
 }
 // ThreadMgr 3.74 semaphore queues are FIFO, or by priority then arrival with attribute 0x2000.
 static Thread* sema_waiter(Machine& m,int sema){
@@ -969,6 +988,14 @@ static void signal_cond_waiter(Machine& m,Thread& thread){
     if(waiter.deadline){waiter.remaining=uint32_t(waiter.deadline>m.microseconds?waiter.deadline-m.microseconds:0);thread.wake=0;}
 }
 void expire_cond_waits(Machine& m){
+    auto& light=m.kernel_objects->lw_waiters;
+    for(auto it=light.begin();it!=light.end();){
+        if(!it->second.deadline||m.microseconds<it->second.deadline){++it;continue;}
+        // Handoff can erase a different waiter on the same work area.
+        const int id=it->first;
+        lw_relock(m,id,true);
+        it=light.upper_bound(id);
+    }
     for(auto& [id,waiter]:m.kernel_objects->cond_waiters){
         if(!waiter.deadline||waiter.signalled||waiter.expired||waiter.relocking||m.microseconds<waiter.deadline)continue;
         waiter.expired=true;auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
@@ -2525,8 +2552,12 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         uint32_t priority=r[2];
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;
         if(!capability)fault(r[15],im.nid,"process has no prepared original SELF capabilities");
-        if(option&&read(option,4)>0x1c)result=0x8002000bu;
-        else if(option)fault(r[15],option,"thread creation options are not audited");
+        // ThreadMgr 3.74 0x8102e7ec copies only the declared bytes. The core
+        // zeroes the 0x1c-byte record before copying them (0x810062a8, 0x8100647c).
+        // A size/attribute pair with no flags selects the ordinary stack and TLS.
+        const uint32_t option_size=option?read(option,4):0;
+        if(option_size>0x1c)result=0x8002000bu;
+        else if(option&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
         else if(affinity&~0xf0000u)result=0x80028025u;
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
         else if(attributes&0x05785fffu)result=0x8002000eu;
@@ -2719,15 +2750,21 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             if(condition==kernel_objects->lwconds.end())result=0xc00281c1u;
             else if(n=="_sceKernelWaitLwCond"){
                 auto work=condition->second.mutex_work;
-                if(r[1])fault(r[15],im.nid,"lwcond wait timeout is not implemented");
+                // 0x8102b13c passes a 32-bit timeout by value to 0x81023f60
+                // and copies it out on return. Leave zero-timeout policy explicit.
+                uint64_t deadline=0;
+                if(r[1]){
+                    ptr(r[1],4,true);const auto duration=read(r[1],4);
+                    if(!duration||duration>UINT64_MAX-microseconds)fault(r[15],im.nid,"zero or overflowing lwcond timeout is not audited");
+                    deadline=microseconds+duration;
+                }
                 if(read(work,4)!=uint32_t(current))fault(r[15],im.nid,"lwcond wait without owning its lwmutex is not audited");
-                kernel_objects->lw_waiters[current]={uid,work,read(work+8,4),kernel_objects->lw_sequence++};
+                kernel_objects->lw_waiters[current]={uid,work,read(work+8,4),kernel_objects->lw_sequence++,r[1],0,deadline};
                 write(work,0,4);write(work+8,0,4);threads.at(current).state=Thread::waiting;lw_mutex_handoff(*this,work);
             }
             // A signal without waiters succeeds; the woken thread then reacquires the lwmutex with its saved count.
             else if(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000)){
-                auto& waiter=kernel_objects->lw_waiters.at(thread->id);waiter.cond_uid=0;
-                write(waiter.mutex_work+4,read(waiter.mutex_work+4,4)+1,4);lw_mutex_handoff(*this,waiter.mutex_work);
+                lw_relock(*this,thread->id,false);
             }
         }
     }

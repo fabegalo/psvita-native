@@ -718,6 +718,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(lw(0x30a0,0x12a0)==0,"a signal without waiters succeeds");
         check(lw(0x30b0,0x1280,1)==0&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&!kernel.read(0x1284,4)&&kernel.kernel_objects->lw_waiters.empty(),
             "unlock hands the lwmutex and the saved count to the woken waiter");
+        const auto original_time=kernel.microseconds;
+        for(bool timeout:{true,false}){
+            kernel.current=second;kernel.microseconds=1000;kernel.write(0x1350,500,4);
+            check(!lw(0x3090,0x12a0,0x1350)&&!kernel.read(0x1280,4),"timed lwcond releases ownership");
+            kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);
+            kernel.microseconds=1200;expire_cond_waits(kernel);
+            check(!kernel.read(0x1284,4),"no early expiry");
+            if(!timeout)check(!lw(0x30a0,0x12a0),"timed waiter signalled");
+            kernel.microseconds=1500;expire_cond_waits(kernel);
+            check(kernel.threads.at(second).state==Thread::waiting&&kernel.read(0x1284,4)==1&&kernel.read(0x1350,4)==500,"no copyback during mutex contention");
+            kernel.microseconds=1800;expire_cond_waits(kernel);
+            check(!lw(0x30b0,0x1280,1)&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&
+                  kernel.read(0x1288,4)==2&&kernel.kernel_objects->lw_waiters.empty(),"timed lwcond reacquires saved count once");
+            check(kernel.threads.at(second).cpu.r[0]==(timeout?0x80028005u:0)&&kernel.read(0x1350,4)==(timeout?0u:300u),"signal freezes remaining time and expiry returns timeout");
+        }
+        kernel.current=second;kernel.write(0x1350,0,4);
+        blocked=false;try{lw(0x3090,0x12a0,0x1350);}catch(const Fault&){blocked=true;}
+        check(blocked&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.kernel_objects->lw_waiters.empty(),"unaudited zero timeout does not release the lock");
+        kernel.write(0x1350,1,4);check(!lw(0x3090,0x12a0,0x1350),"short wait on a free mutex");
+        ++kernel.microseconds;expire_cond_waits(kernel);
+        check(kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&
+              !kernel.read(0x1350,4)&&kernel.threads.at(second).cpu.r[0]==0x80028005u,"expiry hands a free mutex back immediately");
+        kernel.microseconds=original_time;
         kernel.write(0x1280,0,4);kernel.write(0x1288,0,4);kernel.current=second;
     }
     auto next_condition=kernel.next_id;call.r[15]=0x3070;call.r[0]=0x12c0;call.r[2]=1;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}
@@ -2800,6 +2823,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "bit 25 keeps thread metadata and skips the module TLS template");
         check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82004000))==0x8002000e,
               "bit 25 does not relax invalid attribute checks");
+        const auto options=thread_params(0x1800,0);
+        model_query.write(options+16,0x63c0,4);
+        auto with_options=[&]{return timer_call(0x3170,0x63f0,0x1001,0x1000010a,options);};
+        const auto previous_threads=model_query.threads.size();
+        model_query.write(0x63c0,0x20,4);
+        check(with_options()==0x8002000bu,"oversize thread option rejected before creation");
+        model_query.write(0x63c0,8,4);model_query.write(0x63c4,2,4);
+        blocked=false;try{with_options();}catch(const Fault&){blocked=true;}
+        check(blocked&&model_query.threads.size()==previous_threads,"unsupported thread memory types stop before allocating");
+        model_query.write(0x63c4,0,4);model_query.write(0x63c8,0xdeadbeef,4);
+        const auto opted=with_options();
+        check(int32_t(opted)>0&&model_query.threads.at(int(opted)).priority==0x6a&&model_query.threads.at(int(opted)).stack_size==0x2000&&
+              model_query.threads.at(int(opted)).state==Thread::dormant,"an eight-byte default option keeps ordinary stack and priority");
         const uint32_t worker=timer_call(0x3170,0x63f0,0x1001,0x1000010a,thread_params(0x1800,0));
         check(int32_t(worker)>0&&model_query.threads.at(int(worker)).priority==0x6a&&model_query.threads.at(int(worker)).stack_size==0x2000&&
             model_query.threads.at(int(worker)).state==Thread::dormant,"a non-game relative priority is based on 96 and the thread is created dormant");

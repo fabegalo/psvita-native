@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -281,6 +282,11 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         clip_x0=int((region>>16)&0xff)*32;clip_x1=std::min(clip_x1,int(region&0xff)*32+31);
         clip_y0=int((region_y>>16)&0xff)*32;clip_y1=std::min(clip_y1,int(region_y&0xff)*32+31);
     }else if(region&0xc0000000u)stop("GXM region clip modes other than none and outside are not implemented");
+    // The prepared primary only reads PA and this draw's uniforms. With no
+    // iterators or queries every covered sample has the same zeroed PA. Shade
+    // lazily so clipped draws still execute nothing, and blend per destination.
+    const bool uniform_only=iterated.empty()&&queries.empty();
+    std::optional<uint32_t> uniform_color;
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
         // shortcut: 8 subpixel bits and a top-left fill rule; SGX rasterization rules are not hardware-verified.
         auto fixed=[](double v){return int64_t(std::llround(v*256.0));};
@@ -300,10 +306,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         const int x0=int(std::max<int64_t>(clip_x0,std::min({ax,bx,dx})>>8)),x1=int(std::min<int64_t>(clip_x1,std::max({ax,bx,dx})>>8));
         const int y0=int(std::max<int64_t>(clip_y0,std::min({ay,by,dy})>>8)),y1=int(std::min<int64_t>(clip_y1,std::max({ay,by,dy})>>8));
         const double total=double(flip?-area:area);
-        for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
-            const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
-            const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
-            if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
+        auto shade=[&](int64_t w0,int64_t w1,int64_t w2){
             const double l0=w0/total,l1=w1/total,l2=w2/total;
             const double q=l0*a.inverse_w+l1*b.inverse_w+l2*d.inverse_w;
             std::fill(fpa.begin(),fpa.end(),0u);
@@ -329,7 +332,17 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 }
             }
             fp.code->execute(fpa,fsa,{});
-            uint32_t rgba=usse_pack_u8n_f16(fpa[0],fpa[1]);
+            return usse_pack_u8n_f16(fpa[0],fpa[1]);
+        };
+        for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
+            const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
+            const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
+            if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
+            uint32_t rgba;
+            if(uniform_only){
+                if(!uniform_color)uniform_color=shade(w0,w1,w2);
+                rgba=*uniform_color;
+            }else rgba=shade(w0,w1,w2);
             if(blend_copy){
                 uint32_t destination;std::memcpy(&destination,surface+4*(size_t(y)*context.stride+size_t(x)),4);
                 rgba=blend_u8(blend,rgba,destination);

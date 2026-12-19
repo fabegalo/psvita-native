@@ -69,8 +69,20 @@ int main() {
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
         check(gxm.shaders.size()==13,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
-        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu);
-        check_packed_draw(gxm.shaders[5],gxm.shaders[6],0x400080ffu);
+        // Count real primary executions without changing the generated shaders.
+        static unsigned calls;
+        static decltype(psvn::Gxm::ShaderPrimary::execute) primary_program;
+        auto counted=[](psvn::Gxm::ShaderPrimary program){
+            calls=0;primary_program=program.execute;
+            program.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+                ++calls;primary_program(pa,sa,out);
+            };
+            return program;
+        };
+        check_packed_draw(gxm.shaders[0],counted(gxm.shaders[4]),0xff0080ffu);
+        check(calls==1,"one uniform-only shade for both triangles");
+        check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
+        check(calls==16*8,"iterated inputs are shaded per covered sample");
         check_packed_draw(gxm.shaders[9],gxm.shaders[10],0x400080ffu);
         // SRC_ALPHA, ONE_MINUS_SRC_ALPHA color and ONE, ONE_MINUS_SRC_ALPHA alpha over
         // R=0x60 G=0x40 B=0x20 A=0xff: R=1*a+0.376*(1-a)=0x88, G=0x50, B=0x18, A=0xff.
@@ -89,7 +101,8 @@ int main() {
         // TEXCOORD0 = (1, 0.5): POINT on a 2x1 texture clamps to texel 1 (green, a=0.5);
         // LINEAR on 2x2 averages column 1 (green a=0.5 and white): (0.5, 1, 0.5, 0.751).
         // Each texel F16 lane is then multiplied by the color uniform (1, 1, 1, 0.5).
-        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x4000ff00u,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});
+        check_packed_draw(gxm.shaders[9],counted(gxm.shaders[12]),0x4000ff00u,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});
+        check(calls==16*8,"texture queries are shaded per covered sample");
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x6080ff80u,0,0,[](psvn::Machine& m){p8_texture(m,1,2);});
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,2u<<29|0x15u<<24|0x1001u,4);});}),
               "non-LINEAR texture types stop");

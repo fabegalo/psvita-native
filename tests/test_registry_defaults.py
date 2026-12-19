@@ -343,6 +343,60 @@ class RegistryDefaultsChecks(unittest.TestCase):
                     self.assertEqual(result['strings'],[(path_name,b'15\0')] if source==1 else [])
                     if source==128:self.assertEqual(result['attributes'],[])
 
+    def test_terminal_category_ranges_are_bounded_and_unambiguous(self):
+        def fields(kind,size,source,value):
+            return {'REG-BAS':[str(kind),str(size),'0','16416','0']+['0']*9+[str(source),str(value),'']}
+        rows={'/A/B/C/00-07/id':fields(0,4,1,13),'/A/B/C/08-10/name':fields(1,12,0,0),
+              '/A/B/C/99-99/blob':fields(2,6,0,0)}
+        values,attrs=registry.ranged_defaults(rows,0x104,12)
+        expected={f'/A/B/C/{i:02d}/id':13 for i in range(8)}
+        expected.update({f'/A/B/C/{i:02d}/name':bytes(12) for i in range(8,11)})
+        expected['/A/B/C/99/blob']=bytes(6)
+        self.assertEqual(dict(values),expected)
+        self.assertEqual(attrs[-1],('/A/B/C/99/blob',2,6,16416,0,0))
+        for path in ['/A/B/C/01/id','/A/B/C/07-09/id','/A/B/C/10-08/id']:
+            with self.assertRaises(psvn.ContentError):registry.ranged_defaults({**rows,path:fields(0,4,1,9)},0x104,64)
+        with self.assertRaisesRegex(psvn.ContentError,'budget'):registry.ranged_defaults(rows,0x104,11)
+        skipping={path:fields(0,4,1,9) for path in ('/A/B/C/1-10/id','/A/B/C/01-100/id','/A/B/00-09/C/id')}
+        skipping['/A/B/C/00-03/generated']=fields(1,17,128,0)
+        skipping['/A/B/C/00-03/cache']=fields(1,17,0,0)
+        skipping['/A/B/C/00-03/cache']['REG-BAS'][2]='1'
+        skipping['/A/B/C/00-03/overlay']={**fields(2,4,0,0),'REG-UC2':fields(2,4,0,0)['REG-BAS']}
+        self.assertEqual(registry.ranged_defaults(skipping,0x104,64),([],[]))
+
+    def test_range_records_only_on_fresh_creation(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            root=Path(directory);store=root/'registry.txt';attrs=root/'attrs'
+            key='/A/B/name';row=(key,1,17,32,0,1)
+            record=dict(source_sha256='ab'*32,product_code=0x104,keys=[],strings=[],attributes=[],first_boot=(key,[row]))
+            settings={'/A/B/C/00-01/x':{'REG-BAS':['2','3','0','16416','0']+['0']*11+['']}}
+            extended=dict(record,ranged=registry.ranged_defaults(settings,0x104,2))
+            for version,value in [(4,''),(5,'str '+key+' 4100\n')]:
+                old=(f'psvn-registry {version} '+record['source_sha256']+' 0x104\n'+value).encode()
+                store.write_bytes(old)
+                old_attrs=psvn.registry_attributes(attrs,record,store).read_bytes()
+                self.assertEqual(psvn.registry_store(store,extended).read_bytes(),old)
+                self.assertEqual(psvn.registry_attributes(attrs,extended,store).read_bytes(),old_attrs)
+            store.unlink()
+            new=psvn.registry_store(store,extended).read_bytes()
+            self.assertTrue(new.endswith(b'bin /A/B/C/00/x 000000\nbin /A/B/C/01/x 000000\n'))
+            new_attrs=psvn.registry_attributes(attrs,extended,store).read_bytes()
+            self.assertIn(b'/A/B/C/01/x 2 3 16416 0 0\n',new_attrs)
+            updated=new.replace(b'00/x 000000',b'00/x 123456')
+            store.write_bytes(updated)
+            self.assertEqual(psvn.registry_store(store,extended).read_bytes(),updated)
+            self.assertEqual(psvn.registry_attributes(attrs,extended,store).read_bytes(),new_attrs)
+            longest=b'bin /'+b'A'*281+b' '+b'00'*0x7c0+b'\r\n'
+            store.write_bytes(updated+longest)
+            self.assertEqual(psvn.registry_attributes(attrs,extended,store).read_bytes(),new_attrs)
+            store.write_bytes(updated+longest[:-2]+b'ff\n')
+            with self.assertRaisesRegex(psvn.ContentError,'budget'):psvn.registry_attributes(attrs,extended,store)
+            store.write_bytes(updated+b'int /A 1\n'*4094)
+            with self.assertRaisesRegex(psvn.ContentError,'budget'):psvn.registry_attributes(attrs,extended,store)
+            store.write_bytes(new.split(b'bin /A/B/C/01/x')[0])
+            with self.assertRaisesRegex(psvn.ContentError,'incomplete'):psvn.registry_attributes(attrs,extended,store)
+
     def test_only_a_new_store_can_request_a_verified_generator(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

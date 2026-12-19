@@ -57,7 +57,7 @@ def invariant_keys(settings,product_code=None):
     for path,rows in sorted(settings.items()):
         if 'REG-BAS' not in rows:continue
         applied=[rows['REG-BAS']]+([rows[section]] if section in rows else []) if section else list(rows.values())
-        # Ranged template paths (e.g. /CONFIG/NET/01-30/...) have unverified instance expansion; they stay unresolved.
+        # Templates are considered separately, only on creation of a new store.
         if '-' in path or any(fields[0]!='0' or fields[1]!='4' for fields in applied):continue
         values={applied[-1][15]} if section else {fields[15] for fields in applied}
         if len(values)!=1:continue
@@ -159,6 +159,36 @@ def key_records(settings,paths,product_code=None):
         if kind not in (0,1,2) or not 0<size<=0x7c0 or not 0<=access<=0xffff or not 0<=modes<=0xff or cached not in (0,1):raise psvn.ContentError('registry key attributes out of range')
         records.append((path,kind,size,access,modes,cached))
     return records
+
+
+REGMGR_374='b6a7959e7d96b0a031fa773b828c45bc2ca37b4dc9c32aa9fcd4d34d4cf00fa5'
+
+
+def ranged_defaults(settings,product_code,budget):
+    """3.74 reset, fourth category only: two decimal digits per bound (0x810037e4),
+    formatted with a leading zero (0x8100398c), inclusive upper bound (0x81003ae8).
+    Only plain, uncached base records with audited default sources can be instantiated."""
+    instances={}
+    for template,sections in settings.items():
+        if '-' not in template or list(sections)!=['REG-BAS']:continue
+        match=re.fullmatch(r'((?:/[A-Za-z0-9_]+){3})/([0-9]{2})-([0-9]{2})/([A-Za-z0-9_]+)',template)
+        if not match:continue
+        parent,first,last,name=match.groups()
+        fields=sections['REG-BAS']
+        if fields[2:5]!=['0','16416','0']:continue
+        if fields[0]=='0':
+            if fields[1]!='4' or fields[14]!='1':continue
+        elif fields[0] not in ('1','2') or fields[14:16]!=['0','0']:continue
+        if first>last:raise psvn.ContentError('reversed registry category range')
+        for number in range(int(first),int(last)+1):
+            key=f'{parent}/{number:02d}/{name}'
+            if key in settings or key in instances:raise psvn.ContentError('registry category range collides with another key')
+            if len(instances)>=budget:raise psvn.ContentError('registry range exceeds store budget')
+            instances[key]=sections
+    values=invariant_keys(instances,product_code)+string_keys(instances,product_code)+binary_keys(instances,product_code)
+    attributes=key_records(instances,[path for path,_ in values],product_code)
+    if len(values)!=len(instances):raise psvn.ContentError('unresolved registry range default')
+    return values,attributes
 
 
 def key_attributes(settings,keys,product_code=None):

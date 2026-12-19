@@ -2961,7 +2961,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "an uncached binary key copies `size` bytes of the pool: its stored bytes, then what the last read left");
         check(get(0x3000,0x1300,8)==0x800d000bu&&get(0x3004,0x1200,8)==0x800d000bu&&get(0x3000,0x1400,8)==0x800d000bu,"string, integer and binary types are not interchangeable");
         call.r[15]=0x3000;call.r[0]=0x1000;call.r[1]=0x1100;call.r[2]=0;call.r[3]=8;bins.service(call);check(call.r[0]==0x800d0004u,"a NULL buffer fails first");
+        bins.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
+        auto entry=[&](unsigned index,uint32_t name,uint16_t type,uint16_t size,uint32_t buffer){
+            const auto p=0x1500+16*index;
+            bins.write(p,16,4);bins.write(p+4,name,4);bins.write(p+8,type,2);bins.write(p+10,size,2);bins.write(p+12,buffer,4);
+        };
+        auto batch=[&](unsigned count){
+            call.r[15]=0x3010;call.r[0]=0x1000;call.r[1]=0x1500;call.r[2]=count;bins.service(call);return call.r[0];};
+        entry(0,0x1400,0,4,0xdeadbeef);entry(1,0x1200,2,6,0x2100);entry(2,0x1300,1,3,0x2110);entry(3,0x1100,2,8,0x2120);
+        std::memset(bins.ptr(0x2100,48,true),0x77,48);
+        check(batch(4)==0&&bins.read(0x150c,4)==1&&bins.read(0x2100,2)==0&&bins.read(0x2102,4)==0x77777777u&&
+              bins.read(0x2110,4)==0x7700706eu&&bins.read(0x2124,4)==0x08070605u&&bins.read(0x2128,1)==0x77,
+              "GetKeys reads mixed types, preserving caller bytes past short binary data and each output bound");
+        entry(0,0x1400,0,4,0xdeadbeef);entry(3,0x1100,2,7,0x2120);bins.write(0x2100,0x1234,2);
+        check(batch(4)==0x800d000cu&&bins.read(0x150c,4)==0xdeadbeefu&&bins.read(0x2100,2)==0x1234,
+              "a late undersized binary buffer publishes neither integer nor earlier payload");
+        entry(3,0x1300,2,8,0x2120);
+        check(batch(4)==0x800d000bu&&bins.read(0x2100,2)==0x1234,"binary type mismatch keeps outputs untouched");
+        entry(0,0x1200,2,0x7fe,0x2100);entry(1,0x1300,1,3,0);
+        check(batch(2)==0x800d000cu&&bins.kernel_objects->registry_pool[0]==0x34,"mixed copy-in checks total before NULL and keeps earlier scratch");
+        entry(0,0x1200,2,4,0);check(batch(1)==0x800d0004u,"a binary entry requires a buffer");
+        entry(0,0x1100,2,8,0x1510);entry(1,0x1200,2,4,0x2100);
+        check(batch(2)==0&&bins.read(0x1510,4)==16&&bins.read(0x1514,4)==0x1200&&bins.read(0x2100,2)==0,
+              "the final descriptor copy restores an entry overlapped by an earlier payload");
+        entry(0,0x1100,2,8,0x2100);entry(1,0x1200,2,4,0x2100);
+        bins.write(0x2100,0x11223344,4);
+        check(batch(2)==0&&bins.read(0x2100,4)==0x11220000u&&bins.read(0x2104,4)==0x08070605u,
+              "overlapping outputs follow descriptor order with all inputs captured first");
         bins.kernel_objects->processes.at(1).capability->at(0)=0;check(get(0x3000,0x1100,8)==0x80010058u,"only system programs read binary keys");
+        check(batch(2)==0x80010058u,"binary batches keep the SDK caller check");
         blocked=false;try{by_id(17,8);}catch(const Fault&){blocked=true;}
         check(blocked,"binary utility access by an unaudited caller stops");
         std::remove(file.c_str());std::remove(attribute_file.c_str());
@@ -3002,6 +3030,23 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call.r[0]==0&&std::memcmp(next.ptr(0x1000,8),name.data(),8)==0&&next.read(0x1008,4)==0&&
               next.read(0x1011,2)==0x2211&&next.read(0x1013,2)==0&&next.read(0x10fe,2)==0x7700,
               "cache follows firmware order, skips inactive modes and copies exactly the requested span");
+        next.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
+        std::memcpy(next.ptr(0x1100,10,true),"/CONFIG/X",10);
+        std::memcpy(next.ptr(0x1120,10,true),"generated",10);
+        std::memcpy(next.ptr(0x1140,9,true),"neighbor",9);
+        auto cached_batch=[&](unsigned length){
+            for(unsigned i=0;i<2;i++){
+                const auto p=0x1200+16*i;next.write(p,16,4);next.write(p+4,i?0x1140:0x1120,4);
+                next.write(p+8,i+1,2);next.write(p+10,i?length:19,2);next.write(p+12,i?0x2000:0x1800,4);
+            }
+            call.r[15]=0x3010;call.r[0]=0x1100;call.r[1]=0x1200;call.r[2]=2;next.service(call);return call.r[0];};
+        check(cached_batch(4)==0&&next.read(0x1811,2)==0x2211&&next.read(0x2000,4)==0x2211,
+              "string and binary entries use the same firmware-ordered RAM cache as named reads");
+        check(cached_batch(0x800-19)==0,"the shared batch pool accepts exactly 0x800 bytes");
+        next.write(0x1204,0x1140,4);next.write(0x1208,2,2);next.write(0x120a,0x800,2);next.write(0x120c,0x2000,4);
+        call.r[15]=0x3010;call.r[0]=0x1100;call.r[1]=0x1200;call.r[2]=1;
+        blocked=false;try{next.service(call);}catch(const Fault& e){blocked=std::string(e.what()).find("crosses the cache pool")!=std::string::npos;}
+        check(blocked,"a valid batch size cannot authorize reading outside the cache");
         std::remove(file.c_str());std::remove(attrs.c_str());
     }
     {

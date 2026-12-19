@@ -863,8 +863,12 @@ def registry_manifest(path,product_code=None):
             path=category+'/'+name
             if path in typed_paths:bindings[identifier]=path
         attributes=registry_defaults.key_records(settings,[path for path,_ in keys+strings+binaries],product_code)
+        first_boot=registry_defaults.first_boot_layout(elf,info,settings,string_paths,attributes,product_code)
+        ranged=None
+        if first_boot and inputs[2]['sha256']==registry_defaults.REGMGR_374:
+            ranged=registry_defaults.ranged_defaults(settings,product_code,4096-len(first_boot[1]))
         return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,bindings=bindings,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
-                    attributes=attributes,first_boot=registry_defaults.first_boot_layout(elf,info,settings,string_paths,attributes,product_code))
+                    attributes=attributes,first_boot=first_boot,ranged=ranged)
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -914,6 +918,11 @@ def registry_store(path,registry):
     if registry.get('first_boot'):
         header=f'psvn-registry 5 {identity}'
         strings+=f'str {registry["first_boot"][0]} @80\n'
+        if registry.get('ranged'):
+            values,attributes=registry['ranged']
+            for (key,value),row in zip(values,attributes,strict=True):
+                kind=('int','str','bin')[row[1]]
+                binaries+=f'{kind} {key} {value if kind=="int" else value.hex()}\n'
     path.parent.mkdir(parents=True,exist_ok=True)
     _replace_durable(path,(header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])+strings+binaries).encode('ascii'))
     return path
@@ -927,6 +936,19 @@ def registry_attributes(path,registry,store=None):
         with Path(store).open('rb') as source:first=source.readline(128)
         if first.startswith(b'psvn-registry 5 '):
             generator,rows=registry['first_boot']
+            # Earlier v5 stores have no ranges. Never backfill them or accept partial ranges.
+            if registry.get('ranged'):
+                extra=registry['ranged'][1]
+                expected={row[0].encode('ascii') for row in extra}
+                found=set()
+                with Path(store).open('rb') as source:
+                    maximum=4+282+1+2*0x7c0+2  # type and space, path, space, hex payload, CRLF
+                    for i,line in enumerate(iter(lambda:source.readline(maximum+1),b'')):
+                        if i>4096 or len(line)>maximum:raise ContentError('registry store outside record budget')
+                        fields=line.split(None,2)
+                        if len(fields)>1 and fields[1] in expected:found.add(fields[1])
+                if found and found!=expected:raise ContentError('incomplete registry category range')
+                if found:rows=rows+extra
             header=f'psvn-registry-attributes 3 {registry["source_sha256"]} {generator}'
     path.write_bytes((header+'\n'+''.join(f'{key} {kind} {size} {access} {modes} {cached}\n' for key,kind,size,access,modes,cached in rows)).encode('ascii'))
     return path

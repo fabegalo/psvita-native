@@ -288,9 +288,14 @@ a factory reset and stays a user action.
 
 Implementation: `psvn.py run --registry-defaults` creates the store once at
 `--registry-store` (default `.local/consoles/pch-1000/registry.txt`). It holds the
-integer keys whose default is the same in every overlay. Ranged template paths
-such as `/CONFIG/NET/01-30/...` are left out, because how they expand into
-instances is not verified. The header records the SHA-256 of the firmware
+integer keys whose default is the same in every overlay. On creation only, a new v5 store also expands
+the verified RegMgr 3.74 fourth-category `dd-dd` ranges. The reset writer
+uses two decimal digits per instance and includes both endpoints
+(0x8100398c, 0x81003ae8). This covers uncached class 0x4020 REG-BAS records
+without overlays or mode masks, with source 1 integers and source 0 zero
+fills for strings and binary records. Other ranges remain unresolved.
+Existing stores and migrations gain no instances. Their attributes follow the
+original layout, and a partial set of instances stops loading. The header records the SHA-256 of the firmware
 defaults. A store created from other defaults stops, since migration is not
 implemented. The runtime loads the store before any guest thread exists. System-
 parameter IDs map to key paths, and named reads look up the same values.
@@ -1734,8 +1739,12 @@ Implementation:
     `/CONFIG/NP/account_id` starts as eight zero bytes.
   - `sceRegMgrGetKeyBin` (0x8100cb08 -> 0x810076cc) does the GetKeyStr checks
     and copy-out, with entry type 2 for core 0x81004b58. Stored binary and
-    string values read alike (0x810127d2). `sceRegMgrSetKeyBin` and binary
-    GetKeys/SetKeys entries are not implemented and stop.
+    string values read alike (0x810127d2).
+  - `sceRegMgrGetKeys` snapshots up to 32 descriptors (0x8100c0da). Types 1 and
+    2 share the 0x800-byte pool and copy the caller's buffers in (0x8100c15a).
+    After every lookup succeeds, buffers return in descriptor order. The
+    complete descriptor list returns last (0x8100c064, 0x8100c028), even if
+    an output overlaps the list. Binary writes via SetKeyBin and SetKeys stop.
 - **RAM-cached keys.** Record field 2 selects a cache kind (rec+0x15), and
   rec+0x12 bit 0x20 marks the copy valid.
   - String and binary keys get a slot in the 0x800-byte pool at 0x8101a690.
@@ -1750,7 +1759,7 @@ Implementation:
     Reads across slots stay inside the pool. Overlays on cached byte records
     prevent v5 creation until their layout is audited.
 - **Stops.** The following paths remain unmodelled:
-  - class-0x1000 keys, cached string writes and cached multi-key reads,
+  - class-0x1000 keys and cached string writes,
     plus cached string reads and reads across slots without a verified layout;
   - a SetKeyStr equality test that would compare stale bytes of the separate
     scratch at 0x81019160.

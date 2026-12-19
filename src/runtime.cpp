@@ -771,6 +771,23 @@ static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::strin
     unsigned access=found->second.access&~0x6000u,mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1,modes=found->second.modes;
     return access<=15?0x800d0015u:modes&&(modes&mode)!=mode?0x800d000eu:0u;
 }
+static void read_registry_bytes(Machine& machine,Cpu& cpu,uint32_t nid,const std::string& path,
+                                const KernelObjects::RegistryAttributes& attributes,const std::string& stored,
+                                uint8_t* destination,uint32_t size){
+    // 0x810127d2 copies the stored length into the pool. Copy-out preserves earlier bytes past it.
+    // Cached byte records are preloaded at boot (0x81002f54). Their RAM-slot reads (0x810009ca)
+    // reach neighbouring slots when the requested size exceeds the key size.
+    if((attributes.access&~0x6000u)==0x1000)machine.fault(cpu.r[15],nid,"class 0x1000 registry access is not modelled");
+    const auto& cache=machine.kernel_objects->registry_cache;
+    if(attributes.slot<cache.size()){
+        if(size>cache.size()-attributes.slot)machine.fault(cpu.r[15],nid,"registry read crosses the cache pool");
+        std::memcpy(destination,cache.data()+attributes.slot,size);
+    }else{
+        if(attributes.cached&&(attributes.type!=2||size!=attributes.size||stored.size()!=attributes.size))
+            machine.fault(cpu.r[15],nid,("registry read requires verified cache layout: "+path).c_str());
+        std::memcpy(destination,stored.data(),stored.size());
+    }
+}
 // RegMgr 3.74 integer write (0x8100445c): an equal value writes and notifies nothing; access class
 // 0x1000 keeps the value in RegMgr memory only. Otherwise the store is written, then each started
 // slot is notified once, with the index of its first matching watch (0xfffe, the key, or a category).
@@ -3925,19 +3942,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else if(!result&&set&&bytes.find('\0')==std::string::npos)result=0x800d001du; // strnlen+1 > size
             if(!result&&set)write_registry_string(*this,c,im.nid,path,bytes);
             else if(!result){
-                // 0x810127d2 copies the stored length into the pool. Copy-out preserves earlier bytes past it.
-                // Cached binary keys are preloaded at boot (0x81002f54). Their RAM-slot reads (0x810009ca)
-                // reach neighbouring slots when the requested size exceeds the key size.
-                if((attributes.access&~0x6000u)==0x1000)fault(r[15],im.nid,"class 0x1000 registry access is not modelled");
-                const auto& cache=kernel_objects->registry_cache;
-                if(attributes.slot<cache.size()){
-                    if(size>cache.size()-attributes.slot)fault(r[15],im.nid,"registry read crosses the cache pool");
-                    std::memcpy(pool.data(),cache.data()+attributes.slot,size);
-                }else{
-                    if(attributes.cached&&(!binary||size!=attributes.size||stored->second.size()!=attributes.size))
-                        fault(r[15],im.nid,("registry read requires verified cache layout: "+path).c_str());
-                    std::memcpy(pool.data(),stored->second.data(),stored->second.size());
-                }
+                read_registry_bytes(*this,c,im.nid,path,attributes,stored->second,pool.data(),size);
                 std::memcpy(ptr(buffer,size,true),pool.data(),size);
             }
         }
@@ -3960,25 +3965,35 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else if(!terminated(category,256))result=0x800d000au;
         else if(count-1>31u)result=0x800d0004u;
         else{
-            ptr(keys,count*16);
-            // Copy-in 0x8100c090: string entries add their size to a 0x800-byte pool (0x8100c244) and copy the caller's
-            // `size` bytes in, so a Get returns them where the stored value ends (D38).
-            auto& pool=kernel_objects->registry_pool;uint32_t used=0;std::vector<uint32_t> offsets(count);
+            // RegMgr 0x8100c0da snapshots the whole descriptor list before copying buffers.
+            // Keep the little-endian bytes intact even if a destination aliases this list.
+            std::array<uint8_t,32*16> records;
+            std::memcpy(records.data(),ptr(keys,count*16),count*16);
+            auto word=[&](unsigned offset){
+                const auto* p=records.data()+offset;
+                return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;
+            };
+            // 0x8100c15a handles types 1 and 2 identically. Check the total before the pointer.
+            auto& pool=kernel_objects->registry_pool;uint32_t used=0;std::array<uint32_t,32> offsets;
             for(uint32_t i=0;i<count&&!result;i++){
-                const uint32_t entry=keys+16*i,name=read(entry+4,4),type=read(entry+8,2),size=read(entry+0xa,2),buffer=read(entry+0xc,4);
-                if(read(entry,4)!=0x10)result=0x800d001cu;
+                const uint32_t entry=16*i,name=word(entry+4),type=word(entry+8)&0xffff,size=word(entry+8)>>16,buffer=word(entry+12);
+                if(word(entry)!=0x10)result=0x800d001cu;
                 else if(!name)result=0x800d0004u;
                 else if(!terminated(name,26))result=0x800d0014u;
-                else if(type==2)fault(r[15],im.nid,"binary registry keys are not in the D10 store yet");
-                else if(type==1&&(offsets[i]=used,used+=size)>0x800)result=0x800d000cu;
-                else if(type==1&&!buffer)result=0x800d0004u;
-                else if(type==1)std::memcpy(pool.data()+offsets[i],ptr(buffer,size),size); // stays in the pool if a later entry fails
-                else if(type)result=0x800d0004u;
+                else if(type>2)result=0x800d0004u;
+                else if(type){
+                    if(size>pool.size()-used)result=0x800d000cu;
+                    else if(!buffer)result=0x800d0004u;
+                    else{
+                        offsets[i]=used;
+                        std::memcpy(pool.data()+used,ptr(buffer,size),size);
+                        used+=size;
+                    }
+                }
             }
-            std::vector<uint32_t> values(count);
             for(uint32_t i=0;i<count&&!result;i++){
-                const uint32_t entry=keys+16*i,type=read(entry+8,2),size=read(entry+0xa,2);
-                const auto path=string(category)+"/"+string(read(entry+4,4));
+                const uint32_t entry=16*i,type=word(entry+8)&0xffff,size=word(entry+8)>>16;
+                const auto path=string(category)+"/"+string(word(entry+4));
                 auto value=kernel_objects->registry.find(path);
                 const auto stored=kernel_objects->registry_strings.find(path);
                 if(value==kernel_objects->registry.end()&&stored==kernel_objects->registry_strings.end())
@@ -3987,19 +4002,17 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 result=registry_access_error(*this,c,path,im.nid);
                 const auto& attributes=kernel_objects->registry_attributes.at(path);
                 if(!result&&attributes.type!=type)result=0x800d000bu;
-                else if(!result&&!type&&size!=4)result=0x800d000cu;
-                else if(!result&&type&&attributes.size>size)result=0x800d000cu;
-                else if(!result&&type){
-                    if(attributes.cached||(attributes.access&~0x6000u)==0x1000)fault(r[15],im.nid,("registry string key kept in a RegMgr RAM slot is not modelled: "+path).c_str());
-                    std::memcpy(pool.data()+offsets[i],stored->second.data(),stored->second.size()); // the stored length only, over the caller's bytes
-                }
-                else if(!result)values[i]=value->second;
+                else if(!result&&(!type?size!=4:attributes.size>size))result=0x800d000cu;
+                else if(!result&&type)read_registry_bytes(*this,c,im.nid,path,attributes,stored->second,pool.data()+offsets[i],size);
+                else if(!result)for(unsigned j=0;j<4;j++)records[entry+12+j]=uint8_t(value->second>>(8*j));
             }
-            // Copy-out 0x8100bfd8: each string entry's `size` bytes, then every integer value.
-            if(!result)for(uint32_t i=0;i<count;i++){
-                const uint32_t entry=keys+16*i;
-                if(const uint32_t size=read(entry+0xa,2);read(entry+8,2))std::memcpy(ptr(read(entry+0xc,4),size,true),pool.data()+offsets[i],size);
-                else write(entry+0xc,values[i],4);
+            // 0x8100c064 writes the buffers in order. 0x8100c028 copies the entire list back last.
+            if(!result){
+                for(uint32_t i=0;i<count;i++){
+                    const uint32_t entry=16*i,size=word(entry+8)>>16;
+                    if(word(entry+8)&0xffff)std::memcpy(ptr(word(entry+12),size,true),pool.data()+offsets[i],size);
+                }
+                std::memcpy(ptr(keys,count*16,true),records.data(),count*16);
             }
         }
     }
@@ -4076,7 +4089,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 if(read(entry,4)!=0x10)result=0x800d001cu;
                 else if(!name)result=0x800d0004u;
                 else if(!terminated(name,26))result=0x800d0014u;
-                else if(type==2)fault(r[15],im.nid,"binary registry keys are not in the D10 store yet");
+                else if(type==2)fault(r[15],im.nid,"binary registry writes through SetKeys are not modelled");
                 else if(type==1&&(offsets[i]=used,used+=size)>0x800)result=0x800d000cu;
                 else if(type==1&&!buffer)result=0x800d0004u;
                 else if(type==1)std::memcpy(pool.data()+offsets[i],ptr(buffer,size),size); // stays in the pool if a later entry fails

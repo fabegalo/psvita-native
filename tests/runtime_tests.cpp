@@ -574,7 +574,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         sys.write(0x1300,0x14,4);sys.write(0x1304,0x200000,4);sys.write(0x1308,0,4);sys.write(0x130c,0,4);sys.write(0x1310,0,4);
         auto contiguous=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c208060,0x1fe000,0x1300);
         check(int(contiguous)>0&&base(contiguous)&&!(base(contiguous)&0xfffff)&&k.named_blocks.empty()&&open(0x10)==0x8002450a&&!close(contiguous),"a PHYCONT option allocates a private block");
-        sys.write(0x1304,0x4,4);
+        sys.write(0x1304,4,4);sys.write(0x1308,0x3000,4);
+        const auto count=sys.blocks.size();
+        check(alloc(0x1300)==0x80020005u&&sys.blocks.size()==count,"non-power-of-two alignment fails before allocation");
+        auto pad=alloc(0);
+        sys.write(0x1308,0x200000,4);
+        const auto aligned=alloc(0x1300);
+        check(!(base(aligned)&0x1fffff)&&!close(aligned),"explicit alignment raises the virtual granule");
+        sys.write(0x1304,0x200004,4);
+        for(auto requested:{0u,512u,0x1000u,0x80000u}){
+            sys.write(0x1308,requested,4);
+            auto block=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c20d060,0x60000,0x1300);
+            check(base(block)&&!(base(block)&(std::max(0x40000u,requested)-1))&&k.named_blocks.empty()&&!close(block),"aligned PHYCONT keeps natural alignment and privacy");
+        }
+        close(pad);
+        sys.write(0x1304,0x4000,4);
         bool option_stopped=false;try{call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c208060,0x1fe000,0x1300);}catch(const Fault&){option_stopped=true;}
         check(option_stopped,"other 0x14-byte option attributes stop");
         sys.write(0x1100,64,4);sys.write(0x1104,0x4020,4);sys.write(0x1114,0x10,4);
@@ -672,6 +686,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(kernel.read(0x1280,4)==0&&kernel.read(0x1288,4)==0,"lwmutex HLE uses guest-updated work area as canonical state");
     kernel.imports.emplace(0x3070,Import{0x3070,1,8,"_sceKernelCreateLwCond"});
     kernel.write(0x1300,0x1280,4);kernel.write(0x1304,0,4);kernel.write(0x12b0,0xdeadbeef,4);
+    {
+        auto create=[&](uint32_t work,uint32_t name){
+            Cpu cond;cond.r[15]=0x3070;cond.r[14]=0x4000;cond.r[0]=work;cond.r[1]=name;
+            cond.r[2]=0x2000;cond.r[3]=0x1300;kernel.service(cond);return cond.r[0];
+        };
+        kernel.write(0x13e0,0xdeadbeefu,4);
+        check(create(0x13e0,0)==0x80020006u&&kernel.read(0x13e0,4)==0xdeadbeefu&&!kernel.kernel_objects->lwconds.contains(0x13e0),
+              "null lwcond name leaves work and object table unchanged");
+        kernel.write(0x1380,0,1);
+        check(!create(0x13e0,0x1380)&&kernel.kernel_objects->lwconds.at(0x13e0).name.empty(),"empty lwcond name");
+        for(unsigned i=0;i<35;i++)kernel.write(0x1340+i,'L',1);
+        kernel.write(0x1363,0,1);
+        check(!create(0x13c0,0x1340)&&kernel.kernel_objects->lwconds.at(0x13c0).name==std::string(31,'L'),"long lwcond name");
+        kernel.kernel_objects->lwconds.erase(0x13e0);kernel.kernel_objects->lwconds.erase(0x13c0);
+    }
     call.r[15]=0x3070;call.r[0]=0x12a0;call.r[1]=0x1260;call.r[2]=0x2000;call.r[3]=0x1300;kernel.service(call);
     auto condition_uid=kernel.read(0x12a0,4);
     check(!call.r[0]&&condition_uid!=kernel.read(0x1290,4)&&kernel.read(0x12a4,4)==kernel.read(0x1290,4)&&!kernel.read(0x12a8,4)&&!kernel.read(0x12ac,4)&&kernel.read(0x12b0,4)==0xdeadbeef,"raw lwcond creation stores a real unique UID and original mutex UID layout without overrunning work");
@@ -1875,6 +1904,41 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         Cpu call;call.r[0]=address;call.r[1]=0;call.r[3]=0x5200;call.r[13]=0x5600;call.r[15]=0x4000;
         blocked=false;try{opened.service(call);}catch(const Fault&){blocked=true;}check(blocked,reason);
     }
+    // LoadStartModule combines the ordinary loader and a waiting start. The
+    // LibKernel argument block can omit the status pointer, even for a real entry.
+    for(uint32_t status:{0u,0x5300u}){
+        Machine combined;combined.map(0x5000,4096,6);
+        combined.modules.push_back(Module{"own-image",0x1001,{}});
+        combined.modules.push_back(Module{"own-library",0x2001,{}});combined.modules[1].dependency=true;
+        register_module_path(combined,1,own_path,true);
+        for(unsigned i=0;i<sizeof own_path;i++)combined.write(0x5100+i,uint8_t(own_path[i]),1);
+        combined.imports.emplace(0x4000,Import{0x4000,0xeaed1616,0x60647592,"_sceKernelLoadStartModule"});
+        unsigned starts=0;bool resumed=false;
+        combined.native=[&](Machine& m,Cpu& cpu,unsigned){
+            auto& lib=m.modules[1];
+            auto load_start=[&](uint32_t path,uint32_t flags,uint32_t option){
+                m.write(0x5200,flags,4);m.write(0x5204,option,4);m.write(0x5208,status,4);m.write(0x5300,0xdeadbeef,4);
+                cpu.r[0]=path;cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[14]=0x1003;cpu.r[15]=0x4000;
+                m.service(cpu);return cpu.r[0];
+            };
+            if(cpu.r[15]==0x1001){
+                check(load_start(0,1,0)==0x8002000au&&m.read(0x5300,4)==(status?0u:0xdeadbeefu),"bad load-start flags precede path lookup");
+                m.write(0x5400,8,4);
+                check(load_start(0x5100,0,0x5400)==0x80020005u&&!lib.uid&&lib.state==ModuleState::mapped,"invalid load-start option leaves module mapped");
+                m.write(0x5400,4,4);m.write(0x5000,0xa5,1);load_start(0x5100,0,status?0x5400:0);
+                check(m.threads.at(1).state==Thread::waiting&&lib.state==ModuleState::starting&&m.read(0x5300,4)==0xdeadbeef,"load-start waits before writing status");
+                m.write(0x5000,0,1);
+            }else if(cpu.r[15]==0x2001){
+                check(cpu.r[0]==1&&m.read(cpu.r[1],1)==0xa5,"combined load preserves argument bytes");
+                ++starts;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;
+            }else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
+            else if(cpu.r[15]==0x1003){
+                check(lib.initialized()&&lib.uid>0&&cpu.r[0]==uint32_t(lib.uid)&&m.read(0x5300,4)==(status?0u:0xdeadbeefu),"combined load returns UID and copies optional status");
+                resumed=true;m.running=false;
+            }else throw Fault("unexpected combined module PC");
+        };
+        combined.run(0x1001,1);check(resumed&&starts==1,"combined load starts exactly once");
+    }
     // D33: a load by path gives a UID and a module-list entry without module_start or reachable
     // code (ModuleMgr 3.74 0x81007c78); the start that follows (0x81007cc8) runs module_start.
     Machine loading;loading.map(0x5000,4096,6);bool load_checked=false;unsigned load_starts=0;
@@ -2424,6 +2488,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30f8;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
     check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
           "the debug network tick is unset as well: 0x80251002 and the 1980 tick");
+    model_query.imports.emplace(0x30fc,Import{0x30fc,0x3503487e,0xc17ea809,"_sceRtcGetCurrentRetainedNetworkTick"});
+    model_cpu.r[15]=0x30fc;model_cpu.r[0]=0;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251001u,"retained network tick rejects a null output");
+    model_query.write(0x6210,~0u,4);model_query.write(0x6214,~0u,4);
+    model_cpu.r[15]=0x30fc;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
+          "retained network time stays unsynchronised even with a running local clock");
     model_query.imports.emplace(0x30bc,Import{0x30bc,0x3503487e,0x0fc8ac41,"_sceRtcConvertLocalTimeToUtc"});
     auto to_utc=[&](uint32_t local,uint32_t utc){model_cpu.r[15]=0x30bc;model_cpu.r[0]=local;model_cpu.r[1]=utc;model_query.service(model_cpu);return model_cpu.r[0];};
     auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};

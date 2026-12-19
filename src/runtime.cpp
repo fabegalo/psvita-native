@@ -1840,11 +1840,18 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         // attr 0x4, 0x4000, 0x200000 and 0x1000000 (forbidden mask 0xfedfbffb). PHYCONT 0x200000 alone reads no other
         // field and only makes 0x8100ac6c set block flag 0x100: one physically contiguous descriptor (0x8100a860), with
         // the same type entry, partition, virtual alignment, UID and base as without an option, and no name published.
+        uint32_t requested_alignment=0;
         const bool plain_option=r[3]&&read(r[3],4)==0x14;
         if(plain_option){
             ptr(r[3],0x14);
             const uint32_t attributes=read(r[3]+4,4);
-            if(!main_rw||(attributes&~0x200000u))fault(r[15],attributes,"memory block option other than PHYCONT on main memory is not audited");
+            if(!main_rw||(attributes&~0x200004u))fault(r[15],attributes,"unsupported private memory block option");
+            if(attributes&4){
+                // Sysmem 3.74 0x81008454 checks x & (x-1) before dropping
+                // requests below the page size (including zero).
+                requested_alignment=read(r[3]+8,4);
+                if(requested_alignment&(requested_alignment-1)){result=0x80020005u;return true;}
+            }
         }
         if(r[3]&&!plain_option){
             // Sysmem 3.74 0x810085da copies the access mask and eight capability words.
@@ -1865,6 +1872,9 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         // of two not above the size, kept between the 4 KiB granule and 1 MiB.
         uint32_t alignment=0x100000;
         while(alignment>0x1000&&alignment>r[2])alignment>>=1;
+        // 0x8100bab2 -> 0x8100b9d4: an explicit alignment can raise the
+        // natural one, up to the 16 MiB ceiling applied at 0x8100b9ee.
+        alignment=std::max(alignment,std::min(requested_alignment,0x1000000u));
         if(cdram)a=allocate_cdram(r[2]);
         else a=allocate_main(*this,r[2],6,false,alignment);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
@@ -2138,12 +2148,23 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(option&&read(option,4)>4)fault(r[15],im.nid,"extended lwcond options are not implemented");
         auto found=lwmutexes.find(mutex);
         if(found==lwmutexes.end()||read(mutex+16,4)!=uint32_t(found->second))fault(r[15],im.nid,"lwcond requires a live registered lwmutex");
-        auto name=string(r[1]);if(name.empty()||name.size()>31)fault(r[15],im.nid,"invalid lwcond name");
-        auto output=ptr(r[0],16,true);
-        if(kernel_objects->lwconds.size()>=2048)fault(r[15],im.nid,"lwcond process object budget exhausted");
-        uint32_t uid=uint32_t(next_id++);
-        kernel_objects->lwconds.emplace(r[0],KernelObjects::LwCond{name,r[2],mutex,uint32_t(found->second),uid});
-        std::memset(output,0,16);write(r[0],uid,4);write(r[0]+4,uint32_t(found->second),4);
+        // ThreadMgr 3.74 0x8102dd56 rejects a null name (0x8102dd96). Its
+        // StrncpyFromUser at 0x8102dd5c copies at most 32 bytes, not an
+        // unrestricted string. An empty or longer label is not a creation error.
+        if(!r[1])result=0x80020006u;
+        else{
+            std::string name;
+            for(unsigned i=0;i<32;i++){
+                const auto byte=read(r[1]+i,1);
+                if(!byte)break;
+                if(i<31)name.push_back(char(byte));
+            }
+            auto output=ptr(r[0],16,true);
+            if(kernel_objects->lwconds.size()>=2048)fault(r[15],im.nid,"lwcond process object budget exhausted");
+            uint32_t uid=uint32_t(next_id++);
+            kernel_objects->lwconds.emplace(r[0],KernelObjects::LwCond{name,r[2],mutex,uint32_t(found->second),uid});
+            std::memset(output,0,16);write(r[0],uid,4);write(r[0]+4,uint32_t(found->second),4);
+        }
     }
     else if(n=="sceKernelDeleteLwCond"||n=="_sceKernelDeleteLwCond"){
         if(!r[0])result=0x80020006u;
@@ -2458,12 +2479,12 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             uint64_t tick=*kernel_objects->rtc_base_tick+microseconds;ptr(r[0],8,true);write(r[0],uint32_t(tick),4);write(r[0]+4,uint32_t(tick>>32),4);
         }
     }
-    else if(n=="_sceRtcGetCurrentNetworkTick"||n=="_sceRtcGetCurrentDebugNetworkTick"){
-        // RTC 3.74 0x81006888 -> ksceRtcGetCurrentNetworkTick 0x81001be0 and 0x81006931 ->
-        // ksceRtcGetCurrentDebugNetworkTick 0x81001ca0. Module start (0x81001562) clears the network and
-        // debug-network valid flags (+0x78, +0xf0); only the vshbridge setters set them, and none is
-        // implemented, so both stay clear. Either kernel function then stores the 1980-01-01 tick (literals
-        // 0x81001c98, 0x81001d00) and returns 0x80251002; the user wrappers copy it out regardless.
+    else if(n=="_sceRtcGetCurrentNetworkTick"||n=="_sceRtcGetCurrentDebugNetworkTick"||
+            n=="_sceRtcGetCurrentRetainedNetworkTick"){
+        // RTC 3.74: the ordinary (0x81001be0) and retained (0x81006984 -> 0x810067c0 ->
+        // 0x81001d08) getters share the network valid bit at +0x78. Debug (0x81001ca0)
+        // checks +0xf0. Module start clears both and the VshBridge setters are unsupported.
+        // The wrappers copy out the 1980 tick even on the unsynchronised error.
         if(!r[0])result=0x80251001u;
         else{ptr(r[0],8,true);write(r[0],0xb3a14000u,4);write(r[0]+4,0x00dddef8u,4);result=0x80251002u;}
     }
@@ -2571,7 +2592,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             result=uint32_t(module.uid);
         }
     }
-    else if(im.nid==0xb4c5ef9eu&&n=="_sceKernelLoadModule"){
+    else if((im.nid==0xb4c5ef9eu&&n=="_sceKernelLoadModule")||
+            (im.nid==0x60647592u&&n=="_sceKernelLoadStartModule")){
         // LibKernel 3.74 0x8100a6e8 passes path, flags and option unchanged. ModuleMgr 3.74
         // 0x81007c78 copies only the option's size word, then 0x81008148 accepts flags 0 and 0x10
         // (0x8002000a) before the path copy (0x8002d01f from 0x400 bytes). The core 0x810021ec,
@@ -2581,7 +2603,13 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         // so every process loads unrestricted. A loaded module (state 1) gets its UID and heads the
         // process module list (0x810017a6), but exports and imports are linked only by start
         // (0x81001c2a/0x81001c34), so its code stays unreachable until then.
-        const uint32_t path_address=r[0],flags=r[1],option=r[2];
+        // LibKernel 3.74 0x8100a728 packs {flags, load option, status}. ModuleMgr
+        // 0x81007e58 copies 16 bytes, then 0x81008344 delegates to the same loader
+        // (0x81008148) followed by 0x8100286c. A missing status uses a kernel local.
+        const bool start_now=im.nid==0x60647592u;
+        if(start_now)ptr(r[3],16);
+        const uint32_t path_address=r[0],flags=start_now?read(r[3],4):r[1],option=start_now?read(r[3]+4,4):r[2];
+        const uint32_t status=start_now?read(r[3]+8,4):0;
         uint32_t option_size=0;if(option)option_size=read(option,4);
         auto stop=[&](const char* reason){fault(r[15],im.nid,(std::string(reason)+": "+string(path_address)).c_str());};
         if(flags&~0x10u)result=0x8002000au;
@@ -2599,11 +2627,20 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
                 if(found==paths.end())stop("module load path has no prepared original module");
                 auto& module=modules.at(found->first);
                 if(module.state!=ModuleState::mapped)stop("repeated load of a loaded module is not audited");
+                KernelObjects::ModuleStart request;
+                if(start_now){
+                    if(r[1]>65536)stop("module start arguments exceed copy budget");
+                    if(status)ptr(status,4,true);
+                    request.caller=current;request.return_uid=true;request.result_address=status;
+                    if(r[1]){auto bytes=ptr(r[2],r[1]);request.arguments.assign(bytes,bytes+r[1]);}
+                }
                 module.uid=next_id++;module.state=ModuleState::loaded;
                 kernel_objects->module_loader_process[found->first]=int(process_id(*this,c));
+                if(start_now&&!begin_module_start(*this,c,found->first,std::move(request))&&status)write(status,0,4);
                 result=uint32_t(module.uid);
             }
         }
+        if(status&&(result&0x80000000u))write(status,0,4);
     }
     else if(im.nid==0x72cd301fu){
         // LibKernel 3.74 0x8100a6f0 packs {flags, option, status} for ModuleMgr 3.74 0x81007cc8:

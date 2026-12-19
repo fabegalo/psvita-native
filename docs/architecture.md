@@ -751,11 +751,15 @@ path as at 0x81009d94. Writable views, conflicting registrations and owner
 teardown with outstanding views still stop explicitly.
 
 A 0x14-byte option on a main-memory type (Sysmem core 0x81008274) is accepted
-with attr 0 or PHYCONT 0x200000; any other attribute stops.
+with any combination of PHYCONT 0x200000 and alignment flag 0x4. Other attributes stop.
+- With flag 0x4, the word at +8 must be zero or a power of two (0x81008454,
+  error 0x80020005). Sub-page requests have no effect. The effective alignment
+  is at least the natural alignment and capped at 16 MiB (0x8100bab2,
+  0x8100b9d4 and 0x8100b9ee).
 - PHYCONT reads no other option field. Its only effect is block flag 0x100
   (0x8100ac6c), so the backing is one physically contiguous range (0x8100a860).
-- The type entry, partition, virtual alignment, UID and base are the same as
-  without an option, and no name is published.
+- PHYCONT alone keeps the same type entry, partition, virtual alignment, UID
+  and base as without an option. Neither attribute publishes a name.
 - SceShell allocates its SceScreenShotBuffer (0x0c208060, 0x1fe000 bytes) this
   way.
 - Main-memory blocks are virtually aligned as by 0x8100b9a4, without an

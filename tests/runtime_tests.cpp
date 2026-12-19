@@ -2967,6 +2967,44 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::remove(file.c_str());std::remove(attribute_file.c_str());
     }
     {
+        // D38 source 0x80 is an explicit, one-time request only on a new store.
+        const std::string file="registry-first-boot-test.txt",attrs=file+".attrs";
+        const std::string digest(64,'b'),header5="psvn-registry 5 "+digest+" 0x104\n";
+        const std::string request=header5+"str /CONFIG/X/generated @80\nbin /CONFIG/X/neighbor 1122\nstr /CONFIG/X/inactive 4100\n";
+        const std::string metadata="psvn-registry-attributes 3 "+digest+" /CONFIG/X/generated\n"
+            "/CONFIG/X/generated 1 17 32 0 1\n/CONFIG/X/neighbor 2 2 16 0 1\n/CONFIG/X/inactive 1 2 32 4 1\n";
+        auto save=[](const std::string& target,const std::string& data){std::ofstream(target,std::ios::binary)<<data;};
+        auto readback=[&](){std::ifstream in(file,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+        auto reject=[&](const std::string& data,const std::string& records){
+            save(file,data);save(attrs,records);Machine m;bool stopped=false;
+            try{load_registry_store(m,file,attrs);}catch(const Fault&){stopped=true;}
+            check(stopped&&!m.kernel_objects->registry_store&&readback()==data,"invalid or unwritable first boot preserves every byte");};
+        reject("psvn-registry 4 "+digest+" 0x104\n"+request.substr(header5.size()),metadata);
+        reject(request,metadata+"bad\n");
+        reject(request,"psvn-registry-attributes 3 "+digest+" /CONFIG/X/inactive\n"+metadata.substr(metadata.find('\n')+1));
+        reject(request+"str /CONFIG/X/extra @80\n",metadata);
+        check(std::filesystem::create_directory(file+".tmp"),"prepare a blocked write");
+        reject(request,metadata);
+        std::filesystem::remove(file+".tmp");
+        Machine fresh;load_registry_store(fresh,file,attrs);
+        const auto committed=readback();
+        const auto& name=fresh.kernel_objects->registry_strings.at("/CONFIG/X/generated");
+        check(name.size()==8&&name.substr(0,4)=="user"&&name.back()==0&&
+              std::stoul(name.substr(4,3))==uint32_t(fresh.microseconds)%1000u&&committed.find("@80")==std::string::npos,
+              "a retry consumes the marker using the low Vita process clock including a NUL");
+        Machine next;initialize_registry_parameter(next,21,"/CONFIG/X/generated");
+        initialize_process_auth(next,0x2800000000008005ull);std::array<uint8_t,32> caps{};caps[0]=0x40;initialize_process_capability(next,caps);
+        load_registry_store(next,file,attrs);
+        check(readback()==committed&&next.kernel_objects->registry_strings.at("/CONFIG/X/generated")==name,
+              "a second boot retains the exact first value and store");
+        next.map(0x1000,0x2000,6);next.imports.emplace(0x3000,Import{0x3000,1,0x1fe8949e,"sceRegMgrUtilityGetStr"});
+        Cpu call;call.r[15]=0x3000;call.r[0]=21;call.r[1]=0x1000;call.r[2]=255;next.write(0x10ff,0x77,1);next.service(call);
+        check(call.r[0]==0&&std::memcmp(next.ptr(0x1000,8),name.data(),8)==0&&next.read(0x1008,4)==0&&
+              next.read(0x1011,2)==0x2211&&next.read(0x1013,2)==0&&next.read(0x10fe,2)==0x7700,
+              "cache follows firmware order, skips inactive modes and copies exactly the requested span");
+        std::remove(file.c_str());std::remove(attrs.c_str());
+    }
+    {
         // D38 RegMgr 3.74 string keys: sceRegMgrGetKeyStr 0x8100c908, sceRegMgrSetKeyStr 0x8100c80c and string entries of
         // GetKeys/SetKeys, over the one typed console store.
         const std::string file="registry-strings-test.txt",attribute_file="registry-strings-attributes-test.txt";

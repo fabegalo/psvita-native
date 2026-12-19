@@ -343,6 +343,29 @@ class RegistryDefaultsChecks(unittest.TestCase):
                     self.assertEqual(result['strings'],[(path_name,b'15\0')] if source==1 else [])
                     if source==128:self.assertEqual(result['attributes'],[])
 
+    def test_only_a_new_store_can_request_a_verified_generator(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            root=Path(directory);store=root/'registry.txt';attrs=root/'attrs'
+            key='/CONFIG/X/generated'
+            settings={key:{'REG-BAS':['1','17','1','32','0']+['0']*9+['128','0','']}}
+            elf=bytearray(4096);info={'segments':[dict(address=0x81014800,filesz=len(elf),offset=0)]}
+            def layout():return registry.first_boot_layout(elf,info,settings,[(key,None)],[],0x104)
+            self.assertIsNone(layout())
+            elf[4:11]=b'%s%03d\0';elf[0xb80:0xb85]=b'user\0';struct.pack_into('<I',elf,0xb78,0x8100bf39)
+            self.assertEqual(layout(),(key,[(key,1,17,32,0,1)]))
+            record=dict(source_sha256='ab'*32,product_code=0x104,keys=[],strings=[],attributes=[],first_boot=layout())
+            psvn.registry_store(store,record)
+            self.assertTrue(store.read_text().endswith('str '+key+' @80\n'))
+            self.assertIn('attributes 3 ',psvn.registry_attributes(attrs,record,store).read_text())
+            for version,value in [(4,''),(5,'str '+key+' 4100\n')]:
+                prior=(f'psvn-registry {version} '+record['source_sha256']+' 0x104\n'+value).encode()
+                store.write_bytes(prior);psvn.registry_store(store,record)
+                self.assertEqual(store.read_bytes(),prior)
+                self.assertIn('attributes '+str(version-2)+' ',psvn.registry_attributes(attrs,record,store).read_text())
+            settings[key]['REG-UC2']=settings[key]['REG-BAS']
+            self.assertIsNone(layout(),'an unaudited cache overlay must not activate first boot')
+
     def test_manifest_recomputes_values_and_hashes_sources(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

@@ -97,6 +97,32 @@ def string_keys(settings,product_code=None,*,include_generated=False):
     return keys
 
 
+def first_boot_layout(elf,info,settings,strings,attributes,product_code):
+    """D38: only 3.74's audited source 0x80 and complete, non-ranged cache layout enable a new store."""
+    generated=[path for path,value in strings if value is None]
+    if not generated or product_code is None:return None
+    if len(generated)!=1:return None
+    # Switch entry 0x80, format and prefix used by RegMgr 3.74 at 0x8100bf38.
+    try:
+        if psvn.image_word(elf,info,0x81015378)!=0x8100bf39:return None
+        for address,literal in ((0x81014804,b'%s%03d\0'),(0x81015380,b'user\0')):
+            raw=b''.join(psvn.image_word(elf,info,address+i).to_bytes(4,'little') for i in (0,4))
+            if not raw.startswith(literal):return None
+    except psvn.ContentError:return None
+    generator=generated[0]
+    rows={row[0]:row for row in attributes+key_records(settings,[generator],product_code)}
+    if rows[generator][1:3]!=(1,17) or not rows[generator][-1]:return None
+    # 0x8100192e allocates the declared sizes consecutively as REG-BAS is parsed.
+    # An overlay on a cached byte record can allocate another slot. Its layout is not audited.
+    total=0
+    for path,sections in settings.items():
+        if any(row[0]!='0' and row[2]=='1' for row in sections.values()):
+            if list(sections)!=['REG-BAS'] or path not in rows:return None
+            total+=rows[path][2]
+    if total>=0x800:return None
+    return generator,[rows[path] for path in settings if path in rows]
+
+
 def binary_keys(settings,product_code=None):
     """Binary keys (record type 2) and the bytes RegMgr 3.74 stores for them on first boot. The default source is the same
     for every type (0x81000164 accepts types 0..2): source 0 fills the key size with the record value (memset 0x8102ba00,

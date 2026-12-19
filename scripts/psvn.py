@@ -862,8 +862,9 @@ def registry_manifest(path,product_code=None):
         for identifier,category,name in paths:
             path=category+'/'+name
             if path in typed_paths:bindings[identifier]=path
+        attributes=registry_defaults.key_records(settings,[path for path,_ in keys+strings+binaries],product_code)
         return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,bindings=bindings,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
-                    attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings]+[path for path,_ in binaries],product_code))
+                    attributes=attributes,first_boot=registry_defaults.first_boot_layout(elf,info,settings,string_paths,attributes,product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -892,7 +893,7 @@ def registry_store(path,registry):
     if path.exists():
         data=path.read_bytes()
         first=data.split(b'\n',1)[0].decode('ascii','replace').rstrip('\r')
-        if first==header:return path
+        if first==header or (registry.get('first_boot') and first==f'psvn-registry 5 {identity}'):return path
         version=next((v for v in (2,3) if first==f'psvn-registry {v} {identity}'),None)
         if version is None:
             raise ContentError('console registry store was created from other firmware defaults or product code; migration is not implemented')
@@ -909,14 +910,25 @@ def registry_store(path,registry):
         if not keep.exists():_replace_durable(keep,data)
         _replace_durable(path,(header+'\n'+''.join(line+'\n' for line in lines)+(strings if version==2 else '')+binaries).encode('ascii'))
         return path
+    # Only a new D10 store can request generation. Never backfill an existing store or a migration.
+    if registry.get('first_boot'):
+        header=f'psvn-registry 5 {identity}'
+        strings+=f'str {registry["first_boot"][0]} @80\n'
     path.parent.mkdir(parents=True,exist_ok=True)
     _replace_durable(path,(header+'\n'+''.join(f'int {key} {value}\n' for key,value in registry['keys'])+strings+binaries).encode('ascii'))
     return path
 
 
-def registry_attributes(path,registry):
+def registry_attributes(path,registry,store=None):
     """Session copy of the firmware-derived RegMgr attributes for the store keys; regenerated on every run."""
-    path.write_bytes((f'psvn-registry-attributes 2 {registry["source_sha256"]}\n'+''.join(f'{key} {kind} {size} {access} {modes} {cached}\n' for key,kind,size,access,modes,cached in registry['attributes'])).encode('ascii'))
+    header=f'psvn-registry-attributes 2 {registry["source_sha256"]}'
+    rows=registry['attributes']
+    if store and registry.get('first_boot'):
+        with Path(store).open('rb') as source:first=source.readline(128)
+        if first.startswith(b'psvn-registry 5 '):
+            generator,rows=registry['first_boot']
+            header=f'psvn-registry-attributes 3 {registry["source_sha256"]} {generator}'
+    path.write_bytes((header+'\n'+''.join(f'{key} {kind} {size} {access} {modes} {cached}\n' for key,kind,size,access,modes,cached in rows)).encode('ascii'))
     return path
 
 
@@ -1174,7 +1186,7 @@ def prepare(args,elf,info):
         if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
             raise ContentError('native artifact integrity mismatch')
         store=str(registry_store(args.registry_store,registry)) if registry else ''
-        attributes=str(registry_attributes(folder/'registry-attributes.txt',registry)) if registry else ''
+        attributes=str(registry_attributes(folder/'registry-attributes.txt',registry,store)) if registry else ''
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
         command.append(console_sa0(args.sa0) if args.sa0 else '')
         command.append(console_vs0(args.vs0,args.firmware_inventory) if args.vs0 else '')

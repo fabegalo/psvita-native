@@ -1690,7 +1690,21 @@ Implementation:
 - **Defaults.** `registry_defaults.string_keys` resolves the non-ranged string
   keys of REG-BAS plus the retail region section. UC2 gives 65 keys. Most are
   key-size zero bytes; ten have text: the location, `PSP`, `us`, `np`, `en` and
-  `account00`..`15`. Generated user names stay absent, and reading one stops.
+  `account00`..`15`. Stores through version 4 lack the generated name. An absent value still stops.
+- **First boot of new profiles only (approved 2026-12-19).** When RegMgr 3.74's
+  generator, prefix, format and cache layout are verified, a new D10 store uses
+  version 5. Its single source-0x80 string begins with an explicit `@80`
+  request. Version 3 session attributes carry that path and preserve the
+  firmware's cache allocation order. Existing stores receive no marker,
+  including during v2/v3 migrations. A missing record never requests generation.
+  - After validating the store and before guest threads start, the runtime
+    samples the shared Vita process clock once. RegMgr 0x8100bf38 calls
+    ProcessMgr 0x81006368 for the low 32 bits of elapsed process time. It
+    formats the verified prefix followed by that value modulo 1000 in three
+    decimal digits. The terminating NUL is stored.
+  - The store swaps in the complete record before the value becomes available.
+    A failed write leaves the explicit request for retry. Later launches keep
+    the stored bytes and never regenerate them.
 - **Store.** The store becomes `psvn-registry 3`. It adds
   `str <path> <hex of the stored bytes>` records beside the `int` records.
 - **Attributes.** The attributes file becomes version 2, adding type, size and
@@ -1709,8 +1723,8 @@ Implementation:
     and keeps entries copied before a later failure;
   - reads write the stored length at the entry's position.
   GetKeyStr therefore returns `size` bytes of the pool, whatever earlier string
-  calls left past the stored value. The other syscalls that use the pool (the
-  binary and SystemParam/Utility string calls) are not implemented and stop.
+  calls left past the stored value. UtilityGetStr (0x8100deec) and UtilityGetBin
+  (0x8100dfa4) select the verified path by ID and use the same typed read and pool.
 - **Binary keys** (store version 4, `bin <path> <hex>`):
   - The reset writer takes defaults the same way for types 0..2 (0x81000164).
     Source 0 fills the key size with the record's byte value. Other sources,
@@ -1730,10 +1744,14 @@ Implementation:
     (0x81002d4c, 0x8100445c), so the cache is a write-through copy and its
     value is the store's.
   - A cached read copies the caller's `size` bytes from the slot (0x810009ca).
-    When `size` exceeds the key size, those bytes reach neighbouring slots,
-    whose layout is not modelled, so such reads stop.
-- **Stops.** Two cases stop because they are not modelled:
-  - class-0x1000 keys, and cached string reads and writes;
+    On v5 stores the runtime clears the 0x800-byte cache (0x810056b2) and
+    assigns consecutive slots by declared size in REG-BAS order (0x8100192e).
+    It preloads the stored lengths for active modes (0x81003220, 0x810032c0).
+    Reads across slots stay inside the pool. Overlays on cached byte records
+    prevent v5 creation until their layout is audited.
+- **Stops.** The following paths remain unmodelled:
+  - class-0x1000 keys, cached string writes and cached multi-key reads,
+    plus cached string reads and reads across slots without a verified layout;
   - a SetKeyStr equality test that would compare stale bytes of the separate
     scratch at 0x81019160.
 

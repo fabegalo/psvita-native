@@ -25,6 +25,12 @@ static bool registry_path(const std::string& path){
 void initialize_registry_parameter(Machine& machine,uint32_t identifier,const char* path){
     if(!identifier||!registry_path(path)||!machine.threads.empty()||!machine.kernel_objects->registry_parameters.emplace(identifier,path).second)throw Fault("invalid or late registry parameter bootstrap entry");
 }
+static void persist_registry_record(const std::string&,const char*,const std::string&,const std::string&,bool pending=false);
+static std::string registry_hex(const std::string& bytes){
+    static constexpr char digits[]="0123456789abcdef";
+    std::string text;for(const auto byte:bytes){text+=digits[uint8_t(byte)>>4];text+=digits[uint8_t(byte)&15];}
+    return text;
+}
 // Store format: "psvn-registry 4 <firmware defaults SHA-256> <retail product code>", then "int <path> <u32>", (D38)
 // "str <path> <hex>" and "bin <path> <hex>" lines, the hex being the exact stored bytes. Version 3 has no binary records.
 void load_registry_store(Machine& machine,const std::string& file,const std::string& attributes){
@@ -34,13 +40,20 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
     if(!input)throw Fault("registry store is missing");
     std::string magic,digest,type,path,value;unsigned version=0,product=0;
     // Retail product codes 0x103-0x10d are the RegMgr 3.74 CEX regions; the store values were created for one of them.
-    if(!(input>>magic>>version>>digest>>std::hex>>product>>std::dec)||magic!="psvn-registry"||(version!=3&&version!=4)||digest.size()!=64||product<0x103||product>0x10d)throw Fault("unsupported registry store header");
+    if(!(input>>magic>>version>>digest>>std::hex>>product>>std::dec)||magic!="psvn-registry"||(version!=3&&version!=4&&version!=5)||digest.size()!=64||product<0x103||product>0x10d)throw Fault("unsupported registry store header");
     auto hex=[](char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};
+    const bool ordered=version==5;
+    std::string pending;
     std::set<std::string> binary;
     while(input>>type){
         if((type!="int"&&type!="str"&&(type!="bin"||version<4))||!(input>>path>>value)||!registry_path(path)||value.empty())throw Fault("invalid registry store record");
         if(kernel.registry.size()+kernel.registry_strings.size()>=4096||kernel.registry.contains(path)||kernel.registry_strings.contains(path))
             throw Fault("registry store record is duplicate or over budget");
+        // Only a newly provisioned store explicitly requests source 0x80. A missing path never does.
+        if(ordered&&type=="str"&&value=="@80"){
+            if(!pending.empty())throw Fault("duplicate registry generator");
+            pending=path;kernel.registry_strings.emplace(path,std::string{});continue;
+        }
         if(type=="str"||type=="bin"){
             if(value.size()%2||value.size()>2*0x7c0||!std::all_of(value.begin(),value.end(),[&](char c){return hex(c)>=0;}))throw Fault("invalid registry store string record");
             if(type=="bin")binary.insert(path);
@@ -54,19 +67,52 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
         kernel.registry.emplace(path,uint32_t(number));
     }
     if(!input.eof())throw Fault("registry store read failed");
+    input.close();
+    if(ordered&&attributes.empty())throw Fault("version 5 registry requires ordered firmware attributes");
     if(!attributes.empty()){
         std::ifstream records(attributes,std::ios::binary);std::string source;unsigned kind=0,size=0,access=0,modes=0,cached=0;
-        if(!(records>>magic>>version>>source)||magic!="psvn-registry-attributes"||version!=2||source!=digest)throw Fault("registry attributes do not match the store's firmware defaults");
+        if(!(records>>magic>>version>>source)||magic!="psvn-registry-attributes"||version!=(ordered?3u:2u)||source!=digest)throw Fault("registry attributes do not match the store's firmware defaults");
+        std::string generator;
+        if(ordered&&(!(records>>generator)||!registry_path(generator)||(!pending.empty()&&pending!=generator)))
+            throw Fault("invalid registry generator binding");
+        unsigned offset=0;
         while(records>>path){
             if(!(records>>kind>>size>>access>>modes>>cached)||access>0xffff||modes>0xff||cached>1)throw Fault("invalid registry attribute record");
             // Integers are 4 bytes; a string's stored bytes fit its declared size (SetKeyStr 0x810046f2).
             const auto string=kernel.registry_strings.find(path);
             const bool valid=kind==0?kernel.registry.contains(path)&&size==4:
                              (kind==1||kind==2)&&(kind==2)==binary.contains(path)&&string!=kernel.registry_strings.end()&&size&&size<=0x7c0&&string->second.size()<=size;
-            if(!valid||!kernel.registry_attributes.emplace(path,KernelObjects::RegistryAttributes{uint16_t(access),uint8_t(modes),uint8_t(kind),uint16_t(size),cached!=0}).second)
+            KernelObjects::RegistryAttributes entry{uint16_t(access),uint8_t(modes),uint8_t(kind),uint16_t(size),cached!=0};
+            if(ordered&&cached&&kind){
+                // 3.74 0x8100192e allocates consecutive byte slots in parser order. Integer slots are inline.
+                if(size>=kernel.registry_cache.size()-offset)throw Fault("registry cache exceeds its pool");
+                entry.slot=uint16_t(offset);offset+=size;
+            }
+            if(!valid||!kernel.registry_attributes.emplace(path,entry).second)
                 throw Fault("invalid registry attribute record");
         }
         if(!records.eof()||kernel.registry_attributes.size()!=kernel.registry.size()+kernel.registry_strings.size())throw Fault("registry attributes do not cover the store");
+        if(ordered){
+            const auto found=kernel.registry_attributes.find(generator);
+            if(found==kernel.registry_attributes.end()||found->second.type!=1||!found->second.cached||found->second.size!=17)
+                throw Fault("missing or invalid source 0x80 record");
+            if(!pending.empty()){
+                // RegMgr 3.74 0x8100bf38 uses the low process time (ProcessMgr 0x81006368), not RTC.
+                // Sample the same guest clock as GetProcessTimeWide once. Persist strlen+1 including the NUL.
+                machine.poll();
+                char name[8];std::snprintf(name,sizeof name,"user%03u",uint32_t(machine.microseconds)%1000u);
+                std::string bytes(name,sizeof name);
+                persist_registry_record(file,"str",pending,registry_hex(bytes),true);
+                kernel.registry_strings.at(pending)=std::move(bytes);
+            }
+            // 0x810056b2 clears the pool. 0x81003220 filters by mode, then 0x810032c0 loads stored lengths.
+            const unsigned mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1;
+            for(const auto& [key,entry]:kernel.registry_attributes){
+                if(entry.slot>=kernel.registry_cache.size()||(entry.modes&&(entry.modes&mode)!=mode))continue;
+                const auto& bytes=kernel.registry_strings.at(key);
+                std::memcpy(kernel.registry_cache.data()+entry.slot,bytes.data(),bytes.size());
+            }
+        }
     }
     kernel.registry_store=file;kernel.registry_product_code=product;
 }
@@ -112,11 +158,12 @@ void load_system_version(Machine& m,const std::string& file){
     m.kernel_objects->system_version_source=value[1];m.kernel_objects->system_version_firmware=value[2];
 }
 // Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
-static void persist_registry_record(const std::string& file,const char* type,const std::string& path,const std::string& value){
+static void persist_registry_record(const std::string& file,const char* type,const std::string& path,const std::string& value,bool pending){
     std::ifstream input(file,std::ios::binary);std::string data((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
     auto needle="\n"+std::string(type)+" "+path+" ";auto at=data.find(needle);auto end=at==std::string::npos?at:data.find('\n',at+1);
     if(!input||end==std::string::npos||data.find(needle,at+1)!=std::string::npos)throw Fault("registry store record cannot be updated");
     input.close();
+    if(pending&&data.compare(at+needle.size(),end-at-needle.size(),"@80")!=0)throw Fault("registry generator already consumed");
     data.replace(at+needle.size(),end-at-needle.size(),value);
     auto temporary=file+".tmp";
     {std::ofstream output(temporary,std::ios::binary|std::ios::trunc);output<<data;if(!output.flush())throw Fault("registry store write failed");}
@@ -752,9 +799,7 @@ static void write_registry_string(Machine& machine,Cpu& cpu,uint32_t nid,const s
     if(stored.size()<bytes.size()&&!bytes.compare(0,stored.size(),stored))
         machine.fault(cpu.r[15],nid,("registry string equality over stale RegMgr scratch bytes (0x8100038a) is not modelled: "+path).c_str());
     stored=bytes;
-    static constexpr char digits[]="0123456789abcdef";
-    std::string text;for(const auto byte:bytes){text+=digits[uint8_t(byte)>>4];text+=digits[uint8_t(byte)&15];}
-    persist_registry_record(*kernel.registry_store,"str",path,text);
+    persist_registry_record(*kernel.registry_store,"str",path,registry_hex(bytes));
     notify_registry_change(machine,path);
 }
 static void notify_registry_change(Machine& machine,const std::string& path){
@@ -3883,11 +3928,16 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 // 0x810127d2 copies the stored length into the pool. Copy-out preserves earlier bytes past it.
                 // Cached binary keys are preloaded at boot (0x81002f54). Their RAM-slot reads (0x810009ca)
                 // reach neighbouring slots when the requested size exceeds the key size.
-                if((attributes.access&~0x6000u)==0x1000||(!binary&&attributes.cached))
-                    fault(r[15],im.nid,("registry key kept in an unmodelled RegMgr RAM slot: "+path).c_str());
-                if(attributes.cached&&(size!=attributes.size||stored->second.size()!=attributes.size))
-                    fault(r[15],im.nid,("cached binary registry read past its RAM slot (neighbouring slot layout) is not modelled: "+path).c_str());
-                std::memcpy(pool.data(),stored->second.data(),stored->second.size());
+                if((attributes.access&~0x6000u)==0x1000)fault(r[15],im.nid,"class 0x1000 registry access is not modelled");
+                const auto& cache=kernel_objects->registry_cache;
+                if(attributes.slot<cache.size()){
+                    if(size>cache.size()-attributes.slot)fault(r[15],im.nid,"registry read crosses the cache pool");
+                    std::memcpy(pool.data(),cache.data()+attributes.slot,size);
+                }else{
+                    if(attributes.cached&&(!binary||size!=attributes.size||stored->second.size()!=attributes.size))
+                        fault(r[15],im.nid,("registry read requires verified cache layout: "+path).c_str());
+                    std::memcpy(pool.data(),stored->second.data(),stored->second.size());
+                }
                 std::memcpy(ptr(buffer,size,true),pool.data(),size);
             }
         }

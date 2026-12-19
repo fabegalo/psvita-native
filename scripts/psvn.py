@@ -853,14 +853,15 @@ def registry_manifest(path,product_code=None):
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
         keys=registry_defaults.invariant_keys(settings,product_code)
         resolved,_=registry_defaults.integer_defaults(paths,settings,product_code)
-        strings=registry_defaults.string_keys(settings,product_code)
+        string_paths=registry_defaults.string_keys(settings,product_code,include_generated=True)
+        strings=[(path,value) for path,value in string_paths if value is not None]
         binaries=registry_defaults.binary_keys(settings,product_code)
-        # Bind only resolved keys. Runtime values stay in the console store, including cached binary keys.
+        # A verified utility path need not have a resolved value. Only the console store supplies bytes.
         bindings={row['id']:row['category']+'/'+row['name'] for row in resolved}
-        binary_paths={path for path,_ in binaries}
+        typed_paths={path for path,_ in binaries+string_paths}
         for identifier,category,name in paths:
             path=category+'/'+name
-            if path in binary_paths:bindings[identifier]=path
+            if path in typed_paths:bindings[identifier]=path
         return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,bindings=bindings,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
                     attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings]+[path for path,_ in binaries],product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc

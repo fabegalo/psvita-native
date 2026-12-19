@@ -2995,6 +2995,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         strings.imports.emplace(0x3008,Import{0x3008,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
         strings.imports.emplace(0x300c,Import{0x300c,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
         strings.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x34e550da,"sceRegMgrSetKeys"});
+        strings.imports.emplace(0x3018,Import{0x3018,1,0x1fe8949e,"sceRegMgrUtilityGetStr"});
+        initialize_registry_parameter(strings,21,"/CONFIG/NET/short");
+        initialize_registry_parameter(strings,22,"/CONFIG/NET/flag");
+        initialize_registry_parameter(strings,23,"/CONFIG/NET/hidden");
+        initialize_registry_parameter(strings,24,"/CONFIG/NET/unresolved");
+        initialize_registry_parameter(strings,25,"/CONFIG/NET/primary_dns_for_3g");
         {
             // RegMgr 3.74 0x8100d524: the region number follows the store's product code (tbb 0x81005288); args are ignored.
             strings.imports.emplace(0x3014,Import{0x3014,0x23a10d9b,0xbec3f77a,"sceRegMgrSrvGetRegion"});
@@ -3037,6 +3043,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         fill();
         blocked=false;try{call4(0x3000,0x1060,0x1080,0x2000,3);}catch(const Fault&){blocked=true;}
         check(blocked&&bytes(0x2000,16)==std::string(16,'x'),"a RAM-cached string key stops");
+        check(call4(0x3018,21,0,16,0)==0x800d0004u&&call4(0x3018,21,0x2000,15,0)==0x800d000cu&&
+              call4(0x3018,22,0x2000,16,0)==0x800d000bu&&call4(0x3018,23,0x2000,16,0)==0x800d0015u&&
+              bytes(0x2000,16)==std::string(16,'x'),"string utility NULL, size, type and access errors leave output alone");
+        for(const auto& [id,reason]:{std::pair{24u,"its default is not resolved"},std::pair{26u,"no verified firmware binding"}}){
+            blocked=false;try{call4(0x3018,id,0x2000,16,0);}catch(const Fault& e){blocked=std::string(e.what()).find(reason)!=std::string::npos;}
+            check(blocked&&bytes(0x2000,16)==std::string(16,'x'),"utility lookup distinguishes unresolved values from missing IDs");
+        }
+        strings.kernel_objects->processes.at(1).capability->at(0)=0;
+        blocked=false;try{call4(0x3018,21,0x2000,16,0);}catch(const Fault&){blocked=true;}
+        check(blocked,"unaudited utility string permissions stop");
+        strings.kernel_objects->processes.at(1).capability->at(0)=0x40;
+        check(call4(0x3018,21,0x2000,0xffffffffu,0)==0&&bytes(0x2000,3)==std::string("AB\0",3)&&
+              bytes(0x27ff,2)==std::string("\0x",2),"string utility clamps the copy to the RegMgr pool");
+
         strings.kernel_objects->callbacks.emplace(200,KernelObjects::Callback{"cb",0x8001,0,1});
         strings.kernel_objects->registry_callbacks[0]=KernelObjects::RegistryCallback{200,{""},true};
         auto& notified=strings.kernel_objects->callbacks.at(200).notify_count;
@@ -3049,6 +3069,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         write_file(file+".tmp","partial");
         check(call4(0x3004,0x1000,0x1020,0x2000,9)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/primary_dns_for_3g")==std::string("10.0.0.1\0",9)&&notified==1,
               "SetKeyStr stores exactly `size` bytes and notifies once");
+        check(call4(0x3018,25,0x2400,16,0)==0&&bytes(0x2400,9)==bytes(0x2000,9)&&notified==1,
+              "utility string lookup observes named writes without a second notification");
         check(read_file(file).find("str /CONFIG/NET/primary_dns_for_3g 31302e302e302e3100\nstr /CONFIG/NP/country")!=std::string::npos&&!std::filesystem::exists(file+".tmp"),
               "the store record holds the exact bytes and replaces a leftover interrupted write");
         const auto written=read_file(file);

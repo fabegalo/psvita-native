@@ -3825,13 +3825,19 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
         }
     }
-    else if(n=="sceRegMgrGetKeyStr"||n=="sceRegMgrSetKeyStr"){
+    else if(n=="sceRegMgrGetKeyStr"||n=="sceRegMgrSetKeyStr"||n=="sceRegMgrGetKeyBin"||
+            n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin"){
         // D38 RegMgr 3.74 SDK syscalls (category, name, buffer, size): GetKeyStr 0x8100c908, SetKeyStr 0x8100c80c. System
         // programs only. Get: buffer, then names NULL 0x800d0004; category > 0xff 0x800d000a; name > 0x19 0x800d0014; size
         // clamped to 0x800; the user buffer is not copied in. Set: names NULL; the length limits; buffer NULL or size > 0x7c0
         // 0x800d0004; exactly `size` bytes are copied in. Core: class <= 0xf 0x800d0015, mode 0x800d000e, type 0x800d000b,
         // then Get: key size > size 0x800d000c; Set: size 0 or > key size 0x800d000c, no NUL within size 0x800d001d.
         const bool set=n=="sceRegMgrSetKeyStr";
+        // UtilityGetStr 0x8100deec -> 0x8100c354 and UtilityGetBin 0x8100dfa4 -> 0x8100c484 select
+        // an enabled table path by ID. Both call the named core (0x810072d8 and 0x810076cc)
+        // and copy from the shared pool (0x8100c42e and 0x8100c55e).
+        const bool utility=n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin";
+        const bool binary=n=="sceRegMgrGetKeyBin"||n=="sceRegMgrUtilityGetBin";
         auto terminated=[&](uint32_t address,unsigned capacity){
             for(unsigned i=0;i<capacity;i++){
                 if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
@@ -3839,62 +3845,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
             return false;
         };
-        const uint32_t category=r[0],name=r[1],buffer=r[2];uint32_t size=r[3];
-        result=0;
-        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
-        else if(!set&&!buffer)result=0x800d0004u;
-        else if(!name||!category)result=0x800d0004u;
-        else if(!terminated(category,256))result=0x800d000au;
-        else if(!terminated(name,26))result=0x800d0014u;
-        else if(set&&(!buffer||size>0x7c0))result=0x800d0004u;
-        else{
-            if(!set&&size>=0x800)size=0x800;
-            auto& pool=kernel_objects->registry_pool;
-            std::string bytes;
-            if(set){
-                // CopyFromUser(0x8102c9b0, buffer, size) at 0x8100c8b6, before the core's checks.
-                const auto* source=ptr(buffer,size);bytes.assign(reinterpret_cast<const char*>(source),size);
-                std::memcpy(pool.data(),source,size);
-            }
-            const auto path=string(category)+"/"+string(name);
-            const auto stored=kernel_objects->registry_strings.find(path);
-            if(stored==kernel_objects->registry_strings.end()&&!kernel_objects->registry.contains(path))
-                fault(r[15],im.nid,("registry store has no value for "+path+"; its default is not resolved").c_str());
-            result=registry_access_error(*this,c,path,im.nid);
-            const auto& attributes=kernel_objects->registry_attributes.at(path);
-            if(!result&&attributes.type!=1)result=0x800d000bu;
-            else if(!result&&!set&&attributes.size>size)result=0x800d000cu;
-            else if(!result&&set&&(!size||size>attributes.size))result=0x800d000cu;
-            else if(!result&&set&&bytes.find('\0')==std::string::npos)result=0x800d001du; // strnlen+1 > size
-            if(!result&&set)write_registry_string(*this,c,im.nid,path,bytes);
-            else if(!result){
-                // The read (0x810127ea) writes the stored length into pool 0x8102c9b0 and CopyToUser (0x8100c9e6) returns all
-                // `size` bytes: past the stored value they are what earlier string syscalls left in the pool. Cached keys read
-                // `size` bytes of RAM slots instead.
-                if(attributes.cached||(attributes.access&~0x6000u)==0x1000)fault(r[15],im.nid,("registry string key kept in a RegMgr RAM slot is not modelled: "+path).c_str());
-                std::memcpy(pool.data(),stored->second.data(),stored->second.size());
-                std::memcpy(ptr(buffer,size,true),pool.data(),size);
-            }
-        }
-    }
-    else if(n=="sceRegMgrGetKeyBin"||n=="sceRegMgrUtilityGetBin"){
-        // UtilityGetBin 0x8100dfa4 -> 0x8100c484 selects the enabled table entry for the ID, then
-        // reads through the same core (0x8100c540) and copies from the same pool (0x8100c55e).
-        const bool utility=n=="sceRegMgrUtilityGetBin";
-        // RegMgr 3.74 SDK syscall 0x8100cb08 -> core 0x810076cc: the GetKeyStr checks and copy-out (buffer, then names NULL
-        // 0x800d0004; 0x800d000a/0x800d0014; size clamped to 0x800), with entry type 2 for the shared core 0x81004b58.
-        // Stored binary and string values read alike (0x810127d2 copies the stored length into pool 0x8102c9b0), and all
-        // `size` bytes of the pool are copied out. A cached key (rec+0x15 == 2) is a write-through copy of the database,
-        // preloaded at boot (0x81002f54), so it holds the stored value; its read copies `size` bytes from its RAM slot
-        // (0x810009ca), which reaches neighbouring slots when `size` exceeds the key size.
-        auto terminated=[&](uint32_t address,unsigned capacity){
-            for(unsigned i=0;i<capacity;i++){
-                if(uint64_t(address)+i>0xffffffffu)fault(r[15],address,"registry name crosses guest address limit");
-                if(!read(address+i,1))return true;
-            }
-            return false;
-        };
-        const uint32_t buffer=utility?r[1]:r[2],size=std::min(utility?r[2]:r[3],0x800u);
+        const uint32_t buffer=utility?r[1]:r[2],size=set?r[3]:std::min(utility?r[2]:r[3],0x800u);
         std::string path;
         result=0;
         if(utility){
@@ -3904,25 +3855,38 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             if(!buffer)result=0x800d0004u;
             else path=parameter->second;
         }else if(!is_system_program(*this,c,im.nid))result=0x80010058u;
-        else if(!buffer||!r[1]||!r[0])result=0x800d0004u;
+        else if((!set&&!buffer)||!r[1]||!r[0])result=0x800d0004u;
         else if(!terminated(r[0],256))result=0x800d000au;
         else if(!terminated(r[1],26))result=0x800d0014u;
-        else path=string(r[0])+"/"+string(r[1]);
+        else if(set&&(!buffer||size>0x7c0))result=0x800d0004u;
+        else if(!set)path=string(r[0])+"/"+string(r[1]);
         if(!result){
+            auto& pool=kernel_objects->registry_pool;
+            std::string bytes;
+            if(set){
+                // CopyFromUser(0x8102c9b0, buffer, size) at 0x8100c8b6, before the core's checks.
+                const auto* source=ptr(buffer,size);bytes.assign(reinterpret_cast<const char*>(source),size);
+                std::memcpy(pool.data(),source,size);
+                path=string(r[0])+"/"+string(r[1]);
+            }
             const auto stored=kernel_objects->registry_strings.find(path);
             if(stored==kernel_objects->registry_strings.end()&&!kernel_objects->registry.contains(path))
                 fault(r[15],im.nid,("registry store has no value for "+path+"; its default is not resolved").c_str());
             result=registry_access_error(*this,c,path,im.nid);
             const auto& attributes=kernel_objects->registry_attributes.at(path);
-            if(!result&&attributes.type!=2)result=0x800d000bu;
-            else if(!result&&attributes.size>size)result=0x800d000cu;
+            if(!result&&attributes.type!=(binary?2:1))result=0x800d000bu;
+            else if(!result&&!set&&attributes.size>size)result=0x800d000cu;
+            else if(!result&&set&&(!size||size>attributes.size))result=0x800d000cu;
+            else if(!result&&set&&bytes.find('\0')==std::string::npos)result=0x800d001du; // strnlen+1 > size
+            if(!result&&set)write_registry_string(*this,c,im.nid,path,bytes);
             else if(!result){
-                if((attributes.access&~0x6000u)==0x1000)fault(r[15],im.nid,("class 0x1000 binary registry key is not modelled: "+path).c_str());
-                auto& pool=kernel_objects->registry_pool;
-                if(attributes.cached){
-                    if(size!=attributes.size||stored->second.size()!=attributes.size)
-                        fault(r[15],im.nid,("cached binary registry read past its RAM slot (neighbouring slot layout) is not modelled: "+path).c_str());
-                }
+                // 0x810127d2 copies the stored length into the pool. Copy-out preserves earlier bytes past it.
+                // Cached binary keys are preloaded at boot (0x81002f54). Their RAM-slot reads (0x810009ca)
+                // reach neighbouring slots when the requested size exceeds the key size.
+                if((attributes.access&~0x6000u)==0x1000||(!binary&&attributes.cached))
+                    fault(r[15],im.nid,("registry key kept in an unmodelled RegMgr RAM slot: "+path).c_str());
+                if(attributes.cached&&(size!=attributes.size||stored->second.size()!=attributes.size))
+                    fault(r[15],im.nid,("cached binary registry read past its RAM slot (neighbouring slot layout) is not modelled: "+path).c_str());
                 std::memcpy(pool.data(),stored->second.data(),stored->second.size());
                 std::memcpy(ptr(buffer,size,true),pool.data(),size);
             }

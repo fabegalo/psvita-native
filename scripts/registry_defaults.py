@@ -68,11 +68,12 @@ def invariant_keys(settings,product_code=None):
     return keys
 
 
-def string_keys(settings,product_code=None):
+def string_keys(settings,product_code=None,*,include_generated=False):
     """D38 string keys (record type 1) and the bytes RegMgr 3.74 stores for them on first boot (reset writer 0x81003544).
     A region section replaces the whole record (0x81001ffe). Field 14 selects the default source (0x81000220): 1 is the
     text plus NUL (strlen+1 bytes), 0 with text "0" is the key size of zero bytes (0x810001cc); 0x80 generates a user
-    name (0x8100bf38), which is not reproduced, so such keys stay unresolved. Ranged template paths stay unresolved."""
+    name (0x8100bf38). For ID binding only, include_generated keeps its verified path with a None marker. No
+    generated value is supplied to the store. Ranged template paths stay unresolved."""
     if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
     section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
     keys=[]
@@ -90,7 +91,7 @@ def string_keys(settings,product_code=None):
             else:raise psvn.ContentError('string registry default source is not audited')
             if len(value)>size:raise psvn.ContentError('string registry default does not fit its key')
             values.add(value)
-        if len(values)!=1 or None in values:continue
+        if len(values)!=1 or (None in values and not include_generated):continue
         if not re.fullmatch(r'/[A-Za-z0-9_/]+',path) or len(path)>282:raise psvn.ContentError('unsupported registry key path')
         keys.append((path,values.pop()))
     return keys

@@ -1692,6 +1692,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
             // RegMgr 3.74 0x8100de38 -> 0x8100c24c -> the same named integer lookup, with a user copy-out.
             if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"non-system utility registry caller permissions are not audited");
             result=!r[1]?0x800d0004u:registry_access_error(*this,c,parameter->second,im.nid);
+            if(!result&&kernel_objects->registry_attributes.at(parameter->second).type!=0)result=0x800d000bu;
         }
         if(!result){
             auto value=kernel_objects->registry.find(parameter->second);
@@ -3876,7 +3877,10 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
         }
     }
-    else if(n=="sceRegMgrGetKeyBin"){
+    else if(n=="sceRegMgrGetKeyBin"||n=="sceRegMgrUtilityGetBin"){
+        // UtilityGetBin 0x8100dfa4 -> 0x8100c484 selects the enabled table entry for the ID, then
+        // reads through the same core (0x8100c540) and copies from the same pool (0x8100c55e).
+        const bool utility=n=="sceRegMgrUtilityGetBin";
         // RegMgr 3.74 SDK syscall 0x8100cb08 -> core 0x810076cc: the GetKeyStr checks and copy-out (buffer, then names NULL
         // 0x800d0004; 0x800d000a/0x800d0014; size clamped to 0x800), with entry type 2 for the shared core 0x81004b58.
         // Stored binary and string values read alike (0x810127d2 copies the stored length into pool 0x8102c9b0), and all
@@ -3890,16 +3894,21 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
             return false;
         };
-        const uint32_t category=r[0],name=r[1],buffer=r[2];uint32_t size=r[3];
+        const uint32_t buffer=utility?r[1]:r[2],size=std::min(utility?r[2]:r[3],0x800u);
+        std::string path;
         result=0;
-        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
-        else if(!buffer)result=0x800d0004u;
-        else if(!name||!category)result=0x800d0004u;
-        else if(!terminated(category,256))result=0x800d000au;
-        else if(!terminated(name,26))result=0x800d0014u;
-        else{
-            if(size>=0x800)size=0x800;
-            const auto path=string(category)+"/"+string(name);
+        if(utility){
+            const auto parameter=kernel_objects->registry_parameters.find(r[0]);
+            if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified firmware binding; explicit setting context is required");
+            if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"non-system utility registry caller permissions are not audited");
+            if(!buffer)result=0x800d0004u;
+            else path=parameter->second;
+        }else if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!buffer||!r[1]||!r[0])result=0x800d0004u;
+        else if(!terminated(r[0],256))result=0x800d000au;
+        else if(!terminated(r[1],26))result=0x800d0014u;
+        else path=string(r[0])+"/"+string(r[1]);
+        if(!result){
             const auto stored=kernel_objects->registry_strings.find(path);
             if(stored==kernel_objects->registry_strings.end()&&!kernel_objects->registry.contains(path))
                 fault(r[15],im.nid,("registry store has no value for "+path+"; its default is not resolved").c_str());

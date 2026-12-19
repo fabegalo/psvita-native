@@ -320,6 +320,22 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'file-backed'):registry.integer_parameters(data,info,{},**dict(TABLES,ids=0xffffffff))
         with self.assertRaisesRegex(ValueError,'key'):registry.defaults(b'input',b'short')
 
+    def test_binary_binding_uses_enabled_table_entries_and_resolved_store_keys(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            root=Path(directory);paths=[root/name for name in ('defaults','key','module')]
+            for enabled,source,expected in [(1,0,{7:'/CONFIG/ACCESSIBILITY/large_text'}),(0,0,{}),(1,129,{})]:
+                fields=['2','8','1','16']+['0']*10+[str(source),'15']
+                text=config().split('/1/2/3=',1)[0]+'/1/2/3='+':'.join(fields)+':\n'
+                image=module();image[101]=enabled
+                for path,data in zip(paths,(encode(text),KEY,image)):path.write_bytes(data)
+                data,info=psvn.inspect(image,inventory=True)
+                values,unresolved=registry.integer_parameters(data,info,registry.defaults(encode(text),KEY),**TABLES)
+                self.assertFalse(values)
+                record=dict(schema_version=1,inputs=[dict(path=str(p.resolve()),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],tables=TABLES,values=values,unresolved=unresolved)
+                manifest=root/'receipt.json';manifest.write_text(json.dumps(record))
+                self.assertEqual(psvn.registry_manifest(manifest,0x104)['bindings'],expected)
+
     def test_manifest_recomputes_values_and_hashes_sources(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

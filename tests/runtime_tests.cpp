@@ -2928,6 +2928,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         load_registry_store(bins,file,attribute_file);
         bins.imports.emplace(0x3000,Import{0x3000,0xc436f916,0x0b98d646,"sceRegMgrGetKeyBin"});
         bins.imports.emplace(0x3004,Import{0x3004,0xc436f916,0xe188382f,"sceRegMgrGetKeyStr"});
+        bins.imports.emplace(0x3008,Import{0x3008,1,0xefcfa182,"sceRegMgrUtilityGetBin"});
+        bins.imports.emplace(0x300c,Import{0x300c,1,1,"sceRegMgrUtilityGetInt"});
+        initialize_registry_parameter(bins,17,"/CONFIG/NP/account_id");
+        initialize_registry_parameter(bins,18,"/CONFIG/NP/flag");
+        initialize_registry_parameter(bins,19,"/CONFIG/NP/blob");
+        auto by_id=[&](uint32_t id,uint32_t size,uint32_t output=0x2000,uint32_t import=0x3008){
+            call.r[15]=import;call.r[0]=id;call.r[1]=output;call.r[2]=size;call.r[3]=0;
+            bins.service(call);return call.r[0];};
+        bins.write(0x2008,0xee,1);
+        check(by_id(17,8)==0&&bins.read(0x2000,4)==0x04030201u&&bins.read(0x2004,4)==0x08070605u&&bins.read(0x2008,1)==0xee,
+              "utility ID reads exactly the current cached binary slot");
+        bins.write(0x2000,0xdeadbeef,4);
+        check(by_id(17,7)==0x800d000cu&&by_id(17,8,0)==0x800d0004u&&by_id(18,8)==0x800d000bu&&
+              by_id(17,4,0x2000,0x300c)==0x800d000bu&&bins.read(0x2000,4)==0xdeadbeef,"utility size, NULL and type errors preserve output");
+        blocked=false;try{by_id(20,8);}catch(const Fault&){blocked=true;}
+        check(blocked&&bins.read(0x2000,4)==0xdeadbeef,"an unverified utility binding cannot supply a binary value");
+        bins.write(0x2800,0xee,1);
+        check(by_id(19,0xffffffffu)==0&&bins.read(0x2002,4)==0x06050403u&&bins.read(0x27ff,1)==0&&bins.read(0x2800,1)==0xee,
+              "utility reads use the shared pool and clamp copy-out to 0x800 bytes");
         auto put=[&](uint32_t at,const std::string& value){for(size_t i=0;i<=value.size();i++)bins.write(at+uint32_t(i),i<value.size()?uint8_t(value[i]):0,1);};
         put(0x1000,"/CONFIG/NP");put(0x1100,"account_id");put(0x1200,"blob");put(0x1300,"env");put(0x1400,"flag");
         auto get=[&](uint32_t import,uint32_t name,uint32_t size){
@@ -2943,6 +2962,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(get(0x3000,0x1300,8)==0x800d000bu&&get(0x3004,0x1200,8)==0x800d000bu&&get(0x3000,0x1400,8)==0x800d000bu,"string, integer and binary types are not interchangeable");
         call.r[15]=0x3000;call.r[0]=0x1000;call.r[1]=0x1100;call.r[2]=0;call.r[3]=8;bins.service(call);check(call.r[0]==0x800d0004u,"a NULL buffer fails first");
         bins.kernel_objects->processes.at(1).capability->at(0)=0;check(get(0x3000,0x1100,8)==0x80010058u,"only system programs read binary keys");
+        blocked=false;try{by_id(17,8);}catch(const Fault&){blocked=true;}
+        check(blocked,"binary utility access by an unaudited caller stops");
         std::remove(file.c_str());std::remove(attribute_file.c_str());
     }
     {

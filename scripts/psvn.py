@@ -848,13 +848,20 @@ def registry_manifest(path,product_code=None):
         import registry_defaults
         elf,info=inspect(module,inventory=True)
         settings=registry_defaults.defaults(source,key)
-        checked,unresolved=registry_defaults.integer_parameters(elf,info,settings,**tables)
+        paths=tuple(registry_defaults.parameter_paths(elf,info,**tables))
+        checked,unresolved=registry_defaults.integer_defaults(paths,settings)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
         keys=registry_defaults.invariant_keys(settings,product_code)
-        resolved,_=registry_defaults.integer_parameters(elf,info,settings,**tables,product_code=product_code)
+        resolved,_=registry_defaults.integer_defaults(paths,settings,product_code)
         strings=registry_defaults.string_keys(settings,product_code)
         binaries=registry_defaults.binary_keys(settings,product_code)
-        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
+        # Bind only resolved keys. Runtime values stay in the console store, including cached binary keys.
+        bindings={row['id']:row['category']+'/'+row['name'] for row in resolved}
+        binary_paths={path for path,_ in binaries}
+        for identifier,category,name in paths:
+            path=category+'/'+name
+            if path in binary_paths:bindings[identifier]=path
+        return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,bindings=bindings,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
                     attributes=registry_defaults.key_records(settings,[path for path,_ in keys]+[path for path,_ in strings]+[path for path,_ in binaries],product_code))
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
@@ -1223,7 +1230,7 @@ def prepare(args,elf,info):
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
     lines.append('register_blocked_gxp(m.gxm);')
-    if registry:lines.extend(f'initialize_registry_parameter(m,{row["id"]}u,"{row["category"]}/{row["name"]}");' for row in registry['values'])
+    if registry:lines.extend(f'initialize_registry_parameter(m,{identifier}u,"{path}");' for identifier,path in registry['bindings'].items())
     if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
     for field in ('capability','attribute'):
         if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')

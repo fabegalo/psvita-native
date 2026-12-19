@@ -148,10 +148,9 @@ def key_attributes(settings,keys,product_code=None):
     return attributes
 
 
-def integer_parameters(elf,info,settings,ids,records,categories,names,count,product_code=None):
+def parameter_paths(elf,info,ids,records,categories,names,count):
+    """Enabled RegMgr utility IDs and paths, independent of value type (3.74 0x8100c4b4)."""
     if not 0<count<=256:raise psvn.ContentError('registry parameter count outside budget')
-    if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
-    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
     def span(address,size):
         for segment in info['segments']:
             if segment['flags']&4 and segment['address']<=address and address+size<=segment['address']+segment['filesz']:
@@ -162,7 +161,7 @@ def integer_parameters(elf,info,settings,ids,records,categories,names,count,prod
         if end<0:raise psvn.ContentError('unterminated registry table name')
         try:return raw[:end].decode('ascii')
         except UnicodeError as exc:raise psvn.ContentError('invalid registry table name') from exc
-    result=[];unresolved=[];seen=set();table=span(ids,count*4);metadata=span(records,count*4)
+    seen=set();table=span(ids,count*4);metadata=span(records,count*4)
     for index in range(count):
         identifier=psvn.u32(table,index*4);record=metadata[index*4:index*4+4]
         if not identifier or identifier in seen:raise psvn.ContentError('invalid or duplicate registry parameter ID')
@@ -171,6 +170,18 @@ def integer_parameters(elf,info,settings,ids,records,categories,names,count,prod
         if record[2]>=128 or record[3]>=128:raise psvn.ContentError('negative registry category/name table index')
         category=string(categories+record[2]*256,256);name=string(names+record[3]*28,28)
         if not re.fullmatch(r'/[A-Z0-9_/]+',category) or not re.fullmatch(r'[A-Za-z0-9_]+',name):raise psvn.ContentError('unsupported registry category/name')
+        yield identifier,category,name
+
+
+def integer_parameters(elf,info,settings,ids,records,categories,names,count,product_code=None):
+    return integer_defaults(parameter_paths(elf,info,ids,records,categories,names,count),settings,product_code)
+
+
+def integer_defaults(paths,settings,product_code=None):
+    if product_code is not None and product_code not in RETAIL_REGIONS:raise psvn.ContentError('product code is not a retail RegMgr region')
+    section=product_code and 'REG-'+RETAIL_REGIONS[product_code]
+    result=[];unresolved=[]
+    for identifier,category,name in paths:
         rows=settings.get(category+'/'+name,{})
         if 'REG-BAS' not in rows:
             unresolved.append(dict(id=identifier,reason='original base default missing'));continue

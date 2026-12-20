@@ -290,6 +290,12 @@ Dependencies are identified by original and relocated-image hashes; the receipt
 also covers the relocation preparer. Runtime execution does not compile or decode
 guest instructions. Omitting `--module` selects the original direct-HLE path.
 
+On Windows x64 with Python 3.13, streaming the SHA-256 of the 1,410,222,592-byte
+SceShell and InitialSetup executable reduced median peak working set from
+1,436 MB to 268 MB in a fresh verifier process that also read the receipt.
+Three runs per method after warm-up produced the same digest. The hash step
+took 1.406 s versus 1.093 s. These measurements exclude boot and code generation.
+
 Reapplying relocations at linked addresses produced byte-identical ELFs for
 SceLibKernel (1,084 entries), ctrl (1,673), audio (1,696) and the GXM probe (1,028).
 Rebased SceLibKernel then executed original initialization, TLS, clib and lock

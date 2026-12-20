@@ -1434,6 +1434,18 @@ def linked_firmware_image(inventory,path,root):
     return identity,modules,bindings,parameters,systems
 
 
+def verify_prepared_artifact(receipt,artifact,identity):
+    # Linked images can exceed a GiB. Stream the executable and release the
+    # receipt before constructing any persistent console state or launching.
+    if not receipt.is_file() or not artifact.is_file():
+        raise ContentError('matching offline artifact missing; run prepare first')
+    recorded=json.loads(receipt.read_text(encoding='utf-8'))
+    if recorded['identity']!=identity:
+        raise ContentError('artifact was prepared with different tools/runtime/settings')
+    if recorded['artifact_sha256']!=aot_cache.digest(artifact):
+        raise ContentError('native artifact integrity mismatch')
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
     parameters,inhibit,systems=image_lifecycle(modules)
@@ -1493,13 +1505,7 @@ def prepare(args,elf,info):
     artifact=folder/'psvita-native.exe'
     receipt=folder/'receipt.json'
     if args.command=='run':
-        if not receipt.is_file() or not artifact.is_file():
-            raise ContentError('matching offline artifact missing; run prepare first')
-        recorded=json.loads(receipt.read_text(encoding='utf-8'))
-        if recorded['identity']!=identity:
-            raise ContentError('artifact was prepared with different tools/runtime/settings')
-        if recorded['artifact_sha256']!=hashlib.sha256(artifact.read_bytes()).hexdigest():
-            raise ContentError('native artifact integrity mismatch')
+        verify_prepared_artifact(receipt,artifact,identity)
         store=str(registry_store(args.registry_store,registry)) if registry else ''
         attributes=str(registry_attributes(folder/'registry-attributes.txt',registry,store)) if registry else ''
         command=[str(artifact),str(args.seconds),str(args.input_replay.resolve()) if args.input_replay else '',args.process_budget,args.startup_context,store,str(console_clock(args.clock_store,args.clock_start)),attributes,console_idstorage(args.idstorage,folder/'idstorage.txt'),console_emmc(args.emmc,folder/'emmc.txt'),console_media(args.media,folder/'media.txt')]
@@ -1601,7 +1607,7 @@ def prepare(args,elf,info):
                     str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
                     '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
-              'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
+              'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':aot_cache.digest(artifact)}
     if linked:recorded['linked_process']=dict(modules=[m for _,m in images],bindings=links)
     receipt.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
     print(f'Prepared native artifact: {artifact}')

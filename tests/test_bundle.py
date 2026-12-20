@@ -13,6 +13,26 @@ import usse
 from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
 
 
+class PreparedArtifactChecks(unittest.TestCase):
+    def test_streams_all_bytes_and_rejects_changed_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact=Path(directory)/'image.exe'
+            receipt=Path(directory)/'receipt.json'
+            data=b'x'*(1024*1024)+b'1'
+            artifact.write_bytes(data)
+            identity={'module':'fixture'}
+            receipt.write_text(json.dumps(dict(identity=identity,artifact_sha256=hashlib.sha256(data).hexdigest())))
+            with patch.object(Path,'read_bytes',side_effect=AssertionError('whole-file read')):
+                psvn.verify_prepared_artifact(receipt,artifact,identity)
+                with self.assertRaisesRegex(psvn.ContentError,'different tools'):
+                    psvn.verify_prepared_artifact(receipt,artifact,{'module':'different'})
+                with artifact.open('r+b') as out:
+                    out.seek(-1,2)
+                    out.write(b'2')
+                with self.assertRaisesRegex(psvn.ContentError,'integrity mismatch'):
+                    psvn.verify_prepared_artifact(receipt,artifact,identity)
+
+
 def module(library=0,nid=1,imports=None):
     data=bytearray(512);relocations=[]
     data[36:42]=b'module'

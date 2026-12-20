@@ -146,16 +146,28 @@ static void load_declarations(std::optional<std::set<std::string>>& names,const 
     if(!input.eof())throw Fault("console declaration store read failed");
 }
 // D41 system software version record: `psvn-system-version 1`, `version 0x<8 hex>`, `source pup|snvs`, `firmware-sha256 <64 hex>`.
-void load_system_version(Machine& m,const std::string& file){
+static void load_installed_version(Machine& m,const std::string& file,const std::filesystem::path* sa0){
     std::ifstream input(file,std::ios::binary);std::string magic,key[3],value[3];unsigned version=0;
-    if(!(input>>magic>>version)||magic!="psvn-system-version"||version!=1)throw Fault("unsupported system software version record");
+    if(!(input>>magic>>version)||magic!=(sa0?"psvn-sa0-version":"psvn-system-version")||version!=1)throw Fault("unsupported system software version record");
     for(int i=0;i<3;i++)if(!(input>>key[i]>>value[i]))throw Fault("incomplete system software version record");
     std::string extra;if(input>>extra||!input.eof())throw Fault("unexpected system software version record content");
     auto hex=[](const std::string& text,size_t digits){return text.size()==digits&&std::all_of(text.begin(),text.end(),[](char ch){return std::isxdigit(uint8_t(ch))&&!std::isupper(uint8_t(ch));});};
     if(key[0]!="version"||value[0].size()!=10||value[0].compare(0,2,"0x")||!hex(value[0].substr(2),8)||key[1]!="source"||(value[1]!="pup"&&value[1]!="snvs")||
        key[2]!="firmware-sha256"||!hex(value[2],64))throw Fault("invalid system software version record");
-    m.kernel_objects->system_version=uint32_t(std::stoul(value[0].substr(2),nullptr,16));
+    const auto word=uint32_t(std::stoul(value[0].substr(2),nullptr,16));
+    if(sa0){
+        if(sa0->filename()!="sa0"||sa0->parent_path().filename()!="sa0-"+value[2]||value[1]!="pup"||
+           value[0].find_first_not_of("0123456789",2)<6)
+            throw Fault("invalid system-data version or installation binding");
+        m.kernel_objects->sa0_version=word;m.kernel_objects->sa0_pup_sha256=value[2];
+        return;
+    }
+    m.kernel_objects->system_version=word;
     m.kernel_objects->system_version_source=value[1];m.kernel_objects->system_version_firmware=value[2];
+}
+void load_system_version(Machine& m,const std::string& file){load_installed_version(m,file,nullptr);}
+void load_sa0_version(Machine& m,const std::string& file,const std::string& mount){
+    const std::filesystem::path path(mount);load_installed_version(m,file,&path);
 }
 // Replaces exactly one store record and swaps the file in whole, so a failed write keeps the previous store.
 static void persist_registry_record(const std::string& file,const char* type,const std::string& path,const std::string& value,bool pending){
@@ -2162,6 +2174,19 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
             fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
         mutexes.erase(found);}
+    else if(n=="sceSblUsGetSpkgInfo"){
+        // UpdateMgr 3.74 0x81000b94 checks ACMgr capability bit 1 before the
+        // destination. Type 0x17 (system data) has no extra status at 0x8100831e.
+        if(!is_system_program(*this,c,im.nid))result=0x800f022cu;
+        else if(!r[1])result=0x800f0216u;
+        else if(r[0]!=0x17)fault(r[15],im.nid,"installed package type is not audited");
+        else if(!kernel_objects->sa0_version)fault(r[15],im.nid,"no verified system-data version for the sa0 installation");
+        else{
+            ptr(r[1],16,true);
+            write(r[1],16,4);write(r[1]+4,*kernel_objects->sa0_version,4);
+            write(r[1]+8,0,4);write(r[1]+12,0,4);result=0;
+        }
+    }
     else if(n=="sceKernelGetSystemSwVersion"){
         // SceModulemgr 3.74 0x810086e4: only the size word is copied in, then 0x81003d10 accepts size 0x28 alone
         // (0x80020005) and copies the 0x28-byte cache filled once from ksceKernelSysrootGetSystemSwVersion (D41):
@@ -5243,7 +5268,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>17)throw Fault("unexpected runtime arguments");
+    if(argc>18)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -5260,6 +5285,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     }
     if(argc>15&&argv[15][0])load_declarations(m.kernel_objects->tm0_absent,argv[15],"psvn-tm0","absent",64);
     if(argc>16&&argv[16][0])load_system_version(m,argv[16]);
+    if(argc>17&&argv[17][0])load_sa0_version(m,argv[17],argv[11]);
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);
         if(!vd0.volume.fat16())throw Fault("vd0 metadata does not describe a FAT16 volume (D37)");

@@ -144,6 +144,25 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'SNVS'):psvn.console_system_version(snvs,inventory,output)
             finally:psvn.LOCAL=saved
 
+    def test_console_system_data_has_its_own_bound_pup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);saved=psvn.ROOT;psvn.ROOT=base
+            try:
+                head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,0x03730000,1)
+                data=bytes(head)+struct.pack('<4Q',0x100,0xa0,5,0)+b'3.73\n'
+                digest=hashlib.sha256(data).hexdigest()
+                mount=base/'firmware'/('sa0-'+digest)/'sa0';mount.mkdir(parents=True)
+                source=mount.parent/'PSP2UPDAT.PUP';output=base/'sa0-version.txt'
+                self.assertEqual(psvn.console_sa0_version(None,output),'')
+                self.assertEqual(psvn.console_sa0_version(mount,output),'')
+                source.write_bytes(data)
+                self.assertEqual(psvn.console_sa0_version(mount,output),str(output))
+                self.assertEqual(output.read_text(),f'psvn-sa0-version 1\nversion 0x03730000\nsource pup\nfirmware-sha256 {digest}\n')
+                source.write_bytes(data+b'x')
+                with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):psvn.console_sa0_version(mount,output)
+                with self.assertRaisesRegex(ValueError,'installed partition'):psvn.console_sa0_version(base,output)
+            finally:psvn.ROOT=saved
+
     def test_console_ur0_starts_empty_once_and_is_never_reinitialised(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

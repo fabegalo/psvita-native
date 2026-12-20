@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -2263,6 +2263,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         call.r[15]=0x3020;call.r[14]=0x4001;call.r[0]=900;call.r[1]=1;call.r[2]=0;
         check(dispatch.service(call)&&call.r[15]==0x3020&&call.r[0]==900&&dispatch.threads.at(waiter).state==Thread::waiting&&!dispatch.service_redirected,
               "a wait parks the PC on the stub, writes no result and clears the redirect flag");
+    }
+    {
+        Machine packages;packages.map(0x1000,4096,6);Cpu cpu;
+        packages.imports.emplace(0x3000,Import{0x3000,0x8e3ec2e1,0x31406c49,"sceSblUsGetSpkgInfo"});
+        auto& k=*packages.kernel_objects;
+        auto& caps=k.processes.at(1).capability.emplace();k.system_version=0x03740000u;
+        auto query=[&](uint32_t type,uint32_t out){cpu.r[15]=0x3000;cpu.r[14]=0x4000;cpu.r[0]=type;cpu.r[1]=out;packages.service(cpu);return cpu.r[0];};
+        auto stops=[&](uint32_t type,uint32_t out){try{query(type,out);}catch(const Fault&){return true;}return false;};
+        for(unsigned i=0;i<20;i+=4)packages.write(0x1100+i,0xaaaaaaaa,4);
+        check(query(0x17,0)==0x800f022cu&&query(0x17,0x1100)==0x800f022cu,"SPKG capability before buffer");
+        caps[0]=0x40;
+        check(query(0x17,0)==0x800f0216u&&stops(0x17,0x1100)&&packages.read(0x1100,4)==0xaaaaaaaa,"OS version cannot supply missing system data");
+        const std::string record="sa0-version-test.txt",digest(64,'b'),mount="sa0-"+digest+"/sa0";
+        auto load=[&](std::string magic,std::string word,std::string path){
+            std::ofstream(record,std::ios::binary)<<magic<<" 1\nversion "<<word<<"\nsource pup\nfirmware-sha256 "<<digest<<"\n";
+            try{load_sa0_version(packages,record,path);}catch(const Fault&){return false;}return true;
+        };
+        check(!load("psvn-system-version","0x03740000",mount)&&!load("psvn-sa0-version","0x03a30000",mount)&&
+              !load("psvn-sa0-version","0x03730000","other/sa0")&&!k.sa0_version,"reject swapped, malformed or unbound system data");
+        check(load("psvn-sa0-version","0x03730000",mount)&&k.sa0_pup_sha256==digest&&k.system_version==0x03740000u,"separate installed package versions");
+        std::remove(record.c_str());
+        packages.write(0x1ffc,0x12345678,4);
+        check(stops(0xd,0x1100)&&stops(0x17,0x1ffc)&&packages.read(0x1ffc,4)==0x12345678,"unsupported type or short output cannot partially write");
+        check(!query(0x17,0x1100)&&packages.read(0x1100,4)==16&&packages.read(0x1104,4)==0x03730000u&&
+              !packages.read(0x1108,4)&&!packages.read(0x110c,4)&&packages.read(0x1110,4)==0xaaaaaaaa,"SA0 info is exactly 16 bytes with zero status and reserved word");
     }
     {
         // D41: SceModulemgr 3.74 sceKernelGetSystemSwVersion (0x810086e4 / 0x81003d10) over the console's version record.

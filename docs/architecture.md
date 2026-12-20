@@ -1918,6 +1918,15 @@ Nothing hardcodes a version: a newer converted PUP yields its own word without
 any source change. SNVS contents and any other Syscon state are not fabricated.
 A NULL buffer stops, because its copy-in error is not audited.
 
+The D19 system-data installation has an independent version. For the logical
+console, `sceSblUsGetSpkgInfo` type 0x17 uses the revision of its selected
+`firmware/sa0-<sha256>/PSP2UPDAT.PUP`. The launcher verifies the digest,
+BCD version and version.txt and binds the record to the sibling `sa0` mount.
+A missing source stops the query. Other package types remain unaudited.
+This models the installed data revision at the HLE boundary. Hardware
+UpdateMgr 3.74 also consults the eMMC partition map and Syscon record 3
+(offset 8), whose physical contents are outside this model.
+
 ### Named kernel objects
 
 `__sceKernelCreateLwMutex` (core 0x81022330) checks the name after the

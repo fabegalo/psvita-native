@@ -324,6 +324,23 @@ def console_system_version(snvs,inventory,output):
     try:source=Path(json.loads(record.read_bytes())['source'])
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid PUP catalog record: {exc}') from exc
     if not source.is_file():raise ContentError('the cataloged firmware PUP is missing; its system software version is unknown (D41)')
+    return installed_version(source,digest,output,'psvn-system-version')
+
+
+def console_sa0_version(directory,output):
+    """Use only the separately installed system-data PUP, never the OS version."""
+    if not directory:return ''
+    root=Path(console_sa0(directory)).parent
+    if not root.name.startswith('sa0-'):return ''
+    digest=root.name[4:]
+    if len(digest)!=64 or any(ch not in '0123456789abcdef' for ch in digest):return ''
+    source=root/'PSP2UPDAT.PUP'
+    if not source.is_file():return ''
+    if source.resolve(strict=True).parent!=root:raise ContentError('system-data PUP outside sa0 installation')
+    return installed_version(source,digest,output,'psvn-sa0-version')
+
+
+def installed_version(source,digest,output,magic):
     with source.open('rb') as f:
         head=f.read(4096);f.seek(0)
         if hashlib.file_digest(f,'sha256').hexdigest()!=digest:raise ContentError('firmware PUP SHA-256 mismatch (D41)')
@@ -332,7 +349,7 @@ def console_system_version(snvs,inventory,output):
     word=metadata['system_version']
     if metadata.get('version')!=bcd_version(word):
         raise ContentError(f'PUP header version {word:#010x} disagrees with its version.txt {metadata.get("version")!r} (D41)')
-    output.write_bytes(f'psvn-system-version 1\nversion {word:#010x}\nsource pup\nfirmware-sha256 {digest}\n'.encode('ascii'))
+    output.write_bytes(f'{magic} 1\nversion {word:#010x}\nsource pup\nfirmware-sha256 {digest}\n'.encode('ascii'))
     return str(output)
 
 
@@ -1216,6 +1233,7 @@ def prepare(args,elf,info):
         command.append(console_vd0(args.vd0,args.emmc,args.vd0_partition_offset,args.vd0_partition_sectors))
         command.append(console_tm0(args.tm0,args.emmc,folder/'tm0.txt'))
         command.append(console_system_version(args.snvs,args.firmware_inventory,folder/'system-version.txt'))
+        command.append(console_sa0_version(args.sa0,folder/'sa0-version.txt'))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

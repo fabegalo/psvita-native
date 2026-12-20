@@ -99,6 +99,11 @@ def opcode_name(word):
     return names.get(top, 'VBW' if 0b01010 <= top <= 0b01110 else f'opcode {top:#07b}')
 
 
+# SGX543 floating-point constant ROM, in register rather than pair units.
+# Verified words only. F16 selects the corresponding half of the raw pair.
+ROM_WORDS = {1: (0, 0x3f800000), 4: (0x40000000, 0x40800000), 15: (0x3c000000, 0x3b800000)}
+
+
 class Lowering:
     """Straight-line lowering with static register definition tracking."""
 
@@ -159,6 +164,8 @@ class Lowering:
         selected = swizzle[lane]
         if isinstance(selected, str):
             return modify(CONSTANTS[selected], absolute, negate)
+        if register[0] == 'special' and register[1] in ROM_WORDS and selected < 2:
+            return modify(f'0x{ROM_WORDS[register[1]][selected]:08x}u', absolute, negate)
         return modify(self.read(register, selected), absolute, negate)
 
     def vmad(self, word):
@@ -222,6 +229,9 @@ class Lowering:
         selected = swizzle[lane]
         if isinstance(selected, str):
             expression = F16_CONSTANTS[selected]
+        elif register[0] == 'special' and register[1] in ROM_WORDS:
+            word = ROM_WORDS[register[1]][selected >> 1]
+            expression = f'0x{word >> (16 * (selected & 1)) & 0xffff:04x}u'
         else:
             value = self.read(register, selected >> 1)
             expression = f'(({value}>>16)&0xffffu)' if selected & 1 else f'({value}&0xffffu)'

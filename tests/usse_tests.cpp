@@ -93,7 +93,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==14,"shader registration");
+        check(gxm.shaders.size()==15,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -208,6 +208,12 @@ int main() {
         // Differential: decoded VPCK/VMAD transform against host single-rounding arithmetic.
         auto f=[](uint32_t bits){return std::bit_cast<float>(bits);};
         auto u=[](float value){return std::bit_cast<uint32_t>(value);};
+        {
+            std::array<uint32_t,4> pa{u(2.f),u(-3.f),0x38003c00u,0xbc004000u},sa{u(0.5f),u(1.f)},out{};
+            gxm.run_shader_primary(gxm.shaders.at(14).gxp,pa,sa,out);
+            check(out[0]==u(4.5f)&&out[1]==u(-11.f)&&out[2]==pa[2]&&out[3]==pa[3],
+                  "SGX constant registers select F32 words and packed F16 halves");
+        }
         uint32_t seed=0x2545f491u;
         auto next=[&]{seed=seed*1664525u+1013904223u;return float(int32_t(seed>>8)%8001-4000)/1000.f;};
         for(unsigned round=0;round<64;round++){

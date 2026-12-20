@@ -307,6 +307,12 @@ class BundleChecks(unittest.TestCase):
                 lower(unsupported)
         with self.assertRaisesRegex(usse.ShaderError, 'write mask'):
             lower(move & ~(1 << 24))
+        rom = vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, b=1)
+        code = '\n'.join(lower(rom))
+        self.assertIn('usse_move_f32(0x00000000u)', code)
+        self.assertIn('usse_move_f32(0x3f800000u)', code)
+        with self.assertRaisesRegex(usse.ShaderError, 'special source bank'):
+            lower(vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, swizzle1=2, b=1))
         nmad = {
             'V16ADD is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=1),
             'V32DP is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=7),

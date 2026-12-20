@@ -193,6 +193,11 @@ if __name__ == '__main__':
     programs.append(fixture(0x190000, 4, 4, 4, [PHASE, save, broadcast,
                     vnmad(True, (1, 0), (2, 0), (3, 0), 3, op=1),
                     vnmad(True, (1, 1), (0, 60), (3, 1), 3, op=1, swizzle1=2 | 3 << 3, m=1), EMIT]))
+    # The ROM source number is not doubled. Read both F32 words, then
+    # broadcast the high F16 half of the low word across packed lanes.
+    programs.append(fixture(0x190000, 4, 4, 4, [PHASE,
+                    vmad2((1, 0), (1, 0), (1, 4), (3, 0), 3, b=1),
+                    vnmad(False, (1, 1), (1, 15), (2, 1), 15, swizzle1=0x249, b=1), EMIT]))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

@@ -4227,6 +4227,30 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             kernel.display_owner.fill({-1,pid});kernel.shell_render_port=1;
         }
     }
+    else if(im.library==0x79e0f03fu&&(im.nid==0xfb5e3e74u||im.nid==0xdd78c3bau)){
+        // AVConfig 3.74 0x810020a4 and 0x810020e8. Registration translates
+        // the PUID without a class check. 0x81001594 replaces both words;
+        // notifications only originate from later worker events (0x810015a8).
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            auto& k=*kernel_objects;
+            const bool add=im.nid==0xfb5e3e74u;
+            const int uid=add?int(r[0]):0;
+            if(add){
+                const auto cb=k.callbacks.find(uid);
+                if(cb==k.callbacks.end()&&uid>0&&!threads.contains(uid))
+                    fault(r[15],r[0],"AVConfig PUID translation of other objects is not audited");
+                const int thread=cb!=k.callbacks.end()?cb->second.thread:uid;
+                if(uid<=0||!k.thread_process.contains(thread)||k.thread_process.at(thread)!=int(process_id(*this,c)))
+                    result=0x80024501u;
+            }
+            if(!result){
+                initialize_avconfig(*this,c);
+                k.avconfig->callback=uid;
+                k.avconfig->callback_mask=add?r[1]:0;
+            }
+        }
+    }
     else if(im.library==0x79e0f03fu&&(im.nid==0x830b950bu||im.nid==0xfc227cc8u)){
         // AVConfig 3.74 0x81001db8 and 0x81001edc check the system-program
         // capability, then copy one word per destination in argument order.

@@ -168,6 +168,8 @@ struct KernelObjects {
     struct AvConfig {
         uint32_t mode,volume_limit;bool display_on=false;
         struct Sound {uint32_t main_volume,speaker_mute,avls;};
+        int callback=0;
+        uint32_t callback_mask=0;
         std::optional<Sound> sound{};
     };
     std::optional<AvConfig> avconfig;

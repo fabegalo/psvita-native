@@ -286,6 +286,57 @@ with tempfile.TemporaryDirectory() as directory:
         psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
+    # A default module list contains a hinter, service and renderer.
+    # The hinter has three optional methods before load_glyph. The
+    # service methods stop before the next separately referenced object.
+    for omit in ('','unreached','index','flags','class','size','name','version','anchor','relocation','double',
+                 'interface','label','mode','method','null','end'):
+        data=bytearray(512)
+        data[:10]=movw(0,0,0x1020)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:32]=bytes.fromhex('7047')*8
+        targets={0x1020,0x114c}
+        edges=[(0x1001,0x1020,'code'),(0x1005,0x1020,'code'),(0x100b,0x114c,'code')]
+        pointers={32:0x1040,36:0x1070,40:0x10a0}
+        for i,flags in enumerate((4,0,2)):
+            at=64+48*i
+            struct.pack_into('<5I',data,at,flags,64,0,0x10000,0x20000)
+            pointers[at+8]=0x11a0+8*i
+            data[416+8*i:420+8*i]=bytes((97+i,98,99,0))
+        pointers.update({84:0x1120,88:0x1011,92:0x1013,132:0x1140,144:0x1017,
+                         200:0x101b,216:0x1100,272:0x101b,300:0x1015,304:0x1019,
+                         320:0x1017,324:0x1017,328:0x1017,332:0x1019})
+        for at in (196,256):struct.pack_into('<I',data,at,0x74657374)
+        if omit=='class':data[64]=8
+        if omit=='size':data[68]=2
+        if omit=='name':data[416]=0
+        if omit=='version':data[82]=3
+        if omit=='anchor':del pointers[200]
+        if omit=='interface':del pointers[84]
+        if omit=='double':edges.append((0x1058,0x1015,'data'))
+        if omit=='label':pointers[300]=0x101d
+        if omit=='mode':pointers[300]=0x1014
+        if omit=='null':edges.append((0x1120,0,'data'))
+        if omit=='end':data[44]=1
+        for offset,value in pointers.items():
+            struct.pack_into('<I',data,offset,value)
+            if (omit,offset) not in (('relocation',88),('method',324)):
+                edges.append((0x1000+offset,value,'data'))
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x101b,0x1020)):
+            at=448+i*8
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101f if omit=='unreached' else 0x1001,data,edges)
+        code=mod[1]['segments'][0];code.update(program_header=0,flags=7 if omit=='flags' else 0x9d00005)
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[448,512])
+        if omit in ('','unreached'):
+            psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+            found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+            assert found==({0x1011,0x1013,0x1015,0x1017,0x101b} if not omit else set()),(omit,found)
+        else:
+            refs={}
+            for a,v,k in edges:
+                if k=='data':refs.setdefault(a,set()).add(v)
+            records=psvn.descriptor_callbacks(data,code,refs,psvn.executable_text(data,mod[1],code),targets)
+            assert 0x1040 not in records and 0x1070 not in records,(omit,records)
     # An initialized RW array is reached through a relocated MOVW/MOVT.
     # No callback after the terminal tag belongs to the array.
     for omit in ('','index','entry','flags','tag','scalar','relocation','double','mode','label','empty','pair','end','short'):

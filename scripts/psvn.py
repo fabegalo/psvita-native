@@ -749,6 +749,62 @@ def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
         offset=record(first)
         if offset and second!=first and record(second)==offset and abs(second-first)>=offset+8:
             for address in (first,second):offsets[address]=offset
+    # FreeType's default module list is a null-terminated array of
+    # FT_Module_Class pointers. Recognize auxiliary classes only alongside
+    # a validated driver or renderer. The normal reachability walk still
+    # has to reach a class before any of its methods become AOT entries.
+    def module_list(table):
+        end=base+len(data);pending={};anchor=False
+        for slot in range(table,min(end-3,table+65*4),4):
+            address=struct.unpack_from('<I',data,slot-base)[0]
+            if not address:
+                if slot not in refs and anchor and slot-table>=12:return pending
+                return
+            if single(slot)!=address or address&3 or not layout[0]<=address<=end-36:return
+            words=struct.unpack_from('<9I',data,address-base)
+            if any(address+4*i in refs for i in (0,1,3,4)) or not named_module(address,words):return
+            flags,size,_,version,requires,interface=words[:6]
+            if size<12 or version<0x10000 or requires>>16!=2:return
+            if flags&1 or flags==2:
+                if address not in result:return
+                anchor=True
+                continue
+            if flags not in (0,4):return
+            functions=indexed_callbacks(address,words,(6,7,8))
+            if functions is None:return
+            if not interface:
+                if address+20 in refs or flags==4:return
+            elif interface&3 or not layout[0]<=interface<=end-16:return
+            elif flags==4:
+                # FT_AutoHinter_InterfaceRec: three optional hooks then
+                # load_glyph. No following word belongs to this interface.
+                methods=struct.unpack_from('<4I',data,interface-base)
+                extra=indexed_callbacks(interface,methods,range(4))
+                if not methods[3] or not extra:return
+                functions+=extra
+            else:
+                # A service interface may begin with a dense method vector.
+                # Stop at a separately referenced object or a data pointer.
+                methods=[]
+                for at in range(interface,min(end-3,interface+65*4),4):
+                    if methods and at in boundaries:break
+                    value=struct.unpack_from('<I',data,at-base)[0]
+                    if not value and at not in refs:break
+                    if layout[0]<=value<end and single(at)==value:break
+                    methods.append(value)
+                else:return
+                if methods:
+                    extra=indexed_callbacks(interface,methods,range(len(methods)))
+                    if not extra or len(extra)<3:return
+                    functions+=extra
+            if functions:pending[address]=functions
+    if layout and code['flags']&7==5 and code_targets and result:
+        boundaries=set(code_targets)
+        boundaries.update(pc for values in refs.values() for pc in values if layout[0]<=pc<base+len(data))
+        for table in code_targets:
+            if table&3 or not layout[0]<=table<=base+len(data)-16 or table not in refs or table+4 not in refs:continue
+            found=module_list(table)
+            if found:result.update(found)
     # Optional callbacks can be null. Restrict traversal to the record:
     # stop before the next descriptor, its inline name or any non-pointer
     # payload, and never jump a missing relocation on a nonzero word.

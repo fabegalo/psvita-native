@@ -199,6 +199,13 @@ separate artifact variant. Discovery follows direct branches, supported PC-relat
 tables/literals, reached relocation references and exact original function bindings
 across modules until entry sets converge. Reached pointer runs prepare initializer
 arrays and version-prefixed callback tables, including pointers across modules.
+The [FreeType module ABI](https://freetype.org/freetype2/docs/reference/ft2-module_management.html)
+also identifies auxiliary and hinter records in a terminated module list
+with a verified driver or renderer. The [2.4.12 hinter interface](https://github.com/freetype/freetype/blob/VER-2-4-12/src/autofit/afmodule.c#L222-L244)
+has three optional callbacks followed by the glyph loader. Dense service
+interfaces end at a separate object, a data pointer or an unrelocated null.
+Each callback needs both an exact Thumb index entry and a unique relocation.
+
 A reached code relocation can also name a bounded array of tagged 32-byte
 records in initialized RW data or sorted 20-byte dispatch records in read-only
 data after indexed text. The latter match disjoint high-half ranges with two

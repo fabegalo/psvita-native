@@ -610,3 +610,12 @@ vext_thumb:
     signed_bounds
 .thumb
     .inst.w 0xef6816f0 // invalid: odd Q destination for VMIN.S32
+.macro inverted_fields
+    vmvn.i32 q11, #0x7fff
+    vmvn.i32 d31, #0xa5ffff
+    bx lr
+.endm
+    inverted_fields
+.balign 4
+.arm
+    inverted_fields

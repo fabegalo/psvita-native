@@ -553,6 +553,14 @@ int main(){try{
     Cpu short_words;short_words.r[15]=0x165d;short_words.r[4]=0x3fe4;short_words.v[32]=42;stopped=false;
     try{reachable_code(reached,short_words,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_words.r[4]!=0x3fe4||short_words.v[32]!=42)throw Fault("short VLD2.32 changed registers");
+    for(uint32_t pc:{0x16b9u,0x16c4u}){
+        Cpu fields;fields.r[15]=pc;fields.cpsr=0xa0000000;fields.fpscr=0x08000000;
+        reachable_code(reached,fields,2);
+        for(unsigned j=44;j<48;j++)if(fields.v[j]!=0xffff8000u)throw Fault("VMVN.I32 byte fill and Q replication");
+        if(fields.v[62]!=0xff5a0000u||fields.v[63]!=0xff5a0000u||fields.v[61]||
+           (fields.cpsr&~0x20u)!=0xa0000000||fields.fpscr!=0x08000000)
+            throw Fault("VMVN.I32 halfword fill, high immediate bit or flags");
+    }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

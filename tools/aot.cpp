@@ -490,13 +490,19 @@ static std::string emit(const arm_insn& i) {
             for(unsigned j=0;j<lanes/2;j++)code+="{uint64_t x="+dword(n+j)+"+"+dword(m+j)+";c.v["+lit(2*d+2*j)+"]=uint32_t(x);c.v["+lit(2*d+2*j+1)+"]=uint32_t(x>>32);}";
             return code+"}";
         }
-        // VORR/VBIC.I32 (cmode 0xx1) and VMVN.I16 (cmode 10x0).
-        bool invert=(w&(thumb?0xefb80db0u:0xfeb80db0u))==(thumb?0xef800830u:0xf2800830u);
+        // VORR/VBIC.I32 (cmode 0xx1), VMVN.I16 (10x0) and VMVN.I32 (110x).
+        bool filled=(w&(thumb?0xefb80eb0u:0xfeb80eb0u))==(thumb?0xef800c30u:0xf2800c30u);
+        bool invert=filled||(w&(thumb?0xefb80db0u:0xfeb80db0u))==(thumb?0xef800830u:0xf2800830u);
         if(invert||(w&(thumb?0xefb80990u:0xfeb80990u))==(thumb?0xef800110u:0xf2800110u)){
             if(lanes==4&&(d&1))throw std::runtime_error("invalid modified immediate register group");
             uint32_t value=(((w>>(thumb?28:24))&1)<<7)|((h&7)<<4)|(w&15);
-            value<<=((w>>9)&3)*8;
-            if(invert)value|=value<<16;
+            if(filled){
+                // AdvSIMDExpandImm fills the low byte or halfword before inversion.
+                value=w&0x100?(value<<16)|0xffffu:(value<<8)|0xffu;
+            }else{
+                value<<=((w>>9)&3)*8;
+                if(invert)value|=value<<16;
+            }
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)c.v["+lit(2*d)+"+j]"+(invert?"=":w&32?"&=":"|=")+
                 lit(w&32?~value:value)+";}";
         }

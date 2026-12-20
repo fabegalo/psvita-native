@@ -355,7 +355,7 @@ static uint32_t absent_partition_error(Machine& m,Cpu& c,uint32_t nid,const std:
 }
 static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,const std::string& device){
     // The IoFileMgr 3.74 mount record at 0x8101e05c binds pd0: to sdstor0:int-lp-ign-pidata.
-    if(device=="pd0")return absent_partition_error(m,c,nid,"pidata");
+    if(device=="pd0"&&m.kernel_objects->pd0_data.empty())return absent_partition_error(m,c,nid,"pidata");
     if(released_mount_device(m,device))return 0x80010013u;
     const char* slot=device=="ux0"?"mcd":device=="gro0"?"gcd":nullptr;
     if(!slot)return std::nullopt;
@@ -1300,6 +1300,7 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     else out<<"none";
     out<<" sdstor_active=0x"<<std::hex<<unsigned(kernel.sdstor_active)<<std::dec<<" emmc_absent="<<(kernel.emmc_absent?std::to_string(kernel.emmc_absent->size()):"none")<<" media_empty="<<(kernel.media_empty?std::to_string(kernel.media_empty->size()):"none")
         <<" ur0_entries="<<(kernel.ur0?std::to_string(kernel.ur0->entries.size()):"none")<<"\n";
+    if(!kernel.pd0_data.empty())out<<"pd0_data_files="<<kernel.pd0_data.size()<<" pd0_bytes_read="<<kernel.pd0_bytes_read<<"\n";
     if(!kernel.vs0.empty())out<<"vs0_files="<<kernel.vs0.size()<<" vs0_bytes_read="<<kernel.vs0_bytes_read<<"\n";
     if(!kernel.sa0.empty())out<<"sa0_files="<<kernel.sa0.size()<<" asset_handles="<<kernel.asset_handles.size()<<" sa0_bytes_read="<<kernel.sa0_bytes_read<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
@@ -1354,8 +1355,8 @@ static std::string asset_key(std::string path){
 }
 
 // Only the host-selected installation is enumerated. Guest strings never reach host file APIs.
-// D30: vs0 serves every installed file read-only; SCE/ELF images are listed but their bytes are never served.
-static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,const std::filesystem::path& root,bool vs0){
+// For vs0 and the pd0 data subtree, SCE/ELF images are listed but their bytes are never served.
+static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,const std::filesystem::path& root,bool exclude_images){
 #ifdef _WIN32
     namespace fs=std::filesystem;
     uint64_t total=0;
@@ -1375,7 +1376,7 @@ static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,c
         std::ifstream input(item.path(),std::ios::binary);
         if(!input.read(reinterpret_cast<char*>(file.bytes.data()),std::streamsize(size))||input.peek()!=EOF)
             throw Fault("system asset file changed or unreadable");
-        if(vs0&&size>=4&&(!std::memcmp(file.bytes.data(),"SCE\0",4)||!std::memcmp(file.bytes.data(),"\x7f" "ELF",4))){
+        if(exclude_images&&size>=4&&(!std::memcmp(file.bytes.data(),"SCE\0",4)||!std::memcmp(file.bytes.data(),"\x7f" "ELF",4))){
             total-=size;file.executable=true;file.bytes.clear();file.bytes.shrink_to_fit();
         }
         // SceIoStat, exfatfs 3.74 0x81001af8. Regular file, user/system read, installation dates.
@@ -4895,15 +4896,20 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         result=absent_partition_error(*this,c,im.nid,path.substr(prefix.size()));
     }
     else if((n=="_sceIoGetstat"||n=="_sceIoOpen"||n=="sceIoOpen")&&
-            (user_path(0).starts_with("sa0:")||user_path(0).starts_with("vs0:"))){
+            (user_path(0).starts_with("sa0:")||user_path(0).starts_with("vs0:")||
+             (!kernel_objects->pd0_data.empty()&&user_path(0).starts_with("pd0:")))){
         auto& k=*kernel_objects;
         const auto path=user_path(0);
-        const bool vs0=path.starts_with("vs0:");
-        auto& files=vs0?k.vs0:k.sa0;
+        const bool vs0=path.starts_with("vs0:"),pd0=path.starts_with("pd0:");
+        auto& files=pd0?k.pd0_data:vs0?k.vs0:k.sa0;
         if(files.empty())fault(r[15],im.nid,vs0?"vs0 installation missing (D30)":"sa0 installation missing (D19)");
         auto key=asset_key(path.substr(4));
+        if(pd0){
+            if(!key.starts_with("data/"))fault(r[15],im.nid,"pd0 only exposes installed data assets");
+            key.erase(0,5);
+        }
         auto file=files.find(key);
-        if(n!="_sceIoGetstat"&&file!=files.end()&&file->second.executable)fault(r[15],im.nid,("opening a vs0 executable image is not supported (D30): "+path).c_str());
+        if(n!="_sceIoGetstat"&&file!=files.end()&&file->second.executable)fault(r[15],im.nid,("opening a system asset executable image is not supported: "+path).c_str());
         if(n=="_sceIoGetstat"){
             if(r[1]){
                 auto out=ptr(r[1],0x58,true);
@@ -4919,7 +4925,8 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             else{
                 auto owner=process_id(*this,c);
                 result=next_id++;
-                k.asset_handles.emplace(int(result),KernelObjects::ReadHandle{&file->second,owner,vs0});
+                auto& bytes=pd0?k.pd0_bytes_read:vs0?k.vs0_bytes_read:k.sa0_bytes_read;
+                k.asset_handles.emplace(int(result),KernelObjects::ReadHandle{&file->second,owner,&bytes});
             }
         }
     }
@@ -5102,8 +5109,8 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             // D31: IoFileMgr 3.74 0x810022b4 copies {arglen, buf, buflen} from r3; 0x81016cfc copies argp and a 0xff-filled
             // buf in, and 0x810083b9 owns 0x1001 (set) and 0x1002 (query) of the per-vnode VFS buffer cache itself. The input
             // record needs word 6 clear (0x80010016). 0x81008184 then fails with 0x80010030 on NOBUF mounts and 0x80010069
-            // without a cache. The sa0 and vs0 exFAT mount parameters carry flags 0x1002, and only PfsMgr creates caches, so
-            // both commands end at 0x80010069 without writing the output.
+            // without a cache. The sa0, vs0 and pd0 (0x8101e05c) exFAT mount records carry flags 0x1002.
+            // Only PfsMgr creates caches, so both commands end at 0x80010069 without writing the output.
             const auto request=ptr(r[3],12);uint32_t arglen,buf,buflen;
             std::memcpy(&arglen,request,4);std::memcpy(&buf,request+4,4);std::memcpy(&buflen,request+8,4);
             if(r[1]!=0x1001&&r[1]!=0x1002)fault(r[15],r[1],"system asset ioctl command is not audited");
@@ -5139,7 +5146,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             else if(uint64_t(pos)<data.size()&&r[2]){
                 result=std::min(r[2],uint32_t(data.size()-pos));
                 std::memcpy(ptr(r[1],result,true),data.data()+pos,result);
-                (handle.vs0?kernel_objects->vs0_bytes_read:kernel_objects->sa0_bytes_read)+=result;
+                *handle.bytes_read+=result;
                 if(n=="sceIoRead")handle.position+=result;
             }
         }
@@ -5719,7 +5726,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>19)throw Fault("unexpected runtime arguments");
+    if(argc>20)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -5738,6 +5745,17 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>16&&argv[16][0])load_system_version(m,argv[16]);
     if(argc>17&&argv[17][0])load_sa0_version(m,argv[17],argv[11]);
     if(argc>18&&argv[18][0])load_open_psid(m,argv[18]);
+    if(argc>19&&argv[19][0]){
+        const auto& absent=m.kernel_objects->emmc_absent;
+        if(absent&&absent->contains("pidata"))throw Fault("pd0 conflicts with absent pidata (D14)");
+        const std::filesystem::path root=argv[19];
+        if(root.filename()!="pd0")throw Fault("invalid pre-install partition root");
+#ifdef _WIN32
+        if((GetFileAttributesW(root.c_str())|GetFileAttributesW((root/"data").c_str()))&FILE_ATTRIBUTE_REPARSE_POINT)
+            throw Fault("invalid pd0 data installation");
+#endif
+        load_assets(m.kernel_objects->pd0_data,root/"data",true);
+    }
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);
         if(!vd0.volume.fat16())throw Fault("vd0 metadata does not describe a FAT16 volume (D37)");

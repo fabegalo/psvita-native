@@ -253,6 +253,7 @@ def main():
     parser.add_argument('--vd0-partition-offset',type=lambda value:int(value,0),help='virtual storage profile (D37) of a new vd0: partition start in 512-byte sectors')
     parser.add_argument('--vd0-partition-sectors',type=lambda value:int(value,0),help='virtual storage profile (D37) of a new vd0: partition size in 512-byte sectors')
     parser.add_argument('--sa0',type=Path,help='read-only installed sa0 directory under firmware/ (D19)')
+    parser.add_argument('--pd0',type=Path,help='installed pre-install partition under firmware/ or .local/ (read-only data subtree)')
     parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
@@ -1261,6 +1262,18 @@ def console_sa0(directory):
     return str(root)
 
 
+def console_pd0(directory,emmc):
+    if not directory:return ''
+    root=directory.resolve(strict=True)
+    data=root/'data'
+    if (root.name!='pd0' or not data.is_dir() or data.resolve(strict=True)!=data or
+            not any(root.is_relative_to(base.resolve()) for base in (ROOT/'firmware',LOCAL))):
+        raise ContentError('pd0 must be an installed partition with a data directory under firmware/ or .local/')
+    if 'pidata' in (declared_absent(emmc) or ()):
+        raise ContentError('pd0 conflicts with absent pidata (D14)')
+    return str(root)
+
+
 # SdStor 3.74 removable-media slots: game card, memory card and usd.
 MEDIA_SLOTS={'gcd','mcd','usd'}
 
@@ -1360,6 +1373,7 @@ def prepare(args,elf,info):
         command.append(console_system_version(args.snvs,args.firmware_inventory,folder/'system-version.txt'))
         command.append(console_sa0_version(args.sa0,folder/'sa0-version.txt'))
         command.append(console_open_psid(args.open_psid))
+        command.append(console_pd0(args.pd0,args.emmc))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

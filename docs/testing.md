@@ -229,6 +229,14 @@ for the process. Require exit 0 and 100% progress, then hash/inventory the outpu
 The CLI only extracts packages/filesystems; module SELF encryption is a separate
 stage. Do not launch guest software in the external emulator as project evidence.
 
+The [Sony 3.74 recovery index](http://fjp01.psp2.update.playstation.net/update/psp2/list/jp/psp2-updatelist.xml)
+lists a separate `preinst` PUP (128,798,720 bytes, SHA-256
+`339d1439eb329cfbd1a936f0a1563458e0555ef52975486b2844e24b6049e33e`).
+The verified package had 16 contiguous type 0x18 parts at version 0x01000000.
+Use the same firmware importer in a separate, empty installation directory.
+Pass `--pd0 <installation>/pd0` under `firmware/` or `.local/` to expose only
+the read-only `data/` subtree. A conflicting `pidata absent` declaration is rejected.
+
 Place the verified sceutils/PyCryptodomex wheels under
 `.local/tools/sceutils/wheels/` and their unpacked contents under `packages/`.
 The driver verifies wheel hashes and unpacked files before using the converter:

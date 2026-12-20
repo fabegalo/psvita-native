@@ -992,8 +992,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     char no_replay[]="",other_budget[]="other";char* configured[]={arg0,arg1,no_replay,other_budget};
     check(run_app(4,configured,[](Machine& machine){check(machine.process_budget==ProcessBudget::other,"budget class is configured before module load");machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
         [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=0;machine.service(cpu);},0x9990)==0,"explicit budget class supports a session without a replay file");
-    char direct[]="direct-entry",resume[]="resume";char* startup_args[]={arg0,arg1,no_replay,other_budget,direct};
-    check(run_app(5,startup_args,[](Machine& machine){
+    char direct[]="direct-entry",resume[]="resume";char* startup_args[20]={arg0,arg1,no_replay,other_budget,direct};
+    // The launcher passes all optional console paths, including the final pd0 slot.
+    std::fill_n(startup_args+5,15,&no_replay[0]);
+    check(run_app(20,startup_args,[](Machine& machine){
         check(machine.threads.empty()&&machine.kernel_objects->startup_context==StartupContext::direct_entry&&machine.kernel_objects->wakeup_factor==0,"fresh direct-entry state is available before any module loads");
         initialize_process_auth(machine,0x2800000000008005ull);std::array<uint8_t,32> capability{};capability[0]=0x40;initialize_process_capability(machine,capability);
         machine.imports.emplace(0x9980,Import{0x9980,1,1,"vshPowerGetWakeupFactor"});machine.imports.emplace(0x9990,Import{0x9990,1,2,"sceKernelExitProcess"});
@@ -2689,6 +2691,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         path("vs0:vsh/image.self");
         blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"opening a vs0 executable image stops");
         k.vs0.erase("vsh/image.self");
+        k.pd0_data["systembgm/test.at9"].bytes={9,8,7};
+        k.pd0_data["systembgm/test.at9"].stat[8]=3;
+        path("pd0:/DATA/SystemBGM/test.at9");
+        check(!stat()&&io.read(0x1108,4)==3&&open(2)==0x8001001eu,"pd0 assets have read-only stat and open semantics");
+        path("pd0:data/systembgm/test.at9");asset=open(1);
+        check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==2,"pd0 descriptors count only installed data bytes");
+        check(!call("sceIoClose",0xc70b8886,asset),"close pd0 resource");
+        path("pd0:data/missing.at9");
+        check(stat()==0x80010002u&&!io.read(0x1108,4),"an absent file on mounted pd0 clears the stat");
+        for(auto denied:{"pd0:app/title/file","pd0:license/test","pd0:data/../app/test"}){
+            path(denied);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}
+            check(blocked,"pd0 does not expose applications, licenses or traversal");
+        }
     }
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
     blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");

@@ -213,9 +213,9 @@ struct KernelObjects {
         std::vector<uint8_t> bytes;
         bool executable=false; // D30: SCE or ELF image; listed for getstat, never served as data
     };
-    std::map<std::string,SystemFile> sa0,vs0;
-    uint64_t sa0_bytes_read=0,vs0_bytes_read=0;
-    struct ReadHandle {const SystemFile* file;uint32_t owner;bool vs0;int64_t position=0;};
+    std::map<std::string,SystemFile> sa0,vs0,pd0_data;
+    uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0;
+    struct ReadHandle {const SystemFile* file;uint32_t owner;uint64_t* bytes_read;int64_t position=0;};
     std::map<int,ReadHandle> asset_handles;
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};

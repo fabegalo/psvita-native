@@ -259,6 +259,22 @@ class RegistryDefaultsChecks(unittest.TestCase):
             for bad in (outside,root.parent):
                 with self.assertRaisesRegex(ValueError,'installed partition'):psvn.console_sa0(bad)
 
+    def test_preinstall_data_requires_an_explicit_nonconflicting_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory)
+            self.addCleanup(setattr,psvn,'LOCAL',psvn.LOCAL)
+            psvn.LOCAL=base/'.local'
+            emmc=psvn.LOCAL/'console'/'emmc';emmc.mkdir(parents=True)
+            pd0=psvn.LOCAL/'recovery'/'pd0';pd0.mkdir(parents=True)
+            self.assertEqual(psvn.console_pd0(None,emmc),'')
+            with self.assertRaises(psvn.ContentError):psvn.console_pd0(pd0,emmc)
+            (pd0/'data').mkdir()
+            (base/'pd0'/'data').mkdir(parents=True)
+            with self.assertRaises(psvn.ContentError):psvn.console_pd0(base/'pd0',emmc)
+            self.assertEqual(psvn.console_pd0(pd0,emmc),str(pd0.resolve()))
+            (emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\npidata absent\n')
+            with self.assertRaisesRegex(psvn.ContentError,'absent pidata'):psvn.console_pd0(pd0,emmc)
+
     def test_console_media_declares_only_empty_sdstor_slots(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:

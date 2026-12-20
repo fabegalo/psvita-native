@@ -895,6 +895,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         worker.r[15]=0x3278;worker.r[0]=uint32_t(pipe);worker.r[1]=0x1880;worker.r[2]=1;worker.r[3]=0x1890;
                         check(m.service(worker)&&!worker.r[0]&&!k.message_pipes.at(pipe).used&&m.read(0x1800,4)==0xccddaabb,
                               "child receives the actual Shell response from the pipe ring");
+                        m.imports.emplace(0x34a0,Import{0x34a0,0x859a24b1,0xb3d600ab,"_sceKernelTrySendMsgPipeVector"});
+                        m.imports.emplace(0x34a4,Import{0x34a4,0x859a24b1,0x3dd9e4ab,"_sceKernelReceiveMsgPipeVector"});
+                        auto vector=[&](uint32_t pc){
+                            worker.r[15]=pc;worker.r[0]=uint32_t(pipe);worker.r[1]=0x1880;worker.r[2]=1;worker.r[3]=0x1890;
+                            m.service(worker);return worker.r[0];
+                        };
+                        const auto size=uint32_t(k.message_pipes.at(pipe).buffer.size());
+                        m.write(0x1884,size+1,4);
+                        check(vector(0x34a0)==0x8002000bu&&!k.message_pipes.at(pipe).used,
+                              "oversized nonblocking WAIT_ALL send cannot partially fill the pipe");
+                        m.write(0x1884,4,4);
+                        check(!vector(0x34a0)&&k.message_pipes.at(pipe).used==4,"child tries a nonblocking send");
+                        m.write(0x1884,size,4);
+                        check(vector(0x34a0)==0x80028222u&&k.message_pipes.at(pipe).used==4,
+                              "WAIT_ALL preserves queued bytes when there is insufficient room");
+                        m.write(0x1884,4,4);
+                        m.write(0x1800,0,4);
+                        check(!vector(0x34a4)&&!k.message_pipes.at(pipe).used&&m.read(0x1800,4)==0xccddaabb,
+                              "blocking child receive consumes the complete vector without sleeping");
                     }
                     m.current=1;
                 }

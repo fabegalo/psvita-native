@@ -574,6 +574,47 @@ def executable_text(image,metadata,code):
     return end,[s&~1 for s in starts],starts
 
 
+def indexed_functions(address,words,indices,refs,layout):
+    # Never infer a callback from a nonzero scalar or an interior label.
+    functions=[]
+    for index in indices:
+        pc=words[index];slot=address+4*index
+        if not pc and slot not in refs:continue
+        if refs.get(slot)!={pc} or not pc&1 or pc>=layout[0] or pc&~1 in refs:return None
+        at=bisect.bisect_left(layout[1],pc&~1)
+        if at==len(layout[2]) or layout[2][at]!=pc:return None
+        functions.append(pc)
+    return tuple(functions)
+
+
+def callback_rows(image,metadata,refs,layout,address):
+    """Recognize a reached, initialized array of tagged callback records."""
+    if not layout or address&3 or not any(address+n in refs for n in (16,20,24,28)):return ()
+    for segment in metadata['segments']:
+        base=segment['address']
+        if segment['flags']!=6 or not base<=address<base+segment['filesz']:continue
+        # The dispatch loop advances by 32 bytes and stops on the first zero
+        # tag. A tag alone ends the array, even when later fields are nonzero.
+        # Limit the walk to initialized file bytes and 64 records.
+        end=base+segment['filesz'];start=segment['offset']-base
+        callbacks=[];adjacent=False
+        for row in range(address,min(end-3,address+65*32),32):
+            if row in refs:return ()
+            if not struct.unpack_from('<I',image,start+row)[0]:
+                return tuple(callbacks) if adjacent and row-address>=3*32 else ()
+            if row+32>end or any(row+i in refs for i in (4,8,12)):return ()
+            words=struct.unpack_from('<8I',image,start+row)
+            if words[0]>255 or words[1] or words[2]>255 or words[3]:return ()
+            # 3.74 uses four optional pointer slots, including calls through
+            # +0x10 and +0x18. One bad field rejects the entire candidate.
+            functions=indexed_functions(row,words,range(4,8),refs,layout)
+            if not functions:return ()
+            adjacent|=any(words[i] and words[i+1] for i in range(4,7))
+            callbacks.extend(functions)
+        break
+    return ()
+
+
 def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
     """Find structured records with relocated callback arrays."""
     base=code['address']
@@ -624,16 +665,7 @@ def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
         if not all(words[2:5]) or not words[6]:return None
         return indexed_callbacks(address,words,range(2,8))
     def indexed_callbacks(address,words,indices):
-        # Never infer a callback from a nonzero scalar or an interior label.
-        functions=[]
-        for index in indices:
-            pc=words[index];slot=address+4*index
-            if not pc and slot not in refs:continue
-            if single(slot)!=pc or not pc&1 or pc>=layout[0] or pc&~1 in refs:return None
-            at=bisect.bisect_left(layout[1],pc&~1)
-            if at==len(layout[2]) or layout[2][at]!=pc:return None
-            functions.append(pc)
-        return tuple(functions)
+        return indexed_functions(address,words,indices,refs,layout)
     def record(address):
         if address is None or address&3 or not base<=address<=base+len(data)-16:return None
         tag=bytes(data[address-base:address-base+4])
@@ -736,6 +768,7 @@ def discover_entries(modules,bindings,extra,folder,aot):
         if not 0<=pc<=0xffffffff or index is None:raise ContentError('additional AOT entry has an invalid address/mode')
         entries[index].add(pc)
     scanned=[None]*len(modules);reports=[None]*len(modules)
+    inspected_rows=[set() for _ in modules]
     data_references={}
     for _,metadata in modules:
         for source,target,kind in metadata['relocation_entries']:
@@ -782,7 +815,11 @@ def discover_entries(modules,bindings,extra,folder,aot):
             direct.update(bindings[pc&~1] for pc in reached['code'] if pc&~1 in bindings)
             targets=direct.copy()
             for source,target,kind in metadata['relocation_entries']:
-                if source in reached[kind]:targets.add(target)
+                if source not in reached[kind]:continue
+                targets.add(target)
+                if kind=='code' and target not in inspected_rows[i]:
+                    inspected_rows[i].add(target)
+                    entries[i].update(callback_rows(modules[i][0],metadata,data_references,layouts[i],target))
             # The scanner traces vtable publication (D32); keep relocated tables.
             tables={t for t in reached['table'] if t in data_references}
             # A relocation only materializes an address. It is executable with

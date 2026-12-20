@@ -198,8 +198,13 @@ continuation. Repeatable `prepare --entry <PC>` adds an exact address/mode to a
 separate artifact variant. Discovery follows direct branches, supported PC-relative
 tables/literals, reached relocation references and exact original function bindings
 across modules until entry sets converge. Reached pointer runs prepare initializer
-arrays and version-prefixed callback tables, including pointers across modules;
-bounded conservative discovery can still require explicit entry additions.
+arrays and version-prefixed callback tables, including pointers across modules.
+A reached code relocation into initialized RW data can also name a bounded array
+of tagged 32-byte records. Every nonzero callback must have one relocation to
+an exact [EHABI function start](https://github.com/ARM-software/abi-aa/blob/main/ehabi32/ehabi32.rst#the-binary-searched-index-table)
+in the same image, with the [Thumb bit](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst#symbol-values)
+set. A zero tag stops the walk before its remaining fields. Other layouts can
+still require explicit entry additions.
 Unreferenced public exports are not
 unconditionally translated. Coverage can require further offline preparation. CPU, memory,
 kernel, GPU and synchronization remain in the same shared runtime. No per-title

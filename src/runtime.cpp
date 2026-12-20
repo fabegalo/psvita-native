@@ -6327,6 +6327,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xc30b1745u&&im.name=="_sceKernelStartThread")||
                (im.nid==0x45389b6bu&&im.name=="_sceKernelWaitSema")||
                (im.nid==0x03cfcf00u&&im.name=="_sceKernelTryReceiveMsgPipeVector")||
+               (im.nid==0x3dd9e4abu&&im.name=="_sceKernelReceiveMsgPipeVector")||
+               (im.nid==0xb3d600abu&&im.name=="_sceKernelTrySendMsgPipeVector")||
                (im.nid==0x5e65e454u&&im.name=="_sceKernelSendMsgPipeVector")||
                (im.nid==0x70e2a6d2u&&im.name=="sceKernelGetMsgPipeCreatorId");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";

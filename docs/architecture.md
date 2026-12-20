@@ -2240,6 +2240,12 @@ the audited KBL 3.74 model-capability mask combines the model base with panel fl
 The secondary hardware flag for capability 13 remains unknown and stops explicitly.
 Other models cannot inherit this mask. This limited descriptor does not establish
 physical reset, full boot parameters, panel-driver execution or host device readiness.
+SblSsMgr 3.74 caches the 16-byte OpenPSID from KBL +0x70 at 0x81003100.
+The launcher accepts a private `--open-psid` file under `.local` for this console.
+All its processes read the same bytes. A missing file option leaves the identity
+unspecified and stops a valid query. There is no generation, IdStorage fallback
+or writeback. Keep offline virtual test identities separate from real imports.
+
 The profile is retail, with all KBL DIP-switch and QA flags initially clear. It is a
 consumer unit, not an IDU (kiosk) unit: VshBridge 3.74 reads bit 7 of the Syscon
 hardware-info word, and only that bit is modeled. SblPostSsMgr 3.74 caches DIP

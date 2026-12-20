@@ -144,6 +144,22 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'SNVS'):psvn.console_system_version(snvs,inventory,output)
             finally:psvn.LOCAL=saved
 
+    def test_open_psid_is_private_and_opt_in(self):
+        self.assertEqual(psvn.console_open_psid(None),'')
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            path=Path(directory)/'identity'
+            for size in (15,17):
+                path.write_bytes(bytes(size))
+                with self.assertRaisesRegex(ValueError,'16-byte'):psvn.console_open_psid(path)
+            path.write_bytes(bytes(range(16)))
+            self.assertEqual(psvn.console_open_psid(path),str(path.resolve()))
+            self.assertEqual(path.read_bytes(),bytes(range(16)))
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'identity'
+            path.write_bytes(bytes(range(16)))
+            with self.assertRaisesRegex(ValueError,'ignored'):psvn.console_open_psid(path)
+
     def test_console_system_data_has_its_own_bound_pup(self):
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory);saved=psvn.ROOT;psvn.ROOT=base

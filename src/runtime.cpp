@@ -165,6 +165,14 @@ static void load_installed_version(Machine& m,const std::string& file,const std:
     m.kernel_objects->system_version=word;
     m.kernel_objects->system_version_source=value[1];m.kernel_objects->system_version_firmware=value[2];
 }
+void load_open_psid(Machine& m,const std::string& file){
+    if(m.kernel_objects->open_psid||!m.threads.empty())throw Fault("OpenPSID must be loaded once before guest threads exist");
+    std::ifstream input(file,std::ios::binary);
+    std::array<uint8_t,16> id{};
+    if(!input.read(reinterpret_cast<char*>(id.data()),id.size())||input.peek()!=EOF||!input.eof()||input.bad())
+        throw Fault("the console OpenPSID must be exactly 16 bytes");
+    m.kernel_objects->open_psid=id;
+}
 void load_system_version(Machine& m,const std::string& file){load_installed_version(m,file,nullptr);}
 void load_sa0_version(Machine& m,const std::string& file,const std::string& mount){
     const std::filesystem::path path(mount);load_installed_version(m,file,&path);
@@ -3274,6 +3282,17 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
     // AppMgr 3.74 0x81032044 -> 0x81014cfc calls ksceSblACMgrIsDevelopmentMode (ACMgr 0x81000b8c) with no caller check.
     else if(n=="sceAppMgrIsDevelopmentMode")result=(kernel_objects->dip_switches[159/32]>>(159%32))&1u;
+    else if(im.library==0xd473f968u&&im.nid==0x6e283e2eu){
+        // SblSsMgr 3.74 snapshots KBL+0x70 at 0x81003100. The user stub
+        // 0x81003b38 copies all 16 bytes, with no alignment requirement.
+        if(!r[0])result=0x800f0c16u;
+        else if(!kernel_objects->open_psid)fault(r[15],im.nid,"console OpenPSID not provided (KBL +0x70)");
+        else{
+            const auto& id=*kernel_objects->open_psid;
+            std::memcpy(ptr(r[0],id.size(),true),id.data(),id.size());
+            result=0;
+        }
+    }
     else if(im.library==0xc436f916u&&im.nid==0x282027b7u){
         // RegMgr 3.74 sceRegMgrIsBlueScreen: the user wrapper at 0x8100d460
         // substitutes 0x80010058 for unprivileged callers. On an initialized
@@ -5277,7 +5296,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>18)throw Fault("unexpected runtime arguments");
+    if(argc>19)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -5295,6 +5314,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>15&&argv[15][0])load_declarations(m.kernel_objects->tm0_absent,argv[15],"psvn-tm0","absent",64);
     if(argc>16&&argv[16][0])load_system_version(m,argv[16]);
     if(argc>17&&argv[17][0])load_sa0_version(m,argv[17],argv[11]);
+    if(argc>18&&argv[18][0])load_open_psid(m,argv[18]);
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);
         if(!vd0.volume.fat16())throw Fault("vd0 metadata does not describe a FAT16 volume (D37)");

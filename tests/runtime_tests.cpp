@@ -12,7 +12,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
@@ -2275,6 +2275,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "other facilities and both exclusive neighbors are outside the registry failure range");
         check(query(0x800d2711)==1&&query(0x800d4e2b)==1&&query(0x800da711)==1&&query(0x800dce2b)==1,
               "RegMgr normalizes flagged errors at both inclusive bounds");
+    }
+    {
+        Machine console;console.map(0x1000,4096,6);Cpu cpu;
+        console.imports.emplace(0x3000,Import{0x3000,0xd473f968,0x6e283e2e,"_sceKernelGetOpenPsId"});
+        auto get=[&](uint32_t out){cpu.r[15]=0x3000;cpu.r[14]=0x4000;cpu.r[0]=out;console.service(cpu);return cpu.r[0];};
+        auto stops=[&](uint32_t out){try{get(out);}catch(const Fault&){return true;}return false;};
+        check(get(0)==0x800f0c16u&&stops(0x1100),"null OpenPSID output and unspecified console identity");
+        const std::string path="openpsid-fixture.bin";
+        auto load=[&](size_t size){
+            std::ofstream(path,std::ios::binary).write("0123456789abcdef!",size);
+            try{load_open_psid(console,path);}catch(const Fault&){return false;}return true;
+        };
+        check(!load(15)&&!load(17)&&load(16)&&!load(16),"load exactly one console identity");
+        std::remove(path.c_str());
+        console.write(0x1ffc,0x12345678,4);
+        check(stops(0x1ffc)&&console.read(0x1ffc,4)==0x12345678,"short OpenPSID output stays unchanged");
+        console.write(0x1111,0xaa,1);
+        for(auto address:{0x1101u,0x1200u})
+            check(!get(address)&&!std::memcmp(console.ptr(address,16,false),"0123456789abcdef",16),"repeatable OpenPSID copy");
+        check(console.read(0x1111,1)==0xaa,"OpenPSID has no extra terminator");
     }
     {
         Machine packages;packages.map(0x1000,4096,6);Cpu cpu;

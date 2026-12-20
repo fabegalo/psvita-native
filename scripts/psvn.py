@@ -240,6 +240,7 @@ def main():
     parser.add_argument('--clock-store',type=Path,default=LOCAL/'consoles/pch-1000/clock.txt',help='persistent console RTC offset (D11), created at 0 on first run')
     parser.add_argument('--clock-start',type=int,help='pin the console RTC UTC tick (microseconds since 0001-01-01) at session start, for reproducible replays')
     parser.add_argument('--registry-store',type=Path,default=LOCAL/'consoles/pch-1000/registry.txt',help='persistent console registry (D10), created from the verified defaults on first run')
+    parser.add_argument('--open-psid',type=Path,help='optional 16-byte console OpenPSID file under .local, kept private')
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
     parser.add_argument('--snvs',type=Path,default=LOCAL/'consoles/pch-1000/snvs',help='authentic Syscon NVS data imported from the console (D41); its absence selects the firmware PUP version')
@@ -1019,6 +1020,15 @@ def registry_attributes(path,registry,store=None):
 UNIX_EPOCH_TICK=62135596800000000
 
 
+def console_open_psid(path):
+    """Pass only the private path to the host, never the identifier or a copy in the build."""
+    if path is None:return ''
+    file=path.resolve()
+    if not file.is_relative_to(LOCAL.resolve()) or not file.is_file() or file.stat().st_size!=16:
+        raise ContentError('OpenPSID requires a 16-byte file in ignored local storage')
+    return str(file)
+
+
 def console_idstorage(directory,output):
     """D12: leaves imported from the maintainer's console (by SHA-256) or declared absent; nothing else exists."""
     directory=directory.resolve()
@@ -1279,6 +1289,7 @@ def prepare(args,elf,info):
         command.append(console_tm0(args.tm0,args.emmc,folder/'tm0.txt'))
         command.append(console_system_version(args.snvs,args.firmware_inventory,folder/'system-version.txt'))
         command.append(console_sa0_version(args.sa0,folder/'sa0-version.txt'))
+        command.append(console_open_psid(args.open_psid))
         subprocess.run(command,cwd=folder,check=True)
         return
     folder.mkdir(parents=True,exist_ok=True)

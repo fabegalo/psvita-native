@@ -49,6 +49,8 @@ struct KernelObjects {
     std::array<uint32_t,8> dip_switches{};
     // KBL parameter QA flags (offset 0x20, 16 bytes), cached by SblSsMgr 3.74 0x81000648. Retail profile: all clear.
     std::array<uint8_t,16> qa_flags{};
+    // KBL +0x70, shared by all processes of this logical console.
+    std::optional<std::array<uint8_t,16>> open_psid;
     // Syscon hardware-info bit 7: D6's retail consumer unit is not an IDU (kiosk) unit. Other bits are unmodeled.
     bool idu_mode=false;
     // D10 console registry: integer values by full key path, loaded from the persistent store.

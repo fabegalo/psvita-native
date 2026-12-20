@@ -1527,6 +1527,7 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     memory.swap(m.memory);
     recent_regions.swap(m.recent_regions);
     blocks.swap(m.blocks);
+    lwmutexes.swap(m.lwmutexes);
     std::swap(next_memory,m.next_memory);
     std::swap(timer_base,m.timer_base);
     std::swap(exclusive_outstanding,m.exclusive_outstanding);
@@ -5905,7 +5906,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     return true;
 }
 #undef PSVN_SERVICE_LOCALS
-// No waits, callbacks or deferred guest writes can escape the active
+// No wait queues, callbacks or deferred guest writes can escape the active
 // process. The first unverified kernel service stops at its actual import.
 static bool active_preload(const Machine& m,const Cpu& cpu){
     const auto& k=*m.kernel_objects;
@@ -5915,12 +5916,20 @@ static bool active_preload(const Machine& m,const Cpu& cpu){
 }
 // 3.74 LibKernel module_start 0x810011f8. Reuse the same HLE and
 // validate the library, NID and dispatch name before passing it the child.
-// No delayed writes, scheduling calls or device services are admitted.
+// A simple thread delay stores only a wake time. run_ready restores the
+// child mapping before resuming. No deferred guest writes are admitted.
 static bool private_preload_service(const Import& im){
     if(im.library==0x2dd91812u)
         return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
                (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
                (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam");
+    // DriverUser reads the shared motion state. Its lwmutex work areas
+    // and UID lookup belong to the selected address space.
+    if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
+    if(im.library==0x859a24b1u)
+        return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
+               (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
+               (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }
@@ -6311,6 +6320,31 @@ static void prepare_path_launch(Machine& m){
     caller.state=Thread::ready;
     launch.replied=true;
 }
+// ModuleMgr 3.74 0x8100363e..0x810036a2 consumes the load list in
+// reverse (already ordered during preparation). A successful module_start
+// releases this worker before the next entry receives a fresh stack and TLS.
+static bool schedule_preload(Machine& m,KernelObjects::PathLaunch& launch,size_t cursor){
+    auto& k=*m.kernel_objects;
+    const int pid=launch.staged_pid;
+    const auto& order=k.processes.at(pid).preload_order;
+    for(;cursor<order.size();++cursor){
+        auto& module=m.modules.at(order[cursor]);
+        if(!module.uid||module.state!=ModuleState::mapped)
+            throw Fault("invalid process preload transition");
+        if(!module.entry){
+            module.state=ModuleState::started;module.references=1;
+            continue;
+        }
+        const int tid=m.next_id++;
+        auto thread=thread_context(m,tid,module.entry,0x4000,initial_priority(m,0x10000100));
+        module.state=ModuleState::starting;
+        k.thread_process.emplace(tid,pid);
+        m.threads.emplace(tid,std::move(thread));
+        launch.preload_module=order[cursor];launch.preload_thread=tid;
+        return true;
+    }
+    return false;
+}
 static void start_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
     auto& k=*m.kernel_objects;
     const int pid=launch.staged_pid;
@@ -6331,13 +6365,12 @@ static void start_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
         auto& module=space.modules.at(i);
         if(!module.dependency||module.uid||module.state!=ModuleState::mapped||space.module_paths.at(i).demand)
             m.fault(caller.r[15],nid,"invalid process preload table");
+        const uint32_t pc=module.entry&~1u;
+        if(module.entry&&(pc<module.code_base||pc-module.code_base>=module.code_size||!module.execute))
+            m.fault(caller.r[15],nid,"preload entry outside the mapped AOT module");
     }
     auto first=std::find_if(order.begin(),order.end(),[&](size_t i){return space.modules.at(i).entry!=0;});
     if(first==order.end())m.fault(caller.r[15],nid,"no preload entry prepared for activation");
-    const auto& module=space.modules.at(*first);
-    const uint32_t pc=module.entry&~1u;
-    if(pc<module.code_base||pc-module.code_base>=module.code_size||!module.execute)
-        m.fault(caller.r[15],nid,"preload entry outside the mapped AOT module");
     // 0x8100e83c, 0x8100e8a4 and 0x81008198: selected app and previous
     // rendering app now coincide. The Shell keeps the overlay plane.
     app.type=(app.type&~0xfu)|2u;
@@ -6350,15 +6383,7 @@ static void start_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
     ProcessMemoryScope child(m,pid,ProcessMemoryScope::Access::preload);
     m.modules.front().uid=m.next_id++;
     for(auto i:order)m.modules.at(i).uid=m.next_id++;
-    for(auto it=order.begin();it!=first;++it){
-        auto& prior=m.modules.at(*it);prior.state=ModuleState::started;prior.references=1;
-    }
-    const int tid=m.next_id++;
-    auto thread=thread_context(m,tid,module.entry,0x4000,initial_priority(m,0x10000100));
-    m.modules.at(*first).state=ModuleState::starting;
-    k.thread_process.emplace(tid,pid);
-    m.threads.emplace(tid,std::move(thread));
-    launch.preload_module=*first;launch.preload_thread=tid;
+    schedule_preload(m,launch,0);
     m.native=[](Machine& machine,Cpu& cpu,unsigned budget){machine.dispatch(cpu,budget);};
 }
 static void run_ready(Machine& machine,unsigned budget){
@@ -6401,7 +6426,12 @@ static void run_ready(Machine& machine,unsigned budget){
                 machine.fault(thread.cpu.r[15],uint32_t(thread.exit_status),"process preload initializer failed");
             }
             module.state=ModuleState::started;module.references=1;
-            machine.fault(thread.cpu.r[15],uint32_t(module.uid),"first process preload initialized, next initializer not yet scheduled");
+            auto& launch=*k.path_launch;
+            const auto& order=k.processes.at(owner).preload_order;
+            const auto it=std::find(order.begin(),order.end(),launch.preload_module);
+            if(it==order.end())throw Fault("missing active preload module");
+            if(!schedule_preload(machine,launch,size_t(it-order.begin())+1))
+                machine.fault(thread.cpu.r[15],uint32_t(module.uid),"process preload completed, main thread start not yet scheduled");
         }
         return;
     }

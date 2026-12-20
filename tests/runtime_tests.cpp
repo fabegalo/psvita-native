@@ -175,6 +175,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         if(preload){
             k.registry["/DEVENV/TOOL/use_default_lib"]=scenario==LaunchCase::debug?0:1;
             k.display_owner.fill({-1,1});
+            m.lwmutexes.emplace(0x1400,42);
             m.imports.emplace(0x3090,Import{0x3090,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
             c.r[15]=0x3091;c.r[0]=4;
             check(m.service(c)&&c.r[0]==0x80802012u,"stale activation fails without creating a process");
@@ -222,10 +223,36 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             if(mode==LaunchCase::preload||mode==LaunchCase::services){
                 g.modules.push_back(Module{"later",0x3201,{}});
                 g.modules.push_back(Module{"first",0x3101,{}});
-                g.modules[1].dependency=g.modules[2].dependency=true;
+                g.modules.push_back(Module{"no_entry",0,{}});
+                g.modules[3].code_base=0x3300;g.modules[3].code_size=4;
+                g.modules[3].execute=[](Machine&,Cpu&,unsigned){check(false,"entryless module needs no worker");};
+                g.modules[1].dependency=g.modules[2].dependency=g.modules[3].dependency=true;
                 g.modules[1].code_base=0x3200;g.modules[1].code_size=4;
-                g.modules[1].execute=[](Machine&,Cpu&,unsigned){check(false,"later initializer started before the first returned");};
+                g.modules[1].execute=[](Machine& machine,Cpu& cpu,unsigned){
+                    if(cpu.r[15]==0x3203){
+                        check(!cpu.r[0]&&!machine.threads.at(machine.current).wake&&
+                              machine.read(0x1410,4)==uint32_t(machine.lwmutexes.at(0x1400)),
+                              "delayed worker resumes in the same child address space");
+                        machine.write(0x1101,0xcd,1);cpu.instructions++;cpu.r[15]=0x3214;
+                        check(machine.service(cpu),"second worker exits through child LibKernel");
+                        return;
+                    }
+                    check(machine.modules[2].state==ModuleState::started&&machine.modules[2].references==1&&
+                          machine.modules[3].state==ModuleState::started&&machine.modules[3].references==1&&
+                          machine.modules[1].state==ModuleState::starting&&machine.read(0x1100,1)==0xab&&
+                          machine.read(0x1110,4)!=cpu.tls&&!cpu.r[0]&&!cpu.r[1]&&cpu.r[14]==0x3101&&machine.threads.at(machine.current).stack_size==0x4000,
+                          "second initializer follows the first in child memory with a fresh context");
+                    cpu.r[0]=0x1400;cpu.r[1]=0x1308;cpu.r[2]=2;cpu.r[3]=0x1340;cpu.r[15]=0x3218;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1410,4)==uint32_t(machine.lwmutexes.at(0x1400)),
+                          "second initializer creates a private lwmutex at a shared virtual address");
+                    cpu.r[15]=0x321c;
+                    check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
+                    cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
+                    check(machine.service(cpu)&&machine.threads.at(machine.current).state==Thread::waiting,
+                          "initializer yields while waiting for a motion device");
+                };
                 register_module_path(g,2,"os0:us/first.suprx",false);
+                register_module_path(g,3,"os0:us/no_entry.suprx",false);
                 register_module_path(g,1,"os0:us/later.suprx",false);
                 g.imports.emplace(0x3000,Import{0x3000,1,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
                 if(mode==LaunchCase::services){
@@ -233,13 +260,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x3208,Import{0x3208,0x2dd91812,0x2f73d72f,"_sceKernelGetTimer5Reg"});
                     g.imports.emplace(0x320c,Import{0x320c,0xb07b6a3f,0xbf371a98,"_sceKernelBacktrace"});
                     g.imports.emplace(0x3210,Import{0x3210,0x2dd91812,0x2be3e066,"sceKernelGetProcessParam"});
+                    g.imports.emplace(0x321c,Import{0x321c,0x1f766ac7,0xe8a3e48e,"sceMotionDevIsReady"});
+                    g.imports.emplace(0x3220,Import{0x3220,0x859a24b1,0x4b675d05,"sceKernelDelayThread"});
+                    g.imports.emplace(0x3218,Import{0x3218,0x859a24b1,0x4bb3154a,"__sceKernelCreateLwMutex"});
                     g.imports.emplace(0x3214,Import{0x3214,0x5e8d0e22,0x0c8a38e1,"sceKernelExitThread"});
                 }
                 auto& first=g.modules[2];first.code_base=0x3100;first.code_size=4;
                 first.execute=[](Machine& machine,Cpu& cpu,unsigned){
                     check(!cpu.r[0]&&!cpu.r[1]&&machine.threads.at(machine.current).stack_size==0x4000&&
                           machine.threads.at(machine.current).priority==160,"private ModuleMgr initializer context");
-                    machine.write(0x1100,0xab,1);cpu.instructions++;cpu.r[15]=0x3001;
+                    machine.write(0x1100,0xab,1);machine.write(0x1110,cpu.tls,4);cpu.instructions++;cpu.r[15]=0x3001;
                     if(machine.imports.contains(0x3204)){
                         auto call=[&](uint32_t pc,uint32_t arg){
                             cpu.r[15]=pc;cpu.r[0]=arg;check(machine.service(cpu),"private import");return cpu.r[0];
@@ -305,11 +335,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             else{
                 const auto id=k.path_launch->preload_thread;
                 const auto& modules=process.address_space.modules;
-                check(id&&k.thread_process.at(id)==pid&&m.threads.at(id).cpu.instructions==1&&
+                const auto expected=scenario==LaunchCase::services?2u:0u;
+                check(id&&k.thread_process.at(id)==pid&&m.threads.at(id).cpu.instructions==(expected?expected:1)&&
                       modules.at(2).instructions==1&&modules.at(2).state==(scenario==LaunchCase::services?ModuleState::started:ModuleState::starting)&&
-                      modules.at(2).uid<modules.at(1).uid&&!modules.at(1).instructions&&
+                      modules.at(2).uid<modules.at(3).uid&&modules.at(3).uid<modules.at(1).uid&&
+                      !modules.at(3).instructions&&modules.at(1).instructions==expected&&
                       process.address_space.memory.front().data[0x100]==0xab,
-                      "only the first initializer runs in its own address space and table order");
+                      "only successful initializers advance the process preload list in table order");
+                if(scenario==LaunchCase::services)
+                    check(modules.at(1).state==ModuleState::started&&modules.at(1).references==1&&
+                          process.address_space.memory.front().data[0x101]==0xcd&&
+                          m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,
+                          "separate module workers finish in sequence and retain private writes");
                 if(scenario==LaunchCase::services)
                     check(m.threads.at(id).state==Thread::exited&&process.address_space.timer_base==0xb0000000&&
                           !m.timer_base&&!m.libkernel_addresses[0]&&process.address_space.libkernel_addresses[0]==0x3101,

@@ -28,6 +28,7 @@ struct KernelObjects {
         std::map<int,std::pair<uint32_t,uint32_t>> blocks;
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
+        decltype(Machine::lwmutexes) lwmutexes;
         decltype(Machine::modules) modules;
         decltype(Machine::imports) imports;
         decltype(Machine::bindings) bindings;

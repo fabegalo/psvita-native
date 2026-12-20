@@ -161,6 +161,18 @@ def records(table, segments):
     return rows
 
 
+def unplaced_reservation(segment):
+    # ModuleMgr accepts empty LOADs at 0 (0x81000186) with or without
+    # extra pages. Such a record does not anchor the executable image.
+    return not segment['address'] and not segment['size']
+
+
+def image_base(info):
+    anchors=[s['address'] for s in info['segments'] if not unplaced_reservation(s)]
+    if not anchors:raise RelocationError('module has no anchored LOAD')
+    return min(anchors)
+
+
 def reservation_end(segment):
     end=segment['address']+segment['size']
     pages=(segment['flags']>>20)&127
@@ -209,7 +221,7 @@ def patch_instruction(original, code, value, place):
 
 
 def relocate(elf, info, new_base):
-    old_base=min(s['address'] for s in info['segments']);delta=new_base-old_base
+    old_base=image_base(info);delta=new_base-old_base
     if delta%4096:raise RelocationError('module slide must be page aligned')
     phoff=word(elf,28)
     if not 0<=new_base<=0xffffffff:raise RelocationError('module base outside address space')
@@ -220,9 +232,14 @@ def relocate(elf, info, new_base):
     # pages after the rounded LOAD, retaining its in-page offset.
     addresses={}
     end=new_base
-    for i,s in sorted(segments.items(),key=lambda item:item[1]['address']):
+    for i,s in sorted(segments.items(),key=lambda item:(unplaced_reservation(item[1]),item[1]['address'])):
         align=max(4096,word(elf,phoff+i*32+28))
-        address=s['address']+delta
+        if unplaced_reservation(s):
+            if not reservation_end(s):
+                addresses[i]=0
+                continue
+            address=(end+align-1)&~(align-1)
+        else:address=s['address']+delta
         if address<end:
             address+=((end-address+align-1)//align)*align
         if (address-s['address'])%align:raise RelocationError('module slide violates LOAD alignment')
@@ -240,6 +257,7 @@ def relocate(elf, info, new_base):
     entries=set()
     for target,offset,code,symbol,addend in rows:
         at=layout[target]['offset']+offset
+        if unplaced_reservation(segments[symbol]):raise RelocationError('reference to an unplaced reservation')
         value=addresses[symbol]+addend
         place=addresses[target]+offset
         changed=patch_instruction(word(out,at),code,value,place)

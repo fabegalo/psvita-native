@@ -103,6 +103,19 @@ class RelocationChecks(unittest.TestCase):
         data[244:252]=words(1|(47<<8),0x7e)
         with self.assertRaises(rel.RelocationError):rel.bind_function_references(bytes(data),info)
 
+    def test_unplaced_rw_reservation_is_not_a_symbol_provider(self):
+        data=bytearray(208);struct.pack_into('<I',data,28,52)
+        struct.pack_into('<8I',data,52,1,128,0x1000,0,64,64,5,16)
+        struct.pack_into('<8I',data,84,1,0,0,0,0,0,0x08100006,16)
+        data[192:204]=words((1<<4)|(2<<8),0,8)
+        info={'segments':[
+            dict(address=0x1000,size=64,offset=128,filesz=64,flags=5,program_header=0),
+            dict(address=0,size=0,offset=0,filesz=0,flags=0x08100006,program_header=1)],
+            'relocations':[dict(offset=192,size=12,flags=0)]}
+        self.assertEqual(rel.image_base(info),0x1000)
+        with self.assertRaisesRegex(rel.RelocationError,'reference to an unplaced reservation'):
+            rel.relocate(data,info,0x3000)
+
     def test_static_data_relocation_preserves_flags_and_bss(self):
         data=bytearray(288);struct.pack_into('<I',data,28,52)
         struct.pack_into('<8I',data,52,1,128,0x1000,0,64,64,5,16)

@@ -2324,10 +2324,13 @@ The VELF loader preserves segment bit 27 in the inventory and original hashes.
 Modulemgr 3.74 0x8100082a..0x81000836 copies only the low byte and bits 20..26
 to its load record; this audited bit has no mapped permission effect. Host memory
 receives the low three R/W/X bits. Other unknown attributes still stop, and
-writable executable segments remain rejected. For RX VELF segments, Modulemgr
-3.74 (0x8100018e–196 and 0x81000350–36c) adds bits 20..26 in pages to the
-page-rounded allocation and preserves the in-page offset. Offline placement
-reserves this tail without extending the executable image. Relocations and AOT
+writable executable segments remain rejected. For RX and RW VELF segments, Modulemgr
+3.74 computes the reservation before selecting the allocation type (0x8100018e–1b6).
+Both paths (0x81000244, 0x81000334) add bits 20..26 in pages to the
+page-rounded allocation and preserve the in-page offset. Offline placement
+reserves this tail without extending the executable image. A zero-size LOAD at
+address zero does not move the image base or map guest bytes. If it requests
+extra pages, placement reserves them after the other segments. Relocations and AOT
 references use each segment's final base. In libSceFt2 the 29 extra pages
 move the following data segment from offset 0x51000 to 0x6e000.
 

@@ -232,7 +232,38 @@ class BundleChecks(unittest.TestCase):
             self.assertEqual(bindings,{0x1000:0x82020001})
             self.assertEqual(modules[1][1]['segments'][0]['size'],512)
             struct.pack_into('<I',image,76,0x09d00006)
+            with self.assertRaisesRegex(psvn.ContentError,'one executable segment'):psvn.inspect(image)
+
+    def test_velf_rw_reservation_preserves_data_and_module_boundary(self):
+        data,info=self.root(imports=(2,2))
+        # This fixture has no relocations. Replace its empty relocation header with
+        # an unaligned zero-fill RW LOAD ending exactly on a module boundary.
+        image=bytearray(module())
+        struct.pack_into('<8I',image,84,1,len(image),0x2ff0,0,0,0xe010,6,16)
+        with tempfile.TemporaryDirectory() as name:
+            first=Path(name)/'first.elf';second=Path(name)/'second.elf'
+            second.write_bytes(module(2,2))
+            for flags,next_entry in [(6,0x82010001),(0x08100006,0x82020001)]:
+                struct.pack_into('<I',image,108,flags)
+                first.write_bytes(image)
+                modules,bindings=psvn.bundle(data,info,[first,second])
+                segment=modules[1][1]['segments'][1]
+                self.assertEqual((segment['address'],segment['size'],segment['flags']),(0x82001ff0,0xe010,flags))
+                self.assertEqual(bindings,{0x1000:next_entry})
+                self.assertEqual(first.read_bytes(),image)
+            # A data reservation with no file bytes, memory or address must not
+            # move the executable image to an address relative to zero.
+            for flags,next_entry in [(6,0x82010001),(0x08100006,0x82010001),(0x09000006,0x82020001)]:
+                struct.pack_into('<8I',image,84,1,0,0,0,0,0,flags,16)
+                first.write_bytes(image)
+                modules,bindings=psvn.bundle(data,info,[first,second])
+                code,reservation=modules[1][1]['segments']
+                self.assertEqual((code['address'],reservation['address'],reservation['size']),(0x82000000,0 if flags==6 else 0x82001000,0))
+                self.assertEqual(bindings,{0x1000:next_entry})
+            struct.pack_into('<I',image,108,0x18100006)
             with self.assertRaisesRegex(psvn.ContentError,'segment attributes'):psvn.inspect(image)
+            struct.pack_into('<I',image,108,0x08100007)
+            with self.assertRaisesRegex(psvn.ContentError,'executable permissions'):psvn.inspect(image)
 
     def test_sysmodule_table_reads_lists_in_load_order(self):
         # Own ELF with one segment at 0x81000000 laid out like the audited SceSysmodule 3.74 tables.

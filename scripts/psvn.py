@@ -124,7 +124,9 @@ def inspect(data, inventory=False):
         # Modulemgr 3.74 0x8100082a..0x81000836 retains the low byte and bits 20..26;
         # VELF bit 27 has no mapped permission/segment field. Preserve it in the inventory.
         allowed=0x08000007 if kind==0xfe04 else 7
-        if kind==0xfe04 and flags&7==5:allowed|=0x07f00000
+        # 0x8100018e adds the page reservation before 0x810001b2 selects RX or RW.
+        # Both use the same rounded allocation size (0x81000244, 0x81000334).
+        if kind==0xfe04 and (flags&7) in (5,6):allowed|=0x07f00000
         if flags & ~allowed:
             if not inventory:raise ContentError(f'unsupported segment attributes {flags:#x}')
             blockers.append(f'unsupported segment attributes {flags:#x}')
@@ -450,7 +452,7 @@ def bundle(elf,info,paths):
     bad=[b for b in info['execution_blockers'] if b!=variable_blocker]
     if bad:raise ContentError(f'{info["name"]}: '+', '.join(bad))
     try:
-        elf,count,entries=relocation.relocate(elf,info,min(s['address'] for s in info['segments']))
+        elf,count,entries=relocation.relocate(elf,info,relocation.image_base(info))
     except relocation.RelocationError as exc:raise ContentError(f'{info["name"]}: {exc}') from exc
     elf,checked=inspect(elf,inventory=True)
     try:elf,references=relocation.bind_function_references(elf,checked)

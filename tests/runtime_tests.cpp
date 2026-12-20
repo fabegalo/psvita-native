@@ -2906,6 +2906,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(event(119)==uint32_t(-17)&&!event(116),"duplicate lookup precedes the three-slot limit");
                 slots={};
             }
+            {
+                auto& report=k.net.control_report;
+                check(report==decltype(k.net.control_report){},"SceNetPs starts with an empty console report");
+                report.front()=0x13;report.back()=0x57;
+                model_query.write(0x9844,0x45,1);
+                check(control(~0u,0x22,0,0x44)==uint32_t(-22)&&control(~0u,0x22,0x9800,0x43)==uint32_t(-22)
+                    &&report.front()==0x13,"missing or short report buffer cannot consume it");
+                check(!control(~0u,0x22,0x9800,0x44)&&model_query.read(0x9800,1)==0x13&&model_query.read(0x9843,1)==0x57
+                    &&model_query.read(0x9844,1)==0x45&&report==decltype(k.net.control_report){},"exact report copy clears the console block");
+                check(!control(~0u,0x22,0x9800,0x44)&&!model_query.read(0x9800,1)&&!model_query.read(0x9843,1),"a second read sees the cleared block");
+            }
             // Global 0x20000019 sets the calling process's thread record flag (+0x50); nothing is copied out.
             for(auto [word,value]:{std::pair<uint32_t,uint32_t>{0x63a0,uint32_t(model_query.current)},{0x63a4,0},{0x63a8,1},{0x63ac,0xaaaaaaaau}})model_query.write(word,value,4);
             check(control(0xffffffffu,0x20000019u,0x63a0,11)==uint32_t(-22)&&!k.net.thread_flags.contains(model_query.current),"fewer than 12 bytes is -22");

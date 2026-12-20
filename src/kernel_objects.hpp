@@ -267,7 +267,9 @@ struct KernelObjects {
         std::map<int,uint32_t> thread_flags;
         // SceNetPs 3.74 global events (0x810332e8 + 0x68, stride 0x38).
         struct Event {std::optional<uint32_t> callback;uint64_t pending=0;};
-        std::array<Event,3> events{};};
+        std::array<Event,3> events{};
+        // SceNetPs 3.74 BSS block 0x8103320c, read and cleared by global control 0x22.
+        std::array<uint8_t,0x44> control_report{};};
     NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};

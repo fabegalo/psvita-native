@@ -3613,6 +3613,17 @@ bool Machine::services_network(Cpu& c,ServiceCall& call){
                 else{kernel_objects->net.thread_flags[thread]=read(r[2]+8,4);result=0;}
             }
         }
+        // 0x81008b54 -> 0x81002ef0 copies out the whole console report, then clears it.
+        // A longer request would expose the unaudited tail of the kernel allocation.
+        else if(r[1]==0x22){
+            auto& report=kernel_objects->net.control_report;
+            if(!r[2]||r[3]<report.size())result=uint32_t(-22);
+            else if(r[3]>report.size())fault(r[15],r[3],"SceNetPs report tail is not audited");
+            else{
+                std::memcpy(ptr(r[2],report.size(),true),report.data(),report.size());
+                report.fill(0);result=0;
+            }
+        }
         else if(r[1]!=0x14&&r[1]!=0x20000020u)fault(r[15],r[1],"SceNetPs global control command is not audited");
         else if(!r[2]||r[3]<=3)result=uint32_t(-22);
         else if(r[3]>4)fault(r[15],r[3],"SceNetPs control beyond 4 bytes uses unaudited kernel buffer bytes");

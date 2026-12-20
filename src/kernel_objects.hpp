@@ -165,7 +165,11 @@ struct KernelObjects {
     std::array<std::optional<CtrlListener>,16> ctrl_listeners{};
     std::array<std::optional<CtrlListener>,16> bd_rmc_listeners{};
     // D17: AVConfig after the original boot callback phase 0x200, before any display-on request.
-    struct AvConfig {uint32_t mode,volume_limit;bool display_on=false;};
+    struct AvConfig {
+        uint32_t mode,volume_limit;bool display_on=false;
+        struct Sound {uint32_t main_volume,speaker_mute,avls;};
+        std::optional<Sound> sound{};
+    };
     std::optional<AvConfig> avconfig;
     // One console-owned shared GXM parameter allocation; opening it from another process is not yet supported.
     struct GxmParameterBuffer {uint32_t base,size;int block,owner;uint32_t references=1;};

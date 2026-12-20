@@ -714,6 +714,14 @@ stop. A first request in mode 1 needs worker event 0x10 processing and still sto
 OLED/HDMI output, other boot phases and worker transitions remain implementation
 gaps, with no second scheduler or successful activation stub.
 
+AVConfig's mode-0 system-volume queries use the boot snapshot of main volume,
+speaker mute and AVLS (3.74 0x81002958). With no active output route and
+speaker mute off, 0x81001552 leaves the first word of the kernel temporary
+undefined. The HLE preserves that destination instead of exposing stack data.
+SceShell 3.74 at 0x811450f2 reads only the other two words (temporary mute and
+AVLS), then reads the system volume separately. Active routes and volume
+changes are outside this path.
+
 ### D18 — Direct-entry process display metadata (approved 2026-12-12)
 
 The maintainer approved this virtual direct-entry metadata in chat on 2026-12-12.

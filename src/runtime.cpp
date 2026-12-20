@@ -982,6 +982,11 @@ static void initialize_avconfig(Machine& machine,Cpu& cpu){
     const auto& volume=idstorage_leaf(machine,cpu,0x11b);
     // 0x810001a2: boot phase 0x200 reaches 0x810001c2 and sets mode 0 outside the special factory path.
     kernel.avconfig=KernelObjects::AvConfig{0,volume&&(*volume)[0]==1?26u:30u};
+    // AVConfig 3.74 0x81002958 snapshots the registry on startup, not on each getter.
+    const auto& reg=kernel.registry;
+    const auto level=reg.find("/CONFIG/SOUND/main_volume"),mute=reg.find("/CONFIG/SOUND/speaker_mute"),avls=reg.find("/CONFIG/SOUND/avls");
+    if(level!=reg.end()&&mute!=reg.end()&&avls!=reg.end())
+        kernel.avconfig->sound=KernelObjects::AvConfig::Sound{level->second,mute->second,avls->second};
 }
 // ThreadMgr 3.74 user priorities: relative 0x100000e0-0x1000011f are based on 160 for the full-game budget (type 0x1000000)
 // and 96 otherwise; the result must lie in 64-191 (game) or 64-251. Returns 0 for an invalid priority.
@@ -4202,6 +4207,35 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 fault(r[15],im.nid,"display restoration with other foreground applications is not audited");
             // 0x81008e2c reapplies cached owners and render port 1; clearing override 0x140 leaves the sole-shell foreground unchanged.
             kernel.display_owner.fill({-1,pid});kernel.shell_render_port=1;
+        }
+    }
+    else if(im.library==0x79e0f03fu&&(im.nid==0x830b950bu||im.nid==0xfc227cc8u)){
+        // AVConfig 3.74 0x81001db8 and 0x81001edc check the system-program
+        // capability, then copy one word per destination in argument order.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            initialize_avconfig(*this,c);const auto& av=*kernel_objects->avconfig;
+            if(av.mode||!av.sound)fault(r[15],im.nid,"AVConfig requires the mode-0 sound registry snapshot");
+            const auto& sound=*av.sound;
+            auto copy=[&](uint32_t address,std::optional<uint32_t> value){
+                if(!address||std::none_of(memory.begin(),memory.end(),[&](const auto& region){
+                    return (region.flags&2)&&address>=region.base&&uint64_t(address)+4<=uint64_t(region.base)+region.size;
+                }))return false;
+                if(value)write(address,*value,4);
+                else ptr(address,4,true);
+                return true;
+            };
+            if(im.nid==0xfc227cc8u){
+                if(!copy(r[0],sound.main_volume))result=0x803a0102u;
+            }else{
+                // The mode-0 display request leaves the route masks and temporary
+                // mute at zero. With speaker mute set, 0x8100154c defines route 0.
+                // With no route, 0x81001552 leaves that kernel word indeterminate.
+                // Preserve guest bytes in that case, never copy host stack data.
+                std::optional<uint32_t> route;
+                if(sound.speaker_mute==1)route=0;
+                if(!copy(r[0],route)||!copy(r[1],0u)||!copy(r[2],sound.avls))result=0x803a0102u;
+            }
         }
     }
     else if(n=="sceAVConfigDisplayOn"){

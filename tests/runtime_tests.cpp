@@ -2671,13 +2671,34 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     av_query.imports.emplace(0x3000,Import{0x3000,1,1,"sceAVConfigDisplayOn"});
     auto display_on=[&](){av_cpu.r[15]=0x3000;av_query.service(av_cpu);return av_cpu.r[0];};
     check(display_on()==0x80010058u&&!av_query.kernel_objects->avconfig,"AVConfig rejects a caller without the system-program capability before reading console state");
+    av_query.map(0x1000,4096,6);
+    auto av_volume=[&](uint32_t nid,uint32_t first,uint32_t second=0,uint32_t third=0){
+        av_query.imports.insert_or_assign(0x3004,Import{0x3004,0x79e0f03f,nid,"SceAVConfig"});
+        av_cpu.r[15]=0x3004;av_cpu.r[0]=first;av_cpu.r[1]=second;av_cpu.r[2]=third;
+        av_query.service(av_cpu);return av_cpu.r[0];};
+    constexpr uint32_t volume_control=0x830b950bu,system_volume=0xfc227cc8u;
+    check(av_volume(volume_control,0)==0x80010058u&&av_volume(system_volume,0)==0x80010058u&&
+          !av_query.kernel_objects->avconfig,"volume checks caller privilege before device and destination checks");
     av_query.kernel_objects->processes.at(1).capability->at(0)=0x40;blocked=false;
     try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig,"AVConfig cannot fabricate an IdStorage store");
     auto& av_leaves=av_query.kernel_objects->idstorage;av_leaves.emplace();av_leaves->emplace(0x118,std::nullopt);blocked=false;
     try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig,"declaring one optional leaf absent cannot silently declare another absent");
     av_leaves->emplace(0x11b,std::nullopt);
+    auto& sound_registry=av_query.kernel_objects->registry;
+    sound_registry["/CONFIG/SOUND/main_volume"]=17;sound_registry["/CONFIG/SOUND/avls"]=1;sound_registry["/CONFIG/SOUND/speaker_mute"]=0;
     check(display_on()==0&&av_query.kernel_objects->avconfig->mode==0&&av_query.kernel_objects->avconfig->volume_limit==30&&av_query.kernel_objects->avconfig->display_on,"declared-absent leaves follow original post-0x200 initialization and mode-0 display request behavior");
     check(display_on()==0,"repeated display-on request retains the original successful behavior");
+    sound_registry["/CONFIG/SOUND/main_volume"]=11;
+    std::memset(av_query.ptr(0x1000,16,true),0xaa,16);
+    check(!av_volume(volume_control,0x1000,0x1004,0x1008)&&av_query.read(0x1000,4)==0xaaaaaaaa&&
+          !av_query.read(0x1004,4)&&av_query.read(0x1008,4)==1&&av_query.read(0x100c,4)==0xaaaaaaaa,
+          "no route preserves the undefined word and returns temporary mute and AVLS");
+    check(!av_volume(system_volume,0x1000)&&av_query.read(0x1000,4)==17&&av_volume(system_volume,0)==0x803a0102u,
+          "system volume reports the boot snapshot and an invalid destination fails");
+    av_query.kernel_objects->avconfig.reset();sound_registry["/CONFIG/SOUND/speaker_mute"]=1;
+    av_query.write(0x1008,7,4);
+    check(av_volume(volume_control,0x1000,0x1fff,0x1008)==0x803a0102u&&!av_query.read(0x1000,4)&&av_query.read(0x1008,4)==7,
+          "speaker mute defines route zero, and a failed second copy suppresses the third");
     av_query.kernel_objects->avconfig->mode=1;av_query.kernel_objects->avconfig->display_on=false;blocked=false;
     try{display_on();}catch(const Fault&){blocked=true;}check(blocked&&!av_query.kernel_objects->avconfig->display_on,"an unaudited mode-1 worker transition cannot be replaced by immediate success");
     av_query.kernel_objects->avconfig.reset();av_leaves->at(0x118).emplace();av_leaves->at(0x118)->at(0)=1;blocked=false;

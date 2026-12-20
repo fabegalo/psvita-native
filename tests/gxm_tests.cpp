@@ -219,6 +219,14 @@ int main(){try{
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");
     auto target=m.read(0x1220,4);
     check(call("sceGxmRenderTargetGetDriverMemBlock",{target,0x1224})==0&&m.read(0x1224,4)==0xffffffff,"internal target reports no caller-owned block");
+    for(uint32_t scale:{0u,1u})for(uint32_t output:{0u,1u}) {
+        check(call("sceGxmColorSurfaceInit",{0x1300,0,0,scale,output,32,16,32,0x10000})==0&&
+              m.read(0x1300,4)==(4u|scale)&&m.read(0x1304,4)==(0x10000u|(output<<25))&&
+              m.read(0x131c,4)==output&&m.read(0x1324,4)==0x6c01f00f,"independent scale and output descriptor fields");
+    }
+    check(call("sceGxmColorSurfaceInit",{0x1300,0,0,2,0,32,16,32,0x10000})==0x805b0003&&
+          call("sceGxmColorSurfaceInit",{0x1300,0,0,0,2,32,16,32,0x10000})==0x805b0003&&
+          m.read(0x1300,4)==5&&m.read(0x131c,4)==1,"invalid scale or output leaves descriptor intact");
     check(call("sceGxmColorSurfaceInit",{0x1300,0,0,0,0,32,16,32,0x10000})==0,"linear color surface");
     check(m.read(0x1304,4)==0x10000&&m.read(0x1308,4)==0x10000&&m.read(0x130c,4)==15&&m.read(0x1318,4)==0xf01f,"PBE data, pitch and inclusive clip");
     check(m.read(0x1320,4)==0x03e00090&&m.read(0x1324,4)==0x6c01f00f&&m.read(0x1328,4)==0x10000&&m.read(0x132c,4)==0x80000000,"background texture uses aligned linear layout");

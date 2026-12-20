@@ -175,15 +175,13 @@ void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned 
 // FPSCR rounding; tininess before rounding raises UFC when inexact; overflow gives
 // infinity or the largest finite value by rounding mode with OFC and IXC. Control
 // modes (FZ, DN, AHP, traps) and NaN or subnormal inputs stop as elsewhere.
-uint16_t Cpu::fp_to_half(uint32_t bits){
-    if(fpscr&0x07371f00u)throw Fault("VFP control mode/traps require further implementation");
+static uint16_t ieee_half(uint32_t bits,unsigned mode,uint32_t& fpscr){
     const uint16_t sign=uint16_t((bits>>16)&0x8000u);
     const uint32_t magnitude=bits&0x7fffffffu;
     if(magnitude>0x7f800000u||(magnitude&&magnitude<0x00800000u))
         throw Fault("VFP NaN input or subnormal semantics not implemented; execution stopped");
     if(magnitude==0x7f800000u)return sign|0x7c00u;
     if(!magnitude)return sign;
-    const unsigned mode=(fpscr>>22)&3;
     const int exponent=int(magnitude>>23)-112;
     const uint64_t mantissa=(magnitude&0x7fffffu)|0x800000u;
     const unsigned shift=exponent>=1?13u:unsigned(std::min(14-exponent,40));
@@ -200,11 +198,31 @@ uint16_t Cpu::fp_to_half(uint32_t bits){
     }
     return uint16_t(sign|value);
 }
+uint16_t Cpu::fp_to_half(uint32_t bits){
+    if(fpscr&0x07371f00u)throw Fault("VFP control mode/traps require further implementation");
+    return ieee_half(bits,(fpscr>>22)&3,fpscr);
+}
 // Advanced SIMD VCVT between F32 and 32-bit integers (op: F32.S32, F32.U32,
 // S32.F32, U32.F32) uses the standard FPSCR value: integers round to nearest
 // even, floats flush subnormal inputs (IDC) and truncate; NaN converts to 0 and
 // saturation raises IOC (ARM ARM FixedToFP/FPToFixed).
 void Cpu::neon_convert(unsigned op,unsigned vd,unsigned vm){
+    if(op==4){
+        // ARMv7-A A8.8.311: Qm -> Dd uses standard SIMD rounding and
+        // default NaNs. Dd may overlap either half of the source.
+        if(fpscr&(1u<<26))throw Fault("NEON alternative half precision is not implemented");
+        uint32_t out[2]{};
+        for(unsigned j=0;j<4;j++){
+            const uint32_t bits=neon_unpack(*this,v.at(vm+j));
+            uint16_t half;
+            if((bits&0x7fffffffu)>0x7f800000u){
+                if(!(bits&0x400000u))fpscr|=1;
+                half=0x7e00;
+            }else half=ieee_half(bits,0,fpscr);
+            out[j/2]|=uint32_t(half)<<((j&1)*16);
+        }
+        v.at(vd)=out[0];v.at(vd+1)=out[1];return;
+    }
     uint32_t a=v.at(vm);
     if(op<2){Environment env(*this,true);volatile float value=op?float(a):float(int32_t(a));v.at(vd)=std::bit_cast<uint32_t>(float(value));return;}
     a=neon_unpack(*this,a);

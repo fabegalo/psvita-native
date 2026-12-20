@@ -422,6 +422,11 @@ static std::string emit(const arm_insn& i) {
                 "c.fp_binary("+lit(float_equal_zero?21:greater_zero?24:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,~0u);";
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
         }
+        // VCVT.F16.F32 Dd,Qm, A1/T1. The reverse conversion uses bit 8.
+        if((w&0xffbf0fd0u)==(thumb?0xffb60600u:0xf3b60600u)){
+            if(m&1)throw std::runtime_error("invalid odd NEON half-conversion source");
+            return "c.neon_convert(4,"+lit(2*d)+","+lit(2*m)+");";
+        }
         // VCVT between F32 and S32/U32, Advanced SIMD two-register misc.
         if((w&0xffbf0e10u)==(thumb?0xffbb0600u:0xf3bb0600u)){
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VCVT quad group");

@@ -468,6 +468,19 @@ int main(){try{
     cmp.r[15]=0x158d;stopped=false;
     try{reachable_code(reached,cmp,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("invalid VCGT executed");
+    Cpu pack;pack.r[15]=0x1591;pack.fpscr=1u<<22;
+    pack.v[44]=0x3f801000;pack.v[45]=0x80000000;pack.v[46]=0x33800000;pack.v[47]=0x7f800000;
+    reachable_code(reached,pack,1);
+    if(pack.v[44]!=0x80003c00||pack.v[45]!=0x7c000001||pack.fpscr!=((1u<<22)|16u))
+        throw Fault("Thumb vector half ties-even, signed zero, subnormal output and infinity");
+    pack.r[15]=0x1598;pack.fpscr=0;pack.v[4]=0xffc01234;pack.v[5]=0x7f800001;
+    pack.v[6]=0x80000001;pack.v[7]=0x47800000;
+    reachable_code(reached,pack,1);
+    if(pack.v[6]!=0x7e007e00||pack.v[7]!=0x7c008000||pack.fpscr!=0x95)
+        throw Fault("ARM overlapping half conversion, NaNs, denormal input and overflow");
+    pack.r[15]=0x15a1;stopped=false;
+    try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("invalid odd vector half source executed");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

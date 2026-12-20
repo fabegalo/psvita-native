@@ -340,15 +340,19 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmColorSurfaceInit") {
         if(!c.r[0])return 0x805b0004;
         m.ptr(c.r[13],20);
-        if(c.r[1]||c.r[2]||c.r[3]||argument(4))stop("GXM color surface needs unimplemented format/layout/scale/output registers");
+        if(c.r[1]||c.r[2])stop("GXM color surface needs unimplemented format/layout");
+        // libgxm 3.74 0x81018c64: for linear A8B8G8R8, the first format
+        // table entry supports both output widths and MSAA downscale.
+        const uint32_t scale=c.r[3],output=argument(4);
+        if(scale>1||output>1)return 0x805b0003;
         auto width=argument(5),height=argument(6),stride=argument(7),data=argument(8);
         if(!width||width>4096||!height||height>4096)return 0x805b0003;
         if(stride&1)return 0x805b0005;
         if(width>stride||stride>32768||(data&3))return 0x805b0003;
         auto texture=linear_texture(data,width,height,1,stride==align_up(width,8)?0:stride*4);
         uint32_t tile_x=std::bit_width((width+15)/16)-1,tile_y=std::bit_width((height+15)/16)-1;
-        std::array<uint32_t,8> pbe={4,0x10000,data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
-            (width-1)|((height-1)<<12),0};
+        std::array<uint32_t,8> pbe={4u|scale,0x10000u|(output<<25),data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
+            (width-1)|((height-1)<<12),output};
         m.ptr(c.r[0],48,true);
         for(unsigned i=0;i<pbe.size();i++)m.write(c.r[0]+i*4,pbe[i],4);
         for(unsigned i=0;i<texture.size();i++)m.write(c.r[0]+32+i*4,texture[i],4);

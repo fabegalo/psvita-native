@@ -471,3 +471,12 @@ vext_thumb:
     bx lr
 .thumb
     .inst.w 0xef6133ea // invalid: unaligned VCGT quad group
+.fpu neon-fp16
+    vcvt.f16.f32 d22, q11
+    bx lr
+.balign 4
+.arm
+    vcvt.f16.f32 d3, q1
+    bx lr
+.thumb
+    .inst.w 0xfff66627 // invalid: odd source D register

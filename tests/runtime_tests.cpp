@@ -144,8 +144,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
-    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,configured};
-    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::configured}){
+    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured};
+    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured}){
         Machine m;auto& k=*m.kernel_objects;
         m.process_budget=ProcessBudget::other;
         m.map(0x1000,4096,6);
@@ -153,7 +153,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         m.imports.emplace(0x3000,Import{0x3000,0x8af17416,0x8fe4f651,"_sceAppMgrLaunchAppByPath4"});
         constexpr char path[]="vs0:vsh/example/owned.self";
         std::memcpy(m.ptr(0x1100,sizeof(path),true),path,sizeof(path));
-        std::memcpy(m.ptr(0x1300,6,true),"OWNED",6);
+        std::memcpy(m.ptr(0x1300,10,true),"TEST00001",10);
+        k.vs0["vsh/example/owned.self"].executable=true;
+        k.vs0["vsh/example/sce_sys/param.sfo"].bytes={1,2,3};
+        if(scenario==LaunchCase::changed)k.vs0["vsh/example/sce_sys/param.sfo"].bytes.back()=4;
         k.processes.at(1).auth_id=0x2800000000000001ull;
         Cpu c;
         auto invoke=[&](uint32_t address=0x1100){
@@ -173,6 +176,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "missing offline image cannot queue a launch or consume a slot");
         static constexpr auto load_child=[](Machine& g,LaunchCase mode){
             check(g.process_budget==ProcessBudget::unspecified,"loader does not inherit caller budget");
+            initialize_process_auth(g,0x2800000000008005ull);
+            initialize_process_attribute(g,{});
+            initialize_process_capability(g,{0x40});
+            static const uint8_t sfo[]={1,2,3};
+            if(mode!=LaunchCase::defaults)initialize_application_info(g,"TEST00001","gda",0x1000,sfo,sizeof sfo);
             g.map(0x1000,4096,6);g.map(0x3000,4096,5);
             g.process_param=0x1100;g.write(0x1100,0x34,4);g.write(0x1104,0x32505350,4);
             g.write(0x110c,0x03740011,4);g.write(0x1118,0x1130,4);g.write(0x1130,0x18000,4);
@@ -198,7 +206,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         stopped=false;try{m.run(0x3001,2);}catch(const Fault&){stopped=true;}
         check(m.process_budget==ProcessBudget::other&&m.threads.at(1).priority==96&&k.processes.at(1).main_thread==1,
               "private process setup leaves the shell's budget and main thread intact");
-        if(scenario!=LaunchCase::defaults&&scenario!=LaunchCase::configured){
+        if(scenario==LaunchCase::incomplete||scenario==LaunchCase::bad_entry||scenario==LaunchCase::bad_stack){
             check(stopped&&k.path_launch&&!k.path_launch->startup&&k.memory_process==1&&k.processes.size()==1&&
                   k.thread_process.size()==1&&m.threads.size()==1&&m.next_id==3&&
                   !k.application_generation&&!k.applications[1]&&m.read(0x1100,1)=='X',
@@ -206,7 +214,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             continue;
         }
         const bool defaults=scenario==LaunchCase::defaults;
-        check(stopped&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="OWNED"&&
+        check(stopped&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="TEST00001"&&
               k.path_launch->startup->stack==(defaults?0x40000u:0x18000u)&&k.path_launch->startup->entry==0x3001&&
               k.processes.at(k.path_launch->staged_pid).compiled_sdk==0x03740011&&!k.processes.at(1).compiled_sdk,
               "scheduler stages the copied path with the new process parameters");
@@ -230,8 +238,23 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               m.threads.at(1).cpu.r[15]==0x3001&&m.threads.at(1).cpu.r[0]==0x1100&&!k.running_applications[1],
               "pending launch returns no fake result or foreground transition");
         check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==4&&k.applications[1]->pid==4&&
-              k.applications[1]->type==0x301&&k.applications[1]->name=="OWNED"&&k.application_generation==1,
+              k.applications[1]->type==0x301&&k.applications[1]->name=="TEST00001"&&k.application_generation==1,
               "first non-shell reservation is an even provisional ID, not a running process");
+        if(scenario!=LaunchCase::configured){
+            check(!child.appmgr_title_id&&k.app_mounts.empty()&&k.pfs_drives.empty()&&k.fios_overlays.empty(),
+                  "missing or changed application metadata cannot publish mounts or process-local title");
+            continue;
+        }
+        check((pid&1)&&child.appmgr_title_id=="TEST00001"&&!k.processes.at(1).appmgr_title_id&&k.app_mounts.size()==1&&
+              k.app_mounts.front().pid==pid&&k.app_mounts.front().name=="app0:"&&k.app_mounts.front().id==0x3e8,
+              "Path4 mounts the selected application only for the child");
+        const auto& drive=k.pfs_drives.at(k.app_mounts.front().drive);
+        check(drive.mode==0x14&&drive.source=="vs0:/vsh/example"&&drive.approved.size()==4&&
+              k.fios_overlays.size()==1&&k.fios_overlays.front().dst=="app0:/"&&k.fios_overlays.front().pid==pid&&
+              k.fios_overlays.front().src==k.app_mounts.front().drive+"0:/","immutable source and private FIOS mapping");
+        app_mount_teardown(m,c,0,pid);
+        check(k.fios_overlays.empty()&&k.app_mounts.empty()&&k.app_mount_globals.empty()&&k.pfs_drives.empty(),
+              "read-only application mount can be released without touching assets");
     }
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
     accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();

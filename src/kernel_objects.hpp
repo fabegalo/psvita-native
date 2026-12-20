@@ -50,6 +50,11 @@ struct KernelObjects {
     // This catalog is shared, distinct from each process's live module state.
     using ImageLoader=void(*)(Machine&);
     std::map<std::string,ImageLoader> prepared_images;
+    struct ApplicationInfo {
+        std::string title,category;
+        uint32_t attribute;
+        std::vector<uint8_t> sfo;
+    };
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
@@ -73,6 +78,8 @@ struct KernelObjects {
         struct NetContext {uint32_t sockets=0,most_sockets=0;bool limit_checked=false;uint16_t port=0x4a0e;
             std::array<uint8_t,16> key{};uint32_t flags=0;std::vector<NetPeer> peers;};
         std::optional<NetContext> net=NetContext{};
+        std::optional<ApplicationInfo> application_info; // immutable launch input
+        std::optional<std::string> appmgr_title_id; // AppMgr PID-local record, distinct from Sysroot
         int main_thread=0; // ProcessMgr 3.74 +0x6c
         AddressSpace address_space{};
     };
@@ -310,8 +317,7 @@ struct KernelObjects {
     struct FiosOverlay {uint32_t id;uint8_t type,order;int pid;std::string dst,src;};
     std::vector<FiosOverlay> fios_overlays;
     uint32_t fios_next_overlay=1;
-    // D39 PfsMgr 3.74 drives by name ("PD<hex>d"); IoFileMgr knows each as "<name>0:". Only the redirect mode 0x15
-    // exists here: a pass-through to `source` on the one D34 ur0, with up to 16 approved auth ids.
+    // D39 redirect drives: mode 0x15 on ur0 and read-only mode 0x14 on vs0.
     struct PfsDrive {std::string source;uint32_t mode;std::vector<uint64_t> approved;};
     std::map<std::string,PfsDrive> pfs_drives;
     // D39 AppMgr 3.74 mounts: global nodes (bss 0x81083748) by id and source with up to 16 user auth ids, and the
@@ -454,6 +460,7 @@ void stage_process_image(Machine&,int pid,void(*load)(Machine&));
 void register_process_image(Machine&,const char* path,KernelObjects::ImageLoader);
 void stage_process_image_by_path(Machine&,int pid,const std::string& path);
 
+void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);
 // Loader access only. Never schedule guest or device work in this scope.
 class ProcessMemoryScope {
     Machine& machine;

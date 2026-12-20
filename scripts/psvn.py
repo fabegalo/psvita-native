@@ -1434,6 +1434,36 @@ def linked_firmware_image(inventory,path,root):
     return identity,modules,bindings,parameters,systems
 
 
+def linked_application_sfo(inventory,description):
+    # The same selected manifest names the companion SELF and its optional
+    # PARAM.SFO. Never search the host for a matching application name.
+    import pkg_metadata
+    raw=inventory.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=description['process_metadata']['inventory_sha256']:
+        raise ContentError('firmware inventory changed during PARAM.SFO selection')
+    record=json.loads(raw)
+    relative=description['path'].replace(':','/',1).rsplit('/',1)[0]+'/sce_sys/param.sfo'
+    entries=[f for f in record.get('files',[]) if f['path']==relative]
+    if not entries:return None
+    root=Path(record['source']).resolve(strict=True)
+    source=root/relative
+    if (len(entries)!=1 or not root.is_relative_to((ROOT/'firmware').resolve()) or
+            source.resolve()!=source or not source.is_relative_to(root/'vs0') or not source.is_file() or
+            source.stat().st_size>65536):
+        raise ContentError('linked PARAM.SFO outside inventory or size budget')
+    data=source.read_bytes()
+    if len(data)!=entries[0]['size'] or hashlib.sha256(data).hexdigest()!=entries[0]['sha256']:
+        raise ContentError('linked PARAM.SFO identity mismatch')
+    try:fields=pkg_metadata.sfo_fields(data)
+    except (pkg_metadata.PackageError,UnicodeError) as exc:
+        raise ContentError(f'invalid linked PARAM.SFO: {exc}') from exc
+    title,category,attribute=(fields.get(key) for key in ('TITLE_ID','CATEGORY','ATTRIBUTE'))
+    if (not isinstance(title,str) or not re.fullmatch('[A-Z0-9]{9}',title) or
+            not isinstance(category,str) or not re.fullmatch('[a-z0-9]{2,3}',category) or not isinstance(attribute,int)):
+        raise ContentError('unsupported linked PARAM.SFO application fields')
+    return dict(title=title,category=category,attribute=attribute),data
+
+
 def verify_prepared_artifact(receipt,artifact,identity):
     # Linked images can exceed a GiB. Stream the executable and release the
     # receipt before constructing any persistent console state or launching.
@@ -1499,6 +1529,8 @@ def prepare(args,elf,info):
     if shaders:folder/='shaders-'+hashlib.sha256(json.dumps(identity['shaders'],sort_keys=True).encode()).hexdigest()[:16]
     if linked:
         identity['linked_process']=linked[0]
+        sfo=linked_application_sfo(args.firmware_inventory,linked[0])
+        if sfo:identity['linked_application']=sfo[0]
         # Keep standalone artifacts and different companion selections independent.
         selection=dict(main=folder.relative_to(LOCAL/'prepared').as_posix(),linked=linked[0])
         folder=LOCAL/'prepared'/('linked-'+hashlib.sha256(json.dumps(selection,sort_keys=True).encode()).hexdigest())
@@ -1570,6 +1602,11 @@ def prepare(args,elf,info):
         discover_entries(images,links,[],directory,ROOT/'build/psvn-aot.exe')
         sources.extend('linked/'+name for name in translate_image(images,directory,targets,ROOT/'build/psvn-aot.exe'))
         body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets)
+        if sfo:
+            fields,data=sfo
+            body.insert(0,'namespace psvn {void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);}')
+            body.insert(-1,'static const uint8_t application_sfo[]={'+','.join(map(str,data))+'};')
+            body.insert(-1,f'initialize_application_info(m,"{fields["title"]}","{fields["category"]}",{fields["attribute"]}u,application_sfo,sizeof(application_sfo));')
         (directory/'load.cpp').write_text('\n'.join(['#include <psvn/runtime.hpp>','using namespace psvn;',*body])+'\n',encoding='utf-8')
         sources.append('linked/load')
         lines.append(f'void {child}(Machine&);')

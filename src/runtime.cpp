@@ -226,6 +226,13 @@ void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>&
     if(late_image_load(machine)||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
     process.attribute=attribute;
 }
+void initialize_application_info(Machine& m,const char* title,const char* category,uint32_t attribute,const uint8_t* data,uint32_t size){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(k.memory_process);
+    if(k.memory_process==1||!process.auth_id||process.application_info||!title||!category||!data||!size||size>65536)
+        throw Fault("invalid linked application metadata");
+    process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,{data,data+size}};
+}
 void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
     auto& paths=machine.kernel_objects->module_paths;
     if(late_image_load(machine)||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
@@ -1332,6 +1339,9 @@ static void record_startup(std::ostream& out,const Machine& m){
             out<<" budget="<<budget_name(space.process_budget)<<" main_thread="<<it->first
                <<" effective_priority="<<it->second.priority<<" dormant="<<(it->second.state==Thread::dormant)
                <<" instructions="<<it->second.cpu.instructions;
+        if(process.appmgr_title_id)
+            out<<" appmgr_title="<<*process.appmgr_title_id<<" process_mounts="
+               <<std::count_if(kernel.app_mounts.begin(),kernel.app_mounts.end(),[&](const auto& mount){return mount.pid==launch->staged_pid;});
         if(auto& app=kernel.applications[launch->slot];app)
             out<<" reserved_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec;
     }
@@ -1897,12 +1907,13 @@ static uint32_t pfs_approve(Machine& m,Cpu& c,uint32_t nid,const std::string& dr
     approved.push_back(authid);return 0;
 }
 // PfsMgr 3.74 kscePfsMount 0x8100051c -> kscePfsMount2 0x810000d0, then approves the caller. Drive length 1..0x1f and a
-// source within 62 bytes (else 0x80010016); an existing drive is 0x80010011. Only the redirect mode 0x15 (class
-// PFS_REDIRECT_INF, vfsMountForPFS with the source as the covered vnode, no cipher) is implemented.
+// source within 62 bytes (else 0x80010016); an existing drive is 0x80010011. At 0x81000198..0x810001fc both
+// modes select PFS_REDIRECT_INF. Mode 0x14 sets mount flags 0x1001 and only exposes immutable vs0 assets.
 static uint32_t pfs_mount(Machine& m,Cpu& c,uint32_t nid,const std::string& source,const std::string& drive,uint64_t authid,uint32_t mode){
     if(drive.empty()||drive.size()>0x1f||source.size()>62)return 0x80010016u;
     if(m.kernel_objects->pfs_drives.contains(drive))return 0x80010011u;
-    if(mode!=0x15)m.fault(c.r[15],mode,"PFS mount modes other than the 0x15 redirect drive are not implemented");
+    if(!((mode==0x15&&source.starts_with("ur0:/"))||(mode==0x14&&source.starts_with("vs0:/"))))
+        m.fault(c.r[15],mode,"unsupported PFS redirect mode or source");
     m.kernel_objects->pfs_drives.emplace(drive,KernelObjects::PfsDrive{source,mode,{}});
     return pfs_approve(m,c,nid,drive,authid);
 }
@@ -1910,15 +1921,23 @@ static uint32_t pfs_mount(Machine& m,Cpu& c,uint32_t nid,const std::string& sour
 static uint32_t pfs_unmount(Machine& m,Cpu& c,uint32_t nid,const std::string& drive){
     auto found=m.kernel_objects->pfs_drives.find(drive);
     if(found==m.kernel_objects->pfs_drives.end())return 0x80010013u;
-    // Descriptors opened through the drive are ur0 descriptors here; the non-forced unmount with files open is not audited.
-    VfsPath source;parse_vfs_path(found->second.source,source);
-    const auto prefix=m.kernel_objects->ur0?m.kernel_objects->ur0->key(source.components)+"/":std::string();
-    for(const auto& [fd,handle]:m.kernel_objects->writable_handles)
-        if(handle.device=="ur0"&&handle.key.starts_with(prefix))m.fault(c.r[15],nid,"PFS unmount with files open under its source is not audited");
+    // No synthetic handles. Both redirect modes keep the original descriptor.
+    if(found->second.mode==0x14){
+        const auto prefix=asset_key(found->second.source.substr(4))+"/";
+        const auto& k=*m.kernel_objects;
+        for(const auto& [path,file]:k.vs0)if(path.starts_with(prefix))
+            for(const auto& [fd,handle]:k.asset_handles)if(handle.file==&file)
+                m.fault(c.r[15],nid,"PFS unmount with system assets open is not audited");
+    }else{
+        VfsPath source;parse_vfs_path(found->second.source,source);
+        const auto prefix=m.kernel_objects->ur0?m.kernel_objects->ur0->key(source.components)+"/":std::string();
+        for(const auto& [fd,handle]:m.kernel_objects->writable_handles)
+            if(handle.device=="ur0"&&handle.key.starts_with(prefix))m.fault(c.r[15],nid,"PFS unmount with files open under its source is not audited");
+    }
     m.kernel_objects->pfs_drives.erase(found);return 0;
 }
 // D39: IoFileMgr user path services resolve through ksceFiosKernelOverlayResolveSync, then reach a PFS redirect drive
-// ("<drive>0:") whose operations pass to the same entries of the D34 ur0. A path whose device names no overlay of the
+// ("<drive>0:") whose operations reach D34 ur0 or D30 vs0. A path whose device names no overlay of the
 // caller keeps its bytes, as before; a redirect access needs an approved auth id or access level 0x80.
 static std::string resolve_user_path(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
     const int pid=int(process_id(m,c));
@@ -1958,6 +1977,32 @@ static std::string random_hex_name(const char* prefix,char suffix){
     for(int i=0;i<6;i++){std::snprintf(digits,sizeof digits,"%02x",unsigned(rng()&0xff));name+=digits;}
     return name+suffix;
 }
+// AppMgr 3.74 0x81019e94: one mount node, approved users and a private
+// opaque FIOS overlay. The guest path never reaches a host filesystem.
+static uint32_t mount_redirect(Machine& m,Cpu& c,uint32_t nid,int pid,uint32_t id,const std::string& source,
+                               const std::string& name,uint64_t authid,uint32_t mode){
+    auto& k=*m.kernel_objects;
+    auto node=std::find_if(k.app_mount_globals.begin(),k.app_mount_globals.end(),[&](const auto& g){return g.id==id&&g.source==source;});
+    if(node!=k.app_mount_globals.end()){
+        if(node->users.size()>=16)return 0x8080001eu;
+        node->users.push_back(authid);
+        if(auto error=pfs_approve(m,c,nid,node->drive,authid);error&&error!=0x80010011u)m.fault(c.r[15],error,"PFS approval failure on a shared redirect node is not audited");
+    }else{
+        // 0x8101a516: drive "PD" + 12 hex digits + 'd'; 0x8101ad56: ids 0xc8..0xcf mount in mode 0x15.
+        const std::string drive=random_hex_name("PD",'d');
+        if(auto error=pfs_mount(m,c,nid,source,drive,authid,mode))return error;
+        for(uint64_t approved:{0x2800000000000001ull,0x2800000000007001ull,0x280000000000002dull})
+            if(auto error=pfs_approve(m,c,nid,drive,approved);error&&error!=0x80010011u){pfs_unmount(m,c,nid,drive);return error;}
+        k.app_mount_globals.push_back(KernelObjects::AppMountGlobal{id,source,drive,{authid}});
+        node=std::prev(k.app_mount_globals.end());
+    }
+    // 0x81014e10: OPAQUE overlay of order 0x81, guest name -> "<drive>0:", both normalised.
+    KernelObjects::AppMount mount{pid,id,name,node->drive,0,authid};
+    const std::string dst=name+"/",src=node->drive+"0:/";
+    if(auto error=fios_add_overlay(m,pid,0,0x81,dst,src,mount.overlay)){app_mount_release(m,c,nid,mount);return error;}
+    k.app_mounts.push_back(mount);
+    return 0;
+}
 // AppMgr 3.74 WorkDirMount core 0x8101deb0 for id 0xc8 and mount engine 0x81019e94 with a generated name.
 static uint32_t work_dir_mount(Machine& m,Cpu& c,uint32_t nid,uint32_t id,std::array<uint8_t,16>& out){
     auto& k=*m.kernel_objects;const int pid=int(process_id(m,c));
@@ -1983,25 +2028,7 @@ static uint32_t work_dir_mount(Machine& m,Cpu& c,uint32_t nid,uint32_t id,std::a
         return int32_t(error)>=0||error==0x80010011u?0x80800003u:error;
     }
     const std::string source="ur0:/temp/sqlite";
-    auto node=std::find_if(k.app_mount_globals.begin(),k.app_mount_globals.end(),[&](const auto& g){return g.id==id&&g.source==source;});
-    if(node!=k.app_mount_globals.end()){
-        if(node->users.size()>=16)return 0x8080001eu;
-        node->users.push_back(authid);
-        if(auto error=pfs_approve(m,c,nid,node->drive,authid);error&&error!=0x80010011u)m.fault(c.r[15],error,"PFS approval failure on a shared work-directory node is not audited");
-    }else{
-        // 0x8101a516: drive "PD" + 12 hex digits + 'd'; 0x8101ad56: ids 0xc8..0xcf mount in mode 0x15.
-        const std::string drive=random_hex_name("PD",'d');
-        if(auto error=pfs_mount(m,c,nid,source,drive,authid,0x15))return error;
-        for(uint64_t approved:{0x2800000000000001ull,0x2800000000007001ull,0x280000000000002dull})
-            if(auto error=pfs_approve(m,c,nid,drive,approved);error&&error!=0x80010011u){pfs_unmount(m,c,nid,drive);return error;}
-        k.app_mount_globals.push_back(KernelObjects::AppMountGlobal{id,source,drive,{authid}});
-        node=std::prev(k.app_mount_globals.end());
-    }
-    // 0x81014e10: OPAQUE overlay of order 0x81, "td<hex>:" -> "<drive>0:", both normalised.
-    KernelObjects::AppMount mount{pid,id,name,node->drive,0,authid};
-    const std::string dst=name+"/",src=node->drive+"0:/";
-    if(auto error=fios_add_overlay(m,pid,0,0x81,dst,src,mount.overlay)){app_mount_release(m,c,nid,mount);return error;}
-    k.app_mounts.push_back(mount);
+    if(auto error=mount_redirect(m,c,nid,pid,id,source,name,authid,0x15))return error;
     std::memcpy(out.data(),name.c_str(),name.size()+1);
     return 0;
 }
@@ -5968,6 +5995,33 @@ static KernelObjects::Startup process_startup(Machine& m,uint32_t entry){
     }
     return startup;
 }
+// First Path4 on a retail system SELF. AppMgr reads the directory supplied
+// by the original path (0x8101be50), then mounts it before resolving
+// app0:/sce_sys/param.sfo (0x8101f5fa). Only this read-only branch is traced.
+static void mount_path_application(Machine& m,const KernelObjects::PathLaunch& launch){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(launch.staged_pid);
+    if(!process.application_info||!process.auth_id||!process.capability||!process.attribute||
+       (uint32_t(*process.auth_id>>32)&0xfff00000u)!=0x28000000u||!((*process.capability)[0]&0x40)||
+       ((*process.attribute)[0x10]&0x40)||m.development_mode||!launch.path.starts_with("vs0:"))
+        m.fault(launch.pc,launch.nid,"Path4 requires an audited retail system application and PARAM.SFO");
+    const auto& info=*process.application_info;
+    const auto last=launch.path.rfind('/');
+    if(last==std::string::npos||last<=4||info.category!="gda"||info.attribute!=0x1000||info.title!=launch.name)
+        m.fault(launch.pc,launch.nid,"Path4 launch name, application category or attribute outside the audited branch");
+    auto& caller=m.threads.at(launch.caller).cpu;
+    const auto source=fios_normalise(m,caller,launch.nid,launch.path.substr(0,last));
+    const auto image=k.vs0.find(asset_key(launch.path.substr(4)));
+    const auto param=k.vs0.find(asset_key(source.substr(4)+"/sce_sys/param.sfo"));
+    if(image==k.vs0.end()||!image->second.executable||param==k.vs0.end()||param->second.executable||param->second.bytes!=info.sfo)
+        m.fault(launch.pc,launch.nid,"Path4 installed vs0 application does not match prepared metadata");
+    // 0x8101f39c id 0x3e8, 0x8101a884 app%1u: with index 0. For vs0:
+    // 0x81019df0 returns zero, selecting redirect mode 0x14 at 0x8101ad92.
+    if(auto error=mount_redirect(m,caller,launch.nid,launch.staged_pid,0x3e8,source,"app0:",*process.auth_id,0x14))
+        m.fault(launch.pc,error,"Path4 application mount failed");
+    // 0x81015144 TITLE_ID, then 0x8101ee18 copies nine bytes to PLS.
+    process.appmgr_title_id=info.title;
+}
 // The calling module can still own native references during a service.
 // Only the scheduler may select another image once that batch has ended.
 static void prepare_path_launch(Machine& m){
@@ -5986,8 +6040,8 @@ static void prepare_path_launch(Machine& m){
     KernelObjects::Application pending{id,0x301,int(id),launch.name,{}};
     // Keep an internal staging key distinct from the guest-visible slot.
     // Publish neither a slot nor a generation if the image cannot be read.
-    const int pid=m.next_id;
-    if(pid<=1||pid>0x7ffffffd||k.thread_process.contains(pid+1)||m.threads.contains(pid+1))
+    const int pid=m.next_id|1; // odd process UID, distinct from even provisional AppMgr IDs
+    if(pid<=1||pid>0x7ffffffd||k.thread_process.contains(pid)||k.thread_process.contains(pid+1)||m.threads.contains(pid+1))
         throw Fault("unavailable process launch identifiers");
     const int tid=pid+1;
     stage_process_image_by_path(m,pid,launch.path);
@@ -6015,10 +6069,11 @@ static void prepare_path_launch(Machine& m){
     }
     launch.staged_pid=pid;
     launch.slot=slot;
-    m.next_id+=2;
+    m.next_id=pid+2;
     *free=std::move(pending);
     k.application_generation=(k.application_generation+1)&0x7fff;
-    m.fault(launch.pc,launch.nid,"AppMgr Path4 main thread dormant, process preload and activation not implemented");
+    mount_path_application(m,launch);
+    m.fault(launch.pc,launch.nid,"AppMgr Path4 application mounted, savedata and external mount policy not implemented");
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();

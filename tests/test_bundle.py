@@ -98,6 +98,28 @@ class BundleChecks(unittest.TestCase):
             self.assertEqual(first['path'],path)
             self.assertEqual(first['dependencies'][0]['sha256'],digest(provider))
             self.assertEqual(first,select())
+            self.assertIsNone(psvn.linked_application_sfo(inventory,first))
+            sfo=original.parent/'sce_sys/param.sfo';sfo.parent.mkdir()
+            keys=b'TITLE_ID\0CATEGORY\0ATTRIBUTE\0'
+            values=b'TEST00001\0\0\0gda\0'+struct.pack('<I',0x1000)
+            blob=(struct.pack('<4s4I',b'\0PSF',257,68,68+len(keys),3)
+                  +struct.pack('<HHIII',0,0x204,10,12,0)+struct.pack('<HHIII',9,0x204,4,4,12)
+                  +struct.pack('<HHIII',18,0x404,4,4,16)+keys+values)
+            manifest=json.loads(inventory.read_bytes())
+            def bind(data):
+                sfo.write_bytes(data)
+                manifest['files']=[dict(path='vs0/system/sce_sys/param.sfo',size=len(data),sha256=digest(sfo))]
+                inventory.write_text(json.dumps(manifest))
+                return select()
+            selected=bind(blob)
+            self.assertEqual(psvn.linked_application_sfo(inventory,selected),
+                             (dict(title='TEST00001',category='gda',attribute=4096),blob))
+            with self.assertRaisesRegex(psvn.ContentError,'inventory changed'):psvn.linked_application_sfo(inventory,first)
+            sfo.write_bytes(blob[:-1]+b'X')
+            with self.assertRaisesRegex(psvn.ContentError,'identity mismatch'):psvn.linked_application_sfo(inventory,selected)
+            with self.assertRaisesRegex(psvn.ContentError,'application fields'):
+                psvn.linked_application_sfo(inventory,bind(blob.replace(b'TEST00001',b'TEST0000"')))
+            record()
             alternate=converted/'other.json';alternate.write_bytes(inventory.read_bytes())
             with self.assertRaisesRegex(psvn.ContentError,'same firmware inventory'):
                 psvn.linked_firmware_image(alternate,path,dict(profile='PCH-1000',sha256='cd'*32))

@@ -1597,6 +1597,22 @@ static void framebuffer_submitted(Machine& m,int pid,unsigned head,unsigned plan
     if(callback==k.callbacks.end())uid.reset();
     else notify_callback(m,callback->second,uint32_t(pid));
 }
+// ThreadMgr 3.74 0x81004ba8 waits for termination, then returns the
+// thread's exit word (+0xc8). A guest return and ExitThread wake the same waiters.
+static void complete_thread(Machine& m,int id,int status,bool remove=false){
+    auto& k=*m.kernel_objects;
+    auto& thread=m.threads.at(id);
+    thread.state=Thread::exited;thread.exit_status=status;
+    k.io_thread_priorities.erase(id);
+    if(remove)k.deleted_threads.insert(id);
+    for(auto it=k.thread_end_waits.begin();it!=k.thread_end_waits.end();){
+        if(it->second.target!=id){++it;continue;}
+        auto& waiter=m.threads.at(it->first);
+        if(it->second.status)m.write(it->second.status,uint32_t(status),4);
+        waiter.state=Thread::ready;waiter.wake=0;
+        it=k.thread_end_waits.erase(it);
+    }
+}
 // D16: retain each destination independently. Only the built-in panel
 // feeds the host window. Latch descriptors, not copies of guest pixels.
 void latch_overlays(Machine& m){
@@ -4324,6 +4340,30 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         }
         if(r[0])std::memcpy(ptr(r[0],sizeof(request),true),request.data(),sizeof(request));
     }
+    else if(im.library==0x8af17416u&&(im.nid==0x3eeec172u||im.nid==0xa90546f4u)){
+        // 3.74 0x81012f00/0x81012fe8: pending fields belong to the caller's
+        // application slot. Neither call consumes shell events or feeds its watchdog.
+        const bool receive=im.nid==0xa90546f4u;
+        std::array<uint32_t,16> event{};
+        if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
+        else if(!r[0])result=0x80802016u;
+        else if(auto slot=application_slot(*this,c,0xfffffffeu)){
+            auto& pending=kernel_objects->applications[*slot]->pending_events;
+            if(!receive)event[0]=uint32_t(std::count_if(pending.begin(),pending.end(),[](auto value){return value!=0;}));
+            else{
+                auto it=std::find_if(pending.begin(),pending.end(),[](auto value){return value!=0;});
+                if(it==pending.end())result=0x80802020u;
+                else{
+                    constexpr uint32_t codes[]={0x10000001,0x10000002,0x10000003,0x20000001,0x20000004,0x10000101,0x20000010};
+                    const auto index=size_t(it-pending.begin());
+                    event[0]=index==5&&*it==2?0x10000102:codes[index];event[1]=0xffffffffu;*it=0;
+                }
+            }
+        }else result=0x80802012u;
+        // User wrappers 0x810350d4/0x81035128 copy zero-initialized output even on error.
+        const uint32_t bytes=receive?64:4;
+        if(r[0])std::memcpy(ptr(r[0],bytes,true),event.data(),bytes);
+    }
     else if(im.library==0x8af17416u&&(im.nid==0xfb67babdu||im.nid==0xe0dadf51u)){
         // 0x81014a84, 0x81014b00, 0x81035afc: only count refreshes the
         // watchdog. Receive copies the zeroed temporary even on error.
@@ -5411,8 +5451,27 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         kernel_objects->processes.at(int(pid)).net.reset();
         for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }
+    else if(n=="_sceKernelWaitThreadEnd"){
+        // User wrapper 0x8102e8f4 copies the optional status only on success.
+        // The unbounded wait parks the caller. Its service continuation is the
+        // ordinary return PC and runs only after complete_thread releases it.
+        auto& k=*kernel_objects;
+        const auto uid=int(r[0]);auto target=threads.find(uid);
+        if(!uid||uid==current)result=0x80028022u;
+        else if(target==threads.end()||k.deleted_threads.contains(uid)||!k.thread_process.contains(uid)||
+                k.thread_process.at(uid)!=int(process_id(*this,c)))result=0x80028021u;
+        else if(r[2])fault(r[15],im.nid,"timed thread-end waits are not audited");
+        else if(target->second.state==Thread::dormant)fault(r[15],r[0],"never-started thread exit status is not audited");
+        else if(target->second.state==Thread::exited){
+            if(r[1])write(r[1],uint32_t(target->second.exit_status),4);
+        }else{
+            if(!k.thread_end_waits.emplace(current,KernelObjects::EndWait{uid,r[1]}).second)
+                fault(r[15],r[0],"thread already waiting for termination");
+            auto& caller=threads.at(current);caller.wake=0;caller.state=Thread::waiting;
+        }
+    }
     else if(n=="sceKernelExitThread"||n=="sceKernelExitDeleteThread"){
-        threads.at(current).state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);threads.at(current).exit_status=int(r[0]);result=r[0];
+        result=r[0];complete_thread(*this,current,int(result),n=="sceKernelExitDeleteThread");
     }
     else if(n=="_sceDisplayGetMaximumFrameBufResolution"){
         const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
@@ -5580,7 +5639,7 @@ void gxm_display_step(Machine&,Cpu&);
 void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
-        threads.at(current).state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);threads.at(current).exit_status=int(c.r[0]);return;
+        complete_thread(*this,current,int(c.r[0]));return;
     }
     if(c.r[15]==guest_return_address){
         auto frame=guest_frames.find(current);
@@ -5752,7 +5811,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         module.state=ModuleState::starting;
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,initial_priority(*this,0x10000100));auto& thread=threads.at(current);auto& cpu=thread.cpu;
             while(running&&thread.state!=Thread::exited&&cpu.r[15]!=0xfffffffdu){if(std::chrono::steady_clock::now()>=until)fault(cpu.r[15],0,"module initialization exceeded session deadline");run_ready(*this,1);}
-            if(thread.state==Thread::ready){thread.state=Thread::exited;kernel_objects->io_thread_priorities.erase(current);thread.exit_status=int(cpu.r[0]);}
+            if(thread.state==Thread::ready)complete_thread(*this,current,int(cpu.r[0]));
             if(!running||thread.exit_status){module.state=ModuleState::failed;fault(cpu.r[15],uint32_t(thread.exit_status),"original module initialization did not succeed");}
             current=1;threads.at(1).state=Thread::ready;
         }module.state=ModuleState::started;module.references=1;

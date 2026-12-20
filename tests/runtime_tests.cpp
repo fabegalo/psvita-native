@@ -861,6 +861,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     call.r[15]=0x3020;call.r[3]=0x1200;kernel.service(call);
     check(call.r[0]==0x80020008&&kernel.read(0x1180,4)==0xdeadbeef,"retail backtrace permission denial does not invent frames");
     kernel.development_mode=true;call.r[15]=0x3020;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"unimplemented development unwind must stop");
+    {
+        Machine join;join.map(0x1000,4096,6);
+        const int target=join.create_thread(0x2001,4096,80),a=join.create_thread(0x2001,4096,80),b=join.create_thread(0x2001,4096,80);
+        join.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0xea5c52f5,"_sceKernelWaitThreadEnd"});
+        join.imports.emplace(0x3010,Import{0x3010,1,1,"sceKernelExitThread"});
+        auto wait=[&](int caller,int id,uint32_t status){
+            join.current=caller;auto& cpu=join.threads.at(caller).cpu;
+            cpu.r[15]=0x3000;cpu.r[14]=0x2201;cpu.r[0]=uint32_t(id);cpu.r[1]=status;cpu.r[2]=0;
+            join.service(cpu);return cpu.r[0];
+        };
+        join.write(0x1000,123,4);
+        check(wait(a,0,0x1000)==0x80028022u&&wait(a,a,0)==0x80028022u&&wait(a,999,0x1000)==0x80028021u&&join.read(0x1000,4)==123,
+              "invalid thread-end waits preserve status");
+        check(!wait(a,target,0x1000)&&!wait(b,target,0)&&join.threads.at(a).state==Thread::waiting&&
+              join.threads.at(b).state==Thread::waiting&&join.read(0x1000,4)==123,"join parks callers until exit without an early status write");
+        join.current=target;auto& cpu=join.threads.at(target).cpu;cpu.r[15]=0x3010;cpu.r[0]=0x81230017;join.service(cpu);
+        check(join.threads.at(a).state==Thread::ready&&join.threads.at(b).state==Thread::ready&&join.threads.at(a).cpu.r[15]==0x2201&&
+              join.read(0x1000,4)==0x81230017&&join.kernel_objects->thread_end_waits.empty(),"thread exit releases every waiter with the original exit word");
+        check(!wait(b,target,0x1004)&&join.read(0x1004,4)==0x81230017,"joining an exited thread returns immediately");
+    }
     auto first=kernel.create_thread(0x2001,4096,0x10000100),second=kernel.create_thread(0x2001,4096,0x10000100);
     auto& first_cpu=kernel.threads.at(first).cpu;auto& second_cpu=kernel.threads.at(second).cpu;
     check(first_cpu.tpidruro==first_cpu.tls+0x800&&kernel.read(first_cpu.tls+4,4)==uint32_t(first),"thread TLS/TPIDRURO identity layout");
@@ -1955,6 +1975,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability.emplace();
         ipc.write(0x1500,42,4);
         check(app_call(get_orientation,0x1500)==0x8080201f&&ipc.read(0x1500,4)==0,"orientation denial clears output");
+        constexpr uint32_t pending_count=0x3eeec172,receive_app=0xa90546f4;
+        check(app_call(pending_count,0)==0x8080201fu,"application count checks permission first");
+        (*capability)[0]=0x40;
+        ipc.write(0x1504,42,4);
+        check(app_call(pending_count,0)==0x80802016u&&!app_call(pending_count,0x1500)&&ipc.read(0x1500,4)==0&&ipc.read(0x1504,4)==42,
+              "a shell notification is not a pending application event and count copies one word");
+        shell.pending_events={1,0,0,0,0,2,1};
+        check(!app_call(pending_count,0x1500)&&ipc.read(0x1500,4)==3,"each nonzero event field counts once");
+        for(auto code:{0x10000001u,0x10000102u,0x20000010u}){
+            check(!app_call(receive_app,0x1500)&&ipc.read(0x1500,4)==code&&ipc.read(0x1504,4)==0xffffffffu,
+                  "application events are consumed in field order");
+        }
+        check(app_call(receive_app,0x1500)==0x80802020u&&!ipc.read(0x1500,4)&&!ipc.read(0x1504,4)&&apps.shell_events.size()==1,
+              "empty application event copy clears output without consuming the shell queue");
+        (*capability)[0]=0;
         check(app_call(set_orientation,0)==0x80802002&&app_call(set_orientation,5)==0x80802002&&
               app_call(set_orientation,1)==0x8080201f,"orientation range precedes privilege check");
         (*capability)[0]=0x40;

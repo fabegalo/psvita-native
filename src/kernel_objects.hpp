@@ -82,6 +82,9 @@ struct KernelObjects {
     std::map<int,int> thread_process{{1,1}};
     // IoFileMgr's thread-local I/O priority; independent of the CPU scheduler priority.
     std::map<int,uint32_t> io_thread_priorities;
+    struct EndWait {int target;uint32_t status;};
+    std::map<int,EndWait> thread_end_waits;
+    std::set<int> deleted_threads;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
     // D29 virtual console power policy, shared by ScePower and Syscon services:
@@ -125,7 +128,10 @@ struct KernelObjects {
     // D15 AppMgr 3.74: semantic fields of the 20 application slots and 20 running-list entries.
     struct Application {uint32_t id,type;int pid;std::string name;std::map<uint32_t,std::string> user_drive_mounts;
         // Entry reset 0x81002968 stores 1 at +0x23f8 and 0 at +0x23fc.
-        uint32_t recommended_orientation_active=0,shell_orientation=1;};
+        uint32_t recommended_orientation_active=0,shell_orientation=1;
+        // AppMgr 3.74 0x81012be0 resets +0xad0..+0xae4 and +0xaf4. Slot 5
+        // holds one of two mutually exclusive transitions.
+        std::array<uint8_t,7> pending_events{};};
     // AppMgr 3.74 0x810127fc: a separate FIFO with four 64-byte notification requests.
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;

@@ -296,13 +296,17 @@ static std::string emit(const arm_insn& i) {
             if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMSR register");
             return "c.fpscr="+R(rt)+"&0xfff7009fu;";
         }
-        // VLD2.8, four consecutive D registers with no explicit alignment.
-        if((w&0xffb00ff0u)==(i.mode==ARM_T32?0xf9200300u:0xf4200300u)){
+        // VLD2, four consecutive D registers without explicit alignment.
+        // Deinterleave both streams before publishing any lanes or writeback.
+        if((w&0xffb00f30u)==(i.mode==ARM_T32?0xf9200300u:0xf4200300u)&&((w>>6)&3)!=3){
             unsigned dest=((w>>12)&15)|((w>>18)&16),base=h&15,offset=tail&15;
             if(dest>28||base==15)throw std::runtime_error("invalid VLD2 register group");
-            auto s="{uint32_t a="+R(base)+",words[8]={};"
-                   "for(unsigned j=0;j<32;j++)words[(j&1)*4+j/8]|=m.read(a+j,1)<<((j/2%4)*8);"
-                   "for(unsigned j=0;j<8;j++)c.v["+lit(dest*2)+"+j]=words[j];";
+            const unsigned size=(w>>6)&3;
+            auto s="{uint32_t a="+R(base)+",words[8]={};";
+            if(size==2)s+="for(unsigned j=0;j<8;j++)words[(j&1)*4+j/2]=m.read(a+4*j,4);";
+            else if(size==1)s+="for(unsigned j=0;j<16;j++)words[(j&1)*4+j/4]|=m.read(a+2*j,2)<<((j/2%2)*16);";
+            else s+="for(unsigned j=0;j<32;j++)words[(j&1)*4+j/8]|=m.read(a+j,1)<<((j/2%4)*8);";
+            s+="for(unsigned j=0;j<8;j++)c.v["+lit(dest*2)+"+j]=words[j];";
             if(offset!=15)s+=D(base,"a+"+(offset==13?lit(32):R(offset)));
             return s+"}";
         }
@@ -354,6 +358,22 @@ static std::string emit(const arm_insn& i) {
         const bool thumb=i.mode==ARM_T32;
         const unsigned d=((w>>12)&15)|((w>>18)&16),n=((w>>16)&15)|((w>>3)&16),m=(w&15)|((w>>1)&16);
         const unsigned lanes=w&64?4:2;
+        // VPMIN/VPMAX.S32 reduce each D input to one lane. Snapshot
+        // both pairs before writing, including when Dd aliases Dm.
+        if((w&0xffb00f40u)==(thumb?0xef200a00u:0xf2200a00u)){
+            const auto reduce=[&](unsigned reg){
+                auto a="c.v["+lit(2*reg)+"]",b="c.v["+lit(2*reg+1)+"]";
+                return "int32_t("+a+")"+(w&16?"<":">")+"int32_t("+b+")?"+a+":"+b;
+            };
+            return "{uint32_t a="+reduce(n)+",b="+reduce(m)+";c.v["+lit(2*d)+"]=a;c.v["+lit(2*d+1)+"]=b;}";
+        }
+        // VMIN/VMAX.S32 (A1/T1). Signed comparisons leave FPSCR untouched;
+        // D and Q forms may overwrite either input independently per lane.
+        if((w&0xffb00f00u)==(thumb?0xef200600u:0xf2200600u)){
+            if(lanes==4&&((d|n|m)&1))throw std::runtime_error("invalid NEON signed min/max quad group");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++){uint32_t a=c.v["+lit(2*n)+"+j],b=c.v["+lit(2*m)+"+j];"
+                   "c.v["+lit(2*d)+"+j]=int32_t(a)"+(w&16?"<":">")+"int32_t(b)?a:b;}}";
+        }
         if((w&0xffb00010u)==(thumb?0xefb00000u:0xf2b00000u)){
             unsigned offset=(w>>8)&15;
             if(offset>=lanes*4||(lanes==4&&((d|n|m)&1)))throw std::runtime_error("invalid VEXT operands");

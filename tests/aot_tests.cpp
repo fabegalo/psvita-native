@@ -527,6 +527,32 @@ int main(){try{
     pack.r[15]=0x1659;stopped=false;
     try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("odd VMULL.U8 destination executed");
+    for(bool thumb:{true,false}){
+        Cpu bounds;bounds.r[15]=thumb?0x165d:0x1688;bounds.r[4]=0x3184;bounds.r[3]=12;bounds.r[2]=0x3210;
+        bounds.cpsr=0xa0000000;bounds.fpscr=0x08000000;
+        constexpr uint32_t points[]{0x80000000u,0,0x7fffffffu,~0u,2,2,~2u,3};
+        for(unsigned i=0;i<8;i++)reached.write(0x3184+4*i,points[i],4);
+        for(unsigned i=0;i<16;i++)reached.write(0x3210+2*i,0x8100+i,2);
+        reachable_code(reached,bounds,10);
+        const auto& v=bounds.v;
+        if(bounds.r[4]!=0x3184+(thumb?32:12)||bounds.r[2]!=0x3210||
+           (bounds.cpsr&~0x20u)!=0xa0000000||bounds.fpscr!=0x08000000)throw Fault("VLD2 address modes and signed bounds flags");
+        if(v[40]!=0x80000000u||v[41]!=~0u||v[42]!=2||v[43]!=~2u||
+           v[36]!=0||v[37]!=0x7fffffffu||v[38]!=2||v[39]!=3)throw Fault("VLD2.32 and overlapping signed Q bounds");
+        if(v[44]!=2||v[45]!=0x7fffffffu||v[34]!=0x80000000u||v[35]!=~2u)throw Fault("signed D min/max alias");
+        if(v[58]!=0x80000000u||v[59]!=~2u||v[60]!=0x7fffffffu||v[61]!=3||v[62]!=0x80000000u||v[63])
+            throw Fault("signed pairwise bounds must read both D registers before an overlapping write");
+        for(unsigned j=0;j<8;j++){
+            unsigned a=0x8100+4*(j%4)+j/4;
+            if(v[48+j]!=(a|((a+2)<<16)))throw Fault("VLD2.16 streams or lane order");
+        }
+    }
+    pack.r[15]=0x16b5;stopped=false;
+    try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("odd VMIN.S32 quad destination executed");
+    Cpu short_words;short_words.r[15]=0x165d;short_words.r[4]=0x3fe4;short_words.v[32]=42;stopped=false;
+    try{reachable_code(reached,short_words,1);}catch(const Fault&){stopped=true;}
+    if(!stopped||short_words.r[4]!=0x3fe4||short_words.v[32]!=42)throw Fault("short VLD2.32 changed registers");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

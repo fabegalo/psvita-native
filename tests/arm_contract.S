@@ -438,6 +438,69 @@ vext_thumb:
     vnmls.f64 d17,d17,d18
     bx lr
 .thumb
+    vceq.f32 q9, q9, #0
+    bx lr
+.balign 4
+.arm
+    vceq.f32 d0, d2, #0
+    bx lr
+.thumb
+    pld [r2, r6]
+    pld [r2, r6, lsl #3]
+    bx lr
+.balign 4
+    .inst.w 0xf812f00d // invalid PLD offset SP
+    .inst.w 0xf812f00f // invalid PLD offset PC
+    vmov.32 d17[0], r10
+    vmov.32 d17[1], r9
+    vst1.32 {d17}, [r4]
+    bx lr
+.balign 4
+.arm
+    vmov.32 d2[0], r0
+    vmov.32 d2[1], r1
+    bx lr
+.thumb
+    smlabb r11, r9, r4, r11
+    smlabt r11, r9, r4, r11
+    smlatb r11, r9, r4, r11
+    smlatt r11, r9, r4, r11
+    bx lr
+.balign 4
+    .inst.w 0xfb19db04 // invalid SMLABB accumulator SP
+    blx lr
+    bx lr
+.arm
+    blx lr
+    bx lr
+.thumb
+    sxtah r1, r1, r2
+    uxtab r0, r3, r4, ror #8
+    sxtab16 r5, r6, r7, ror #16
+    sxtb.w r0, r1, ror #24
+    bx lr
+.balign 4
+.arm
+    uxtah r0, r1, r2, ror #8
+    bx lr
+.thumb
+    vcvt.u32.f32 q8, q8
+    vcvt.f32.s32 d0, d1
+    bx lr
+.balign 4
+.arm
+    vcvt.s32.f32 q1, q2
+    bx lr
+.thumb
+    vqmovn.u32 d16, q8
+    vqmovn.u16 d16, q8
+    bx lr
+.balign 4
+.arm
+    vqmovn.s64 d0, q1
+    vqmovun.s16 d1, q2
+    bx lr
+.thumb
     vacgt.f32 d22, d21, d16
     vacge.f32 q1, q2, q3
     bx lr
@@ -450,6 +513,14 @@ vext_thumb:
     vsub.i32 d0, d1, d2
     bx lr
 .thumb
+    nop
+    addw r0, pc, #77
+    subw r1, pc, #3
+    bx lr
+    vshl.u64 d17, d16, d18
+    vshl.s32 d1, d2, d3
+    bx lr
+.balign 4
     vneg.s32 d22, d27
     vneg.s16 q1, q1
     bx lr
@@ -518,3 +589,24 @@ vext_thumb:
     vector_sums
 .thumb
     .inst.w 0xff801caf // invalid: odd destination for VMULL.U8
+.thumb
+.macro signed_bounds
+    vmin.s32 q10, q8, q9
+    vmax.s32 q9, q8, q9
+    vmax.s32 d22, d16, d17
+    vmin.s32 d17, d16, d17
+    vpmin.s32 d29, d20, d21
+    vpmax.s32 d30, d18, d19
+    vpmin.s32 d31, d18, d19
+    vpmin.s32 d31, d29, d31
+    vld2.16 {d24-d27}, [r2]
+    bx lr
+.endm
+    vld2.32 {d16-d19}, [r4]!
+    signed_bounds
+.balign 4
+.arm
+    vld2.32 {d16-d19}, [r4], r3
+    signed_bounds
+.thumb
+    .inst.w 0xef6816f0 // invalid: odd Q destination for VMIN.S32

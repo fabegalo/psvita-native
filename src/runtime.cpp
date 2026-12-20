@@ -1493,6 +1493,17 @@ ProcessMemoryScope::~ProcessMemoryScope(){
     space.exchange(machine);
     machine.kernel_objects->memory_process=1;
 }
+void register_process_image(Machine& m,const char* path,KernelObjects::ImageLoader load){
+    auto& k=*m.kernel_objects;
+    if(!load||!path||!*path||k.memory_process!=1||k.native_batch||!m.threads.empty()||m.modules.empty()||
+       !k.prepared_images.emplace(path,load).second)throw Fault("invalid or late prepared process registration");
+}
+void stage_process_image_by_path(Machine& m,int pid,const std::string& path){
+    const auto& images=m.kernel_objects->prepared_images;
+    auto found=images.find(path);
+    if(pid<=1||found==images.end())throw Fault("secondary process path was not prepared");
+    stage_process_image(m,pid,found->second);
+}
 void stage_process_image(Machine& m,int pid,void(*load)(Machine&)){
     auto& k=*m.kernel_objects;
     if(!load||pid<=0||k.memory_process!=1||k.native_batch)throw Fault("invalid process image load boundary");

@@ -92,6 +92,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             guest.process_param=id;guest.libkernel_addresses[0]=stub;
         };
         stage_process_image(m,1,load);
+        constexpr auto path="vs0:system/owned.self";
+        register_process_image(m,path,load);
+        bool duplicate=false;
+        try{register_process_image(m,path,[](Machine&){});}catch(const Fault&){duplicate=true;}
+        check(duplicate&&k.prepared_images.size()==1,"another loader cannot replace a prepared path");
         m.threads.emplace(1,Thread{});auto& cpu=m.threads.at(1).cpu;
         auto root=m.modules[0].execute;
         m.native=[](Machine& guest,Cpu& c,unsigned n){guest.dispatch(c,n);};
@@ -111,8 +116,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             module.execute=[](Machine&,Cpu&,unsigned){};
         });}catch(const Fault&){rejected=true;}
         check(rejected&&!k.processes.contains(2),"an executable shell page cannot validate a non-executable child page");
-        stage_process_image(m,2,load);
-        rejected=false;try{stage_process_image(m,2,load);}catch(const Fault&){rejected=true;}
+        for(const auto* unknown:{"vs0:other/owned.self","owned.self","vs0:system/../system/owned.self"}){
+            rejected=false;try{stage_process_image_by_path(m,2,unknown);}catch(const Fault&){rejected=true;}
+            check(rejected&&!k.processes.contains(2),"no fallback to a different path or filename");
+        }
+        rejected=false;try{register_process_image(m,"vs0:late.self",load);}catch(const Fault&){rejected=true;}
+        check(rejected&&k.prepared_images.size()==1,"prepared image catalog is sealed once threads exist");
+        stage_process_image_by_path(m,2,path);
+        rejected=false;try{stage_process_image_by_path(m,2,path);}catch(const Fault&){rejected=true;}
         check(rejected&&k.processes.at(2).auth_id==2&&k.processes.at(1).auth_id==1&&
               k.processes.at(2).capability->at(0)==2&&k.processes.at(1).attribute->at(0)==1,"process metadata cannot replace the caller");
         {

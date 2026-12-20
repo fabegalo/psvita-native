@@ -258,9 +258,12 @@ def main():
     parser.add_argument('--pd0',type=Path,help='installed pre-install partition under firmware/ or .local/ (read-only data subtree)')
     parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
+    parser.add_argument('--firmware-process',metavar='vs0:PATH.self',help='link one additional verified firmware CPU image offline, without launching it')
     parser.add_argument('--entry',type=lambda value:int(value,0),action='append',default=[],help='additional exact guest PC/mode prepared offline after an AOT miss')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
     args=parser.parse_args()
+    if args.firmware_process and (args.command not in ('prepare','run') or not args.firmware_inventory):
+        raise ContentError('--firmware-process requires prepare or run and --firmware-inventory')
     if args.shader and args.command not in ('prepare','run'):raise ContentError('--shader requires prepare or run')
     if args.command!='run' and args.process_budget!='unspecified':raise ContentError('process budget class is a run context option')
     if args.command!='run' and args.startup_context!='unspecified':raise ContentError('startup context is a run option')
@@ -1330,11 +1333,14 @@ def translate_image(modules,folder,symbols,translator):
         code=next(s for s in metadata['segments'] if s['flags']&1)
         raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
         symbol=symbols[index]
-        native=folder/f'{symbol}.cpp';sources.append(symbol)
+        # Each image has its own source directory. Keep filenames short even
+        # when a linked symbol includes the entire process identity.
+        stem=f'native_{code["address"]:08x}'
+        native=folder/f'{stem}.cpp';sources.append(stem)
         entry_file=folder/f'entries_{index}.txt'
         generated=[native]
         if code['filesz']>262144:
-            generated.extend(folder/f'{symbol}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
+            generated.extend(folder/f'{stem}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
             sources.extend(path.stem for path in generated[1:])
         before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
         # Translation repeats discovery under the same executable-text evidence.
@@ -1384,14 +1390,69 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
     return lines
 
 
-def prepare(args,elf,info):
-    modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
+def image_lifecycle(modules):
     parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     inhibit,systems=module_lifecycles(modules,parameters[0] if parameters else None) if len(modules)>1 else (0,{})
+    return parameters,inhibit,systems
+
+
+def linked_firmware_image(inventory,path,root):
+    # Require the exact guest path, not a filename search or a host path.
+    if not inventory or not re.fullmatch(r'vs0:(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.self',path):
+        raise ContentError('linked firmware process requires an exact vs0: SELF path and inventory')
+    inventory=inventory.resolve()
+    if not inventory.is_file() or inventory.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
+    raw=inventory.read_bytes()
+    relative=path.replace(':','/',1)
+    try:
+        entries=[m for m in json.loads(raw)['modules'] if m['path']==relative]
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
+    if len(entries)!=1:raise ContentError('linked process path is missing or ambiguous')
+    source=inventory.parent/(relative+'.elf')
+    if source.resolve()!=source or not source.is_file() or source.stat().st_size>256*1024*1024:
+        raise ContentError('linked process ELF missing or outside inventory')
+    data=source.read_bytes()
+    digest=hashlib.sha256(data).hexdigest()
+    if digest!=entries[0].get('elf_sha256') or digest==root['sha256']:
+        raise ContentError('linked process ELF changed or duplicates the main image')
+    elf,info=inspect(data,inventory=True)
+    info.update(source=str(source),sha256=digest,profile=root['profile'])
+    process=firmware_process(inventory,info)
+    if process['inventory_sha256']!=hashlib.sha256(raw).hexdigest():raise ContentError('firmware inventory changed during selection')
+    # Closure discovery resolves inventory.json beside the converted modules.
+    # Do not allow a second manifest to silently supply its paths or providers.
+    selected=firmware_module(info)
+    if not selected or selected[2]/'inventory.json'!=inventory or selected[0]!=relative:
+        raise ContentError('linked process and closure must use the same firmware inventory')
+    modules,bindings=bundle(elf,info,firmware_closure(info,[]))
+    parameters,inhibit,systems=image_lifecycle(modules)
+    if any(m['tls']['size'] for _,m in modules):raise ContentError('linked process requires unsupported static TLS')
+    deps=[{k:m[k] for k in ('sha256','relocated_sha256','firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]]
+    identity=dict(path=path,module=digest,process_metadata=process,dependencies=deps,preload_inhibit=inhibit,
+                  system_modules={f'{k:#x}':v for k,v in sorted(systems.items())})
+    return identity,modules,bindings,parameters,systems
+
+
+def prepare(args,elf,info):
+    modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
+    parameters,inhibit,systems=image_lifecycle(modules)
     registry=registry_manifest(args.registry_defaults,args.product_code)
     elf,info=modules[0]
     process=firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None)
+    linked=None
+    if args.firmware_process is not None:
+        linked=linked_firmware_image(args.firmware_inventory,args.firmware_process,info)
+        description=linked[0]
+        if description['process_metadata']['inventory_sha256']!=process['inventory_sha256']:
+            raise ContentError('linked processes must use the same firmware inventory')
+        base=args.firmware_inventory.resolve().parent
+        primary=firmware_module(info)
+        if not primary or primary[2]!=base:raise ContentError('main process belongs to another firmware inventory')
+        for _,provider in modules[1:]+linked[1][1:]:
+            expected=base/(provider['firmware_path'].replace(':','/',1)+'.elf')
+            if provider['firmware_revision']!=primary[1] or Path(provider['source'])!=expected:
+                raise ContentError('linked provider belongs to another firmware inventory')
     extra=sorted(set(args.entry))
     shaders=[usse.module_program(modules,address) for address in sorted(set(args.shader))]
     if any(not 0<=entry<=0xffffffff or (not entry&1 and entry&3) or not any(s['flags']&1 and s['address']<=(entry&~1)<s['address']+s['filesz'] for _,m in modules for s in m['segments']) for entry in extra):
@@ -1424,6 +1485,11 @@ def prepare(args,elf,info):
     if len(modules)>1:folder/=hashlib.sha256(json.dumps(identity['dependencies'],sort_keys=True).encode()).hexdigest()
     if extra:folder/='entries-'+hashlib.sha256(json.dumps(extra).encode()).hexdigest()[:16]
     if shaders:folder/='shaders-'+hashlib.sha256(json.dumps(identity['shaders'],sort_keys=True).encode()).hexdigest()[:16]
+    if linked:
+        identity['linked_process']=linked[0]
+        # Keep standalone artifacts and different companion selections independent.
+        selection=dict(main=folder.relative_to(LOCAL/'prepared').as_posix(),linked=linked[0])
+        folder=LOCAL/'prepared'/('linked-'+hashlib.sha256(json.dumps(selection,sort_keys=True).encode()).hexdigest())
     artifact=folder/'psvita-native.exe'
     receipt=folder/'receipt.json'
     if args.command=='run':
@@ -1491,11 +1557,24 @@ def prepare(args,elf,info):
     sources=list(shader_sources.values())+['gxp_blocked']
     sources.extend(translate_image(modules,folder,symbols,ROOT/'build/psvn-aot.exe'))
     lines.extend(process_loader(modules,bindings,parameters,process,systems,names,loader,symbols))
+    if linked:
+        description,images,links,params,ids=linked
+        directory=folder/'linked';directory.mkdir(exist_ok=True)
+        child,targets=image_symbols(images,primary=False)
+        discover_entries(images,links,[],directory,ROOT/'build/psvn-aot.exe')
+        sources.extend('linked/'+name for name in translate_image(images,directory,targets,ROOT/'build/psvn-aot.exe'))
+        body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets)
+        (directory/'load.cpp').write_text('\n'.join(['#include <psvn/runtime.hpp>','using namespace psvn;',*body])+'\n',encoding='utf-8')
+        sources.append('linked/load')
+        lines.append(f'void {child}(Machine&);')
+        lines.append('namespace psvn {void register_process_image(Machine&,const char*,void(*)(Machine&));}')
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
     lines.append('register_blocked_gxp(m.gxm);')
     if registry:lines.extend(f'initialize_registry_parameter(m,{identifier}u,"{path}");' for identifier,path in registry['bindings'].items())
-    lines+=[f'stage_process_image(m,1,{loader});','}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
+    lines.append(f'stage_process_image(m,1,{loader});')
+    if linked:lines.append(f'register_process_image(m,"{description["path"]}",{child});')
+    lines+=['}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
     load=folder/'load.cpp'
     text='\n'.join(lines)+'\n'
     if not load.is_file() or load.read_text(encoding='utf-8')!=text:
@@ -1523,6 +1602,7 @@ def prepare(args,elf,info):
                     '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
               'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    if linked:recorded['linked_process']=dict(modules=[m for _,m in images],bindings=links)
     receipt.write_text(json.dumps(recorded,indent=2)+'\n',encoding='utf-8')
     print(f'Prepared native artifact: {artifact}')
 

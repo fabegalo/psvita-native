@@ -52,6 +52,51 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_linked_firmware_image_uses_exact_inventory_path_and_content(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(psvn,'ROOT',Path(tmp)), \
+             patch('firmware_inventory.process_auth_info',return_value={}):
+            root=Path(tmp)/'firmware'/'revision';converted=Path(tmp)/'converted'
+            path='vs0:system/owned.self';relative='vs0/system/owned.self'
+            original=root/relative;original.parent.mkdir(parents=True)
+            header=bytearray(256);header[:4]=b'SCE\0';struct.pack_into('<I',header,4,3)
+            struct.pack_into('<Q',header,0x10,0xa0);struct.pack_into('<Q',header,0x38,0x80)
+            struct.pack_into('<Q',header,0x80,0x210abcde12345678)
+            original.write_bytes(header)
+            elf=converted/(relative+'.elf');elf.parent.mkdir(parents=True)
+            elf.write_bytes(module(imports=(0x123,3)))
+            provider=elf.parent/'provider.suprx.elf';provider.write_bytes(module(0x123,3))
+            inventory=converted/'inventory.json'
+            def digest(file):return hashlib.sha256(file.read_bytes()).hexdigest()
+            def record():
+                entries=[dict(path=relative,elf_sha256=digest(elf),original_sha256=digest(original)),
+                         dict(path='vs0/system/provider.suprx',elf_sha256=digest(provider))]
+                inventory.write_text(json.dumps(dict(source=str(root),pup_sha256='ab'*32,modules=entries)))
+            def select(value=path,main='cd'*32):
+                return psvn.linked_firmware_image(inventory,value,dict(profile='PCH-1000',sha256=main))[0]
+            record()
+            first=select()
+            self.assertEqual(first['path'],path)
+            self.assertEqual(first['dependencies'][0]['sha256'],digest(provider))
+            self.assertEqual(first,select())
+            alternate=converted/'other.json';alternate.write_bytes(inventory.read_bytes())
+            with self.assertRaisesRegex(psvn.ContentError,'same firmware inventory'):
+                psvn.linked_firmware_image(alternate,path,dict(profile='PCH-1000',sha256='cd'*32))
+            for wrong in ('owned.self','vs0:../system/owned.self','vs0:elsewhere/owned.self','vs0:system/OWNED.self'):
+                with self.assertRaises(psvn.ContentError):select(wrong)
+            with self.assertRaises(psvn.ContentError):select(main=digest(elf))
+            original.write_bytes(header+b'changed')
+            with self.assertRaisesRegex(psvn.ContentError,'identity mismatch'):select()
+            original.write_bytes(header)
+            elf.write_bytes(elf.read_bytes().replace(b'module',b'edited'))
+            with self.assertRaisesRegex(psvn.ContentError,'ELF changed'):select()
+            record()
+            second=select()
+            self.assertNotEqual(first['module'],second['module'])
+            provider.write_bytes(provider.read_bytes().replace(b'module',b'edited'))
+            with self.assertRaisesRegex(psvn.ContentError,'no firmware inventory'):select()
+            record()
+            self.assertNotEqual(second['dependencies'],select()['dependencies'])
+
     def test_image_symbols_and_private_loader(self):
         def image(digit):
             return [(b'ABCD',dict(sha256=digit*64,entry=0x81000001,imports=[],

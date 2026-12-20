@@ -45,6 +45,10 @@ struct KernelObjects {
         void exchange(Machine& machine) noexcept;
     };
     int memory_process=1;
+    // Only CPU images linked into this console executable are addressable.
+    // This catalog is shared, distinct from each process's live module state.
+    using ImageLoader=void(*)(Machine&);
+    std::map<std::string,ImageLoader> prepared_images;
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
@@ -436,6 +440,8 @@ struct KernelObjects {
 // Loads the initial CPU image or a new inactive process. No scheduler,
 // foreground or AppMgr transition is implied by successful staging.
 void stage_process_image(Machine&,int pid,void(*load)(Machine&));
+void register_process_image(Machine&,const char* path,KernelObjects::ImageLoader);
+void stage_process_image_by_path(Machine&,int pid,const std::string& path);
 
 // Loader access only. Never schedule guest or device work in this scope.
 class ProcessMemoryScope {

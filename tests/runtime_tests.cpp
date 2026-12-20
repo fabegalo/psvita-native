@@ -390,6 +390,34 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!ctrl(101)&&k.ctrl_listeners.back()->callback==100&&!k.callbacks.at(100).notify_count,"a full Ctrl list is unchanged");
         check(!ctrl(100,true)&&!k.ctrl_listeners.front()&&!k.ctrl_listeners.back()&&!ctrl(101)&&
             k.ctrl_listeners.front()->callback==101&&k.usb_listener->callback==101,"Ctrl removes all matches and reuses its first slot");
+        auto remote=[&](uint32_t uid,bool remove=false){
+            host.imports.insert_or_assign(0x200c,Import{0x200c,0xd197e3c7u,remove?0x103eb2b0u:0x0a06b7e4u,"SceCtrl"});
+            cpu.r[15]=0x200c;cpu.r[0]=uid;host.service(cpu);return cpu.r[0];};
+        check(remote(1)==0x803400ffu&&remote(100,true)==0x803400ffu,"BD remote rejects a non-callback and an absent registration");
+        k.callbacks.at(100).notify_count=3;
+        for(unsigned i=0;i<16;i++)check(remote(100)==3&&k.bd_rmc_listeners[i]->process==1,"each slot reports the pending callback count");
+        check(remote(101)==0x803400ffu&&remote(100,true)==3&&!k.bd_rmc_listeners[0]&&k.bd_rmc_listeners[1]->callback==100&&
+              k.callbacks.at(100).notify_count==3,"a full BD list rejects additions and removal consumes only one slot, not a notification");
+        k.callbacks.at(100).notify_count=0;
+        check(!remote(101)&&k.bd_rmc_listeners[0]->callback==101&&!remote(101,true)&&k.ctrl_listeners[0]->callback==101,
+              "BD callback slot reuse leaves the VshBridge controller list alone");
+        auto bt=[&](int thread,uint32_t uid,bool remove=false,uint32_t value=0){
+            host.current=thread;
+            host.imports.insert_or_assign(0x2008,Import{0x2008,0x9785db68u,remove?0x605ef71fu:0xa23fb154u,"SceBt"});
+            cpu.r[15]=0x2008;cpu.r[0]=uid;cpu.r[1]=0xdeadbeef;cpu.r[2]=0x2000;cpu.r[3]=value;
+            host.service(cpu);return cpu.r[0];};
+        auto& slots=k.bt_listeners;
+        check(bt(1,100,true)==0x802f0c03u&&!bt(1,100)&&slots[0]->process==1&&slots[0]->thread==1&&
+              slots[0]->uid==100&&slots[0]->options==0x2000&&!k.callbacks.at(100).notify_count&&!other.kernel_objects->bt_listeners[0],
+              "Bluetooth registration belongs to this thread and console without a synthetic notification");
+        for(int i=2;i<=9;i++){host.threads.try_emplace(i);k.thread_process[i]=1;}
+        for(int i=2;i<=8;i++)check(!bt(i,100),"multiple Bluetooth listeners can share one UID");
+        check(bt(9,100)==0x802f0c02u&&!bt(1,101,false,42)&&slots[0]->uid==101&&slots[0]->extra==42&&slots[1]->uid==100,
+              "a full Bluetooth table permits same-thread replacement only");
+        check(!bt(2,101,true)&&!slots[1]&&slots[0]&&!bt(9,9)&&slots[1]->thread==9,"unregister uses the thread, and a translated UID can reuse its slot");
+        k.processes.try_emplace(2);k.thread_process[9]=2;blocked=false;
+        try{bt(9,100);}catch(const Fault&){blocked=true;}
+        check(blocked&&slots[1]->uid==9,"a foreign Bluetooth callback cannot replace a registration");
     }
     {
         Machine mtp,other;Cpu cpu;auto& k=*mtp.kernel_objects;

@@ -3345,6 +3345,31 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         else if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"WWAN profile for this model is not established");
         else result=kernel_objects->wwan_present;
     }
+    else if(im.library==0xd197e3c7u&&(im.nid==0x0a06b7e4u||im.nid==0x103eb2b0u)){
+        // Ctrl 3.74 0x81006adc/0x81006b00 translate the process UID before the
+        // callback count check. Both operations return that count on success.
+        auto& k=*kernel_objects;const int uid=int(r[0]),pid=int(process_id(*this,c));
+        const auto cb=k.callbacks.find(uid);
+        if(cb==k.callbacks.end()){
+            if(!threads.contains(uid)||!k.thread_process.contains(uid)||k.thread_process.at(uid)!=pid)
+                fault(r[15],r[0],"BD remote cannot translate this process UID");
+            result=0x803400ffu;
+        }else if(!k.thread_process.contains(cb->second.thread)||k.thread_process.at(cb->second.thread)!=pid)
+            fault(r[15],r[0],"BD remote callback is not owned by the caller");
+        else{
+            // 0x810057b0/0x810058f0: the remote's separate table accepts duplicates,
+            // fills the first free pair and removes only the first matching UID.
+            auto& slots=k.bd_rmc_listeners;const bool add=im.nid==0x0a06b7e4u;
+            auto slot=std::find_if(slots.begin(),slots.end(),[&](const auto& s){return add?!s:(s&&s->callback==uid&&s->process==pid);});
+            const auto count=cb->second.notify_count;
+            if((count>>31)||slot==slots.end())result=0x803400ffu;
+            else{
+                if(add)*slot=KernelObjects::CtrlListener{uid,pid};
+                else slot->reset();
+                result=count;
+            }
+        }
+    }
     else if(im.library==0x35c5acd4u&&(im.nid==0x25b77e4fu||im.nid==0x64db80c8u)){
         // VshBridge 3.74 0x810007b0/0x810007f4 checks the system capability before PUID conversion.
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
@@ -4998,6 +5023,28 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0x9785db68u&&(im.nid==0xa23fb154u||im.nid==0x605ef71fu)){
+        // SceBt 3.74 0x8100209c/0x810021b0 in guest thread context. These are thread
+        // slots (stride 0x130), not a set of callback UIDs. No Bluetooth traffic yet.
+        auto& k=*kernel_objects;const int pid=int(process_id(*this,c));
+        auto& slots=k.bt_listeners;
+        auto slot=std::find_if(slots.begin(),slots.end(),[&](const auto& s){return s&&s->thread==current;});
+        if(im.nid==0x605ef71fu){
+            if(slot==slots.end())result=0x802f0c03u;
+            else{slot->reset();result=0;}
+        }else{
+            // PUIDtoGUID checks ownership without a callback class test. The second
+            // argument is discarded. Only r2 and r3 are retained with the translated UID.
+            const int uid=int(r[0]);const auto cb=k.callbacks.find(uid);
+            if(cb==k.callbacks.end()&&!threads.contains(uid))fault(r[15],r[0],"SceBt cannot translate this process UID");
+            const int owner=cb==k.callbacks.end()?uid:cb->second.thread;
+            if(!k.thread_process.contains(owner)||k.thread_process.at(owner)!=pid)
+                fault(r[15],r[0],"SceBt UID is not owned by the caller");
+            if(slot==slots.end())slot=std::find(slots.begin(),slots.end(),std::nullopt);
+            if(slot==slots.end())result=0x802f0c02u;
+            else{*slot=KernelObjects::BtListener{pid,current,uid,r[2],r[3]};result=0;}
+        }
+    }
     else if(im.library==0xc3aeab67u&&(im.nid==0x9a820167u||im.nid==0x0585ea80u)){
         // SceUsbd 3.74 0x81005168/0x810052b8. Translate the calling process's UID
         // before consulting the single slot. Registration requires ThreadMgr class 8.

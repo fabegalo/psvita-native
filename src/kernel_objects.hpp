@@ -126,6 +126,9 @@ struct KernelObjects {
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
+    // SceBt 3.74 allocates one listener per registering thread, with eight slots per console.
+    struct BtListener {int process,thread,uid;uint32_t options,extra;};
+    std::array<std::optional<BtListener>,8> bt_listeners{};
     // SceUsbd host controller listener, independent of the MTP device controller.
     struct UsbListener {int callback,process;uint32_t flags;};
     std::optional<UsbListener> usb_listener;
@@ -160,6 +163,7 @@ struct KernelObjects {
     bool ctrl_remapping_enabled=false;
     struct CtrlListener {int callback,process;};
     std::array<std::optional<CtrlListener>,16> ctrl_listeners{};
+    std::array<std::optional<CtrlListener>,16> bd_rmc_listeners{};
     // D17: AVConfig after the original boot callback phase 0x200, before any display-on request.
     struct AvConfig {uint32_t mode,volume_limit;bool display_on=false;};
     std::optional<AvConfig> avconfig;

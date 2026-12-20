@@ -167,6 +167,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(invoke(0x1600)==0x8002710bu&&invoke()==0x8080201fu,"bounded copy precedes shell registration check");
         k.shell_pid=1;k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
         k.running_applications[0]=KernelObjects::RunningApplication{0x1002,1,"shell",1};
+        k.foreground[0]=1;
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-path4-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         const bool adopt=scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
@@ -219,6 +220,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         m.native=[](Machine& g,Cpu& cpu,unsigned budget){g.dispatch(cpu,budget);};
         auto& shell=m.modules.front();shell.code_base=0x3000;shell.code_size=4;
         shell.execute=[](Machine& g,Cpu& cpu,unsigned){
+            if(cpu.r[15]==0x3003){
+                check(g.kernel_objects->path_launch->replied&&cpu.r[0]==uint32_t(g.kernel_objects->path_launch->staged_pid),
+                      "scheduler returns the PID at the original LR after adoption");
+                g.running=false;return;
+            }
+            cpu.r[14]=0x3003;
             cpu.r[0]=0x1100;cpu.r[1]=0x1300;cpu.r[2]=0;cpu.r[3]=0x1400;
             check(g.service(cpu)&&g.kernel_objects->processes.size()==1,"no image swap within native batch");
             g.write(0x1100,'X',1);
@@ -234,7 +241,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             continue;
         }
         const bool defaults=scenario==LaunchCase::defaults;
-        check(stopped&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="TEST00001"&&
+        check(stopped==!adopt&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="TEST00001"&&
               k.path_launch->startup->stack==(defaults?0x40000u:0x18000u)&&k.path_launch->startup->entry==0x3001&&
               k.processes.at(k.path_launch->staged_pid).compiled_sdk==0x03740011&&!k.processes.at(1).compiled_sdk,
               "scheduler stages the copied path with the new process parameters");
@@ -254,10 +261,45 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         c.r[15]=0x3051;c.r[0]=uint32_t(thread.id);c.r[1]=4;c.r[2]=0x1100;
         check(m.service(c)&&c.r[0]==0xc0028021u&&thread.state==Thread::dormant,
               "a caller cannot write arguments into another process or activate its thread");
-        check(k.memory_process==1&&m.threads.size()==2&&m.threads.at(1).state==Thread::waiting&&
-              m.threads.at(1).cpu.r[15]==0x3001&&m.threads.at(1).cpu.r[0]==0x1100&&k.running_applications[1].has_value()==adopt,
-              "pending launch returns no fake result or foreground transition");
-        check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==4&&k.applications[1]->pid==(adopt?pid:4)&&
+        const auto& caller=m.threads.at(1);
+        check(k.memory_process==1&&m.threads.size()==2&&caller.state==(adopt?Thread::ready:Thread::waiting)&&
+              caller.cpu.r[15]==(adopt?0x3003u:0x3001u)&&caller.cpu.r[0]==(adopt?uint32_t(pid):0x1100u)&&
+              k.running_applications[1].has_value()==adopt&&k.path_launch->replied==adopt,
+              "only an adopted process returns a PID to the caller");
+        check(k.shell_events.size()==size_t(adopt)&&k.applications[1]->pending_events[4]==adopt&&
+              !k.applications[0]->pending_events[4],"only adoption emits separate Shell and application events");
+        if(adopt){
+            m.imports.emplace(0x3060,Import{0x3060,0x8af17416,0xe0dadf51,"_sceAppMgrReceiveShellEvent"});
+            c.r[15]=0x3061;c.r[0]=0x1500;
+            std::array<uint32_t,16> event{2,uint32_t(pid),0x1004};
+            std::memset(m.ptr(0x1500,65,true),0xaa,65);
+            check(m.service(c)&&!c.r[0]&&k.shell_events.empty()&&k.applications[1]->pending_events[4]&&
+                  !std::memcmp(event.data(),m.ptr(0x1500,64),64)&&m.read(0x1540,1)==0xaa,
+                  "Shell receives the creation event exactly once without consuming the child event");
+            m.imports.emplace(0x3070,Import{0x3070,1,1,"_sceAppMgrGetStatusByAppId"});
+            auto status=[&](uint32_t id){c.r[15]=0x3071;c.r[0]=id;c.r[1]=0x1500;m.service(c);return c.r[0];};
+            check(status(4)==0x80802012u&&!m.read(0x1530,4),"reservation ID is stale after promotion");
+            std::array<uint32_t,32> expected{};
+            expected[0]=1;std::memcpy(expected.data()+3,"TEST00001",9);
+            expected[12]=0x1004;expected[13]=uint32_t(pid);expected[17]=0x1002;
+            expected[19]=1;expected[28]=0x100;expected[30]=1;
+            for(auto id:{0x1004u,0xfffffffdu})
+                check(!status(id)&&!std::memcmp(expected.data(),m.ptr(0x1500,128),128),
+                      "adopted process status includes its parent, class and no-option Path4 descriptor");
+            auto audio=[&](uint32_t nid){
+                m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,nid,"SceAppMgr"});
+                c.r[15]=0x3081;c.r[0]=0x1500;m.service(c);return c.r[0];
+            };
+            check(!audio(0x3f7b9bb5)&&m.read(0x1500,4)==0xffffffffu&&m.read(0x150c,4)==0xffffffffu&&
+                  !audio(0x55c60d20)&&m.read(0x1508,4)==0xffffffffu,"dormant child does not adopt BGM or change routing");
+            k.running_applications[1]->flags=1;
+            for(uint32_t nid:{0x3f7b9bb5u,0x55c60d20u}){
+                bool denied=false;try{audio(nid);}catch(const Fault&){denied=true;}
+                check(denied,"activation cannot inherit dormant routing");
+            }
+            k.running_applications[1]->flags=0;
+        }
+        check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==0x1004&&k.applications[1]->pid==(adopt?pid:4)&&
               k.applications[1]->type==(adopt?0x31u:0x301u)&&k.applications[1]->name=="TEST00001"&&k.application_generation==1,
               "first non-shell application only adopts its PID after registration");
         if(scenario==LaunchCase::defaults||scenario==LaunchCase::changed){
@@ -3135,6 +3177,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         av_cpu.r[15]=0x3004;av_cpu.r[0]=first;av_cpu.r[1]=second;av_cpu.r[2]=third;
         av_query.service(av_cpu);return av_cpu.r[0];};
     constexpr uint32_t av_register=0xfb5e3e74u,av_unregister=0xdd78c3bau;
+    constexpr uint32_t auto_suspend=0x764ca1b3u;
+    check(av_call(auto_suspend,600)==0x80010058u&&!av_query.kernel_objects->auto_suspend_interval,
+          "auto-suspend requires system privilege before updating any timer");
     check(av_call(av_register,0)==0x80010058u&&av_call(av_unregister,0)==0x80010058u&&
           !av_query.kernel_objects->avconfig,"AVConfig registration checks caller privilege before UID translation");
     constexpr uint32_t volume_control=0x830b950bu,system_volume=0xfc227cc8u;
@@ -3151,6 +3196,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(display_on()==0,"repeated display-on request retains the original successful behavior");
     auto& av_kernel=*av_query.kernel_objects;
     auto& av=*av_kernel.avconfig;
+    check(!av_call(auto_suspend,0xffffffffu)&&av_kernel.auto_suspend_interval==4294967295000000ull,
+          "auto-suspend converts unsigned seconds without truncating microseconds");
+    av_kernel.pending_idle_activity[0]=42;
+    av_query.microseconds=42;
+    check(!av_call(auto_suspend,600)&&av_kernel.auto_suspend_interval==600000000,"PCH interval uses microseconds");
+    expire_timers(av_query);
+    check(av_kernel.idle_epoch==std::array<uint64_t,3>{42,0,0}&&!av_kernel.pending_idle_activity[0],
+          "worker consumes activity for the suspend slot alone");
+    av_query.microseconds=599999999;expire_timers(av_query);
+    av_query.microseconds=600000000;blocked=false;try{expire_timers(av_query);}catch(const Fault&){blocked=true;}
+    check(blocked,"a display deadline must not fabricate a successful power callback");
+    check(!av_call(auto_suspend,0)&&!av_kernel.auto_suspend_interval.value(),"zero disables all three intervals");
+    expire_timers(av_query);
     av_kernel.callbacks.emplace(11,KernelObjects::Callback{"av",0x3001,0,av_query.current});
     av_kernel.callbacks.emplace(13,KernelObjects::Callback{"other",0x3001,0,99});
     av_kernel.thread_process[99]=2;
@@ -4196,8 +4254,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(!ticking.r[0]&&ticking.r[1]==0xdeadbeef&&std::all_of(pending.begin(),pending.end(),[&](const auto& stamp){return stamp&&*stamp==activity.microseconds;})&&activity.kernel_objects->processes.at(1).pending_power_activity==pending[0],"default power tick records actual shared-clock activity for every empty slot and its calling process");
     std::this_thread::sleep_for(std::chrono::milliseconds(1));ticking.r[15]=0x3000;activity.service(ticking);
     check(activity.kernel_objects->power_ticks==2&&activity.microseconds>*pending[0]&&activity.kernel_objects->pending_idle_activity==pending&&activity.kernel_objects->processes.at(1).pending_power_activity==pending[0],"repeated ticks preserve the first pending epoch until the power worker handles it");
-    ticking.r[15]=0x3000;ticking.r[0]=1;blocked=false;try{activity.service(ticking);}catch(const Fault&){blocked=true;}
-    check(blocked&&activity.kernel_objects->power_ticks==2&&activity.kernel_objects->pending_idle_activity==pending,"unsupported callback masks cannot fabricate timer activity");
+    auto& idle_slots=activity.kernel_objects->pending_idle_activity;
+    auto& process_stamp=activity.kernel_objects->processes.at(1).pending_power_activity;
+    idle_slots={};process_stamp.reset();
+    auto tick=[&](uint32_t mask){ticking.r[15]=0x3000;ticking.r[0]=mask;activity.service(ticking);check(!ticking.r[0],"power tick returns zero");};
+    tick(0x100);
+    check(!process_stamp&&std::none_of(idle_slots.begin(),idle_slots.end(),[](auto& stamp){return stamp.has_value();}),
+          "a nonzero mask with no matching slot does not become a default tick");
+    tick(6);auto panel=idle_slots;
+    check(!process_stamp&&panel[1]&&panel[1]==panel[2]&&std::count_if(panel.begin(),panel.end(),[](auto& stamp){return stamp.has_value();})==2,
+          "dimming mask touches only its two display slots");
+    tick(1);auto suspend=process_stamp;
+    check(suspend&&idle_slots[0]==suspend&&idle_slots[1]==panel[1]&&idle_slots[2]==panel[2]&&!idle_slots[3]&&!idle_slots[7],
+          "auto-suspend tick updates only slot zero and calling process");
+    tick(0x85);
+    check(process_stamp==suspend&&idle_slots[0]==suspend&&idle_slots[2]==panel[2]&&idle_slots[7]&&!idle_slots[6]&&activity.kernel_objects->power_ticks==6,
+          "mixed masks leave existing epochs intact and include the eighth slot");
     activity.imports.emplace(0x3010,Import{0x3010,1,2,"vshPowerSetPowerSwMode"});ticking.r[15]=0x3010;ticking.r[0]=4;blocked=false;try{activity.service(ticking);}catch(const Fault&){blocked=true;}check(blocked&&!activity.kernel_objects->power_switch_mode,"switch policy cannot bypass absent process capabilities");
     model_query.imports.emplace(0x3030,Import{0x3030,1,4,"vshPowerSetPowerSwMode"});model_query.kernel_objects->processes.at(1).capability->at(0)=0;
     model_cpu.r[15]=0x3030;model_cpu.r[0]=4;model_query.service(model_cpu);check(model_cpu.r[0]==0x80010058u&&!model_query.kernel_objects->power_switch_mode,"switch policy retains the original system-program permission error");

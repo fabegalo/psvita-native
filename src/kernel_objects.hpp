@@ -154,8 +154,11 @@ struct KernelObjects {
     // only kernel kscePowerSetCallbackState (0x810007e8) narrows it.
     uint32_t power_callback_enable=0xffffffffu;
     std::optional<uint32_t> wakeup_factor;
-    // ScePower 3.74 clears all eight slots at initialization; callback configuration is unsupported.
+    // ScePower 3.74 clears all eight slots before registering callbacks for
+    // suspend, dim and display off. Their last activity epochs are independent.
     std::array<std::optional<uint64_t>,8> pending_idle_activity;
+    std::array<uint64_t,3> idle_epoch{};
+    std::optional<uint64_t> auto_suspend_interval;
     uint64_t power_ticks=0;
     struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;};
     std::optional<RtcAlarm> rtc_alarm;
@@ -180,9 +183,9 @@ struct KernelObjects {
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     struct Startup {uint32_t entry,priority=0x10000100,stack=0x40000;};
     // Copied syscall inputs survive the return from the native batch. The
-    // private image is not a running application or a foreground owner.
+    // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
-        int staged_pid=0;std::optional<Startup> startup;size_t slot=0;};
+        int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;};
     std::optional<PathLaunch> path_launch;
     // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
     // (0x81003246) without consuming a generation.

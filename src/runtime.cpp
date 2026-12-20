@@ -802,6 +802,23 @@ static bool has_other_applications(const KernelObjects& k){
     return std::any_of(k.applications.begin()+1,k.applications.end(),[](const auto& app){return app.has_value();})||
            std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](const auto& app){return app.has_value();});
 }
+// AppMgr 3.74 0x81007012 recomputes audio after inserting the PID.
+// 0x810062b6 skips a running entry with +0x28 clear (0x81006e40).
+// Only the registered Shell routes audio until activation changes the list.
+static bool unchanged_audio_routing(const KernelObjects& k){
+    if(!has_other_applications(k))return true;
+    if(!k.path_launch||!k.path_launch->replied||!k.shell_pid||!k.running_applications[0]||
+       k.running_applications[0]->pid!=*k.shell_pid||k.running_applications[0]->flags!=1||
+       k.foreground!=std::array<int32_t,7>{*k.shell_pid,-1,-1,-1,0,-1,0})return false;
+    for(size_t i=1;i<k.applications.size();++i){
+        const auto& app=k.applications[i];const auto& entry=k.running_applications[i];
+        if(i==k.path_launch->slot){
+            if(!app||!entry||app->type!=0x31||app->pid!=k.path_launch->staged_pid||
+               entry->pid!=app->pid||entry->id!=app->id||entry->flags)return false;
+        }else if(app||entry)return false;
+    }
+    return true;
+}
 // AppMgr 3.74 0x81002ff8 uses the full ID to reject stale handles after indexing.
 // Negative selectors go through 0x81002bd8 instead, over the same 20 slots.
 static std::optional<size_t> application_slot(Machine& m,Cpu& c,uint32_t id){
@@ -823,8 +840,11 @@ static std::optional<size_t> application_slot(Machine& m,Cpu& c,uint32_t id){
         if(!apps[i]||apps[i]->pid==-1)continue;
         const auto& app=*apps[i];
         if(selector==-3){
-            if(app.pid>=0&&(app.pid&1)&&(app.type&0xff0)!=0x800)
+            if(app.pid>=0&&(app.pid&1)&&(app.type&0xff0)!=0x800){
+                // 0x81002dac selects a class-1 application.
+                if(k.path_launch&&k.path_launch->slot==i&&k.path_launch->staged_pid==app.pid)return i;
                 m.fault(c.r[15],id,"AppMgr selector requires the application's +0x138 field");
+            }
         }else if((app.type&0xf)==2){
             if(selector==-5)m.fault(c.r[15],id,"AppMgr selector requires the application's +0x138 field");
             return i;
@@ -862,11 +882,19 @@ static std::optional<size_t> named_application_slot(const KernelObjects& k,const
 // which 0x81008628 zeroes.
 static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::array<uint8_t,128>& status){
     auto& k=*m.kernel_objects;const auto& app=*k.applications[slot];
-    if(slot||!k.shell_pid||*k.shell_pid!=app.pid||app.type!=0x12)m.fault(c.r[15],nid,"non-shell application status layout/lifecycle is not implemented");
     auto put=[&](std::size_t offset,uint32_t value){std::memcpy(status.data()+offset,&value,4);};
+    if(!slot&&k.shell_pid&&*k.shell_pid==app.pid&&app.type==0x12)status[0x71]=2;
+    else if(slot&&k.path_launch&&k.path_launch->replied&&k.path_launch->slot==slot&&
+            k.path_launch->staged_pid==app.pid&&app.type==0x31&&k.applications[0]&&k.shell_pid==k.applications[0]->pid){
+        // No-option Path4, 0x8100b7b8 -> 0x8100b864 records the caller PID
+        // and app ID. 0x81002a6c also copies +0x548 (descriptor +0x44,
+        // set at 0x8100d070), +0x138 (class 1) and zeroed extra arguments.
+        put(0,uint32_t(k.applications[0]->pid));put(0x44,k.applications[0]->id);
+        put(0x4c,1);status[0x71]=1;
+    }else m.fault(c.r[15],nid,"AppMgr status layout/lifecycle is not implemented for this slot");
     std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
     put(0x30,app.id);put(0x34,uint32_t(app.pid));put(0x38,(app.type&0xf)==2);
-    status[0x71]=2;put(0x78,app.shell_orientation);put(0x7c,app.recommended_orientation_active);
+    put(0x78,app.shell_orientation);put(0x7c,app.recommended_orientation_active);
 }
 // AppMgr 3.74 0x81009360: check every 15 seconds; exactly 30 seconds is still alive.
 void check_shell_watchdog(Machine& machine,uint64_t now){
@@ -1343,7 +1371,9 @@ static void record_startup(std::ostream& out,const Machine& m){
             out<<" appmgr_title="<<*process.appmgr_title_id<<" process_mounts="
                <<std::count_if(kernel.app_mounts.begin(),kernel.app_mounts.end(),[&](const auto& mount){return mount.pid==launch->staged_pid;});
         if(auto& app=kernel.applications[launch->slot];app)
-            out<<" app_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec<<" adopted="<<(app->pid==launch->staged_pid);
+            out<<" app_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec<<" adopted="<<(app->pid==launch->staged_pid)
+               <<" replied="<<launch->replied<<" child_launch_event="<<unsigned(app->pending_events[4])
+               <<" shell_events="<<kernel.shell_events.size();
     }
     out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
        <<" appmgr_running="<<std::count_if(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();})
@@ -1357,6 +1387,7 @@ static void record_startup(std::ostream& out,const Machine& m){
     out<<"avconfig_mode="<<(kernel.avconfig?std::to_string(kernel.avconfig->mode):"uninitialized")
        <<" avconfig_display_on="<<(kernel.avconfig&&kernel.avconfig->display_on)
        <<" avconfig_volume_limit="<<(kernel.avconfig?std::to_string(kernel.avconfig->volume_limit):"none")<<"\n";
+    if(kernel.auto_suspend_interval)out<<"auto_suspend_us="<<*kernel.auto_suspend_interval<<" power_ticks="<<kernel.power_ticks<<"\n";
     const auto& initial_process=kernel.processes.at(1);
     out<<"process_display_flags="<<(initial_process.display_flags?std::to_string(*initial_process.display_flags):"unspecified")
        <<" sysroot_title_id="<<(initial_process.sysroot_title_id?"present":"absent")<<"\n";
@@ -4387,7 +4418,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             std::array<uint32_t,8> state{};
             if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
             else{
-                if(has_other_applications(k))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
+                if(!unchanged_audio_routing(k))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
                 // 0x810089d4 initializes 0x8107df84..8c to PID -1 and two 0xffff
                 // fields. Without a BGM owner the application lookup yields ID -1.
                 state={~0u,0xffff,0xffff,~0u};
@@ -4420,8 +4451,8 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else{
                 const auto& k=*kernel_objects;
                 // Foreground update 0x81005ef8 stores audio routing 0 when no
-                // application exists or the sole shell is foreground.
-                if(has_other_applications(k))
+                // application exists or only the shell routes audio.
+                if(!unchanged_audio_routing(k))
                     fault(r[15],im.nid,"AppMgr audio routing state with other applications is not audited");
                 // Module init 0x81008992: block 0x8107dee4 is zeroed, +8 is -1 and
                 // orientation +0x10 starts at 1. Both impose states (+4, +0x14) start clear.
@@ -4528,7 +4559,10 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         }else if(!r[0])result=0x80802016u;
         else if(k.shell_events.empty())result=0x80802015u;
         else{
-            if(k.shell_events.front()[0]!=0x11)fault(r[15],im.nid,"unaudited Shell event delivery");
+            // 0x81014bc6: process creation (2) and orientation (0x11)
+            // both return the FIFO entry without signalling a semaphore.
+            if(k.shell_events.front()[0]!=0x11&&k.shell_events.front()[0]!=2)
+                fault(r[15],im.nid,"unaudited Shell event delivery");
             event=k.shell_events.front();k.shell_events.pop_front();
         }
         if(receive&&r[0])std::memcpy(ptr(r[0],sizeof(event),true),event.data(),sizeof(event));
@@ -4603,6 +4637,16 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
         }
     }
+    else if(im.library==0x79e0f03fu&&im.nid==0x764ca1b3u){
+        // sceAVConfigSetAutoSuspend2, AVConfig 3.74 0x81001ab8.
+        // PCH uses the same 64-bit interval for slots 0, 1 and 2.
+        // Power 0x81005fbe writes only the interval, not the activity epoch.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            initialize_avconfig(*this,c);
+            kernel_objects->auto_suspend_interval=uint64_t(r[0])*1000000u;
+        }
+    }
     else if(n=="sceAVConfigDisplayOn"){
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         else{
@@ -4648,7 +4692,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                     fault(r[15],im.nid,"AppMgr Path4 requires a single ready caller");
                 k.path_launch=KernelObjects::PathLaunch{current,r[15],im.nid,std::move(path),std::move(name),0,{}};
                 threads.at(current).state=Thread::waiting;
-                service_redirected=true; // no launch result until the application actually starts
+                service_redirected=true; // the scheduler completes creation outside this native batch
             }
         }
     }
@@ -5635,10 +5679,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="sceKernelPowerTick"){
-        if(r[0]||!threads.contains(current))fault(r[15],im.nid,"only default power ticks with unconfigured idle callbacks are implemented");
+        if(!threads.contains(current))fault(r[15],im.nid,"power tick requires a calling thread");
         auto& process=kernel_objects->processes.at(int(process_id(*this,c)));poll();
-        for(auto& pending:kernel_objects->pending_idle_activity)if(!pending)pending=microseconds;
-        if(!process.pending_power_activity)process.pending_power_activity=microseconds;
+        // ScePower 3.74 0x81005d6c..0x81005ede. No callback links.
+        // The handheld panel starts enabled (0x8100636e), allowing slots
+        // 1 and 2 through 0x81006440. Zero visits all eight slots.
+        const uint32_t mask=r[0]?r[0]:0xffu;
+        auto& slots=kernel_objects->pending_idle_activity;
+        for(size_t i=0;i<slots.size();++i)
+            if((mask&(1u<<i))&&!slots[i])slots[i]=microseconds;
+        if((mask&1)&&!process.pending_power_activity)process.pending_power_activity=microseconds;
         ++kernel_objects->power_ticks;
     }
     else if(n=="sceKernelExitProcess"||n=="_sceKernelExitProcessForUser"){
@@ -5948,6 +5998,19 @@ static void finish_module_starts(Machine& machine){
 // with a 200 us minimum (0x8101a29e).
 void expire_timers(Machine& machine){
     auto& kernel=*machine.kernel_objects;
+    // ScePower 0x81000712..716 registers slots 1, 2 and 0. The worker
+    // (0x81005ba6) consumes pending activity before testing elapsed time.
+    // Only explicit AVConfig intervals have an audited expiry boundary.
+    if(kernel.power_ticks||kernel.auto_suspend_interval){
+        for(size_t i=0;i<kernel.idle_epoch.size();++i){
+            auto& pending=kernel.pending_idle_activity[i];
+            auto& epoch=kernel.idle_epoch[i];
+            if(pending){epoch=*pending;pending.reset();continue;}
+            if(kernel.auto_suspend_interval&&*kernel.auto_suspend_interval&&machine.microseconds>=epoch&&
+               machine.microseconds-epoch>=*kernel.auto_suspend_interval)
+                machine.fault(0,uint32_t(i),"ScePower idle timeout callback is not implemented");
+        }
+    }
     for(auto& [uid,timer]:kernel.timers){
         if(!timer.running||!timer.event)continue;
         const auto elapsed=timer.accumulated+(machine.microseconds-timer.started);
@@ -6076,7 +6139,7 @@ static void adopt_path_process(Machine& m,const KernelObjects::PathLaunch& launc
     auto& caller=m.threads.at(launch.caller).cpu;
     const int pid=launch.staged_pid;
     auto& process=k.processes.at(pid);
-    if(!(pid&1)||!process.appmgr_title_id||!process.auth_id||app.pid!=int(app.id)||app.type!=0x301||
+    if(!(pid&1)||!process.appmgr_title_id||!process.auth_id||app.pid!=int(app.id&~0x1000u)||app.type!=0x301||
        k.running_applications.at(launch.slot)||!k.running_applications[0]||k.running_applications[0]->name==app.name)
         m.fault(launch.pc,launch.nid,"Path4 first application adoption requires a unique registered shell");
     // 0x8101f8a0..0x8101f930 selects ID 0x3ee for ur0. The name
@@ -6153,11 +6216,29 @@ static void prepare_path_launch(Machine& m){
     launch.staged_pid=pid;
     launch.slot=slot;
     m.next_id=pid+2;
+    // 0x8100c196 promotes the reservation before insertion in the
+    // running list. +0x578 still holds the original even ID until adoption.
+    pending.id|=0x1000u;
     *free=std::move(pending);
     k.application_generation=(k.application_generation+1)&0x7fff;
     mount_path_application(m,launch);
     adopt_path_process(m,launch);
-    m.fault(launch.pc,launch.nid,"AppMgr Path4 process adopted, preload and activation not implemented");
+    auto& app=*k.applications[slot];
+    // 3.74 0x81002680 -> 0x81013e38 -> 0x81013d80 queues a 64-byte
+    // shell event. Type 2 is neither filtered nor coalesced.
+    if(k.shell_events.size()>=180)m.fault(launch.pc,launch.nid,"AppMgr process event queue overflow triggers kernel failure");
+    k.shell_events.push_back({2,uint32_t(app.pid),app.id});
+    // 0x8100ebd4: a registered Shell skips the direct StartProcess path.
+    // The no-option launch instead sets 0x20000004 on the child at
+    // 0x8100ec60 -> 0x81012cd6. No foreground or thread activation yet.
+    app.pending_events[4]=1;
+    // 0x8100ecd0 returns +0x578 (PID). The alternate error at
+    // 0x8100d022 is only written on failed setup (0x81002056/2072).
+    auto& caller=m.threads.at(launch.caller);
+    caller.cpu.r[0]=uint32_t(app.pid);
+    caller.cpu.r[15]=caller.cpu.r[14];
+    caller.state=Thread::ready;
+    launch.replied=true;
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
@@ -6186,7 +6267,7 @@ static void run_ready(Machine& machine,unsigned budget){
     if(machine.kernel_objects->thread_process.at(selected)!=machine.kernel_objects->memory_process)
         throw Fault("ready thread requires its own process mapping");
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
-    if(machine.kernel_objects->path_launch)prepare_path_launch(machine);
+    if(auto& launch=machine.kernel_objects->path_launch;launch&&!launch->replied)prepare_path_launch(machine);
 }
 void Machine::run(uint32_t entry,unsigned seconds){
     if(kernel_objects->memory_process!=1)throw Fault("process start during image staging");

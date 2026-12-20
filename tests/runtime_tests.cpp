@@ -2081,7 +2081,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.service(endpoint);return endpoint.r[0];};
     ipc.write(0x1800,24,4);ipc.write(0x1808,2,4);ipc.write(0x180c,0,4);ipc.write(0x1810,1,4);ipc.write(0x1814,2,4);
     ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);ipc.microseconds=16666;
+    ipc.imports.emplace(0x32ee,Import{0x32ee,0x35c5acd4,0x9038c55c,"vshDisplayRegisterFrameBufCallback"});
+    auto register_frame=[&](uint32_t uid){endpoint.r[15]=0x32ee;endpoint.r[0]=uid;ipc.service(endpoint);return endpoint.r[0];};
+    auto& display_cap=apps.processes.at(1).capability;const auto saved_display_cap=display_cap;
+    display_cap.emplace();
+    const auto first_listener=create_callback(0x1600,0,0x8001),frame_listener=create_callback(0x1600,0,0x8001);
+    check(register_frame(frame_listener)==0x80010058u&&!apps.framebuffer_callback[0],"framebuffer callback requires a system process");
+    display_cap->at(0)=0x40;
+    check(register_frame(0)==0xc0024501u&&register_frame(uint32_t(ipc.current))==0x800280a1u,"VshBridge distinguishes failed UID conversion from a non-callback thread");
+    check(!register_frame(first_listener)&&!register_frame(frame_listener)&&!apps.callbacks.at(int(frame_listener)).notify_count,"registration replaces the panel listener without notifying");
     check(!merge_conf(2,256)&&!submit(0,0x1900)&&!submit(1,0x1940),"both original overlay destinations accept descriptors");
+    auto& frame_cb=apps.callbacks.at(int(frame_listener));
+    check(!apps.callbacks.at(int(first_listener)).notify_count&&frame_cb.notify_count==1&&frame_cb.notify_argument==1&&frame_cb.notify_id==0xffffffffu,
+          "only the original panel's first non-null submission notifies with the submitting PID before latch");
     latch_overlays(ipc);check(!ipc.framebuffer,"overlay remains pending before vblank");
     ipc.write(0x1900,0xff030201,4);ipc.write(0x1908,0x00ff8040,4);
     ipc.microseconds++;latch_overlays(ipc);compose_panel(ipc);
@@ -2109,6 +2121,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);
         check(!submit(0,0x1900)&&(ipc.microseconds+=16667,latch_overlays(ipc),apps.active_overlay[0]&&ipc.framebuffer==0x1900),"a later descriptor turns the plane back on");
     }
+    check(frame_cb.notify_count==1&&!register_frame(first_listener)&&!apps.callbacks.at(int(first_listener)).notify_count,
+          "disable and re-enable do not replay first submission, nor does late registration");
+    apps.callbacks.erase(int(frame_listener));apps.callbacks.erase(int(first_listener));
+    apps.framebuffer_callback[0].reset();display_cap=saved_display_cap;
     ipc.imports.emplace(0x320e,Import{0x320e,1,1,"sceCtrlSetButtonRemappingInfo"});
     apps.ctrl_remapping_enabled=true;endpoint.r[15]=0x320e;endpoint.r[0]=0x1600;blocked=false;
     try{ipc.service(endpoint);}catch(const Fault&){blocked=true;}check(blocked&&apps.ctrl_remapping_enabled,"unsupported positive remapping cannot change the existing controller state");

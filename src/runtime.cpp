@@ -1583,6 +1583,20 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
 #endif
     if(!input_replay.empty()){buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
 }
+// Display 3.74 0x810025d8/0x8100448e -> 0x810028a4/0x8100484e.
+// The first non-null submission marks process-local storage before vblank,
+// even without a listener. A null descriptor leaves this flag unchanged.
+static void framebuffer_submitted(Machine& m,int pid,unsigned head,unsigned plane){
+    auto& k=*m.kernel_objects;
+    auto& submitted=k.processes.at(pid).submitted_framebuffer[head][plane];
+    if(submitted)return;
+    submitted=true;
+    auto& uid=k.framebuffer_callback[head];
+    if(!uid)return;
+    auto callback=k.callbacks.find(*uid);
+    if(callback==k.callbacks.end())uid.reset();
+    else notify_callback(m,callback->second,uint32_t(pid));
+}
 // D16: retain each destination independently. Only the built-in panel
 // feeds the host window. Latch descriptors, not copies of guest pixels.
 void latch_overlays(Machine& m){
@@ -3480,7 +3494,7 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         // ksceKernelCheckDipsw(159).
         result=is_system_program(*this,c,im.nid)?(kernel_objects->dip_switches[159/32]>>(159%32))&1u:0u;
     }
-    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"||n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag"||n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel"||n=="vshSblQafMgrIsAllowKeepCoreFile"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="_vshDisplaySetViewportConf"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"||n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag"||n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel"||n=="vshSblQafMgrIsAllowKeepCoreFile"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="vshDisplayRegisterFrameBufCallback"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -3509,6 +3523,20 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
                 auto& slot=kernel_objects->display_viewport[r[0]][r[1]];
                 if(identity)slot.reset();else slot=std::array<uint32_t,4>{(*viewport)[1],(*viewport)[2],(*viewport)[3],(*viewport)[4]};
             }
+        }
+        else if(n=="vshDisplayRegisterFrameBufCallback"){
+            // VshBridge 3.74 0x8100060c converts the caller's UID and sets bit 30 on
+            // conversion errors. Display 0x81005cd8 replaces the default head's slot
+            // after checking ThreadMgr class 8. Registration itself does not notify.
+            auto& k=*kernel_objects;
+            const int uid=int(r[0]),pid=int(process_id(*this,c));
+            auto callback=k.callbacks.find(uid);
+            const int owner=callback==k.callbacks.end()?uid:callback->second.thread;
+            if(!k.thread_process.contains(owner)||k.thread_process.at(owner)!=pid)result=0xc0024501u;
+            else if(callback==k.callbacks.end())result=0x800280a1u;
+            else if(k.model_info!=0x10100||k.panel_hardware_flags)
+                fault(r[15],im.nid,"default display callback head is not audited for this model");
+            else k.framebuffer_callback[0]=uid;
         }
         else if(n=="vshDisplaySetInvertColors"){
             // VshBridge 3.74 0x81000568 -> Display 0x81002ff4: head check, raw enable stored, CSC reconfigured.
@@ -5408,12 +5436,14 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         latch_overlays(*this);
         if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
         k.pending_overlay[head]=KernelObjects::Overlay{pid,base,stride,w,h,(microseconds/16667+1)*16667};
+        framebuffer_submitted(*this,pid,head,1);
         }
     }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
         if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
-        else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");present();}}
+        else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");
+            framebuffer_submitted(*this,int(process_id(*this,c)),0,0);present();}}
     else if(n=="sceDisplayWaitVblankStart"){
         // shortcut: vblanks are the 60 Hz session grid, not a modeled display controller.
         poll();auto& thread=threads.at(current);thread.wake=(microseconds/16667+1)*16667;thread.state=Thread::waiting;

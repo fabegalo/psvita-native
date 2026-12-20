@@ -20,6 +20,8 @@ struct KernelObjects {
     std::optional<NativeBatch> native_batch;
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
+        // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
+        std::array<std::array<bool,2>,2> submitted_framebuffer{};
         std::optional<uint32_t> compiled_sdk; // ProcessMgr 3.74 +0x148, captured from the main process parameter.
         // ProcessMgr 3.74 list at proc+0x2c8, newest first: callbacks notified with the pid when the process object is destroyed.
         std::vector<int> termination_callbacks;
@@ -163,6 +165,7 @@ struct KernelObjects {
     bool display_color_configured=false;
     struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
     std::array<std::optional<Overlay>,2> pending_overlay,active_overlay;
+    std::array<std::optional<int>,2> framebuffer_callback;
     // Ctrl 3.74 remapping-enable byte at 0x81009c70; the retained 16-byte map is not yet modelled.
     bool ctrl_remapping_enabled=false;
     struct CtrlListener {int callback,process;};

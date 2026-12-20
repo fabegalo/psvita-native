@@ -122,6 +122,8 @@ struct KernelObjects {
     std::array<std::optional<RunningApplication>,20> running_applications;
     // One opaque MtpIf USB descriptor per console, independent of connection or ownership.
     uint32_t mtp_usb_port=0;
+    std::optional<uint32_t> mtp_owner; // MtpIf 3.74 +0x48, initialized to -1, claimed before descriptor validation.
+    std::optional<std::array<uint8_t,0x24>> mtp_serial_descriptor; // Device-only data, never written to diagnostics.
     std::optional<int> shell_pid;
     // AppMgr 3.74 0x8108425c: set to 1 by each foreground update that adopts a process (0x81038cc4).
     uint32_t shell_render_port=0;

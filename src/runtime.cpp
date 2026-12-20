@@ -765,6 +765,18 @@ static const std::optional<std::array<uint8_t,512>>& idstorage_leaf(Machine& mac
     if(found==leaves->end())machine.fault(cpu.r[15],leaf,"IdStorage leaf is neither imported nor declared absent in the console store (D12)");
     return found->second;
 }
+static void prepare_mtp_serial_descriptor(Machine& machine,Cpu& cpu){
+    auto& descriptor=machine.kernel_objects->mtp_serial_descriptor;
+    if(descriptor)return;
+    // UsbMtp 3.74 0x81000518 zeroes 0x80 bytes and looks up 0x40 bytes of leaf 0x112.
+    // 0x81000554 copies bytes [31,65), including the first zero past the lookup.
+    // A missing leaf (0x810006a6) uses 00 30 pairs. An undeclared leaf must stop first.
+    const auto& leaf=idstorage_leaf(machine,cpu,0x112);
+    auto& bytes=descriptor.emplace();
+    bytes[0]=0x24;bytes[1]=3; // USB string descriptor, 0x81000176
+    if(leaf)std::copy_n(leaf->begin()+31,33,bytes.begin()+2);
+    else for(size_t i=2;i<bytes.size();i+=2)bytes[i]=0x30;
+}
 static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::string& path,uint32_t nid){
     const auto& kernel=*machine.kernel_objects;auto found=kernel.registry_attributes.find(path);
     if(found==kernel.registry_attributes.end())machine.fault(cpu.r[15],nid,("registry store has no RegMgr attributes for "+path).c_str());
@@ -4703,11 +4715,28 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             result=port;
         }
     }
-    else if(im.library==0x5efa4138u&&im.nid==0x1624280eu){
-        // 0x81000b78 denies non-system callers before 0x81000618 handles ownership,
-        // checks descriptor identity and dispatches to UsbMtp (0x8100241c).
+    else if(im.library==0x5efa4138u&&(im.nid==0x1624280eu||im.nid==0xd3c974d9u)){
+        // MtpIf 3.74 0x81000b78/0x81000ba8. For user threads (ThreadMgr 0x8102e81a,
+        // 0x81000c78), StartPort 0x81000618 claims by PID before descriptor validation.
+        // StopPort 0x81000674 checks for an owner, not PID equality, and clears it first.
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
-        else fault(r[15],im.nid,"sceMtpIfStartPort requires port ownership and USB driver state");
+        else{
+            const bool start=im.nid==0x1624280eu;
+            const auto pid=process_id(*this,c);
+            auto& owner=kernel_objects->mtp_owner;
+            if(start?(owner&&*owner!=pid):!owner)result=0x80543602u;
+            else{
+                if(start)owner=pid;else owner.reset();
+                if(!kernel_objects->mtp_usb_port||r[0]!=kernel_objects->mtp_usb_port)result=0x80543603u;
+                // UsbMtp 0x810024cc -> 0x8100256a. No supported transition has activated the driver.
+                else if(!start)result=0x8054360cu;
+                else{
+                    // 0x81002440 waits for bit 2, set only after initialization at 0x81000692.
+                    prepare_mtp_serial_descriptor(*this,c);
+                    fault(r[15],im.nid,"sceMtpIfStartPort requires UsbMtp buffer initialization and UDCD startup");
+                }
+            }
+        }
     }
     else if(n=="sceKernelPowerLock"||n=="sceKernelPowerUnlock"){
         if(r[0]||!threads.contains(current))fault(r[15],im.nid,"unsupported power lock type/calling thread");
@@ -4737,6 +4766,8 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         const uint32_t pid=process_id(*this,c);std::erase_if(kernel_objects->net.sockets,[&](const auto& s){return s.second.owner==pid;});
         // D39 AppMgr teardown 0x81018470 releases the pid's mounts and removes their overlays.
         app_mount_teardown(*this,c,im.nid,int(pid));
+        // MtpIf 3.74 process callbacks 0x81000028/0x81000050 release only the owner's slot.
+        if(kernel_objects->mtp_owner==pid)kernel_objects->mtp_owner.reset();
         kernel_objects->processes.at(int(pid)).net.reset();
         for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }

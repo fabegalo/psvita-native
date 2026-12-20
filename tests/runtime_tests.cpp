@@ -346,6 +346,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             console.imports.insert_or_assign(0x2000,Import{0x2000,0x5efa4138u,start?0x1624280eu:0x352f61b9u,"SceMtpIf"});
             cpu.r[15]=0x2000;cpu.r[0]=index;console.service(cpu);return cpu.r[0];
         };
+        auto stop=[&](uint32_t index){
+            mtp.imports.insert_or_assign(0x2008,Import{0x2008,0x5efa4138u,0xd3c974d9u,"sceMtpIfStopPort"});
+            cpu.r[15]=0x2008;cpu.r[0]=index;mtp.service(cpu);return cpu.r[0];
+        };
         const int first=mtp.next_id;
         bool missing=false;
         try{call(mtp,1);}catch(const Fault& e){missing=std::string(e.what()).find("capabilities")!=std::string::npos;}
@@ -365,13 +369,51 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!call(mtp,1)&&call(mtp,port,true)==0x80010058u,"a known port cannot bypass per-process access");
         second[0]=0x40;
         check(call(mtp,1)==port&&mtp.next_id==first+1,"system processes on the console share one port");
-        bool stopped=false;
-        try{call(mtp,port,true);}catch(const Fault& e){stopped=std::string(e.what()).find("sceMtpIfStartPort")!=std::string::npos;}
-        check(stopped&&call(mtp,1)==port,"StartPort stops before claiming the descriptor or reporting success");
+        check(!k.mtp_owner&&stop(0)==0x80543602u,"StopPort requires a claim before checking the descriptor");
+        check(call(mtp,0,true)==0x80543603u&&k.mtp_owner==7,"claim precedes invalid descriptor");
+        check(call(mtp,port+1,true)==0x80543603u&&k.mtp_owner==7,"same owner retry still checks identity");
+        k.thread_process[mtp.current]=1;
+        check(call(mtp,0,true)==0x80543602u&&call(mtp,port,true)==0x80543602u&&k.mtp_owner==7,
+              "another PID gets busy before descriptor validation");
+        caps[0]=0;
+        check(stop(port)==0x80010058u&&k.mtp_owner==7,"non-system callers cannot release the claim");
+        caps[0]=0x40;
+        check(stop(0)==0x80543603u&&!k.mtp_owner,"system StopPort clears even a different owner's claim first");
+        check(call(mtp,0,true)==0x80543603u&&stop(port)==0x8054360cu&&!k.mtp_owner,
+              "a valid descriptor does not turn a failed start into an active USB driver");
+        k.thread_process[mtp.current]=7;
+        auto stops=[&](Machine& console,uint32_t descriptor,const char* expected){
+            try{call(console,descriptor,true);}catch(const Fault& e){return std::string(e.what()).find(expected)!=std::string::npos;}
+            return false;
+        };
+        check(stops(mtp,port,"no IdStorage store")&&k.mtp_owner==7,"UsbMtp initialization requires the console store");
+        auto& leaves=k.idstorage.emplace();
+        check(stops(mtp,port,"neither imported nor declared absent")&&leaves.empty()&&!k.mtp_serial_descriptor,
+              "missing 0x112 is not declared absent");
+        leaves[0x112]=std::nullopt;
+        check(stops(mtp,port,"UDCD startup")&&!leaves.at(0x112)&&k.mtp_serial_descriptor,
+              "declared absence reaches the driver boundary without a USB connection");
+        const auto& serial=*k.mtp_serial_descriptor;
+        check(serial[0]==0x24&&serial[1]==3,"USB string descriptor header");
+        for(size_t i=2;i<serial.size();i+=2)check(serial[i]==0x30&&!serial[i+1],"UsbMtp lookup error pattern");
+        mtp.threads.emplace(mtp.current,Thread{});
+        mtp.imports.emplace(0x2004,Import{0x2004,1,1,"sceKernelExitProcess"});
+        cpu.r[15]=0x2004;cpu.r[0]=0;mtp.service(cpu);
+        check(mtp.process_exited&&!k.mtp_owner&&k.mtp_usb_port==port,"owner exit releases the claim, not the static identity");
         check(!other.kernel_objects->mtp_usb_port,"a second console has its own descriptor state");
         other.kernel_objects->processes.at(1).capability.emplace()[0]=0x40;
         other.next_id=77;
-        check(call(other,1)==77&&call(mtp,1)==port,"descriptor allocation is local to the console");
+        check(call(other,0,true)==0x80543603u&&other.kernel_objects->mtp_owner==1&&!other.kernel_objects->mtp_usb_port,
+              "a null descriptor is invalid even before GetPort");
+        check(call(other,1)==77&&k.mtp_usb_port==port&&!k.mtp_owner,"descriptor and owner are local to the console");
+        auto& imported=other.kernel_objects->idstorage.emplace()[0x112].emplace();
+        for(size_t i=0;i<imported.size();i++)imported[i]=uint8_t(i);
+        const auto before=imported;
+        check(stops(other,77,"UDCD startup")&&imported==before&&other.kernel_objects->mtp_serial_descriptor,
+              "imported data stays read-only and does not imply success");
+        const auto& actual=*other.kernel_objects->mtp_serial_descriptor;
+        check(actual[0]==0x24&&actual[1]==3&&!actual.back()&&std::equal(actual.begin()+2,actual.end()-1,before.begin()+31),
+              "UsbMtp serial copies the exact lookup slice and final zero byte");
     }
     {
         Machine power;Cpu cpu;auto& k=*power.kernel_objects;

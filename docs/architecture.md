@@ -485,6 +485,9 @@ PCH-1000 profile on 2026-12-09.
 On 2026-12-12 the maintainer also explicitly declared optional leaves 0x118 and
 0x11b absent for the virtual PCH-1000 profile, allowing the original AVConfig
 missing-leaf branches without physical dumps or manufactured calibration data.
+On 2026-12-19 the maintainer declared leaf 0x112 absent for a single fresh PCH-1000
+UC2 test profile only. This permits the original UsbMtp lookup-error branch in that
+profile. All other profiles still require their own D12 declaration or verified leaf.
 
 ### D13 — console removable-media slots
 

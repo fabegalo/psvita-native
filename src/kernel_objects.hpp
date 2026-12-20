@@ -34,6 +34,9 @@ struct KernelObjects {
         std::map<int,std::pair<uint32_t,uint32_t>> blocks;
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
+        // Only the client state follows a process switch. Programs, fence
+        // allocation and device counters stay on the console's GXM.
+        Gxm gxm;
         decltype(Machine::lwmutexes) lwmutexes;
         std::map<uint32_t,LwCond> lwconds;
         std::map<int,LwWaiter> lw_waiters;

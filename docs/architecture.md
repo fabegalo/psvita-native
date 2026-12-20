@@ -650,7 +650,11 @@ on its unaudited registry policy. The original 3.74 session passes declaration w
 The per-application user-drive mount list starts empty, matching the reserved
 shell slot; audited path conversion preserves external paths when no matching
 mount is registered. ACMgr permission checks use the original attribute bit and
-authority/path allowlist; registered mount substitution still stops. Current integration evidence is in compatibility.
+authority/path allowlist. AppMgr 3.74 at 0x81018202 and 0x81018268 replaces
+the external prefix with the calling application's data or system mount and
+reserves 16 bytes for the drive. IoFileMgr resolves the resulting path through
+the same PID's FIOS overlay and approved PFS drive before reading immutable
+assets. File descriptors and offsets remain owned by the opener.
 
 Alternatives: (a) run the original `appmgr.skprx` as kernel guest code (faithful
 by construction, but every kernel dependency would also run as guest code, which
@@ -2354,7 +2358,15 @@ extra pages, placement reserves them after the other segments. Relocations and A
 references use each segment's final base. In libSceFt2 the 29 extra pages
 move the following data segment from offset 0x51000 to 0x6e000.
 
-The shared Machine now owns software GXM initialization, parameter-buffer
+The software GPU has one compiled shader catalog, sync handle allocator,
+set of device counters and 128 MiB CDRAM budget. The selected process owns
+its GXM initialization state, private virtual mappings, notification area,
+contexts, targets, queue and display callback worker. ScePaf 3.74 at
+0x81089228..0x8108927a requests flags 2 for a private parameter buffer and
+shared sync support, or 6 for a shared buffer creator. Both clients may
+allocate at the same CDRAM VA without sharing bytes or granting fence access.
+
+The shared Machine owns software GXM initialization, parameter-buffer
 reservation in the same CDRAM allocator as kernel allocations, GPU mapping
 permissions and linear ABGR8888 fills/copies (plus identical-format RAW32 copies).
 Transfers affect the same guest memory used by the display; there are no replacement

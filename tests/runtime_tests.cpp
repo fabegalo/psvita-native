@@ -16,6 +16,65 @@ namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void 
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
+static void check_gxm_switch(Machine& m,int pid){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(pid);
+    auto& root=m.threads.at(1).cpu;
+    auto& child=m.threads.at(process.main_thread).cpu;
+    auto client=[&](Cpu& cpu,uint32_t address,uint32_t nid,const char* name,uint32_t a,uint32_t b=0,uint32_t c=0){
+        const auto library=nid==0xa04f5fac?0xc98aeb79u:0xf76b66bdu;
+        m.imports.emplace(address,Import{address,library,nid,name});
+        cpu.r[15]=address;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c;
+        check(m.service(cpu),"GXM service");return cpu.r[0];
+    };
+    auto init=[&](Cpu& cpu,uint32_t callback){
+        m.write(0x1800,2,4);m.write(0x1804,1,4);m.write(0x1808,callback,4);
+        m.write(0x180c,4,4);m.write(0x1810,0x40000,4);
+        return client(cpu,0x35a0,0xa04f5fac,"sceGxmVshInitialize",0x1800);
+    };
+    auto fence=[&](Cpu& cpu){
+        check(!client(cpu,0x35a4,0x6a6013e1,"sceGxmSyncObjectCreate",0x1820),"create process fence");
+        return m.read(0x1820,4);
+    };
+    check(!init(root,0),"Shell GXM initialization");
+    const auto shell_fence=fence(root);
+    m.gxm.blocked.push_back({{},"offline"});
+    m.gxm.shaders.push_back({});
+    m.gxm.draws=5;
+    int display=0;uint32_t child_fence=0;
+    m.current=process.main_thread;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        check(!m.gxm.initialized&&m.gxm.blocked.size()==1&&m.gxm.shaders.size()==1&&m.gxm.draws==5,
+              "GXP catalog and device counters survive an image change");
+        bool denied=false;try{m.allocate_cdram(128*1024*1024);}catch(const Fault&){denied=true;}
+        check(denied,"the Shell allocation counts against physical CDRAM");
+        check(!init(child,0x3001)&&init(child,0x3001)==0x805b0001,"duplicate state is image-local");
+        child_fence=fence(child);display=m.gxm.display_thread;
+        check(k.thread_process.at(display)==pid&&shell_fence!=child_fence&&
+              !k.can_use_sync(m.current,shell_fence)&&!m.gxm.sync_objects.contains(shell_fence),
+              "display worker and private fences belong to the active image");
+        m.write(0x1824,0x12345678,4);
+        check(!client(child,0x35a8,0xec5c26b5,"sceGxmDisplayQueueAddEntry",child_fence,child_fence,0x1824),
+              "the child queues a display callback");
+    }
+    m.current=1;
+    check(!m.gxm.display_thread&&m.gxm.display_queue.empty()&&m.gxm.sync_objects.contains(shell_fence)&&
+          !k.can_use_sync(1,child_fence),"Shell has its own client and queue");
+    m.current=display;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        // The synthetic launch stopped its scheduler on reaching main.
+        const auto previous=m.running;m.running=true;
+        auto& cpu=m.threads.at(display).cpu;m.dispatch(cpu,1);
+        check(cpu.r[15]==0x3001&&cpu.r[14]==Machine::host_thread_address&&m.read(cpu.r[0],4)==0x12345678,
+              "the display worker reads the callback slot in the creating image");
+        cpu.r[15]=cpu.r[14];m.dispatch(cpu,1);m.running=previous;
+        check(m.threads.at(display).state==Thread::waiting&&m.gxm.display_queue.empty(),"display callback retires");
+    }
+    m.current=1;
+    check(m.gxm.displayed==1&&!m.gxm.display_busy,"shared display counter, separate queues");
+}
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
     {
         Machine console;auto& kernel=*console.kernel_objects;
@@ -918,6 +977,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         m.write(0x1800,0,4);
                         check(!vector(0x34a4)&&!k.message_pipes.at(pipe).used&&m.read(0x1800,4)==0xccddaabb,
                               "blocking child receive consumes the complete vector without sleeping");
+                    }
+                    m.current=1;
+                    check_gxm_switch(m,pid);
+                    int font=0;
+                    m.current=process.main_thread;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        k.vs0["data/external/font/sample"].bytes={0x11,0x22,0x33};
+                        m.imports.emplace(0x35b0,Import{0x35b0,0x8af17416,0x19b76d11,"_sceAppMgrConvertVs0UserDrivePath"});
+                        m.imports.emplace(0x35b4,Import{0x35b4,0xf2ff276e,0xcc67b6fd,"_sceIoOpen"});
+                        m.imports.emplace(0x35b8,Import{0x35b8,0xf2ff276e,0xfdb32293,"sceIoRead"});
+                        constexpr char path[]="vs0:data/external/font/sample";
+                        std::memcpy(m.ptr(0x1800,sizeof path,true),path,sizeof path);
+                        worker.r[15]=0x35b0;worker.r[0]=0x1800;worker.r[1]=0x1900;worker.r[2]=0x100;worker.r[3]=0x1850;
+                        check(m.service(worker)&&!worker.r[0]&&m.string(0x1900)==k.applications.at(k.path_launch->slot)->user_drive_mounts.at(0x3f0)+"/font/sample",
+                              "child converts the external path to its private drive");
+                        worker.r[15]=0x35b4;worker.r[0]=0x1900;worker.r[1]=1;
+                        check(m.service(worker)&&k.asset_handles.at(int(worker.r[0])).owner==uint32_t(pid),"asset belongs to the requesting child");
+                        font=int(worker.r[0]);worker.r[15]=0x35b8;worker.r[1]=0x1880;worker.r[2]=2;
+                        check(m.service(worker)&&worker.r[0]==2&&m.read(0x1880,2)==0x2211,"font data copied to the child");
+                    }
+                    m.current=1;
+                    m.imports.emplace(0x35b8,Import{0x35b8,0xf2ff276e,0xfdb32293,"sceIoRead"});
+                    c.r[15]=0x35b8;c.r[0]=uint32_t(font);c.r[1]=0x1880;c.r[2]=1;
+                    check(m.service(c)&&c.r[0]==0x80010009u&&k.asset_handles.at(font).position==2,
+                          "Shell cannot read a child asset descriptor");
+                    m.current=process.main_thread;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        m.imports.emplace(0x35bc,Import{0x35bc,0xf2ff276e,0xc70b8886,"sceIoClose"});
+                        worker.r[15]=0x35bc;worker.r[0]=uint32_t(font);
+                        check(m.service(worker)&&!worker.r[0]&&!k.asset_handles.contains(font),
+                              "the child releases the asset before unmount");
                     }
                     m.current=1;
                 }
@@ -3706,7 +3798,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     paths.kernel_objects->applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
     for(const char* external:{"vs0:sys/external/a","vs0:/data/external/a"})check(convert_path(external)==0&&paths.string(0x1300)==external,"empty original application mount list preserves external paths");
     check(convert_path("vs0:sys/external/"+std::string(70,'x'),64)==0&&paths.string(0x1300).size()==63,"missing user-drive mount follows original forced termination on truncation");
-    paths.kernel_objects->applications[0]->user_drive_mounts.emplace(0x3ef,"test:");blocked=false;try{convert_path("vs0:sys/external/a");}catch(const Fault&){blocked=true;}check(blocked,"registered mount substitution cannot be silently skipped");
+    auto& mounts=paths.kernel_objects->applications[0]->user_drive_mounts;
+    mounts.emplace(0x3ef,"test:");mounts.emplace(0x3f0,"sd0123456789ab:");
+    for(const auto& slash:{std::string{},std::string{"/"}}){
+        check(!convert_path("vs0:"+slash+"sys/external/a")&&paths.string(0x1300)=="test:/a","system drive substitution");
+        check(!convert_path("vs0:"+slash+"data/external/a")&&paths.string(0x1300)=="sd0123456789ab:/a","data drive substitution");
+    }
+    check(!convert_path("vs0:sys/external/"+std::string(70,'x'),64)&&paths.string(0x1300)=="test:/"+std::string(47,'x'),
+          "mount substitution reserves the full sixteen-byte field");
+    mounts.clear();
     blocked=false;try{initialize_process_attribute(paths,path_attribute);}catch(const Fault&){blocked=true;}check(blocked,"SELF attribute bootstrap cannot overwrite permissions");
     paths.kernel_objects->processes.at(1).attribute->at(16)=0x40;
     check(convert_path("vs0:app")==0x80800009u&&paths.read(0x1300,1)==0,"set attribute 0x81 requires a matching authority and path");

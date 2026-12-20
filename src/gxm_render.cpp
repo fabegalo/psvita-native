@@ -424,12 +424,13 @@ void display_step(Machine& m,Cpu& c){
 
 void gxm_display_step(Machine& m,Cpu& c){display_step(m,c);}
 
+int create_gxm_display_thread(Machine&);
 void gxm_start_display_queue(Machine& m){
     auto& gxm=m.gxm;
     if(!gxm.parameters[2])return;
     gxm.display_slots=m.allocate(std::max(4u,(gxm.parameters[1]+1)*gxm.parameters[3]));
     // SceGxm 3.74 creates "SceGxmDisplayQueue" with priority 64 and a 4 KiB stack.
-    gxm.display_thread=m.create_thread(Machine::host_thread_address,4096,64);
+    gxm.display_thread=create_gxm_display_thread(m);
     m.threads.at(gxm.display_thread).state=Thread::waiting;
 }
 

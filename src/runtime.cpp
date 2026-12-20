@@ -1602,6 +1602,22 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(next_memory,m.next_memory);
     std::swap(timer_base,m.timer_base);
     std::swap(exclusive_outstanding,m.exclusive_outstanding);
+    // GXM holds VAs into this image, including the display callback and
+    // queue. D22 fence handles and compiled GXP programs remain global.
+    std::swap(gxm.initialized,m.gxm.initialized);
+    gxm.parameters.swap(m.gxm.parameters);
+    std::swap(gxm.parameter_buffer,m.gxm.parameter_buffer);
+    std::swap(gxm.notification_buffer,m.gxm.notification_buffer);
+    gxm.mappings.swap(m.gxm.mappings);
+    gxm.contexts.swap(m.gxm.contexts);
+    gxm.render_targets.swap(m.gxm.render_targets);
+    gxm.sync_objects.swap(m.gxm.sync_objects);
+    gxm.display_queue.swap(m.gxm.display_queue);
+    gxm.display_waiters.swap(m.gxm.display_waiters);
+    std::swap(gxm.display_thread,m.gxm.display_thread);
+    std::swap(gxm.display_slots,m.gxm.display_slots);
+    std::swap(gxm.display_next,m.gxm.display_next);
+    std::swap(gxm.display_busy,m.gxm.display_busy);
     modules.swap(m.modules);
     imports.swap(m.imports);
     bindings.swap(m.bindings);
@@ -1628,14 +1644,16 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
 }
-static bool scheduled_child_thread(const KernelObjects& k,int pid,int id){
+static bool scheduled_child_thread(const Machine& machine,int pid,int id){
+    const auto& k=*machine.kernel_objects;
     const auto& launch=k.path_launch;
     if(!launch||launch->staged_pid!=pid||!launch->preload_thread||!id||
        !k.thread_process.contains(id)||k.thread_process.at(id)!=pid)return false;
     const auto& process=k.processes.at(pid);
     const auto& app=k.applications.at(launch->slot);
     if(!app||app->pid!=pid)return false;
-    return process.dialog_threads.contains(id)||process.ordinary_threads.contains(id)||k.module_starts.contains(id)||
+    const auto& client=k.memory_process==pid?machine.gxm:process.address_space.gxm;
+    return id==client.display_thread||process.dialog_threads.contains(id)||process.ordinary_threads.contains(id)||k.module_starts.contains(id)||
            id==(app->main_started?process.main_thread:launch->preload_thread);
 }
 static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMemoryScope::Access access){
@@ -1651,7 +1669,7 @@ static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMem
         if(!launch||launch->staged_pid!=pid||!launch->activation_caller||
            !k.applications.at(launch->slot)||k.applications.at(launch->slot)->pid!=pid||
            (m.threads.at(process->second.main_thread).state==Thread::dormant)==k.applications.at(launch->slot)->main_started||
-           (launch->preload_thread?!scheduled_child_thread(k,pid,m.current):
+           (launch->preload_thread?!scheduled_child_thread(m,pid,m.current):
                m.current!=launch->activation_caller||m.threads.at(m.current).state!=Thread::waiting))
             throw Fault("unrequested process preload mapping");
     }
@@ -1846,6 +1864,16 @@ static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view,
 uint32_t Machine::allocate(uint32_t size,uint32_t flags){return allocate_main(*this,size,flags,false);}
 uint32_t Machine::allocate_cdram(uint32_t size,uint32_t flags){
     if(!size||size%0x40000||size>128*1024*1024)throw Fault("invalid CDRAM allocation size/alignment");
+    // CDRAM VAs can overlap across processes, the physical budget cannot.
+    // A selected child parks the Shell in its own AddressSpace slot.
+    uint64_t used=size;
+    auto count=[&](const auto& regions){
+        for(const auto& region:regions)if(region.base>=0xa0000000u&&region.base<0xa8000000u)
+            used+=region.size;
+    };
+    count(memory);
+    for(const auto& [pid,process]:kernel_objects->processes)if(pid!=1)count(process.address_space.memory);
+    if(used>128*1024*1024)throw Fault("CDRAM allocation budget exhausted");
     uint64_t candidate=0xa0000000;
     while(candidate+size<=0xa8000000ull){auto overlap=std::find_if(memory.begin(),memory.end(),[&](auto& r){return candidate<uint64_t(r.base)+r.size&&uint64_t(r.base)<candidate+size;});
         if(overlap==memory.end()){map(uint32_t(candidate),size,flags);return uint32_t(candidate);}
@@ -4644,8 +4672,20 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                         if(app==apps.end())result=0x80801002u;
                         else{
                             const uint32_t mount=path.starts_with("vs0:sys/")||path.starts_with("vs0:/sys/")?0x3ef:0x3f0;
-                            if((*app)->user_drive_mounts.contains(mount))fault(r[15],im.nid,"registered vs0 user-drive mount substitution is not implemented");
-                            std::memcpy(output.data(),path.data(),std::min(size_t(size),path.size()));output[size-1]=0;
+                            auto drive=(*app)->user_drive_mounts.find(mount);
+                            if(drive==(*app)->user_drive_mounts.end()){
+                                std::memcpy(output.data(),path.data(),std::min(size_t(size),path.size()));output[size-1]=0;
+                            }else{
+                                // 0x81018202..18244 and 0x81018268..18296:
+                                // retain the separator after external, reserving
+                                // 16 bytes for the drive including its terminator.
+                                const auto skip=(mount==0x3ef?16u:17u)+unsigned(path[4]=='/');
+                                const auto& name=drive->second;
+                                if(name.empty()||name.size()>15||name.back()!=':')
+                                    fault(r[15],mount,"invalid vs0 user-drive name");
+                                std::memcpy(output.data(),name.data(),name.size());
+                                std::memcpy(output.data()+name.size(),path.data()+skip,std::min(size_t(size-16),path.size()-skip));
+                            }
                         }
                     }else{
                         std::memcpy(output.data(),path.data(),std::min(size_t(size),path.size()));
@@ -6237,7 +6277,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
 // process. The first unverified kernel service stops at its actual import.
 static bool active_child_thread(const Machine& m,const Cpu& cpu){
     const auto& k=*m.kernel_objects;
-    return scheduled_child_thread(k,k.memory_process,m.current)&& &m.threads.at(m.current).cpu==&cpu;
+    return scheduled_child_thread(m,k.memory_process,m.current)&& &m.threads.at(m.current).cpu==&cpu;
 }
 // 3.74 LibKernel module_start 0x810011f8. Reuse the same HLE and
 // validate the library, NID and dispatch name before passing it the child.
@@ -6245,9 +6285,38 @@ static bool active_child_thread(const Machine& m,const Cpu& cpu){
 // child mapping before resuming. Module completion writes the status in
 // the requesting process before leaving the worker's mapping.
 static bool private_child_service(const Import& im){
+    // GXM's client mappings and callback thread follow the selected image.
+    // VSH initialization and access to a published fence retain the original
+    // per-caller permission and ownership checks.
+    if(im.library==0xc98aeb79u)
+        return (im.nid==0xa04f5facu&&im.name=="sceGxmVshInitialize")||
+               (im.nid==0x2a956594u&&im.name=="sceGxmVshSyncObjectCreate")||
+               (im.nid==0x9b8fc52fu&&im.name=="sceGxmVshSyncObjectDestroy")||
+               (im.nid==0xad3fe572u&&im.name=="sceGxmVshSyncObjectOpen")||
+               (im.nid==0xbeb4f93du&&im.name=="sceGxmVshSyncObjectClose");
+    if(im.library==0xf76b66bdu)
+        return (im.nid==0x6a6013e1u&&im.name=="sceGxmSyncObjectCreate")||
+               (im.nid==0x889ae88cu&&im.name=="sceGxmSyncObjectDestroy")||
+               (im.nid==0x8bde825au&&im.name=="sceGxmGetNotificationRegion")||
+               (im.nid==0xec5c26b5u&&im.name=="sceGxmDisplayQueueAddEntry")||
+               (im.nid==0xb98c5b0du&&im.name=="sceGxmDisplayQueueFinish")||
+               (im.nid==0xc61e34fcu&&im.name=="sceGxmMapMemory")||
+               (im.nid==0x828c68e8u&&im.name=="sceGxmUnmapMemory")||
+               (im.nid==0xfa437510u&&im.name=="sceGxmMapVertexUsseMemory")||
+               (im.nid==0x099134f5u&&im.name=="sceGxmUnmapVertexUsseMemory")||
+               (im.nid==0x008402c6u&&im.name=="sceGxmMapFragmentUsseMemory")||
+               (im.nid==0x80ccedbbu&&im.name=="sceGxmUnmapFragmentUsseMemory");
     // Paf queries the console profile in its own module_start. VshBridge
     // still checks the calling SELF before returning capability bits.
-    if(im.library==0xf2ff276eu)return im.nid==0xb9c9c9cfu&&im.name=="sceIoSetThreadDefaultPriorityForSystem";
+    if(im.library==0xf2ff276eu)
+        return (im.nid==0xb9c9c9cfu&&im.name=="sceIoSetThreadDefaultPriorityForSystem")||
+               (im.nid==0x8e7e11f2u&&im.name=="_sceIoGetstat")||
+               (im.nid==0xcc67b6fdu&&im.name=="_sceIoOpen")||
+               (im.nid==0xfdb32293u&&im.name=="sceIoRead")||
+               (im.nid==0x539fd5c4u&&im.name=="_sceIoPread")||
+               (im.nid==0xa604764au&&im.name=="_sceIoLseek")||
+               (im.nid==0xe6c53567u&&im.name=="_sceIoGetstatByFd")||
+               (im.nid==0xc70b8886u&&im.name=="sceIoClose");
     // D36 resolves descriptors against the caller's process node and
     // keeps the loopback interface in the console's SceNetPs instance.
     if(im.library==0x7b13bcf7u)return im.nid==0x5ab126a7u&&im.name=="_sceSblGcAuthMgrAdhocBB224Init";
@@ -6291,7 +6360,8 @@ static bool private_child_service(const Import& im){
     if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
     if(im.library==0x67e45817u)return im.nid==0x8154d696u&&im.name=="sceRegMgrUtilityGetInt";
     if(im.library==0x8af17416u)
-        return (im.nid==0x5f22e192u&&im.name=="sceAppMgrIsNonGameProgram")||
+        return (im.nid==0x19b76d11u&&im.name=="_sceAppMgrConvertVs0UserDrivePath")||
+               (im.nid==0x5f22e192u&&im.name=="sceAppMgrIsNonGameProgram")||
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
@@ -6376,6 +6446,15 @@ bool Machine::service_call(Cpu& c){
             for(unsigned i=0;i<0x400;i++){auto byte=read(r[k]+i,1);if(!byte){io_terminated[k]=true;break;}io_path[k]+=char(byte);}
             if(io_terminated[k])io_path[k]=resolve_user_path(*this,c,im.nid,io_path[k]);
         }
+    // PAF loads fonts through the caller's resolved system drive. Only
+    // immutable data and synchronous copies belong to this child path.
+    if(kernel_objects->memory_process!=1&&im.library==0xf2ff276eu){
+        if(n=="_sceIoOpen"||n=="_sceIoGetstat"){
+            if(!io_terminated[0]||(!io_path[0].starts_with("vs0:")&&!io_path[0].starts_with("sa0:")))
+                fault(r[15],r[0],"unverified child asset path");
+        }else if(n!="sceIoSetThreadDefaultPriorityForSystem"&&!kernel_objects->asset_handles.contains(int(r[0])))
+            fault(r[15],r[0],"unverified child file descriptor");
+    }
     if(services_modules(c,call)||services_threadmgr_objects(c,call)||services_threadmgr_scheduling(c,call)||services_profile(c,call)||services_network(c,call)||services_appmgr_registry(c,call)||services_libkernel_io(c,call)||services_process_devices(c,call)){}
     else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
     c.exclusive=false;
@@ -6395,7 +6474,8 @@ void Machine::dispatch(Cpu& c,unsigned budget){
     while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(kernel_objects->memory_process!=1&&
-       (c.r[15]==0xfffffffdu||c.r[15]==guest_return_address||c.r[15]==host_thread_address))
+       (c.r[15]==0xfffffffdu||c.r[15]==guest_return_address||
+        (c.r[15]==host_thread_address&&current!=gxm.display_thread)))
         fault(c.r[15],c.r[0],"preload thread return or callback is not audited");
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
         complete_thread(*this,current,int(c.r[0]));return;
@@ -6437,6 +6517,16 @@ static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_siz
     m.write(t.cpu.tls+4,uint32_t(id),4);m.write(t.cpu.tls+8,t.stack_base,4);m.write(t.cpu.tls+12,stack_size,4);
     m.write(t.cpu.tls+28,std::random_device{}(),4);
     return t;
+}
+int create_gxm_display_thread(Machine& m){
+    auto& k=*m.kernel_objects;
+    if(k.memory_process==1)return m.create_thread(Machine::host_thread_address,4096,64);
+    if(!scheduled_child_thread(m,k.memory_process,m.current)||!m.gxm.initialized||m.gxm.display_thread)
+        throw Fault("invalid process display queue worker");
+    const int id=m.next_id++;
+    auto t=thread_context(m,id,Machine::host_thread_address,4096,64,true);
+    k.thread_process.emplace(id,k.memory_process);m.threads.emplace(id,std::move(t));
+    return id;
 }
 static int create_user_thread(Machine& m,uint32_t entry,uint32_t stack_size,int priority,bool dialog){
     auto& k=*m.kernel_objects;
@@ -6917,7 +7007,7 @@ static void run_ready(Machine& machine,unsigned budget){
     const int owner=k.thread_process.at(selected);
     machine.current=selected;
     if(owner!=1){
-        if(!scheduled_child_thread(k,owner,selected))
+        if(!scheduled_child_thread(machine,owner,selected))
             throw Fault("ready thread requires its own process mapping");
         ProcessMemoryScope child(machine,owner,ProcessMemoryScope::Access::preload);
         auto& thread=machine.threads.at(selected);

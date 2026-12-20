@@ -144,8 +144,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
-    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured};
-    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured}){
+    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision};
+    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::existing,LaunchCase::collision}){
         Machine m;auto& k=*m.kernel_objects;
         m.process_budget=ProcessBudget::other;
         m.map(0x1000,4096,6);
@@ -166,6 +166,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         std::memset(m.ptr(0x1600,0x124,true),'X',0x124);
         check(invoke(0x1600)==0x8002710bu&&invoke()==0x8080201fu,"bounded copy precedes shell registration check");
         k.shell_pid=1;k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
+        k.running_applications[0]=KernelObjects::RunningApplication{0x1002,1,"shell",1};
+        namespace fs=std::filesystem;
+        const auto base=fs::temp_directory_path()/("psvn-path4-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const bool adopt=scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
+        if(adopt||scenario==LaunchCase::collision){
+            check(fs::create_directory(base),"exclusive Path4 test directory");
+            fs::create_directory(base/"ur0");
+            std::ofstream(base/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
+            k.ur0=WritableMount::open(base/"ur0",fold_ascii);
+            k.registry["/CONFIG/NP2/current_account2"]=3;
+            k.processes.at(1).capability.emplace();(*k.processes.at(1).capability)[0]=0x40;
+            k.vs0["data/external/file"].bytes={4};
+            k.vs0["sys/external/file"].bytes={5};
+            if(scenario!=LaunchCase::adopt){
+                std::vector<std::string> path;
+                for(const char* part:{"user","03","savedata",adopt?"TEST00001":"TEST00001_TMP","sce_sys"}){
+                    path.push_back(part);k.ur0->make_directory(path,6,1);
+                }
+            }
+        }
         m.write(0x1404,8,4);check(invoke()==0x80802002u,"Path4 rejects unknown flag bits");
         m.write(0x1404,0,4);m.write(0x1408,0x1500,4);m.write(0x1568,0x6e,4);
         check(invoke()==0x80802002u,"Path4 bounds the copied option");
@@ -235,24 +255,38 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(m.service(c)&&c.r[0]==0xc0028021u&&thread.state==Thread::dormant,
               "a caller cannot write arguments into another process or activate its thread");
         check(k.memory_process==1&&m.threads.size()==2&&m.threads.at(1).state==Thread::waiting&&
-              m.threads.at(1).cpu.r[15]==0x3001&&m.threads.at(1).cpu.r[0]==0x1100&&!k.running_applications[1],
+              m.threads.at(1).cpu.r[15]==0x3001&&m.threads.at(1).cpu.r[0]==0x1100&&k.running_applications[1].has_value()==adopt,
               "pending launch returns no fake result or foreground transition");
-        check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==4&&k.applications[1]->pid==4&&
-              k.applications[1]->type==0x301&&k.applications[1]->name=="TEST00001"&&k.application_generation==1,
-              "first non-shell reservation is an even provisional ID, not a running process");
-        if(scenario!=LaunchCase::configured){
+        check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==4&&k.applications[1]->pid==(adopt?pid:4)&&
+              k.applications[1]->type==(adopt?0x31u:0x301u)&&k.applications[1]->name=="TEST00001"&&k.application_generation==1,
+              "first non-shell application only adopts its PID after registration");
+        if(scenario==LaunchCase::defaults||scenario==LaunchCase::changed){
             check(!child.appmgr_title_id&&k.app_mounts.empty()&&k.pfs_drives.empty()&&k.fios_overlays.empty(),
                   "missing or changed application metadata cannot publish mounts or process-local title");
             continue;
         }
-        check((pid&1)&&child.appmgr_title_id=="TEST00001"&&!k.processes.at(1).appmgr_title_id&&k.app_mounts.size()==1&&
+        check((pid&1)&&child.appmgr_title_id=="TEST00001"&&!k.processes.at(1).appmgr_title_id&&k.app_mounts.size()==(adopt?4u:1u)&&
               k.app_mounts.front().pid==pid&&k.app_mounts.front().name=="app0:"&&k.app_mounts.front().id==0x3e8,
               "Path4 mounts the selected application only for the child");
         const auto& drive=k.pfs_drives.at(k.app_mounts.front().drive);
         check(drive.mode==0x14&&drive.source=="vs0:/vsh/example"&&drive.approved.size()==4&&
-              k.fios_overlays.size()==1&&k.fios_overlays.front().dst=="app0:/"&&k.fios_overlays.front().pid==pid&&
-              k.fios_overlays.front().src==k.app_mounts.front().drive+"0:/","immutable source and private FIOS mapping");
+              k.fios_overlays.size()==(adopt?4u:1u)&&k.fios_overlays.back().dst=="app0:/"&&k.fios_overlays.back().pid==pid&&
+              k.fios_overlays.back().src==k.app_mounts.front().drive+"0:/","immutable source and private FIOS mapping");
+        if(adopt){
+            const auto& save=k.pfs_drives.at(k.app_mounts[1].drive);
+            check(save.mode==0x15&&save.source=="ur0:/user/03/savedata/TEST00001"&&k.app_mounts[1].name=="savedata0:"&&
+                  k.ur0->find({"user","03","savedata","TEST00001","sce_sys"})&&
+                  !k.ur0->find({"user","03","savedata","TEST00001_TMP"})&&k.ur0->entries.size()==5,
+                  "system savedata selects this account and reuses existing directories");
+            check(k.running_applications[1]->pid==pid&&!k.running_applications[1]->flags&&
+                  k.applications[1]->user_drive_mounts.at(0x3ef)==k.app_mounts[2].name&&
+                  k.applications[1]->user_drive_mounts.at(0x3f0)==k.app_mounts[3].name,
+                  "registered PID has two distinct vs0 user drives before foreground activation");
+        }else if(scenario==LaunchCase::collision)
+            check(k.ur0->entries.size()==5&&k.ur0->find({"user","03","savedata","TEST00001_TMP","sce_sys"})&&
+                  !k.ur0->find({"user","03","savedata","TEST00001"}),"existing staging content is never replaced");
         app_mount_teardown(m,c,0,pid);
+        if(k.ur0){k.ur0.reset();fs::remove_all(base);}
         check(k.fios_overlays.empty()&&k.app_mounts.empty()&&k.app_mount_globals.empty()&&k.pfs_drives.empty(),
               "read-only application mount can be released without touching assets");
     }

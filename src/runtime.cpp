@@ -1343,7 +1343,7 @@ static void record_startup(std::ostream& out,const Machine& m){
             out<<" appmgr_title="<<*process.appmgr_title_id<<" process_mounts="
                <<std::count_if(kernel.app_mounts.begin(),kernel.app_mounts.end(),[&](const auto& mount){return mount.pid==launch->staged_pid;});
         if(auto& app=kernel.applications[launch->slot];app)
-            out<<" reserved_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec;
+            out<<" app_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec<<" adopted="<<(app->pid==launch->staged_pid);
     }
     out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
        <<" appmgr_running="<<std::count_if(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();})
@@ -2002,6 +2002,15 @@ static uint32_t mount_redirect(Machine& m,Cpu& c,uint32_t nid,int pid,uint32_t i
     if(auto error=fios_add_overlay(m,pid,0,0x81,dst,src,mount.overlay)){app_mount_release(m,c,nid,mount);return error;}
     k.app_mounts.push_back(mount);
     return 0;
+}
+// AppMgr 3.74 0x810158e8 caches the current account as two decimal digits.
+static const std::string& account_digits(KernelObjects& k){
+    if(!k.appmgr_user_digits){
+        auto value=k.registry.find("/CONFIG/NP2/current_account2");
+        char digits[3]="00";if(value!=k.registry.end()&&value->second<=63)std::snprintf(digits,sizeof digits,"%02u",value->second);
+        k.appmgr_user_digits=digits;
+    }
+    return *k.appmgr_user_digits;
 }
 // AppMgr 3.74 WorkDirMount core 0x8101deb0 for id 0xc8 and mount engine 0x81019e94 with a generated name.
 static uint32_t work_dir_mount(Machine& m,Cpu& c,uint32_t nid,uint32_t id,std::array<uint8_t,16>& out){
@@ -5011,12 +5020,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else if(r[0]!=1&&r[0]!=2)result=0x80800001u;
         else{
             auto& k=*kernel_objects;
-            if(!k.appmgr_user_digits){
-                auto value=k.registry.find("/CONFIG/NP2/current_account2");
-                char digits[3]="00";if(value!=k.registry.end()&&value->second<=63)std::snprintf(digits,sizeof digits,"%02u",value->second);
-                k.appmgr_user_digits=digits;
-            }
-            const std::string device=r[0]==1?"ur0":"ux0";path=device+":user/"+*k.appmgr_user_digits;
+            const std::string device=r[0]==1?"ur0":"ux0";path=device+":user/"+account_digits(k);
             VfsPath target;parse_vfs_path(path,target);
             bool exists=false;
             if(!unmounted_media(*this,c,im.nid,device)){
@@ -6022,6 +6026,85 @@ static void mount_path_application(Machine& m,const KernelObjects::PathLaunch& l
     // 0x81015144 TITLE_ID, then 0x8101ee18 copies nine bytes to PLS.
     process.appmgr_title_id=info.title;
 }
+// 3.74 0x810174f4 / 0x810175e2: category gda uses the account on ur0.
+// The companion has no separate INSTALL_DIR_SAVEDATA (0x810153aa).
+static std::string prepare_system_savedata(Machine& m,Cpu& caller,uint32_t nid,const std::string& title){
+    auto& k=*m.kernel_objects;
+    if(!k.ur0)m.fault(caller.r[15],nid,"Path4 system savedata requires the console ur0");
+    const auto& account=account_digits(k);
+    const std::vector<std::string> path{"user",account,"savedata",title};
+    const auto source="ur0:/user/"+account+"/savedata/"+title;
+    auto& mount=*k.ur0;
+    auto find=[&](const std::vector<std::string>& parts){return exfat_find(m,caller,nid,mount,parts);};
+    if(auto entry=find(path)){
+        // Existing save trees are never migrated or repaired by the loader.
+        auto sys=path;sys.push_back("sce_sys");
+        auto pfs=path;pfs.push_back("sce_pfs");
+        const auto* metadata=find(sys);
+        if(!entry->directory||!metadata||!metadata->directory||find(pfs))
+            m.fault(caller.r[15],nid,"Path4 existing savedata needs an unaudited layout");
+        return source;
+    }
+    auto tmp=path;tmp.back()+="_TMP";
+    if(find(tmp))m.fault(caller.r[15],nid,"Path4 savedata scratch already exists");
+    // 0x8101f8dc creates the hierarchy, then 0x8101ffc4 stages it as
+    // <title>_TMP. Only an absent destination and an absent scratch qualify.
+    std::string dir="ur0:";
+    for(const auto& component:path){
+        dir+="/"+component;
+        if(auto error=vfs_mkdir(m,caller,nid,dir,6);error&&error!=0x80010011u)
+            m.fault(caller.r[15],error,"Path4 savedata directory creation failed");
+    }
+    // 0x81017854 checks 2 MiB via devctl 0x3001. Check before the rename
+    // so an unsupported low-space branch cannot strand the temporary name.
+    if(uint64_t(mount.volume.cluster_bytes())*mount.free_clusters()<0x200000)
+        m.fault(caller.r[15],0x80800016,"Path4 insufficient savedata space");
+    const auto staging=source+"_TMP";
+    if(auto error=vfs_rename(m,caller,nid,source,staging))
+        m.fault(caller.r[15],error,"Path4 staging fresh savedata failed");
+    // 0x810178c6 creates sce_sys. For ID 0x3ee and ur0 the function
+    // returns at 0x81017996 without writing any file. 0x8101fc7c commits.
+    if(auto error=vfs_mkdir(m,caller,nid,staging+"/sce_sys",6))
+        m.fault(caller.r[15],error,"Path4 savedata metadata creation failed");
+    if(auto error=vfs_rename(m,caller,nid,staging,source))
+        m.fault(caller.r[15],error,"Path4 savedata commit failed");
+    return source;
+}
+static void adopt_path_process(Machine& m,const KernelObjects::PathLaunch& launch){
+    auto& k=*m.kernel_objects;
+    auto& app=*k.applications.at(launch.slot);
+    auto& caller=m.threads.at(launch.caller).cpu;
+    const int pid=launch.staged_pid;
+    auto& process=k.processes.at(pid);
+    if(!(pid&1)||!process.appmgr_title_id||!process.auth_id||app.pid!=int(app.id)||app.type!=0x301||
+       k.running_applications.at(launch.slot)||!k.running_applications[0]||k.running_applications[0]->name==app.name)
+        m.fault(launch.pc,launch.nid,"Path4 first application adoption requires a unique registered shell");
+    // 0x8101f8a0..0x8101f930 selects ID 0x3ee for ur0. The name
+    // is savedata%1u: at index zero, redirect mode 0x15 at 0x8101ad5e.
+    for(const auto* root:{"sys/external/","data/external/"}){
+        const auto file=k.vs0.lower_bound(root);
+        if(file==k.vs0.end()||!file->first.starts_with(root))m.fault(launch.pc,launch.nid,"Path4 external asset tree missing");
+    }
+    const auto savedata=prepare_system_savedata(m,caller,launch.nid,*process.appmgr_title_id);
+    if(auto error=mount_redirect(m,caller,launch.nid,pid,0x3ee,savedata,"savedata0:",*process.auth_id,0x15))
+        m.fault(launch.pc,error,"Path4 savedata mount failed");
+    // 0x8101f160, ACMgr 0x81000616: attribute bit 0x81 clear allows
+    // sys/external. 0x8101f276 adds data/external. The same redirect
+    // mode as app0, two private sd<hex>: names (0x8101a8f0).
+    for(uint32_t id:{0x3efu,0x3f0u}){
+        const auto name=random_hex_name("sd",':');
+        const auto* source=id==0x3ef?"vs0:/sys/external":"vs0:/data/external";
+        if(auto error=mount_redirect(m,caller,launch.nid,pid,id,source,name,*process.auth_id,0x14))
+            m.fault(launch.pc,error,"Path4 external mount failed");
+        app.user_drive_mounts.emplace(id,name);
+    }
+    // 0x81002622 / 0x810032f8: replace +0x578 with the real PID,
+    // replace only bits 4..11 at +0xac0. 0x81006ffa updates the matching
+    // list entry with that PID. Foreground ownership is a separate step.
+    app.pid=pid;
+    app.type=(app.type&~0xff0u)|0x30u;
+    k.running_applications[launch.slot]=KernelObjects::RunningApplication{app.id,pid,app.name,0};
+}
 // The calling module can still own native references during a service.
 // Only the scheduler may select another image once that batch has ended.
 static void prepare_path_launch(Machine& m){
@@ -6073,7 +6156,8 @@ static void prepare_path_launch(Machine& m){
     *free=std::move(pending);
     k.application_generation=(k.application_generation+1)&0x7fff;
     mount_path_application(m,launch);
-    m.fault(launch.pc,launch.nid,"AppMgr Path4 application mounted, savedata and external mount policy not implemented");
+    adopt_path_process(m,launch);
+    m.fault(launch.pc,launch.nid,"AppMgr Path4 process adopted, preload and activation not implemented");
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();

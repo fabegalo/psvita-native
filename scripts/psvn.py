@@ -1461,6 +1461,8 @@ def linked_application_sfo(inventory,description):
     if (not isinstance(title,str) or not re.fullmatch('[A-Z0-9]{9}',title) or
             not isinstance(category,str) or not re.fullmatch('[a-z0-9]{2,3}',category) or not isinstance(attribute,int)):
         raise ContentError('unsupported linked PARAM.SFO application fields')
+    if fields.get('INSTALL_DIR_SAVEDATA',title)!=title:
+        raise ContentError('linked application with a separate save directory is not audited')
     return dict(title=title,category=category,attribute=attribute),data
 
 

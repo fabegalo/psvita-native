@@ -481,6 +481,26 @@ int main(){try{
     pack.r[15]=0x15a1;stopped=false;
     try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("invalid odd vector half source executed");
+    for(uint32_t start:{0x15a5u,0x15c8u}){
+        Cpu lanes;lanes.r[15]=start;lanes.fpscr=0x8000000;auto& v=lanes.v;
+        v[54]=0x11223344;v[55]=0xaabbccdd;
+        v[0]=0xffff8003;v[1]=0x10204080;v[2]=0xff038003;v[3]=0x01010101;
+        v[8]=0x20001;v[9]=0x40003;v[10]=0x60005;v[11]=0x80007;
+        v[12]=0x20001;v[13]=0xffff8000;v[16]=0x80008001;v[17]=~0u;
+        v[20]=v[21]=~0u;v[22]=0x80000000u;v[23]=1;v[62]=1;v[63]=0xf00;
+        reachable_code(reached,lanes,8);
+        if(v[52]!=0x22114433||v[53]!=0xbbaaddcc||v[48]!=0x44332211||v[49]!=0xddccbbaa||
+           v[50]!=0x33441122||v[51]!=0xccddaabb)throw Fault("VREV halfword and word groups");
+        if(v[0]!=0x40000005||v[1]!=0x55550101||v[2]!=0x00400080||v[3]!=0x00100020)throw Fault("overlapping VMULL.P8");
+        if(v[8]!=0x30001||v[9]!=0x70005||v[10]!=0x40002||v[11]!=0x80006)throw Fault("VUZP.16 lane order");
+        if(v[12]!=256||v[13]!=512||v[14]!=0x800000||v[15]!=0xffff00||v[16]!=0x20000||v[17]!=0x10001||
+           v[18]!=0xfffe0000||v[19]!=0x1ffff)throw Fault("overlapping widening shifts");
+        if(v[20]!=0xfffffffeu||v[21]!=~0u||v[22]||v[23]!=3||v[62]!=0xc1||v[63]!=0xfc0||lanes.fpscr!=0x8000000)
+            throw Fault("VADD.I64 wrap and VORR.I32 immediate");
+    }
+    pack.r[15]=0x15ed;stopped=false;
+    try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("odd VMULL.P8 destination executed");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

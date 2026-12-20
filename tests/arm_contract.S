@@ -480,3 +480,20 @@ vext_thumb:
     bx lr
 .thumb
     .inst.w 0xfff66627 // invalid: odd source D register
+.macro vector_lanes
+    vrev16.8 d26, d27
+    vrev32.16 q12, q13
+    vmull.p8 q0, d0, d1
+    vuzp.16 d4, d5
+    vshll.u16 q3, d6, #8
+    vshll.u32 q4, d8, #17
+    vadd.i64 q5, q5, q5
+    vorr.i32 d31, #0xc0
+    bx lr
+.endm
+    vector_lanes
+.balign 4
+.arm
+    vector_lanes
+.thumb
+    .inst.w 0xefc13e29 // invalid: odd destination for VMULL.P8

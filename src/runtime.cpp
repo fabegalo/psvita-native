@@ -4192,6 +4192,39 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         // declared, running shell answers 0.
         result=0;
     }
+    else if(im.library==0x8af17416u&&im.nid==0xf42e27adu){
+        // _sceAppMgrSendNotificationRequest 3.74 0x81035d90 -> 0x81012a28.
+        // Only type zero is accepted. 0x81025544 initializes the registry
+        // gate to zero on read failure. 0x81025910 tests it as a signed int.
+        if(!r[0])result=0x80802016u;
+        else{
+            std::array<uint32_t,16> request;
+            std::memcpy(request.data(),ptr(r[0],sizeof(request)),sizeof(request));
+            auto& k=*kernel_objects;
+            auto gate=k.registry.find("/CONFIG/SHELL/trc_check_notify");
+            if(request[0])result=0x8080201au;
+            else if(gate!=k.registry.end()&&int32_t(gate->second)>0){
+                if(k.notification_requests.size()<4)k.notification_requests.push_back(request);
+                // A full nonblocking send returns success without enqueuing.
+                else if(r[1])fault(r[15],im.nid,"blocking AppMgr notification send on a full queue is not audited");
+            }
+        }
+    }
+    else if(im.library==0x8af17416u&&im.nid==0x21a86141u){
+        // _sceAppMgrReceiveNotificationRequestForShell 3.74 0x81035d38 ->
+        // 0x810128a4: only the registered shell polls. The syscall wrapper
+        // copies a cleared temporary even when the poll or authorization fails.
+        auto& k=*kernel_objects;
+        std::array<uint32_t,16> request{};
+        if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201cu;
+        else if(!r[0])result=0x80802016u;
+        else if(k.notification_requests.empty())result=0x80802024u;
+        else{
+            request=k.notification_requests.front();
+            k.notification_requests.pop_front();
+        }
+        if(r[0])std::memcpy(ptr(r[0],sizeof(request),true),request.data(),sizeof(request));
+    }
     else if(im.library==0x8af17416u&&(im.nid==0xfb67babdu||im.nid==0xe0dadf51u)){
         // 0x81014a84, 0x81014b00, 0x81035afc: only count refreshes the
         // watchdog. Receive copies the zeroed temporary even on error.

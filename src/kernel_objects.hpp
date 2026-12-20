@@ -122,6 +122,8 @@ struct KernelObjects {
     struct Application {uint32_t id,type;int pid;std::string name;std::map<uint32_t,std::string> user_drive_mounts;
         // Entry reset 0x81002968 stores 1 at +0x23f8 and 0 at +0x23fc.
         uint32_t recommended_orientation_active=0,shell_orientation=1;};
+    // AppMgr 3.74 0x810127fc: a separate FIFO with four 64-byte notification requests.
+    std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     std::array<std::optional<Application>,20> applications;

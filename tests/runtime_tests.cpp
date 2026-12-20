@@ -1968,6 +1968,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(audio_in(1)==0x101&&audio_in(7)==7&&apps.audio_in_flags==0x101&&audio_in(2)==0x100,
               "AudioIn preserves other flags and passes unknown commands through");
         apps.audio_in_flags=0;
+        constexpr uint32_t send_request=0xf42e27ad,receive_request=0x21a86141;
+        auto send_notification=[&](uint32_t tag,uint32_t wait=0){
+            ipc.write(0x1500,0,4);ipc.write(0x153c,tag,4);endpoint.r[1]=wait;return app_call(send_request,0x1500);
+        };
+        check(app_call(send_request,0)==0x80802016u&&app_call(send_request,0x1500)==0x8080201au,
+              "notification pointer and type checks precede the registry gate");
+        check(!send_notification(1)&&app_call(receive_request,0)==0x80802016u&&
+              app_call(receive_request,0x1500)==0x80802024u&&ipc.read(0x153c,4)==0,
+              "disabled notifications leave the FIFO empty and poll copies a cleared temporary");
+        apps.registry["/CONFIG/SHELL/trc_check_notify"]=1;
+        for(unsigned i=1;i<=5;i++)check(!send_notification(i),"nonblocking notification send");
+        blocked=false;try{send_notification(6,1);}catch(const Fault&){blocked=true;}
+        check(blocked&&apps.notification_requests.size()==4,"blocking send on a full FIFO stops without losing pending requests");
+        auth=0x2800000000000002ull;
+        check(app_call(receive_request,0)==0x8080201cu&&app_call(receive_request,0x1500)==0x8080201cu&&
+              !ipc.read(0x153c,4),"only the registered shell may consume notifications");
+        auth=0x2800000000000001ull;
+        ipc.write(0x1540,0xaa,1);
+        for(unsigned i=1;i<=4;i++)check(!app_call(receive_request,0x1500)&&ipc.read(0x153c,4)==i&&
+              ipc.read(0x1540,1)==0xaa,"notification requests preserve FIFO order and exact payload bounds");
+        check(app_call(receive_request,0x1500)==0x80802024u&&apps.shell_events.size()==1,
+              "full nonblocking sends are discarded and notification polls leave shell events intact");
+        apps.registry.erase("/CONFIG/SHELL/trc_check_notify");
         constexpr uint32_t app_mgr_state=0x55c60d20;
         std::memset(ipc.ptr(0x1500,0x81,true),0xaa,0x81);
         check(app_call(app_mgr_state,0)==0x80802016&&ipc.read(0x1500,4)==0xaaaaaaaa,"AppMgr state rejects null before privilege");

@@ -567,13 +567,38 @@ def executable_text(image,metadata,code):
     return end,[s&~1 for s in starts],starts
 
 
-def descriptor_callbacks(image,code,refs):
-    """Find repeated FourCC + name records with a separate callback array."""
+def descriptor_callbacks(image,code,refs,layout=None):
+    """Find repeated named records with relocated callback arrays."""
     base=code['address']
     data=memoryview(image)[code['offset']:code['offset']+code['filesz']]
     def single(slot):
         values=refs.get(slot)
         return next(iter(values)) if values and len(values)==1 else None
+    def driver(address):
+        # FreeType 2.4.12 ftdriver.h, 32-bit FT_CONFIG_OPTION_OLD_INTERNALS.
+        # The public ABI places three object sizes between two callback groups.
+        # Only accept indexed read-only records and exact relocated Thumb starts.
+        if not layout or address is None or address&3 or not layout[0]<=address<=base+len(data)-104:return None
+        if address+8 not in refs:return None
+        words=struct.unpack_from('<26I',data,address-base)
+        flags,size,name,version,requires,interface=words[:6]
+        if not flags&1 or not version or not requires or not all(v and not v&3 for v in (size,*words[9:12])):return None
+        if single(address+8)!=name or not layout[0]<=name<base+len(data):return None
+        label,zero,_=bytes(data[name-base:name-base+64]).partition(b'\0')
+        if not zero or not label or not all(32<=c<127 for c in label):return None
+        if interface and single(address+20)!=interface:return None
+        # Require both legacy size stubs and load_glyph. The other
+        # callbacks are optional, including the one preceding request_size.
+        if not all(words[18:21]):return None
+        functions=[]
+        for index in (6,7,8,*range(12,26)):
+            pc=words[index];slot=address+4*index
+            if not pc and slot not in refs:continue
+            if single(slot)!=pc or not pc&1 or pc>=layout[0] or pc&~1 in refs:return None
+            at=bisect.bisect_left(layout[1],pc&~1)
+            if at==len(layout[2]) or layout[2][at]!=pc:return None
+            functions.append(pc)
+        return tuple(functions)
     def record(address):
         if address is None or address&3 or not base<=address<=base+len(data)-16:return None
         tag=bytes(data[address-base:address-base+4])
@@ -591,17 +616,27 @@ def descriptor_callbacks(image,code,refs):
                 pc=single(slot)
                 if pc is None or not pc&1 or not base<=pc<base+len(data) or pc&~1 in refs:return None
             return offset
-    offsets={}
+    offsets={};result={}
     for slot in refs:
         if slot+4 not in refs:continue
-        first,second=single(slot),single(slot+4)
+        first=single(slot)
+        if first is None or first&3 or not base<=first<=base+len(data)-16:continue
+        second=single(slot+4)
+        if second is None or second&3 or not base<=second<=base+len(data)-16:continue
+        # The same two size stubs in consecutive classes distinguish the
+        # legacy layout from a shorter modern record followed by other data.
+        if (layout and min(first,second)>=layout[0] and abs(first-second)>=104 and
+            single(first+72)==single(second+72) and single(first+76)==single(second+76)):
+            left=driver(first)
+            if left:
+                right=driver(second)
+                if right:result[first],result[second]=left,right
         offset=record(first)
         if offset and second!=first and record(second)==offset and abs(second-first)>=offset+8:
             for address in (first,second):offsets[address]=offset
     # Optional callbacks can be null. Restrict traversal to the record:
     # stop before the next descriptor, its inline name or any non-pointer
     # payload, and never jump a missing relocation on a nonzero word.
-    result={}
     ordered=sorted(offsets)
     for address,end in zip(ordered,ordered[1:]+[base+len(data)]):
         name=single(address+4)
@@ -651,8 +686,8 @@ def discover_entries(modules,bindings,extra,folder,aot):
     # is a data edge, even if the address happens to satisfy ARM alignment.
     storage=set(data_references)
     callbacks={}
-    for (image,_),code in zip(modules,codes):
-        callbacks.update(descriptor_callbacks(image,code,data_references))
+    for (image,_),code,layout in zip(modules,codes,layouts):
+        callbacks.update(descriptor_callbacks(image,code,data_references,layout))
         start=code['offset']
         end=start+code['filesz']
         for match in re.finditer(b'GXP\0',memoryview(image)[start:end]):

@@ -181,6 +181,38 @@ with tempfile.TemporaryDirectory() as directory:
         assert (0x1069 in caller[1]['aot_discovery']['entries'])==expected
         assert 0x106d not in caller[1]['aot_discovery']['entries']
         assert 0x1070 not in caller[1]['aot_discovery']['entries']
+    # Indexed driver classes: two read-only records in a reached pointer
+    # array, a null callback before request_size and a sentinel just beyond it.
+    for omit in ('','index','name','relocation','start','pair','mandatory','stubs','unreached'):
+        data=bytearray(384)
+        data[:4]=bytes.fromhex('00487047') if omit!='unreached' else bytes.fromhex('704700bf')
+        data[16:24]=bytes.fromhex('7047704770477047')
+        pointers={4:0x1020,32:0x1030,36:0x10a0}
+        if omit=='pair':del pointers[36]
+        for offset in (48,160):
+            struct.pack_into('<5I',data,offset,1,32,0,0x10000,0x20000)
+            struct.pack_into('<3I',data,offset+36,32,24,16)
+            pointers[offset+8]=0x1110
+            pointers[offset+72]=0x1011
+            pointers[offset+76]=0x1015
+            pointers[offset+80]=0x1011
+            pointers[offset+96]=0x1013
+            pointers[offset+104]=0x1017
+        data[272:277]=b'test\0'
+        if omit=='mandatory':del pointers[48+80]
+        if omit=='stubs':pointers[48+76]=0x1011
+        if omit=='name':data[272]=0
+        for at,value in pointers.items():struct.pack_into('<I',data,at,value)
+        relocations=[(0x1000+a,v,'data') for a,v in pointers.items() if omit!='relocation' or a!=48+96]
+        starts=[0x1001,0x1011,0x1013,0x1015,0x1017,0x1020]
+        if omit=='start':starts.remove(0x1013)
+        for i,start in enumerate(starts):struct.pack_into('<II',data,288+8*i,(start-0x1120-8*i)&0x7fffffff,1)
+        mod=image(0x1000,0x1001,data,relocations)
+        mod[1]['segments'][0]['program_header']=0
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[288,288+8*len(starts)])
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])
+        assert (0x1013 in found)==(not omit) and 0x1017 not in found, (omit,found)
     # A relocated shader in RX is not an inferred ARM function. Explicit
     # control-flow evidence still takes precedence over the data classification.
     shader=examples()[0]

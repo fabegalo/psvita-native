@@ -1544,6 +1544,9 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(process_param,m.process_param);
     std::swap(process_budget,m.process_budget);
     auto& k=*m.kernel_objects;
+    // ThreadMgr shares the published object and open count, but the
+    // handle returned by sceKernelOpenSema belongs to the opener.
+    semaphore_handles.swap(k.semaphore_handles);
     module_loader_process.swap(k.module_loader_process);
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
@@ -5929,7 +5932,8 @@ static bool private_preload_service(const Import& im){
     if(im.library==0x859a24b1u)
         return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
-               (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread");
+               (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
+               (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }

@@ -176,6 +176,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.registry["/DEVENV/TOOL/use_default_lib"]=scenario==LaunchCase::debug?0:1;
             k.display_owner.fill({-1,1});
             m.lwmutexes.emplace(0x1400,42);
+            m.semaphores.emplace(43,Machine::Semaphore{"published",0x2080,1,1,1,1});
+            k.semaphore_handles.emplace(44,43);
             m.imports.emplace(0x3090,Import{0x3090,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
             c.r[15]=0x3091;c.r[0]=4;
             check(m.service(c)&&c.r[0]==0x80802012u,"stale activation fails without creating a process");
@@ -245,6 +247,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     cpu.r[0]=0x1400;cpu.r[1]=0x1308;cpu.r[2]=2;cpu.r[3]=0x1340;cpu.r[15]=0x3218;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1410,4)==uint32_t(machine.lwmutexes.at(0x1400)),
                           "second initializer creates a private lwmutex at a shared virtual address");
+                    auto& handles=machine.kernel_objects->semaphore_handles;
+                    check(handles.empty(),"Shell open handles do not enter the child");
+                    cpu.r[0]=0x1500;cpu.r[15]=0x3224;
+                    check(machine.service(cpu)&&cpu.r[0]==0x8002450au&&handles.empty(),
+                          "unpublished semaphore cannot produce a handle");
+                    std::memcpy(machine.ptr(0x1500,10,true),"published",10);
+                    cpu.r[0]=0x1500;cpu.r[15]=0x3224;
+                    check(machine.service(cpu)&&handles.at(int(cpu.r[0]))==43,
+                          "child opens the published semaphore by name");
                     cpu.r[15]=0x321c;
                     check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
                     cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
@@ -261,6 +272,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x320c,Import{0x320c,0xb07b6a3f,0xbf371a98,"_sceKernelBacktrace"});
                     g.imports.emplace(0x3210,Import{0x3210,0x2dd91812,0x2be3e066,"sceKernelGetProcessParam"});
                     g.imports.emplace(0x321c,Import{0x321c,0x1f766ac7,0xe8a3e48e,"sceMotionDevIsReady"});
+                    g.imports.emplace(0x3224,Import{0x3224,0x859a24b1,0xcbe235c7,"sceKernelOpenSema"});
                     g.imports.emplace(0x3220,Import{0x3220,0x859a24b1,0x4b675d05,"sceKernelDelayThread"});
                     g.imports.emplace(0x3218,Import{0x3218,0x859a24b1,0x4bb3154a,"__sceKernelCreateLwMutex"});
                     g.imports.emplace(0x3214,Import{0x3214,0x5e8d0e22,0x0c8a38e1,"sceKernelExitThread"});
@@ -347,6 +359,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           process.address_space.memory.front().data[0x101]==0xcd&&
                           m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,
                           "separate module workers finish in sequence and retain private writes");
+                if(scenario==LaunchCase::services)
+                    check(m.semaphores.at(43).opens==2&&m.semaphores.at(43).count==1&&
+                          k.semaphore_handles.size()==1&&k.semaphore_handles.at(44)==43&&
+                          process.address_space.semaphore_handles.size()==1&&!process.address_space.semaphore_handles.contains(44),
+                          "publishing shares the count and keeps each process handle private");
                 if(scenario==LaunchCase::services)
                     check(m.threads.at(id).state==Thread::exited&&process.address_space.timer_base==0xb0000000&&
                           !m.timer_base&&!m.libkernel_addresses[0]&&process.address_space.libkernel_addresses[0]==0x3101,

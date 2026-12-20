@@ -29,6 +29,7 @@ struct KernelObjects {
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
         decltype(Machine::lwmutexes) lwmutexes;
+        std::map<int,int> semaphore_handles;
         decltype(Machine::modules) modules;
         decltype(Machine::imports) imports;
         decltype(Machine::bindings) bindings;

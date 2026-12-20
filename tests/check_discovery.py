@@ -259,6 +259,33 @@ with tempfile.TemporaryDirectory() as directory:
     # the Thumb bit admits a relocated address.
     def movw(top,rd,imm):
         return struct.pack('<2H',0xf240|top<<7|(imm>>11&1)<<10|imm>>12,(imm>>8&7)<<12|rd<<8|imm&255)
+    # Reached MOVW/MOVT materializes the address of a null-prefixed
+    # descriptor. All callbacks must match relocated EHABI starts.
+    for omit in ('','index','unreached','scalar','prefix','relocation','label','single','writable','end','mode'):
+        data=bytearray(152)
+        data[:10]=movw(0,0,0x1030)+movw(1,0,0)+bytes.fromhex('7047')
+        if omit=='unreached':data[28:30]=bytes.fromhex('7047')
+        data[16:24]=bytes.fromhex('7047704770477047')
+        edges=[(0x1001,0x1030,'code'),(0x1005,0x1030,'code')]
+        for i,pc in enumerate((0x1011,0x1013,0x1015,0x1017)):
+            if omit=='single' and i:break
+            if omit=='mode' and not i:pc&=~1
+            if omit=='label' and not i:pc=0x1019
+            struct.pack_into('<I',data,60+4*i,pc)
+            if (omit,i)!=('relocation',2):edges.append((0x103c+4*i,pc,'data'))
+        if omit=='scalar':struct.pack_into('<I',data,56,42)
+        if omit=='prefix':edges.append((0x1038,0,'data'))
+        if omit=='end':struct.pack_into('<I',data,76,0x1011)
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1020)):
+            at=104+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101d if omit=='unreached' else 0x1001,data,edges)
+        mod[1]['segments'][0]['program_header']=0
+        if omit=='writable':mod[1]['segments'][0]['flags']=7
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[104,152])
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+        assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
     def bl(at,target):
         delta=target-(at+4);s=delta>>24&1
         return struct.pack('<2H',0xf000|s<<10|delta>>12&0x3ff,

@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 import relocation
@@ -573,7 +574,7 @@ def executable_text(image,metadata,code):
     return end,[s&~1 for s in starts],starts
 
 
-def descriptor_callbacks(image,code,refs,layout=None):
+def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
     """Find structured records with relocated callback arrays."""
     base=code['address']
     data=memoryview(image)[code['offset']:code['offset']+code['filesz']]
@@ -651,6 +652,22 @@ def descriptor_callbacks(image,code,refs,layout=None):
                 if pc is None or not pc&1 or not base<=pc<base+len(data) or pc&~1 in refs:return None
             return offset
     offsets={};result={}
+    # A statically addressed callback table may start with optional null
+    # slots. The ordinary pointer walk only reaches slots 0 and 1. Require
+    # read-only data after indexed text, a bounded zero prefix, at least
+    # two consecutive relocated Thumb function starts and a null terminator.
+    # Only a reached reference to the record makes its callbacks reachable.
+    if layout and not code['flags']&2:
+        for address in code_targets:
+            if address&3 or not layout[0]<=address<=base+len(data)-20:continue
+            count=min(16,(base+len(data)-address)//4)
+            words=struct.unpack_from(f'<{count}I',data,address-base)
+            first=next((i for i,v in enumerate(words) if v or address+4*i in refs),count)
+            if not 2<=first<=8:continue
+            end=next((i for i in range(first,count) if not words[i]),count)
+            if end==count or end-first<2 or address+4*end in refs:continue
+            functions=indexed_callbacks(address,words,range(first,end))
+            if functions:result[address]=functions
     for slot in refs:
         if layout and layout[0]+8<=slot<=base+len(data)-24:
             if slot<=base+len(data)-52 and slot+32 in refs:
@@ -727,8 +744,9 @@ def discover_entries(modules,bindings,extra,folder,aot):
     # is a data edge, even if the address happens to satisfy ARM alignment.
     storage=set(data_references)
     callbacks={}
-    for (image,_),code,layout in zip(modules,codes,layouts):
-        callbacks.update(descriptor_callbacks(image,code,data_references,layout))
+    for (image,metadata),code,layout in zip(modules,codes,layouts):
+        targets={target for _,target,kind in metadata['relocation_entries'] if kind=='code'}
+        callbacks.update(descriptor_callbacks(image,code,data_references,layout,targets))
         start=code['offset']
         end=start+code['filesz']
         for match in re.finditer(b'GXP\0',memoryview(image)[start:end]):
@@ -1656,9 +1674,13 @@ def prepare(args,elf,info):
     if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
     (folder/'objects.json').write_text(json.dumps(dict(identity=object_identity,objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
     print(f'Verified native object reuse: {sum(item["cache_hit"] for item in objects)}/{len(objects)}',flush=True)
-    subprocess.run([compiler,'/nologo',*[str(folder/(source+'.obj')) for source in sources],
-                    str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
-                    '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
+    # A linked image can exceed the Windows command-line limit even with
+    # ordinary checkout paths. Keep the verified object order in the file.
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        response=Path(scratch)/'objects.rsp'
+        response.write_text(''.join(f'"{(folder/(source+".obj")).as_posix()}"\n' for source in sources),encoding='utf-8')
+        subprocess.run([compiler,'/nologo','@'+str(response),str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
+                        '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
               'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':aot_cache.digest(artifact)}
     if linked:recorded['linked_process']=dict(modules=[m for _,m in images],bindings=links)

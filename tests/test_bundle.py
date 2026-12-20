@@ -154,6 +154,16 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('.execute='+child[1][0]+';',generated)
         self.assertNotIn('m.gxm',generated)
         self.assertNotIn('main(',generated)
+        modules=image('a')+image('b')+image('c')
+        modules[1][1].update(firmware_path='os0:us/driver_us.suprx',lifecycle='preload')
+        modules[2][1].update(firmware_path='os0:us/libkernel.suprx',lifecycle='preload')
+        def ordered():
+            return '\n'.join(psvn.process_loader(modules,{},[],None,{},{},"child",["a","b","c"],ordered_preload=True))
+        code=ordered()
+        self.assertLess(code.index('register_module_path(m,2u'),code.index('register_module_path(m,1u'))
+        self.assertLess(code.index('.execute=b;'),code.index('.execute=c;'))
+        modules[2][1]['firmware_path']='os0:us/other.suprx'
+        with self.assertRaisesRegex(psvn.ContentError,'unknown linked preload'):ordered()
         with self.assertRaises(psvn.ContentError):
             psvn.image_symbols(image('-'),primary=False)
 

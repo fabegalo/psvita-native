@@ -144,8 +144,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
-    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision};
-    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::existing,LaunchCase::collision}){
+    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision,preload,debug,services};
+    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::existing,LaunchCase::collision,LaunchCase::preload,LaunchCase::debug,LaunchCase::services}){
         Machine m;auto& k=*m.kernel_objects;
         m.process_budget=ProcessBudget::other;
         m.map(0x1000,4096,6);
@@ -170,7 +170,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.foreground[0]=1;
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-path4-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        const bool adopt=scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
+        const bool preload=scenario==LaunchCase::preload||scenario==LaunchCase::debug||scenario==LaunchCase::services;
+        const bool adopt=preload||scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
+        if(preload){
+            k.registry["/DEVENV/TOOL/use_default_lib"]=scenario==LaunchCase::debug?0:1;
+            k.display_owner.fill({-1,1});
+            m.imports.emplace(0x3090,Import{0x3090,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
+            c.r[15]=0x3091;c.r[0]=4;
+            check(m.service(c)&&c.r[0]==0x80802012u,"stale activation fails without creating a process");
+        }
         if(adopt||scenario==LaunchCase::collision){
             check(fs::create_directory(base),"exclusive Path4 test directory");
             fs::create_directory(base/"ur0");
@@ -211,11 +219,48 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             g.modules.push_back(Module{"new",mode==LaunchCase::bad_entry?0x3005u:0x3001u,{}});
             auto& main=g.modules[0];main.code_base=0x3000;main.code_size=4;
             main.execute=[](Machine&,Cpu&,unsigned){check(false,"unstarted process cannot execute");};
+            if(mode==LaunchCase::preload||mode==LaunchCase::services){
+                g.modules.push_back(Module{"later",0x3201,{}});
+                g.modules.push_back(Module{"first",0x3101,{}});
+                g.modules[1].dependency=g.modules[2].dependency=true;
+                g.modules[1].code_base=0x3200;g.modules[1].code_size=4;
+                g.modules[1].execute=[](Machine&,Cpu&,unsigned){check(false,"later initializer started before the first returned");};
+                register_module_path(g,2,"os0:us/first.suprx",false);
+                register_module_path(g,1,"os0:us/later.suprx",false);
+                g.imports.emplace(0x3000,Import{0x3000,1,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
+                if(mode==LaunchCase::services){
+                    g.imports.emplace(0x3204,Import{0x3204,0x2dd91812,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
+                    g.imports.emplace(0x3208,Import{0x3208,0x2dd91812,0x2f73d72f,"_sceKernelGetTimer5Reg"});
+                    g.imports.emplace(0x320c,Import{0x320c,0xb07b6a3f,0xbf371a98,"_sceKernelBacktrace"});
+                    g.imports.emplace(0x3210,Import{0x3210,0x2dd91812,0x2be3e066,"sceKernelGetProcessParam"});
+                    g.imports.emplace(0x3214,Import{0x3214,0x5e8d0e22,0x0c8a38e1,"sceKernelExitThread"});
+                }
+                auto& first=g.modules[2];first.code_base=0x3100;first.code_size=4;
+                first.execute=[](Machine& machine,Cpu& cpu,unsigned){
+                    check(!cpu.r[0]&&!cpu.r[1]&&machine.threads.at(machine.current).stack_size==0x4000&&
+                          machine.threads.at(machine.current).priority==160,"private ModuleMgr initializer context");
+                    machine.write(0x1100,0xab,1);cpu.instructions++;cpu.r[15]=0x3001;
+                    if(machine.imports.contains(0x3204)){
+                        auto call=[&](uint32_t pc,uint32_t arg){
+                            cpu.r[15]=pc;cpu.r[0]=arg;check(machine.service(cpu),"private import");return cpu.r[0];
+                        };
+                        machine.write(0x1200,28,4);machine.write(0x1204,0x3101,4);
+                        check(!call(0x3204,0x1200)&&!call(0x3208,0x1300),"child registers private trampolines and timer");
+                        cpu.r[3]=0x1320;
+                        check(call(0x320c,0)==0x80020008u&&call(0x3210,0)==0x1100,"retail backtrace denied and parameter local");
+                        check(!call(0x3214,0),"child exits its own preload thread");return;
+                    }
+                    machine.service(cpu);
+                    check(false,"unknown service must not fall back to a root binding");
+                };
+            }
         };
         if(scenario==LaunchCase::incomplete)register_process_image(m,path,[](Machine& g){g.map(0x1000,4096,6);});
         else if(scenario==LaunchCase::bad_entry)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::bad_entry);});
         else if(scenario==LaunchCase::bad_stack)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::bad_stack);});
         else if(scenario==LaunchCase::defaults)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::defaults);});
+        else if(scenario==LaunchCase::services)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::services);});
+        else if(preload)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::preload);});
         else register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::configured);});
         m.native=[](Machine& g,Cpu& cpu,unsigned budget){g.dispatch(cpu,budget);};
         auto& shell=m.modules.front();shell.code_base=0x3000;shell.code_size=4;
@@ -223,6 +268,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             if(cpu.r[15]==0x3003){
                 check(g.kernel_objects->path_launch->replied&&cpu.r[0]==uint32_t(g.kernel_objects->path_launch->staged_pid),
                       "scheduler returns the PID at the original LR after adoption");
+                if(g.imports.contains(0x3090)){
+                    cpu.r[0]=0x1004;cpu.r[15]=0x3091;
+                    check(g.service(cpu)&&g.kernel_objects->memory_process==1&&!g.kernel_objects->path_launch->preload_thread,
+                          "activation waits until the shell native batch finishes");
+                    return;
+                }
                 g.running=false;return;
             }
             cpu.r[14]=0x3003;
@@ -239,6 +290,41 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   !k.application_generation&&!k.applications[1]&&m.read(0x1100,1)=='X',
                   "invalid staged image leaves shell memory intact and consumes no application slot");
             continue;
+        }
+        if(preload){
+            check(stopped&&k.path_launch&&k.path_launch->activation_caller==1&&k.memory_process==1&&
+                  !k.native_batch&&m.threads.at(1).state==Thread::waiting&&m.threads.at(1).cpu.r[15]==0x3091&&
+                  m.modules.size()==1&&m.imports.at(0x3000).nid==0x8fe4f651&&m.read(0x1100,1)=='X',
+                  "activation cannot return success or leak child memory when blocked");
+            const auto pid=k.path_launch->staged_pid;
+            const auto& process=k.processes.at(pid);
+            check(m.threads.at(process.main_thread).state==Thread::dormant,"preload cannot skip the main thread start contract");
+            if(scenario==LaunchCase::debug)
+                check(!k.path_launch->preload_thread&&k.applications[1]->type==0x31&&
+                      !k.running_applications[1]->flags&&k.display_owner[0][0]==-1,"unsupported library selection cannot activate");
+            else{
+                const auto id=k.path_launch->preload_thread;
+                const auto& modules=process.address_space.modules;
+                check(id&&k.thread_process.at(id)==pid&&m.threads.at(id).cpu.instructions==1&&
+                      modules.at(2).instructions==1&&modules.at(2).state==(scenario==LaunchCase::services?ModuleState::started:ModuleState::starting)&&
+                      modules.at(2).uid<modules.at(1).uid&&!modules.at(1).instructions&&
+                      process.address_space.memory.front().data[0x100]==0xab,
+                      "only the first initializer runs in its own address space and table order");
+                if(scenario==LaunchCase::services)
+                    check(m.threads.at(id).state==Thread::exited&&process.address_space.timer_base==0xb0000000&&
+                          !m.timer_base&&!m.libkernel_addresses[0]&&process.address_space.libkernel_addresses[0]==0x3101,
+                          "preload exit does not carry the child timer or trampolines into Shell");
+                check(k.applications[1]->type==0x32&&k.running_applications[1]->flags==1&&
+                      k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[0]==k.display_owner[1],
+                      "activation retains the shell overlay on each head");
+                m.current=1;
+                m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0x3f7b9bb5,"SceAppMgr"});
+                c.r[15]=0x3081;c.r[0]=0x1500;
+                check(m.service(c)&&!c.r[0]&&m.read(0x1500,4)==0xffffffffu&&m.read(0x150c,4)==0xffffffffu,
+                      "first activation without a BGM request leaves ownership empty");
+            }
+            app_mount_teardown(m,c,0,pid);
+            k.ur0.reset();fs::remove_all(base);continue;
         }
         const bool defaults=scenario==LaunchCase::defaults;
         check(stopped==!adopt&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="TEST00001"&&

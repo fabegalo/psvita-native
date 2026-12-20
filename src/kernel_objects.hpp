@@ -81,6 +81,7 @@ struct KernelObjects {
         std::optional<ApplicationInfo> application_info; // immutable launch input
         std::optional<std::string> appmgr_title_id; // AppMgr PID-local record, distinct from Sysroot
         int main_thread=0; // ProcessMgr 3.74 +0x6c
+        std::vector<size_t> preload_order;
         AddressSpace address_space{};
     };
     std::map<int,Process> processes{{1,{}}};
@@ -185,7 +186,8 @@ struct KernelObjects {
     // Copied syscall inputs survive the return from the native batch. The
     // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
-        int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;};
+        int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
+        int activation_caller=0,preload_thread=0;size_t preload_module=0;};
     std::optional<PathLaunch> path_launch;
     // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
     // (0x81003246) without consuming a generation.
@@ -464,12 +466,14 @@ void register_process_image(Machine&,const char* path,KernelObjects::ImageLoader
 void stage_process_image_by_path(Machine&,int pid,const std::string& path);
 
 void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);
-// Loader access only. Never schedule guest or device work in this scope.
+// Only the scheduler selects a registered child for preload. Staging
+// still excludes all threads and never schedules guest or device work.
 class ProcessMemoryScope {
     Machine& machine;
     KernelObjects::AddressSpace& space;
 public:
-    ProcessMemoryScope(Machine&,int pid);
+    enum class Access {staging,preload};
+    ProcessMemoryScope(Machine&,int pid,Access access=Access::staging);
     ~ProcessMemoryScope();
     ProcessMemoryScope(const ProcessMemoryScope&)=delete;
     ProcessMemoryScope& operator=(const ProcessMemoryScope&)=delete;

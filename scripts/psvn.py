@@ -1352,7 +1352,7 @@ def translate_image(modules,folder,symbols,translator):
     return sources
 
 
-def process_loader(modules,bindings,parameters,process,systems,names,loader,symbols):
+def process_loader(modules,bindings,parameters,process,systems,names,loader,symbols,*,ordered_preload=False):
     # This function emits only private CPU image state. Registry and GPU
     # bootstrap belong to the shared console and must never run for a child.
     lines=[]
@@ -1366,12 +1366,20 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
     for field in ('capability','attribute'):
         if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')
     if parameters:lines.append(f'm.process_param={parameters[0]}u;')
+    preload={}
     for index,(image,metadata) in enumerate(modules):
         code=next(s for s in metadata['segments'] if s['flags']&1)
         symbol=symbols[index]
         lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
         lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
-        if index:lines.append(f'register_module_path(m,{index}u,"{metadata["firmware_path"]}",{str(metadata["lifecycle"]!="preload").lower()});')
+        if index:
+            path=metadata['firmware_path']
+            demand=metadata['lifecycle']!='preload'
+            registration=f'register_module_path(m,{index}u,"{path}",{str(demand).lower()});'
+            if ordered_preload and not demand:
+                if path in preload:raise ContentError('duplicate preload path')
+                preload[path]=registration
+            else:lines.append(registration)
         for i,s in enumerate(metadata['segments']):
             if not s['size']:
                 # A LOAD segment without memory (audiocodec, jpegencarm data) maps nothing.
@@ -1383,6 +1391,12 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
         for im in metadata['imports']:
             name=names.get((im['library'],im['nid']),'unresolved')
             lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    # 3.74 ModuleMgr 0x81003380 loads in table order. Register linked
+    # preloads in that order without renumbering AOT code or dependency IDs.
+    for path,*_ in PRELOAD_374:
+        registration=preload.pop(path.replace('/',':',1),None)
+        if registration:lines.append(registration)
+    if preload:raise ContentError('unknown linked preload path')
     for identifier,item in sorted(systems.items()):
         lines.append(f'{{static const uint32_t list[]={{{",".join(f"{i}u" for i in item["modules"])}}};register_system_module(m,{identifier:#x}u,{item["flags"]:#x}u,list,{len(item["modules"])}u);}}')
     for stub,target in sorted(bindings.items()):lines.append(f'm.bindings.emplace({stub}u,{target}u);')
@@ -1603,7 +1617,7 @@ def prepare(args,elf,info):
         child,targets=image_symbols(images,primary=False)
         discover_entries(images,links,[],directory,ROOT/'build/psvn-aot.exe')
         sources.extend('linked/'+name for name in translate_image(images,directory,targets,ROOT/'build/psvn-aot.exe'))
-        body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets)
+        body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets,ordered_preload=True)
         if sfo:
             fields,data=sfo
             body.insert(0,'namespace psvn {void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);}')

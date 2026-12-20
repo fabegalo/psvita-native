@@ -238,6 +238,8 @@ void register_module_path(Machine& machine,uint32_t index,const char* path,bool 
     if(late_image_load(machine)||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
        std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;}))throw Fault("invalid or late module path registration");
     paths.emplace(index,KernelObjects::ModulePath{path,demand});
+    auto& k=*machine.kernel_objects;
+    if(!demand&&k.memory_process!=1)k.processes.at(k.memory_process).preload_order.push_back(index);
 }
 void register_system_module(Machine& machine,uint32_t identifier,uint32_t flags,const uint32_t* list,uint32_t count){
     auto& paths=machine.kernel_objects->module_paths;
@@ -805,16 +807,23 @@ static bool has_other_applications(const KernelObjects& k){
 // AppMgr 3.74 0x81007012 recomputes audio after inserting the PID.
 // 0x810062b6 skips a running entry with +0x28 clear (0x81006e40).
 // Only the registered Shell routes audio until activation changes the list.
-static bool unchanged_audio_routing(const KernelObjects& k){
+static bool unchanged_audio_routing(const KernelObjects& k,bool bgm_query=false){
     if(!has_other_applications(k))return true;
     if(!k.path_launch||!k.path_launch->replied||!k.shell_pid||!k.running_applications[0]||
-       k.running_applications[0]->pid!=*k.shell_pid||k.running_applications[0]->flags!=1||
-       k.foreground!=std::array<int32_t,7>{*k.shell_pid,-1,-1,-1,0,-1,0})return false;
+       k.running_applications[0]->pid!=*k.shell_pid||k.running_applications[0]->flags!=1)return false;
+    // 0x81006df6..0x81006e5c also sets +0x5c to -1. Activation
+    // sets +0x28, but 0x810062bc skips negative BGM priorities until a
+    // separate acquisition. This does not imply unchanged audio routing.
+    const int pid=k.path_launch->staged_pid;
+    const bool preload=bgm_query&&k.path_launch->preload_thread;
+    const std::array<int32_t,7> expected=preload?std::array<int32_t,7>{*k.shell_pid,pid,pid,pid,0,-1,0}:
+        std::array<int32_t,7>{*k.shell_pid,-1,-1,-1,0,-1,0};
+    if(k.foreground!=expected)return false;
     for(size_t i=1;i<k.applications.size();++i){
         const auto& app=k.applications[i];const auto& entry=k.running_applications[i];
         if(i==k.path_launch->slot){
-            if(!app||!entry||app->type!=0x31||app->pid!=k.path_launch->staged_pid||
-               entry->pid!=app->pid||entry->id!=app->id||entry->flags)return false;
+            if(!app||!entry||app->type!=(preload?0x32u:0x31u)||app->pid!=pid||
+               entry->pid!=pid||entry->id!=app->id||entry->flags!=unsigned(preload))return false;
         }else if(app||entry)return false;
     }
     return true;
@@ -1361,10 +1370,11 @@ static void record_startup(std::ostream& out,const Machine& m){
     if(const auto& launch=kernel.path_launch;launch&&launch->startup){
         const auto& process=kernel.processes.at(launch->staged_pid);
         const auto& space=process.address_space;
-        out<<"\nappmgr_path4_staged_modules="<<std::dec<<space.modules.size()<<" entry=0x"<<std::hex<<launch->startup->entry
+        const bool selected=kernel.memory_process==launch->staged_pid;
+        out<<"\nappmgr_path4_staged_modules="<<std::dec<<(selected?m.modules:space.modules).size()<<" entry=0x"<<std::hex<<launch->startup->entry
            <<" priority=0x"<<launch->startup->priority<<" stack=0x"<<launch->startup->stack<<std::dec;
         if(auto it=m.threads.find(process.main_thread);it!=m.threads.end())
-            out<<" budget="<<budget_name(space.process_budget)<<" main_thread="<<it->first
+            out<<" budget="<<budget_name(selected?m.process_budget:space.process_budget)<<" main_thread="<<it->first
                <<" effective_priority="<<it->second.priority<<" dormant="<<(it->second.state==Thread::dormant)
                <<" instructions="<<it->second.cpu.instructions;
         if(process.appmgr_title_id)
@@ -1374,6 +1384,12 @@ static void record_startup(std::ostream& out,const Machine& m){
             out<<" app_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec<<" adopted="<<(app->pid==launch->staged_pid)
                <<" replied="<<launch->replied<<" child_launch_event="<<unsigned(app->pending_events[4])
                <<" shell_events="<<kernel.shell_events.size();
+        if(launch->preload_thread){
+            const auto& thread=m.threads.at(launch->preload_thread);
+            const auto& module=(selected?m.modules:space.modules).at(launch->preload_module);
+            out<<" preload_pid="<<launch->staged_pid<<" preload_thread="<<thread.id
+               <<" preload_entry=0x"<<std::hex<<module.entry<<std::dec<<" preload_instructions="<<thread.cpu.instructions;
+        }
     }
     out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
        <<" appmgr_running="<<std::count_if(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();})
@@ -1531,16 +1547,25 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
 }
-static KernelObjects::AddressSpace& loader_space(Machine& m,int pid){
+static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMemoryScope::Access access){
     auto& k=*m.kernel_objects;
     const auto process=k.processes.find(pid);
     if(pid<=1||process==k.processes.end())throw Fault("loader requires a registered secondary process");
     if(k.memory_process!=1||k.native_batch)throw Fault("process mapping requires a quiescent loader boundary");
-    for(const auto& [thread,owner]:k.thread_process)
-        if(owner==pid)throw Fault("cannot stage mappings for a process with guest threads");
+    if(access==ProcessMemoryScope::Access::staging){
+        for(const auto& [thread,owner]:k.thread_process)
+            if(owner==pid)throw Fault("cannot stage mappings for a process with guest threads");
+    }else{
+        const auto& launch=k.path_launch;
+        if(!launch||launch->staged_pid!=pid||!launch->activation_caller||
+           m.threads.at(launch->activation_caller).state!=Thread::waiting||
+           m.threads.at(process->second.main_thread).state!=Thread::dormant||
+           m.current!=(launch->preload_thread?launch->preload_thread:launch->activation_caller))
+            throw Fault("unrequested process preload mapping");
+    }
     return process->second.address_space;
 }
-ProcessMemoryScope::ProcessMemoryScope(Machine& m,int pid):machine(m),space(loader_space(m,pid)){
+ProcessMemoryScope::ProcessMemoryScope(Machine& m,int pid,Access access):machine(m),space(selected_space(m,pid,access)){
     space.exchange(machine);
     machine.kernel_objects->memory_process=pid;
 }
@@ -1696,7 +1721,9 @@ static void write_frame(const Machine& m){
     // Every guest thread: state, wake deadline, pc/lr and, when parked on a service, its import name.
     for(const auto& [id,thread]:threads){
         static constexpr const char* states[]={"ready","waiting","exited","dormant"};
-        const auto service=imports.find(thread.cpu.r[15]&~1u);
+        const auto owner=kernel_objects->thread_process.find(id);
+        const auto service=owner!=kernel_objects->thread_process.end()&&owner->second==kernel_objects->memory_process?
+            imports.find(thread.cpu.r[15]&~1u):imports.end();
         evidence<<std::dec<<"guest_thread="<<id<<" state="<<states[thread.state]<<" wake="<<thread.wake<<std::hex<<" priority=0x"<<thread.priority
                 <<" pc=0x"<<thread.cpu.r[15]<<" lr=0x"<<thread.cpu.r[14]<<" sp=0x"<<thread.cpu.r[13]
                 <<" service="<<(service!=imports.end()?service->second.name:std::string("-"))<<std::dec<<"\n";
@@ -1704,7 +1731,7 @@ static void write_frame(const Machine& m){
     // Threads parked on a kernel lwmutex or lwcond: the work area's owner, count and kernel waiter count.
     for(const auto& [id,waiter]:kernel_objects->lw_waiters){
         evidence<<std::dec<<"lw_waiter thread="<<id<<std::hex<<" cond=0x"<<waiter.cond_uid<<" work=0x"<<waiter.mutex_work<<" count="<<std::dec<<waiter.count;
-        if(auto owner=lwmutexes.find(waiter.mutex_work);owner!=lwmutexes.end())
+        if(auto owner=lwmutexes.find(waiter.mutex_work);owner!=lwmutexes.end()&&kernel_objects->memory_process==1)
             evidence<<" owner="<<read(waiter.mutex_work,4)<<" held="<<read(waiter.mutex_work+8,4)<<" waiters="<<read(waiter.mutex_work+4,4);
         evidence<<"\n";
     }
@@ -4418,7 +4445,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             std::array<uint32_t,8> state{};
             if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
             else{
-                if(!unchanged_audio_routing(k))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
+                if(!unchanged_audio_routing(k,true))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
                 // 0x810089d4 initializes 0x8107df84..8c to PID -1 and two 0xffff
                 // fields. Without a BGM owner the application lookup yields ID -1.
                 state={~0u,0xffff,0xffff,~0u};
@@ -4665,6 +4692,22 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             if(r[1]>256)result=0x80290001u;
             else{kernel_objects->display_merge_conf.fill(conf);kernel_objects->display_merge_configured=true;}
         }
+    }
+    else if(im.library==0x8af17416u&&im.nid==0x43631508u){
+        // sceAppMgrActivateApp, 3.74 0x8100988c, 0x8100356c. A second
+        // foreground application would require deactivation and resume.
+        auto& k=*kernel_objects;
+        if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
+        else if(!unchanged_audio_routing(k))fault(r[15],im.nid,"AppMgr concurrent activation not audited");
+        else if(auto slot=application_slot(*this,c,r[0])){
+            auto& launch=k.path_launch;
+            if(!launch||!launch->replied||launch->activation_caller||*slot!=launch->slot||
+               k.applications[*slot]->id!=r[0]||!threads.contains(current)||threads.at(current).state!=Thread::ready)
+                fault(r[15],im.nid,"AppMgr activation outside first Path4 creation");
+            launch->activation_caller=current;
+            threads.at(current).state=Thread::waiting;
+            service_redirected=true; // the native batch still owns the caller's image
+        }else result=0x80802012u;
     }
     else if(n=="_sceAppMgrLaunchAppByPath4"&&im.library==0x8af17416u&&im.nid==0x8fe4f651u){
         // AppMgr 3.74 0x81035918: copy the entire wrapper, then the bounded
@@ -5862,11 +5905,36 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     return true;
 }
 #undef PSVN_SERVICE_LOCALS
+// No waits, callbacks or deferred guest writes can escape the active
+// process. The first unverified kernel service stops at its actual import.
+static bool active_preload(const Machine& m,const Cpu& cpu){
+    const auto& k=*m.kernel_objects;
+    return k.path_launch&&k.path_launch->staged_pid==k.memory_process&&
+        k.path_launch->preload_thread==m.current&&m.current&&k.thread_process.at(m.current)==k.memory_process&&
+        &m.threads.at(m.current).cpu==&cpu;
+}
+// 3.74 LibKernel module_start 0x810011f8. Reuse the same HLE and
+// validate the library, NID and dispatch name before passing it the child.
+// No delayed writes, scheduling calls or device services are admitted.
+static bool private_preload_service(const Import& im){
+    if(im.library==0x2dd91812u)
+        return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
+               (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
+               (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam");
+    if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
+    return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
+}
 bool Machine::service_call(Cpu& c){
-    if(kernel_objects->memory_process!=1)throw Fault("guest service during process image staging");
+    if(kernel_objects->memory_process!=1&&!active_preload(*this,c))throw Fault("guest service during process image staging");
     auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
+    if(kernel_objects->memory_process!=1){
+        if(!private_preload_service(im))fault(r[15],im.nid,("process preload service not audited: "+n).c_str());
+        if(n=="sceKernelExitThread"&&std::any_of(kernel_objects->thread_end_waits.begin(),kernel_objects->thread_end_waits.end(),
+           [&](const auto& wait){return wait.second.target==current;}))
+            fault(r[15],im.nid,"preload worker has an unaudited thread-end waiter");
+    }
     // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
     // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
     // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
@@ -5893,9 +5961,12 @@ void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> argumen
 void Machine::finish_service(Cpu& c,uint32_t result){c.exclusive=false;c.r[0]=result;c.r[15]=c.r[14];service_redirected=true;}
 void gxm_display_step(Machine&,Cpu&);
 void Machine::dispatch(Cpu& c,unsigned budget){
-    if(kernel_objects->memory_process!=1)throw Fault("guest dispatch during process image staging");
+    if(kernel_objects->memory_process!=1&&!active_preload(*this,c))throw Fault("guest dispatch during process image staging");
     while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
+    if(kernel_objects->memory_process!=1&&
+       (c.r[15]==0xfffffffdu||c.r[15]==guest_return_address||c.r[15]==host_thread_address))
+        fault(c.r[15],c.r[0],"preload thread return or callback is not audited");
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
         complete_thread(*this,current,int(c.r[0]));return;
     }
@@ -6240,6 +6311,56 @@ static void prepare_path_launch(Machine& m){
     caller.state=Thread::ready;
     launch.replied=true;
 }
+static void start_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
+    auto& k=*m.kernel_objects;
+    const int pid=launch.staged_pid;
+    auto& process=k.processes.at(pid);
+    auto& app=*k.applications.at(launch.slot);
+    auto& caller=m.threads.at(launch.activation_caller).cpu;
+    constexpr uint32_t nid=0x43631508;
+    // AppMgr 0x81001286..0x810012b6 passes both development flags to
+    // ProcessMgr. Only the retail default-library path was prepared.
+    auto flag=[&](const char* key){auto it=k.registry.find(key);return it!=k.registry.end()&&it->second;};
+    if(flag("/DEVENV/TOOL/vsh_uses_gxmdbg")||!flag("/DEVENV/TOOL/use_default_lib")||
+       process.preload_order.empty()||process.preload_order.size()>15||!k.shell_pid||
+       k.display_owner[0]!=std::array<int,2>{-1,*k.shell_pid}||k.display_owner[1]!=k.display_owner[0])
+        m.fault(caller.r[15],nid,"unsupported preload policy or foreground for first activation");
+    const auto& order=process.preload_order;
+    const auto& space=process.address_space;
+    for(auto i:order){
+        auto& module=space.modules.at(i);
+        if(!module.dependency||module.uid||module.state!=ModuleState::mapped||space.module_paths.at(i).demand)
+            m.fault(caller.r[15],nid,"invalid process preload table");
+    }
+    auto first=std::find_if(order.begin(),order.end(),[&](size_t i){return space.modules.at(i).entry!=0;});
+    if(first==order.end())m.fault(caller.r[15],nid,"no preload entry prepared for activation");
+    const auto& module=space.modules.at(*first);
+    const uint32_t pc=module.entry&~1u;
+    if(pc<module.code_base||pc-module.code_base>=module.code_size||!module.execute)
+        m.fault(caller.r[15],nid,"preload entry outside the mapped AOT module");
+    // 0x8100e83c, 0x8100e8a4 and 0x81008198: selected app and previous
+    // rendering app now coincide. The Shell keeps the overlay plane.
+    app.type=(app.type&~0xfu)|2u;
+    k.running_applications[launch.slot]->flags=1;
+    k.display_owner.fill({pid,*k.shell_pid});
+    k.foreground={*k.shell_pid,pid,pid,pid,0,-1,0};
+    // Activation signals the AppMgr worker (0x8100e8be -> 0x8100e434).
+    // 0x8100e3e2 starts ProcessMgr. ModuleMgr 0x8100360c reverses
+    // the load list and uses a 16 KiB stack for this non-game program.
+    ProcessMemoryScope child(m,pid,ProcessMemoryScope::Access::preload);
+    m.modules.front().uid=m.next_id++;
+    for(auto i:order)m.modules.at(i).uid=m.next_id++;
+    for(auto it=order.begin();it!=first;++it){
+        auto& prior=m.modules.at(*it);prior.state=ModuleState::started;prior.references=1;
+    }
+    const int tid=m.next_id++;
+    auto thread=thread_context(m,tid,module.entry,0x4000,initial_priority(m,0x10000100));
+    m.modules.at(*first).state=ModuleState::starting;
+    k.thread_process.emplace(tid,pid);
+    m.threads.emplace(tid,std::move(thread));
+    launch.preload_module=*first;launch.preload_thread=tid;
+    m.native=[](Machine& machine,Cpu& cpu,unsigned budget){machine.dispatch(cpu,budget);};
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
@@ -6264,10 +6385,31 @@ static void run_ready(Machine& machine,unsigned budget){
         return;
     }
     if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
-    if(machine.kernel_objects->thread_process.at(selected)!=machine.kernel_objects->memory_process)
-        throw Fault("ready thread requires its own process mapping");
-    machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
-    if(auto& launch=machine.kernel_objects->path_launch;launch&&!launch->replied)prepare_path_launch(machine);
+    auto& k=*machine.kernel_objects;
+    const int owner=k.thread_process.at(selected);
+    machine.current=selected;
+    if(owner!=1){
+        if(!k.path_launch||k.path_launch->preload_thread!=selected||k.path_launch->staged_pid!=owner)
+            throw Fault("ready thread requires its own process mapping");
+        ProcessMemoryScope child(machine,owner,ProcessMemoryScope::Access::preload);
+        auto& thread=machine.threads.at(selected);
+        machine.native(machine,thread.cpu,budget);
+        if(thread.state==Thread::exited){
+            auto& module=machine.modules.at(k.path_launch->preload_module);
+            if(thread.exit_status){
+                module.state=ModuleState::failed;
+                machine.fault(thread.cpu.r[15],uint32_t(thread.exit_status),"process preload initializer failed");
+            }
+            module.state=ModuleState::started;module.references=1;
+            machine.fault(thread.cpu.r[15],uint32_t(module.uid),"first process preload initialized, next initializer not yet scheduled");
+        }
+        return;
+    }
+    machine.native(machine,machine.threads.at(selected).cpu,budget);
+    if(auto& launch=k.path_launch;launch){
+        if(!launch->replied)prepare_path_launch(machine);
+        else if(launch->activation_caller&&!launch->preload_thread)start_process_preload(machine,*launch);
+    }
 }
 void Machine::run(uint32_t entry,unsigned seconds){
     if(kernel_objects->memory_process!=1)throw Fault("process start during image staging");

@@ -3039,7 +3039,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.emmc_absent.emplace(std::set<std::string>{"userext"});
             check(open(0x9040)==0x80010013u,"a partition declared absent fails like a missing eMMC partition");
             blocked=false;try{open(0x9060);}catch(const Fault&){blocked=true;}check(blocked,"an undeclared partition stops instead of opening");
+            model_query.imports.emplace(0x3fe4,Import{0x3fe4,0xf2ff276e,0x8e7e11f2,"_sceIoGetstat"});
+            constexpr char preinstall[]="pd0:/data/test.bin",raw[]="sdstor0:int-lp-ign-pidata";
+            std::memcpy(model_query.ptr(0x90c0,sizeof preinstall,true),preinstall,sizeof preinstall);
+            std::memcpy(model_query.ptr(0x90e0,sizeof raw,true),raw,sizeof raw);
+            auto pd_stat=[&](){model_cpu.r[15]=0x3fe4;model_cpu.r[0]=0x90c0;model_cpu.r[1]=0x9700;model_cpu.r[2]=0x9100;model_query.service(model_cpu);return model_cpu.r[0];};
+            blocked=false;try{pd_stat();}catch(const Fault&){blocked=true;}check(blocked,"userext absence is not evidence for pd0");
+            k.emmc_absent->insert("pidata");
+            std::memset(model_query.ptr(0x9700,0x59,true),0xaa,0x59);
+            const std::array<uint8_t,0x58> zero_stat{};
+            check(pd_stat()==0x80010013u&&!std::memcmp(model_query.ptr(0x9700,0x58),zero_stat.data(),0x58)&&model_query.read(0x9758,1)==0xaa,
+                  "explicitly absent pidata leaves pd0 unmounted and copies exactly one zero stat");
+            check(open(0x90c0)==0x80010013u&&open(0x90e0)==0x80010013u,"pd0 and the raw partition use the same D14 declaration");
             k.emmc_absent.reset();
+            blocked=false;try{pd_stat();}catch(const Fault&){blocked=true;}check(blocked,"a console without a partition map cannot assume pd0 is absent");
             // ksceIoCreateMountEvent 0x810192e9 through VshBridge 0x81001fd9.
             model_query.imports.emplace(0x3fd0,Import{0x3fd0,0x35c5acd4,0x025ad398,"vshIoCreateMountEvent"});
             auto mount_event=[&](uint32_t mount,uint32_t flags){model_cpu.r[15]=0x3fd0;model_cpu.r[0]=mount;model_cpu.r[1]=flags;model_query.service(model_cpu);return model_cpu.r[0];};

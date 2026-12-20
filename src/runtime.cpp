@@ -347,7 +347,15 @@ static uint32_t empty_slot_error(Machine& m,Cpu& c,uint32_t nid,const char* slot
     if(!empty||!empty->contains(slot))m.fault(c.r[15],nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
     return 0x80010013u;
 }
+static uint32_t absent_partition_error(Machine& m,Cpu& c,uint32_t nid,const std::string& partition){
+    const auto& absent=m.kernel_objects->emmc_absent;
+    if(!absent)m.fault(c.r[15],nid,"console has no internal partition map (D14)");
+    if(!absent->contains(partition))m.fault(c.r[15],nid,("internal partition is not declared absent (D14): "+partition).c_str());
+    return 0x80010013u;
+}
 static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,const std::string& device){
+    // The IoFileMgr 3.74 mount record at 0x8101e05c binds pd0: to sdstor0:int-lp-ign-pidata.
+    if(device=="pd0")return absent_partition_error(m,c,nid,"pidata");
     if(released_mount_device(m,device))return 0x80010013u;
     const char* slot=device=="ux0"?"mcd":device=="gro0"?"gcd":nullptr;
     if(!slot)return std::nullopt;
@@ -4884,10 +4892,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         // IoFileMgr open (0x81001b29, 0x81016274, 0x81002cc0) passes it through. The generic VFS walk 0x81008b35 is not audited.
         const auto path=user_path(0);const std::string prefix="sdstor0:int-lp-ign-";
         if(path.rfind(prefix,0))fault(r[15],im.nid,("SdStor device name is not audited: "+path).c_str());
-        const auto partition=path.substr(prefix.size());
-        if(!kernel_objects->emmc_absent)fault(r[15],im.nid,"console has no internal partition map (D14)");
-        if(!kernel_objects->emmc_absent->contains(partition))fault(r[15],im.nid,("internal partition is not declared absent (D14): "+partition).c_str());
-        result=0x80010013u;
+        result=absent_partition_error(*this,c,im.nid,path.substr(prefix.size()));
     }
     else if((n=="_sceIoGetstat"||n=="_sceIoOpen"||n=="sceIoOpen")&&
             (user_path(0).starts_with("sa0:")||user_path(0).starts_with("vs0:"))){
@@ -4925,7 +4930,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         // No FIOS overlay is ever added in this runtime, so ksceFiosKernelOverlayResolveSync keeps the path.
         result=terminated?vfs_mkdir(*this,c,im.nid,path,r[1]):0x8002710bu;
     }
-    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&r[0]&&[&]{VfsPath target;return !parse_vfs_path(user_path(0),target)&&(writable_device(target.device)||target.device=="ux0"||target.device=="gro0"||released_mount_device(*this,target.device));}()){
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&r[0]&&[&]{VfsPath target;return !parse_vfs_path(user_path(0),target)&&(writable_device(target.device)||target.device=="ux0"||target.device=="gro0"||target.device=="pd0"||released_mount_device(*this,target.device));}()){
         // IoFileMgr 3.74 _sceIoOpen 0x81001b29: the path copy is limited to 0x400 bytes; r3 is never read.
         std::string path=io_path[0];bool terminated=io_terminated[0];
         result=terminated?vfs_open(*this,c,im.nid,path,r[1],r[2]):0x8002710bu;
@@ -5149,10 +5154,12 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         // IoFileMgr 3.74 0x81001fb5 zeroes a 0x58-byte stat and copies it out whatever the result. The mount walk 0x81004a30
         // returns 0x80010013 for a name with no mount. Handheld ux0 is sdstor0:xmc-lp-ign-userext (0x81018da8), gro0 is
         // sdstor0:gcd-lp-ign-gamero (0x8101de1c); an empty slot leaves them unmounted.
-        const auto path=user_path(0);const char* slot=!path.rfind("ux0:",0)?"mcd":!path.rfind("gro0:",0)?"gcd":nullptr;
-        const bool released=path.find(':')!=std::string::npos&&released_mount_device(*this,path.substr(0,path.find(':')));
-        VfsPath target;
-        if(!slot&&!parse_vfs_path(path,target)&&writable_device(target.device)&&!target.components.empty()){
+        const auto path=user_path(0);VfsPath target;
+        if(parse_vfs_path(path,target))fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
+        if(auto error=unmounted_media(*this,c,im.nid,target.device)){
+            if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
+            result=*error;
+        }else if(writable_device(target.device)&&!target.components.empty()){
             // D34: worker 0x81006874 walks every component (0x81004bb8 flag 3): a missing or read-refused entry is
             // 0x80010002, a file used as a directory 0x80010014. The zeroed stat is copied out on every result.
             // exFAT vop [14] 0x81009ead then fills it through exfat_stat (0x81006936 clears st_attr); st_private stays zero.
@@ -5168,13 +5175,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             }
             if(!result)exfat_stat(mount,*entry,stat.data());
             if(r[1])std::memcpy(ptr(r[1],0x58,true),stat.data(),0x58);
-        }
-        else if(!slot&&!released)fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
-        else{
-        if(!released&&(!kernel_objects->media_empty||!kernel_objects->media_empty->contains(slot)))fault(r[15],im.nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
-        if(r[1])std::memset(ptr(r[1],0x58,true),0,0x58);
-        result=0x80010013u;
-        }
+        }else fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
     }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
 #ifdef _WIN32

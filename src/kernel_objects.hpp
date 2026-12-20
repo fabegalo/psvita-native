@@ -257,7 +257,8 @@ struct KernelObjects {
     // 128..1023) and [0x8102e01c] (game fds 0..127), and the global control word 0x8103119c.
     // It has no host interface: nothing here opens a host socket or sends a packet.
     // `received` is a PF_ROUTE socket's receive queue (so+124): one record per routing message.
-    struct NetSocket {uint32_t owner;uint16_t type;std::string label;uint32_t domain=2;std::vector<std::vector<uint8_t>> received{};};
+    struct NetSocket {uint32_t owner;uint16_t type;std::string label;uint32_t domain=2;std::vector<std::vector<uint8_t>> received{};
+        bool icm_complete=false;}; // so+0x74 bit 0x4000, independent of a connected transport.
     // Interfaces are the ifnet list 0x8102ec20: module start attaches only the loopback (loopattach 0x81010a84,
     // static ifnet 0x8102ec30, "lo0", flags 0x8008 LOOPBACK|MULTICAST, down); drivers attach the others.
     // An interface keeps its in_ifaddr records (in_ifaddrhead 0x8102f428 order): address, destination
@@ -274,6 +275,7 @@ struct KernelObjects {
         // SceNetPs 3.74 global events (0x810332e8 + 0x68, stride 0x38).
         struct Event {std::optional<uint32_t> callback;uint64_t pending=0;};
         std::array<Event,3> events{};
+        uint32_t event_word=0; // Shared across callbacks at 0x810332e8 + 0x60.
         // SceNetPs 3.74 BSS block 0x8103320c, read and cleared by global control 0x22.
         std::array<uint8_t,0x44> control_report{};};
     NetStack net;

@@ -3631,6 +3631,31 @@ bool Machine::services_network(Cpu& c,ServiceCall& call){
                 }
             }
         }
+        // SceNetPs 3.74: 0x81008d12 -> 0x81005638 consumes one callback's pending bits.
+        // 0x81008d22 -> 0x81005690 merges them back without posting a notification.
+        else if(r[1]==0x10000002u||r[1]==0x20000005u){
+            if(r[3]>0x800)fault(r[15],r[3],"large SceNetPs control buffers depend on the unaudited pool headroom");
+            if(r[2]&&r[3])ptr(r[2],r[3]);
+            if(!r[2]||r[3]<32)result=uint32_t(-22);
+            else{
+                auto& net=kernel_objects->net;
+                const auto uid=read(r[2],4);
+                auto slot=std::find_if(net.events.begin(),net.events.end(),[&](const auto& e){return e.callback==uid;});
+                if(slot==net.events.end())result=uint32_t(-5);
+                else if(r[1]==0x10000002u){
+                    // 0x8100869c copies the complete input back, including unchanged fields and tail.
+                    ptr(r[2],r[3],true);
+                    write(r[2]+16,uint32_t(slot->pending),4);
+                    write(r[2]+20,uint32_t(slot->pending>>32),4);
+                    write(r[2]+24,net.event_word,4);
+                    slot->pending=0;result=0;
+                }else{
+                    slot->pending|=read(r[2]+16,4)|(uint64_t(read(r[2]+20,4))<<32);
+                    if(const auto word=read(r[2]+24,4))net.event_word=word;
+                    result=0;
+                }
+            }
+        }
         // Global 0x20000019 (0x81008ad2): len > 11 (-22), then kscePUIDtoGUID(0, word 0) (-22 when it fails) and
         // 0x810004c8 sets +0x50 of that thread's SceNetPs record, created on first use, to word 2 (any value); word 1 is
         // ignored. libnet's NID 0x9dbd2f60 sends {thread, 0, 0 or 1}; SceShell's NP worker threads exit when it fails.
@@ -3716,12 +3741,22 @@ bool Machine::services_network(Cpu& c,ServiceCall& call){
             }
         }
     }
-    else if(n=="sceNetSyscallIoctl"||n=="sceNetSyscallClose"){
+    else if(n=="sceNetSyscallIoctl"||n=="sceNetSyscallClose"||n=="sceNetSyscallIcmConnect"){
         // D36 SceNetPs 3.74 descriptor lookup 0x8100123c: fd >= 1024 (unsigned), an empty slot or a socket of
         // another pid (so+192) is -9. The abort bitmaps (-162/-163) are set only by abort calls, which stop.
         auto& net=kernel_objects->net;const uint32_t pid=process_id(*this,c);
         const auto socket=net.sockets.find(int(r[0]));
         if(r[0]>=0x400||socket==net.sockets.end()||socket->second.owner!=pid)result=uint32_t(-9);
+        else if(n=="sceNetSyscallIcmConnect"){
+            // 3.74 0x810062f0 -> 0x81007924. The driver list at 0x81033194 is populated by
+            // 0x810034b8, not by loopattach. With no driver, 0x81002544 returns zero at
+            // 0x810025b4 before the wait flag matters. There are no epoll watchers (0x81009930)
+            // or pending errors on the supported sockets. This does not bring an interface up.
+            if(std::any_of(net.interfaces.begin(),net.interfaces.end(),[](const auto& nic){return nic.name!="lo0";}))
+                fault(r[15],r[0],"SceNetPs ICM driver selection and wait are not audited");
+            socket->second.icm_complete=true;
+            result=0;
+        }
         else if(n=="sceNetSyscallClose"){
             // 0x810065b8 (no pool check) -> 0x810084e8: soclose runs the type-6 PRU_DETACH 0x81027e4e, which
             // frees only the pcb; 0x810010fc clears the slot and the caller's count. The P2P key and peer

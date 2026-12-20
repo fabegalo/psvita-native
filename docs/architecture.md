@@ -1532,6 +1532,16 @@ negative.
   - a NULL buffer;
   - buffers above 0x800 bytes;
   - a thread UID of another process.
+- **Global events.** On 3.74, control 0x10000002 (0x81005638) finds a
+  registered callback by UID, returns its pending 64-bit mask at offset 16 and
+  the shared word at offset 24, then clears only that mask. Control 0x20000005
+  (0x81005690) merges the mask and replaces the shared word only when nonzero.
+  Both require at least 32 bytes (-22) and an active registration (-5).
+- **ICM with no drivers.** sceNetSyscallIcmConnect (0x810062f0) looks up the
+  caller's socket and checks the driver list at 0x81033194. Loopback does not
+  register with this list. When empty, 0x81007984 marks the socket complete
+  without waiting, connecting a transport or configuring a link. Driver
+  selection and epoll notifications remain unsupported.
 - **Loopback interface.** Module start attaches only lo0 (loopattach
   0x81010a84), with flags 0x8008 and the interface down. Network drivers attach
   the others. The 'i' ioctls run ifioctl on any socket type, with no privilege

@@ -2929,7 +2929,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         }
         {
             // SceNetPs 3.74 global control 0x14: four random bytes for libnet's generator seed.
-            model_query.imports.emplace(0x3118,Import{0x3118,0xb2a5c920,0xea0c1b71,"sceNetSyscallControl"});
+            model_query.imports.emplace(0x3118,Import{0x3118,0x2cbed2c6,0xea0c1b71,"sceNetSyscallControl"});
             auto control=[&](uint32_t fd,uint32_t cmd,uint32_t buffer,uint32_t length){
                 model_cpu.r[15]=0x3118;model_cpu.r[0]=fd;model_cpu.r[1]=cmd;model_cpu.r[2]=buffer;model_cpu.r[3]=length;model_query.service(model_cpu);return model_cpu.r[0];};
             model_query.write(0x6390,0xaaaaaaaau,4);
@@ -2958,6 +2958,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(!event(116,true)&&!event(116)&&!slots[0].pending,"new registration may clear pending events");
                 slots[1].callback=117;slots[2].callback=118;
                 check(event(119)==uint32_t(-17)&&!event(116),"duplicate lookup precedes the three-slot limit");
+                constexpr uint32_t consume=0x10000002u,merge=0x20000005u,buf=0x9800;
+                slots[0].pending=3;slots[1].pending=1;
+                for(auto op:{consume,merge}){
+                    check(control(~0u,op,0,32)==uint32_t(-22)&&control(~0u,op,buf,31)==uint32_t(-22),
+                        "global event operations require a 32-byte input");
+                    model_query.write(buf,119,4);
+                    check(control(~0u,op,buf,32)==uint32_t(-5)&&slots[0].pending==3,"no slot for an unknown callback");
+                }
+                for(unsigned i=0;i<36;i+=4)model_query.write(buf+i,0x12340000+i,4);
+                model_query.write(buf,117,4);model_query.write(buf+16,4,4);
+                check(!control(~0u,merge,buf,32)&&slots[1].pending==0x1234001400000005ull&&model_query.read(buf+16,4)==4,
+                    "merge preserves both halves of the mask and does not copy out");
+                model_query.write(buf+24,0,4);
+                check(!control(~0u,merge,buf,32)&&!control(~0u,consume,buf,36)&&model_query.read(buf+16,4)==5&&
+                    model_query.read(buf+20,4)==0x12340014&&model_query.read(buf+24,4)==0x12340018&&
+                    !slots[1].pending&&slots[0].pending==3,"consume clears only the selected mask and zero cannot replace the shared word");
+                check(model_query.read(buf,4)==117&&model_query.read(buf+12,4)==0x1234000c&&model_query.read(buf+28,4)==0x1234001c&&
+                    model_query.read(buf+32,4)==0x12340020,"event reply preserves the caller's remaining input");
+                check(!control(~0u,consume,buf,32)&&!model_query.read(buf+16,4)&&!model_query.read(buf+20,4),"second read sees no pending bits");
+                model_query.write(buf,116,4);
+                check(!control(~0u,consume,buf,32)&&model_query.read(buf+16,4)==3&&model_query.read(buf+24,4)==0x12340018,
+                    "shared event word survives reads across callbacks");
+                k.net.event_word=0;
                 slots={};
             }
             {
@@ -2986,6 +3009,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto net_call=[&](Machine& m,Cpu& cpu,uint32_t address,uint32_t a,uint32_t b=0,uint32_t c2=0,uint32_t d=0){
                 cpu.r[15]=address;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c2;cpu.r[3]=d;m.service(cpu);return cpu.r[0];};
             auto socket=[&](uint32_t name,uint32_t domain,uint32_t type,uint32_t protocol){return net_call(model_query,model_cpu,0x3700,name,domain,type,protocol);};
+            model_query.imports.emplace(0x3730,Import{0x3730,0x2cbed2c6,0x8c3fbc87,"sceNetSyscallIcmConnect"});
+            auto icm=[&](uint32_t fd,uint32_t flags){return net_call(model_query,model_cpu,0x3730,fd,flags);};
             auto ioctl=[&](uint32_t fd,uint32_t cmd,uint32_t buffer){return net_call(model_query,model_cpu,0x3708,fd,cmd,buffer);};
             auto close=[&](uint32_t fd){return net_call(model_query,model_cpu,0x3710,fd);};
             auto stops=[&](auto call){bool stopped=false;try{call();}catch(const Fault&){stopped=true;}return stopped;};
@@ -3013,6 +3038,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(stops([&]{ioctl(128,0x802450c8u,0x6c20);})&&stops([&]{ioctl(128,0xc020720au,0x6c20);}),"unaudited socket ioctls stop");
             k.processes.emplace(2,KernelObjects::Process{});k.thread_process[model_query.current]=2;
             check(ioctl(128,0x802450c9u,0x6c20)==uint32_t(-9)&&close(128)==uint32_t(-9)&&k.processes.at(2).net->peers.empty(),"another process cannot use the descriptor");
+            check(icm(128,0x80)==uint32_t(-9)&&!k.net.sockets.at(128).icm_complete,"ICM cannot change another process's socket");
             check(socket(0x6c00,2,6,0)==131&&k.net.sockets.at(131).owner==2,"the fd table is shared by the console");
             k.processes.at(2).net.reset();
             check(ioctl(131,0x802450c9u,0x6c20)==uint32_t(-28),"the P2P ioctl needs the caller's context");
@@ -3024,6 +3050,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(k.net.interfaces.size()==1&&k.net.interfaces[0].name=="lo0"&&k.net.interfaces[0].flags==0x8008,"module start attaches only lo0, down");
                 const uint32_t udp=socket(0x6c00,2,2,0);
                 check(udp==132&&k.net.sockets.at(udp).type==2,"an AF_INET datagram socket takes the next fd");
+                check(icm(128,0)==uint32_t(-9)&&icm(~0u,0x80)==uint32_t(-9),"ICM rejects closed and out-of-range descriptors");
+                k.net.interfaces.push_back({"test0",0,2,1500});
+                check(stops([&]{icm(udp,0x80);})&&!k.net.sockets.at(udp).icm_complete,"driver-specific ICM behavior stops");
+                k.net.interfaces.pop_back();
+                check(!icm(udp,0x80)&&k.net.sockets.at(udp).icm_complete&&!icm(udp,0)&&
+                    k.net.interfaces[0].flags==0x8008&&k.net.routes.empty()&&k.net.sockets.at(udp).received.empty(),
+                    "without drivers ICM completes on this socket without a link, packets or routes");
                 std::memset(model_query.ptr(0x6c40,32,true),0,32);std::memcpy(model_query.ptr(0x6c40,4,true),"lo1",4);model_query.write(0x6c5c,0x5a5a5a5au,4);
                 check(ioctl(udp,0xc0206911u,0x6c40)==uint32_t(-6),"an unknown interface is -6");
                 model_query.write(0x6c40,0x00306f6cu,4);

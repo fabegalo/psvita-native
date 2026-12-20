@@ -181,12 +181,32 @@ with tempfile.TemporaryDirectory() as directory:
         assert (0x1069 in caller[1]['aot_discovery']['entries'])==expected
         assert 0x106d not in caller[1]['aot_discovery']['entries']
         assert 0x1070 not in caller[1]['aot_discovery']['entries']
+    def discover_record(data,pointers,omit,table,slot,entry):
+        data[:4]=bytes.fromhex('00487047') if omit!='unreached' else bytes.fromhex('704700bf')
+        data[16:24]=bytes.fromhex('7047704770477047')
+        for at,value in pointers.items():struct.pack_into('<I',data,at,value)
+        relocations=[(0x1000+a,v,'data') for a,v in pointers.items() if omit!='relocation' or a!=slot]
+        starts=[0x1001,0x1011,0x1013,0x1015,0x1017,0x1020]
+        if omit=='start':starts.remove(entry)
+        for i,start in enumerate(starts):
+            at=table+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x1001,data,relocations)
+        mod[1]['segments'][0]['program_header']=0
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[table,table+8*len(starts)])
+        # Exercise malformed records directly. Only reachability requires a scanner subprocess.
+        if omit not in ('','unreached'):
+            code=mod[1]['segments'][0]
+            refs={source:{target} for source,target,_ in relocations}
+            layout=psvn.executable_text(data,mod[1],code)
+            records=psvn.descriptor_callbacks(data,code,refs,layout)
+            return {pc for entries in records.values() for pc in entries}
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        return set(mod[1]['aot_discovery']['entries'])
     # Indexed driver classes: two read-only records in a reached pointer
     # array, a null callback before request_size and a sentinel just beyond it.
     for omit in ('','index','name','relocation','start','pair','mandatory','stubs','unreached'):
         data=bytearray(384)
-        data[:4]=bytes.fromhex('00487047') if omit!='unreached' else bytes.fromhex('704700bf')
-        data[16:24]=bytes.fromhex('7047704770477047')
         pointers={4:0x1020,32:0x1030,36:0x10a0}
         if omit=='pair':del pointers[36]
         for offset in (48,160):
@@ -202,17 +222,29 @@ with tempfile.TemporaryDirectory() as directory:
         if omit=='mandatory':del pointers[48+80]
         if omit=='stubs':pointers[48+76]=0x1011
         if omit=='name':data[272]=0
-        for at,value in pointers.items():struct.pack_into('<I',data,at,value)
-        relocations=[(0x1000+a,v,'data') for a,v in pointers.items() if omit!='relocation' or a!=48+96]
-        starts=[0x1001,0x1011,0x1013,0x1015,0x1017,0x1020]
-        if omit=='start':starts.remove(0x1013)
-        for i,start in enumerate(starts):struct.pack_into('<II',data,288+8*i,(start-0x1120-8*i)&0x7fffffff,1)
-        mod=image(0x1000,0x1001,data,relocations)
-        mod[1]['segments'][0]['program_header']=0
-        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[288,288+8*len(starts)])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
-        found=set(mod[1]['aot_discovery']['entries'])
+        found=discover_record(data,pointers,omit,288,144,0x1013)
         assert (0x1013 in found)==(not omit) and 0x1017 not in found, (omit,found)
+    # A fixed glyph class admits a null transform before the bounding box.
+    # Require a reachable descriptor and a text start for every non-null slot.
+    for omit in ('','index','size','tag','relocation','start','copy','unreached'):
+        data=bytearray(160)
+        struct.pack_into('<2I',data,32,16 if omit=='size' else 40,0 if omit=='tag' else 0x74657374)
+        pointers={4:0x1020,40:0x1011,44:0x1011,48:0x1013,56:0x1015,64:0x1017}
+        if omit=='copy':del pointers[48]
+        found=discover_record(data,pointers,omit,96,56,0x1015)
+        assert (0x1011 in found)==(not omit) and (0x1015 in found)==(not omit) and 0x1017 not in found, (omit,found)
+    # Render method and nested raster table must agree on the same format.
+    for omit in ('','name','format','relocation','start','render','unreached'):
+        data=bytearray(224)
+        struct.pack_into('<5I',data,32,2,64,0,0x10000,0x20000)
+        struct.pack_into('<I',data,68,0x74657374)
+        struct.pack_into('<I',data,96,0 if omit=='format' else 0x74657374)
+        pointers={4:0x1020,40:0x1080,72:0x1011,88:0x1060,100:0x1013,112:0x1015,120:0x1017}
+        data[128:133]=b'test\0'
+        if omit=='name':data[128]=0
+        if omit=='render':del pointers[72]
+        found=discover_record(data,pointers,omit,160,88,0x1015)
+        assert (0x1011 in found)==(not omit) and (0x1015 in found)==(not omit) and 0x1017 not in found, (omit,found)
     # A relocated shader in RX is not an inferred ARM function. Explicit
     # control-flow evidence still takes precedence over the data classification.
     shader=examples()[0]

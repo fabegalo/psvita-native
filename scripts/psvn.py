@@ -568,12 +568,20 @@ def executable_text(image,metadata,code):
 
 
 def descriptor_callbacks(image,code,refs,layout=None):
-    """Find repeated named records with relocated callback arrays."""
+    """Find structured records with relocated callback arrays."""
     base=code['address']
     data=memoryview(image)[code['offset']:code['offset']+code['filesz']]
     def single(slot):
         values=refs.get(slot)
         return next(iter(values)) if values and len(values)==1 else None
+    def named_module(address,words):
+        # 32-bit FT_Module_Class header shared by drivers and renderers.
+        _,size,name,version,requires,interface=words[:6]
+        if not size or size&3 or not version or not requires:return False
+        if single(address+8)!=name or not layout[0]<=name<base+len(data):return False
+        label,zero,_=bytes(data[name-base:name-base+64]).partition(b'\0')
+        if not zero or not label or not all(32<=c<127 for c in label):return False
+        return not interface or single(address+20)==interface
     def driver(address):
         # FreeType 2.4.12 ftdriver.h, 32-bit FT_CONFIG_OPTION_OLD_INTERNALS.
         # The public ABI places three object sizes between two callback groups.
@@ -581,17 +589,37 @@ def descriptor_callbacks(image,code,refs,layout=None):
         if not layout or address is None or address&3 or not layout[0]<=address<=base+len(data)-104:return None
         if address+8 not in refs:return None
         words=struct.unpack_from('<26I',data,address-base)
-        flags,size,name,version,requires,interface=words[:6]
-        if not flags&1 or not version or not requires or not all(v and not v&3 for v in (size,*words[9:12])):return None
-        if single(address+8)!=name or not layout[0]<=name<base+len(data):return None
-        label,zero,_=bytes(data[name-base:name-base+64]).partition(b'\0')
-        if not zero or not label or not all(32<=c<127 for c in label):return None
-        if interface and single(address+20)!=interface:return None
+        if not words[0]&1 or not named_module(address,words):return None
+        if not all(v and not v&3 for v in words[9:12]):return None
         # Require both legacy size stubs and load_glyph. The other
         # callbacks are optional, including the one preceding request_size.
         if not all(words[18:21]):return None
+        return indexed_callbacks(address,words,(6,7,8,*range(12,26)))
+    def renderer(address):
+        # FT_Renderer_Class (ftrender.h) and its FT_Raster_Funcs (ftimage.h)
+        # agree on the format. Require both records and their render callbacks.
+        if address&3 or address in refs or address+4 in refs:return None
+        words=struct.unpack_from('<15I',data,address-base)
+        if words[0]!=2 or not named_module(address,words) or not words[10]:return None
+        raster=single(address+56)
+        if raster!=words[14] or raster&3 or not layout[0]<=raster<=base+len(data)-24:return None
+        methods=struct.unpack_from('<6I',data,raster-base)
+        if not words[9].to_bytes(4,'big').isalpha() or methods[0]!=words[9] or not methods[4]:return None
+        render=indexed_callbacks(address,words,(6,7,8,10,11,12,13))
+        draw=indexed_callbacks(raster,methods,range(1,6))
+        if render and draw:return render+draw
+    def glyph(address):
+        # FreeType ftrender.h, 32-bit FT_Glyph_Class: size, format FourCC,
+        # then six callbacks. Require init, done, copy and bounding box.
+        if address&3 or address in refs or address+4 in refs:return None
+        words=struct.unpack_from('<8I',data,address-base)
+        if words[0]<20 or words[0]&3 or not words[1].to_bytes(4,'big').isalpha():return None
+        if not all(words[2:5]) or not words[6]:return None
+        return indexed_callbacks(address,words,range(2,8))
+    def indexed_callbacks(address,words,indices):
+        # Never infer a callback from a nonzero scalar or an interior label.
         functions=[]
-        for index in (6,7,8,*range(12,26)):
+        for index in indices:
             pc=words[index];slot=address+4*index
             if not pc and slot not in refs:continue
             if single(slot)!=pc or not pc&1 or pc>=layout[0] or pc&~1 in refs:return None
@@ -618,6 +646,13 @@ def descriptor_callbacks(image,code,refs,layout=None):
             return offset
     offsets={};result={}
     for slot in refs:
+        if layout and layout[0]+8<=slot<=base+len(data)-24:
+            if slot<=base+len(data)-52 and slot+32 in refs:
+                functions=renderer(slot-8)
+                if functions:result[slot-8]=functions
+            if slot+4 in refs and slot+8 in refs:
+                functions=glyph(slot-8)
+                if functions:result[slot-8]=functions
         if slot+4 not in refs:continue
         first=single(slot)
         if first is None or first&3 or not base<=first<=base+len(data)-16:continue

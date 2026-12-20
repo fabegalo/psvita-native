@@ -3288,6 +3288,28 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(n=="sceKernelGetThreadId")result=current;
     else if(n=="sceKernelGetProcessId")result=process_id(*this,c);
+    else if(n=="sceIoSetPriorityForSystem"||n=="sceIoGetPriorityForSystem"){
+        // IoFileMgr 3.74 0x810181d8/0x8101821c checks access before translating
+        // the process UID. The two ioctls in 0x81011bd0 read and rewrite the
+        // per-open record (+0x34, 0x810085b2/0x81008576), not the thread default.
+        const auto access=syscall_access_level(*this,c,im.nid)&0x30;
+        const uint32_t pid=process_id(*this,c);
+        auto configure=[&](auto& handle){
+            if(handle.owner!=pid)result=0xc0010009u;
+            else if(n=="sceIoGetPriorityForSystem"){
+                if(!handle.priority)fault(r[15],r[0],"initial file priority derivation is not audited");
+                result=*handle.priority;
+            }else if(access)fault(r[15],im.nid,"game I/O priority requires the caller's ThreadMgr flag");
+            else if(r[1]>15)result=0x80010016u;
+            else handle.priority=r[1];
+        };
+        auto& k=*kernel_objects;
+        if(access==0x30)result=0x80010058u;
+        else if(auto it=k.asset_handles.find(int(r[0]));it!=k.asset_handles.end())configure(it->second);
+        else if(auto it=k.writable_handles.find(int(r[0]));it!=k.writable_handles.end())configure(it->second);
+        else if(k.directory_handles.contains(int(r[0])))fault(r[15],r[0],"directory I/O priority is not audited");
+        else result=0xc0010009u;
+    }
     else if(n=="sceIoSetThreadDefaultPriorityForSystem"||n=="sceIoGetThreadDefaultPriorityForSystem"){
         // IoFileMgr 3.74 0x8101819c / 0x81011a34: ordinary guest thread state, then ACMgr capability bits 2/3.
         const auto& capability=kernel_objects->processes.at(int(process_id(*this,c))).capability;

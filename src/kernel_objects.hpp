@@ -218,7 +218,7 @@ struct KernelObjects {
     };
     std::map<std::string,SystemFile> sa0,vs0,pd0_data;
     uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0;
-    struct ReadHandle {const SystemFile* file;uint32_t owner;uint64_t* bytes_read;int64_t position=0;};
+    struct ReadHandle {const SystemFile* file;uint32_t owner;uint64_t* bytes_read;int64_t position=0;std::optional<uint32_t> priority{};};
     std::map<int,ReadHandle> asset_handles;
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
@@ -245,6 +245,7 @@ struct KernelObjects {
     // registered/locked mirror file[0x27]/file[0x26] of the flock core 0x81003214; locked stays unknown until a lock call succeeds.
     // `device` names the writable mount (ur0 or vd0) that `key` belongs to.
     struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
+        std::optional<uint32_t> priority{};
         std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
     // IoFileMgr 3.74 directory descriptors (sceIoDopen) on an exFAT writable mount: the directory's entry key, the exFAT

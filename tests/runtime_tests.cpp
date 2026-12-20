@@ -2713,6 +2713,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!stat()&&io.read(0x1108,4)==3&&open(2)==0x8001001eu,"pd0 assets have read-only stat and open semantics");
         path("pd0:data/systembgm/test.at9");asset=open(1);
         check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==2,"pd0 descriptors count only installed data bytes");
+        auto set_priority=[&](uint32_t fd,uint32_t priority){return call("sceIoSetPriorityForSystem",0x27373135,fd,priority);};
+        auto get_priority=[&](uint32_t fd){return call("sceIoGetPriorityForSystem",0xef5432ed,fd);};
+        auto& io_access=k.processes.at(1).capability;
+        io_access.emplace();io_access->at(0)=0x30;
+        check(set_priority(0,14)==0x80010058u&&get_priority(asset)==0x80010058u,"I/O access check precedes descriptor lookup");
+        io_access->at(0)=0x40;
+        const auto sibling=open(1);
+        blocked=false;try{get_priority(sibling);}catch(const Fault&){blocked=true;}
+        check(blocked&&!set_priority(asset,14)&&!set_priority(sibling,0)&&get_priority(asset)==14&&!get_priority(sibling),
+              "priority is explicit and independent across two opens of the same asset");
+        check(!set_priority(sibling,15)&&set_priority(sibling,16)==0x80010016u&&get_priority(sibling)==15,
+              "a failed priority update preserves the previous level");
+        check(!call("sceIoClose",0xc70b8886,sibling)&&get_priority(sibling)==0xc0010009u&&set_priority(sibling,16)==0xc0010009u,
+              "closed file UID conversion fails before range validation");
         check(!call("sceIoClose",0xc70b8886,asset),"close pd0 resource");
         path("pd0:data/missing.at9");
         check(stat()==0x80010002u&&!io.read(0x1108,4),"an absent file on mounted pd0 clears the stat");

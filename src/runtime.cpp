@@ -827,10 +827,10 @@ static std::optional<size_t> application_slot(Machine& m,Cpu& c,uint32_t id){
     if(shell&&(selector==-5||selector==-6))return 0;
     return {};
 }
-// AppMgr 3.74 user wrappers copy at most 32 bytes, including the terminator.
-static bool copy_application_name(Machine& m,uint32_t address,std::string& name){
+// AppMgr 3.74 wrappers use ksceKernelStrncpyFromUser. The limit includes the terminator.
+static bool copy_application_name(Machine& m,uint32_t address,std::string& name,unsigned limit=0x20){
     if(!address)return true;
-    for(unsigned i=0;i<0x20;i++){
+    for(unsigned i=0;i<limit;i++){
         auto byte=m.read(address+i,1);
         if(!byte)return true;
         name+=char(byte);
@@ -1322,6 +1322,13 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     if(!kernel.sa0.empty())out<<"sa0_files="<<kernel.sa0.size()<<" asset_handles="<<kernel.asset_handles.size()<<" sa0_bytes_read="<<kernel.sa0_bytes_read<<"\n";
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
+    if(const auto& launch=kernel.path_launch;launch&&launch->startup){
+        const auto& space=kernel.processes.at(launch->staged_pid).address_space;
+        out<<"\nappmgr_path4_staged_modules="<<std::dec<<space.modules.size()<<" entry=0x"<<std::hex<<launch->startup->entry
+           <<" priority=0x"<<launch->startup->priority<<" stack=0x"<<launch->startup->stack<<std::dec;
+        if(auto& app=kernel.applications[launch->slot];app)
+            out<<" reserved_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec;
+    }
     out<<"\nappmgr_applications="<<std::count_if(kernel.applications.begin(),kernel.applications.end(),[](auto& app){return app.has_value();})
        <<" appmgr_running="<<std::count_if(kernel.running_applications.begin(),kernel.running_applications.end(),[](auto& app){return app.has_value();})
        <<" shell_pid="<<(kernel.shell_pid?std::to_string(*kernel.shell_pid):"none")
@@ -4571,6 +4578,36 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else{kernel_objects->display_merge_conf.fill(conf);kernel_objects->display_merge_configured=true;}
         }
     }
+    else if(n=="_sceAppMgrLaunchAppByPath4"&&im.library==0x8af17416u&&im.nid==0x8fe4f651u){
+        // AppMgr 3.74 0x81035918: copy the entire wrapper, then the bounded
+        // strings and optional 0x80-byte argument before checking permissions.
+        ptr(r[3],0x20);
+        const auto extra=read(r[3],4),flags=read(r[3]+4,4),params=read(r[3]+8,4);
+        std::string path,name,additional;
+        if(!copy_application_name(*this,r[0],path,0x124)||!copy_application_name(*this,r[1],name)||
+           !copy_application_name(*this,extra,additional,0x400))result=0x8002710bu;
+        else{
+            if(params)ptr(params,0x80);
+            auto& k=*kernel_objects;const int pid=int(process_id(*this,c));
+            const auto auth=k.processes.at(pid).auth_id;
+            if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
+            // 0x8100cea4..0x8100ceea: IsSceShell, registered shell PID,
+            // three permitted flag bits and the option's maximum value.
+            if(pid<0||!(pid&1)||!registered_shell(k,pid))result=0x8080201fu;
+            else if((flags&~7u)||(params&&read(params+0x68,4)>0x6du))result=0x80802002u;
+            else{
+                if(path.empty()||name.empty()||extra||r[2]||flags||params||has_other_applications(k))
+                    fault(r[15],im.nid,"AppMgr Path4 launch variant not yet audited");
+                if(!k.prepared_images.contains(path))
+                    fault(r[15],im.nid,"AppMgr Path4 requires the exact offline --firmware-process image");
+                if(k.path_launch||!threads.contains(current)||threads.at(current).state!=Thread::ready)
+                    fault(r[15],im.nid,"AppMgr Path4 requires a single ready caller");
+                k.path_launch=KernelObjects::PathLaunch{current,r[15],im.nid,std::move(path),std::move(name),0,{}};
+                threads.at(current).state=Thread::waiting;
+                service_redirected=true; // no launch result until the application actually starts
+            }
+        }
+    }
     else if(n=="_sceAppMgrDeclareShellProcess2"){
         // AppMgr 3.74 0x8103566c copies the ignored option before the bounded name and permission check.
         ptr(r[1],8);std::string name;
@@ -5897,6 +5934,52 @@ void expire_timers(Machine& machine){
         }
     }
 }
+static KernelObjects::Startup process_startup(Machine& m,uint32_t entry){
+    // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
+    KernelObjects::Startup startup{entry};
+    const auto process_param=m.process_param;
+    if(process_param&&m.read(process_param+4,4)==0x32505350u&&m.read(process_param,4)>=0x1c){
+        // ModuleMgr 3.74 0x81003a9e/0x81003bbe takes PSP2 +0xc once at load.
+        // ProcessMgr 0x81001a44 passes the process field as the fifth argument.
+        const auto size=m.read(process_param,4);
+        if(size>=0x34||(size>=0x20&&!(size&3)))
+            m.kernel_objects->processes.at(m.kernel_objects->memory_process).compiled_sdk=m.read(process_param+12,4);
+        if(auto value=m.read(process_param+0x14,4))startup.priority=m.read(value,4);
+        if(auto value=m.read(process_param+0x18,4))startup.stack=m.read(value,4);
+    }
+    return startup;
+}
+// The calling module can still own native references during a service.
+// Only the scheduler may select another image once that batch has ended.
+static void prepare_path_launch(Machine& m){
+    auto& k=*m.kernel_objects;auto& launch=*k.path_launch;
+    if(k.native_batch||launch.caller!=m.current||m.threads.at(m.current).state!=Thread::waiting||launch.staged_pid)
+        m.fault(launch.pc,launch.nid,"invalid AppMgr Path4 scheduling boundary");
+    // 0x810033d8..0x81003550 scans the 20 slots for the first free
+    // entry. Only the first launch from the sole shell is audited here.
+    // 0x8100b824..0x8100b8b6 stores the name, status 0x300 | 1 and
+    // the even application ID in +0x578 until a process is adopted.
+    auto free=std::find(k.applications.begin(),k.applications.end(),std::nullopt);
+    if(free==k.applications.end()||has_other_applications(k))
+        m.fault(launch.pc,launch.nid,"AppMgr Path4 concurrent launch is not implemented");
+    const auto slot=size_t(free-k.applications.begin());
+    const uint32_t id=(k.application_generation<<16)|uint32_t((slot+1)*2);
+    KernelObjects::Application pending{id,0x301,int(id),launch.name,{}};
+    // Keep an internal staging key distinct from the guest-visible slot.
+    // Publish neither a slot nor a generation if the image cannot be read.
+    const int pid=m.next_id;
+    stage_process_image_by_path(m,pid,launch.path);
+    try{
+        ProcessMemoryScope child(m,pid);
+        launch.startup=process_startup(m,m.modules.front().entry);
+    }catch(...){k.processes.erase(pid);throw;}
+    launch.staged_pid=pid;
+    launch.slot=slot;
+    ++m.next_id;
+    *free=std::move(pending);
+    k.application_generation=(k.application_generation+1)&0x7fff;
+    m.fault(launch.pc,launch.nid,"AppMgr Path4 image staged and application reserved, process startup not implemented");
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
@@ -5922,24 +6005,15 @@ static void run_ready(Machine& machine,unsigned budget){
     }
     if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
+    if(machine.kernel_objects->path_launch)prepare_path_launch(machine);
 }
 void Machine::run(uint32_t entry,unsigned seconds){
     if(kernel_objects->memory_process!=1)throw Fault("process start during image staging");
-    // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
-    uint32_t main_priority=0x10000100,main_stack=1024*1024;
-    if(process_param&&read(process_param+4,4)==0x32505350u&&read(process_param,4)>=0x1c){
-        // ModuleMgr 3.74 0x81003a9e/0x81003bbe takes PSP2 +0xc once at load.
-        // ProcessMgr 0x81001a44 passes the process field as the fifth argument.
-        const auto size=read(process_param,4);
-        if(size>=0x34||(size>=0x20&&!(size&3)))
-            kernel_objects->processes.at(1).compiled_sdk=read(process_param+12,4);
-        if(auto value=read(process_param+0x14,4))main_priority=read(value,4);
-        if(auto value=read(process_param+0x18,4))main_stack=read(value,4);
-    }
+    const auto startup=process_startup(*this,entry);
     // The process image and its preloaded modules are loaded before the main thread starts;
     // demand modules receive their UID when an original request loads them.
     for(size_t index=0;index<modules.size();index++)if(!modules[index].uid&&!(modules[index].dependency&&demand_module(*this,index)))modules[index].uid=next_id++;
-    create_thread(entry,main_stack,initial_priority(*this,main_priority),1);
+    create_thread(entry,startup.stack,initial_priority(*this,startup.priority),1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
     for(size_t index=0;index<modules.size();index++)if(auto& module=modules[index];module.dependency&&!demand_module(*this,index)){
         module.state=ModuleState::starting;

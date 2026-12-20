@@ -144,6 +144,66 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
+    for(bool broken:{true,false}){
+        Machine m;auto& k=*m.kernel_objects;
+        m.map(0x1000,4096,6);
+        m.modules.push_back(Module{"caller",0x3001,{}});
+        m.imports.emplace(0x3000,Import{0x3000,0x8af17416,0x8fe4f651,"_sceAppMgrLaunchAppByPath4"});
+        constexpr char path[]="vs0:vsh/example/owned.self";
+        std::memcpy(m.ptr(0x1100,sizeof(path),true),path,sizeof(path));
+        std::memcpy(m.ptr(0x1300,6,true),"OWNED",6);
+        k.processes.at(1).auth_id=0x2800000000000001ull;
+        Cpu c;
+        auto invoke=[&](uint32_t address=0x1100){
+            c.r[15]=0x3001;c.r[0]=address;c.r[1]=0x1300;c.r[2]=0;c.r[3]=0x1400;
+            check(m.service(c),"Path4 import handled");return c.r[0];
+        };
+        std::memset(m.ptr(0x1600,0x124,true),'X',0x124);
+        check(invoke(0x1600)==0x8002710bu&&invoke()==0x8080201fu,"bounded copy precedes shell registration check");
+        k.shell_pid=1;k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
+        m.write(0x1404,8,4);check(invoke()==0x80802002u,"Path4 rejects unknown flag bits");
+        m.write(0x1404,0,4);m.write(0x1408,0x1500,4);m.write(0x1568,0x6e,4);
+        check(invoke()==0x80802002u,"Path4 bounds the copied option");
+        m.write(0x1408,0,4);
+        bool stopped=false;
+        try{invoke();}catch(const Fault&){stopped=true;}
+        check(stopped&&!k.path_launch&&k.processes.size()==1&&!k.applications[1]&&!k.application_generation,
+              "missing offline image cannot queue a launch or consume a slot");
+        auto load_child=[](Machine& g){
+            g.map(0x1000,4096,6);g.map(0x3000,4096,5);
+            g.process_param=0x1100;g.write(0x1100,0x34,4);g.write(0x1104,0x32505350,4);
+            g.write(0x110c,0x03740011,4);g.write(0x1118,0x1130,4);g.write(0x1130,0x18000,4);
+            g.modules.push_back(Module{"new",0x3001,{}});
+            auto& main=g.modules[0];main.code_base=0x3000;main.code_size=4;
+            main.execute=[](Machine&,Cpu&,unsigned){check(false,"unstarted process cannot execute");};
+        };
+        if(broken)register_process_image(m,path,[](Machine& g){g.map(0x1000,4096,6);});
+        else register_process_image(m,path,load_child);
+        m.native=[](Machine& g,Cpu& cpu,unsigned budget){g.dispatch(cpu,budget);};
+        auto& shell=m.modules.front();shell.code_base=0x3000;shell.code_size=4;
+        shell.execute=[](Machine& g,Cpu& cpu,unsigned){
+            cpu.r[0]=0x1100;cpu.r[1]=0x1300;cpu.r[2]=0;cpu.r[3]=0x1400;
+            check(g.service(cpu)&&g.kernel_objects->processes.size()==1,"no image swap within native batch");
+            g.write(0x1100,'X',1);
+        };
+        stopped=false;try{m.run(0x3001,2);}catch(const Fault&){stopped=true;}
+        if(broken){
+            check(stopped&&k.path_launch&&!k.path_launch->startup&&k.memory_process==1&&k.processes.size()==1&&
+                  !k.application_generation&&!k.applications[1]&&m.read(0x1100,1)=='X',
+                  "invalid staged image leaves shell memory intact and consumes no application slot");
+            continue;
+        }
+        check(stopped&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="OWNED"&&
+              k.path_launch->startup->stack==0x18000&&k.path_launch->startup->entry==0x3001&&
+              k.processes.at(k.path_launch->staged_pid).compiled_sdk==0x03740011&&!k.processes.at(1).compiled_sdk,
+              "scheduler stages the copied path with the new process parameters");
+        check(k.memory_process==1&&m.threads.size()==1&&m.threads.at(1).state==Thread::waiting&&
+              m.threads.at(1).cpu.r[15]==0x3001&&m.threads.at(1).cpu.r[0]==0x1100&&!k.running_applications[1],
+              "pending launch returns no fake result or foreground transition");
+        check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==4&&k.applications[1]->pid==4&&
+              k.applications[1]->type==0x301&&k.applications[1]->name=="OWNED"&&k.application_generation==1,
+              "first non-shell reservation is an even provisional ID, not a running process");
+    }
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
     accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();
     counted_module.state=ModuleState::started;counted_module.code_base=0x1000;counted_module.code_size=4;

@@ -169,6 +169,15 @@ struct KernelObjects {
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
+    struct Startup {uint32_t entry,priority=0x10000100,stack=1024*1024;};
+    // Copied syscall inputs survive the return from the native batch. The
+    // private image is not a running application or a foreground owner.
+    struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
+        int staged_pid=0;std::optional<Startup> startup;size_t slot=0;};
+    std::optional<PathLaunch> path_launch;
+    // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
+    // (0x81003246) without consuming a generation.
+    uint32_t application_generation=0;
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
     std::optional<uint8_t> bt_boot_configuration;

@@ -2277,6 +2277,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "RegMgr normalizes flagged errors at both inclusive bounds");
     }
     {
+        Machine history;history.map(0x1000,4096,6);Cpu cpu;
+        history.imports.emplace(0x3000,Import{0x3000,0x5cd2cad1,0xb94daa2f,"_sceErrorHistorySetDefaultFormat"});
+        auto set=[&](uint32_t in){cpu.r[15]=0x3000;cpu.r[14]=0x4000;cpu.r[0]=in;history.service(cpu);return cpu.r[0];};
+        auto& format=history.kernel_objects->error_history_format;
+        check(set(0)==0x80010016u&&!format,"null error history format");
+        history.write(0x1100,0x12345678,4);history.write(0x1104,1,4);
+        check(!set(0x1100)&&format==0x12345678u,"history format copied from the guest");
+        history.write(0x1100,0,4);
+        for(auto flag:{0u,2u,3u,0x80000001u}){
+            history.write(0x1104,flag,4);
+            check(set(0x1100)==0x80010016u&&format==0x12345678u,"invalid history flags preserve the last format");
+        }
+        history.write(0x1104,1,4);
+        check(!set(0x1100)&&format==0u,"zero is a valid replacement history format");
+    }
+    {
         Machine console;console.map(0x1000,4096,6);Cpu cpu;
         console.imports.emplace(0x3000,Import{0x3000,0xd473f968,0x6e283e2e,"_sceKernelGetOpenPsId"});
         auto get=[&](uint32_t out){cpu.r[15]=0x3000;cpu.r[14]=0x4000;cpu.r[0]=out;console.service(cpu);return cpu.r[0];};

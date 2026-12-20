@@ -3285,6 +3285,17 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
     // AppMgr 3.74 0x81032044 -> 0x81014cfc calls ksceSblACMgrIsDevelopmentMode (ACMgr 0x81000b8c) with no caller check.
     else if(n=="sceAppMgrIsDevelopmentMode")result=(kernel_objects->dip_switches[159/32]>>(159%32))&1u;
+    else if(im.library==0x5cd2cad1u&&im.nid==0xb94daa2fu){
+        // _sceErrorHistorySetDefaultFormat, SceError 3.74 0x81000ce0 -> 0x81000768.
+        // Copy both words before checking the flag. Only bit 0 is defined and required.
+        if(!r[0])result=0x80010016u;
+        else{
+            std::array<uint32_t,2> format;
+            std::memcpy(format.data(),ptr(r[0],sizeof format),sizeof format);
+            if(format[1]!=1)result=0x80010016u;
+            else{kernel_objects->error_history_format=format[0];result=0;}
+        }
+    }
     else if(im.library==0xd473f968u&&im.nid==0x6e283e2eu){
         // SblSsMgr 3.74 snapshots KBL+0x70 at 0x81003100. The user stub
         // 0x81003b38 copies all 16 bytes, with no alignment requirement.

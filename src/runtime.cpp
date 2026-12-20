@@ -1495,8 +1495,39 @@ static void load_assets(std::map<std::string,KernelObjects::SystemFile>& files,c
 #endif
 }
 
+void FrontPointer::release(KernelObjects& k,uint64_t now){
+    if(owner<0)return;
+    if(auto it=k.processes.find(owner);it!=k.processes.end()){
+        auto& ring=it->second.touch_rings[0];
+        ring.samples[ring.next]={now};
+        ring.next=(ring.next+1)%64;
+    }
+    owner=-1;
+}
+void FrontPointer::update(KernelObjects& k,uint64_t now,bool press,int x,int y,int width,int height){
+    // AppMgr activation selects the application while Shell keeps its overlay.
+    const int pid=k.foreground[1]>0?k.foreground[1]:k.foreground[0]>0?k.foreground[0]:1;
+    if(press||owner!=pid)release(k,now);
+    if(!press&&owner<0)return;
+    const auto it=k.processes.find(pid);
+    if(it==k.processes.end()||width<=0||height<=0||x<0||x>=width||y<0||y>=height||
+       !(it->second.touch_sampling_mask&1)||!(it->second.active_touch_regions[0]&1)){
+        release(k,now);
+        return;
+    }
+    if(press){owner=pid;id=(id+1)&0x7f;}
+    // StretchDIBits uses the full client rectangle. Map both endpoints to
+    // the same inclusive PCH-1000 panel bounds returned by GetPanelInfo.
+    auto map_axis=[](int v,int size,int last){
+        return uint16_t(size>1?(int64_t(v)*last+(size-1)/2)/(size-1):0);
+    };
+    auto& ring=it->second.touch_rings[0];
+    ring.samples[ring.next]={now,0,true,id,map_axis(x,width,1919),map_axis(y,height,1087)};
+    ring.next=(ring.next+1)%64;
+}
 struct Host {
 #ifdef _WIN32
+    FrontPointer pointer;
     HWND window=nullptr;HWAVEOUT wave=nullptr;WAVEHDR header{};std::vector<int16_t> samples;
     unsigned rate=0,channels=0,frames=0;int volume[2]={32768,32768};
     std::map<int,FILE*> files;
@@ -1506,6 +1537,28 @@ struct Host {
 };
 #ifdef _WIN32
 static LRESULT CALLBACK wndproc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_NCCREATE){
+        auto* creation=reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+    }
+    auto* m=reinterpret_cast<Machine*>(GetWindowLongPtrW(w,GWLP_USERDATA));
+    if(m&&(msg==WM_LBUTTONDOWN||msg==WM_MOUSEMOVE||msg==WM_LBUTTONUP||
+           msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE||msg==WM_KILLFOCUS||msg==WM_DESTROY)){
+        auto& h=*static_cast<Host*>(m->host);
+        auto& pointer=h.pointer;
+        const bool press=msg==WM_LBUTTONDOWN;
+        if(press||pointer.owner>=0){
+            const auto now=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-h.started).count();
+            if(press||(msg==WM_MOUSEMOVE&&(wp&MK_LBUTTON))){
+                RECT client{};
+                GetClientRect(w,&client);
+                pointer.update(*m->kernel_objects,now,press,short(LOWORD(lp)),short(HIWORD(lp)),client.right,client.bottom);
+            }else pointer.release(*m->kernel_objects,now);
+            if(press&&pointer.owner>=0)SetCapture(w);
+            if(pointer.owner<0&&GetCapture()==w)ReleaseCapture();
+        }
+    }
     if(msg==WM_CLOSE){DestroyWindow(w);return 0;}return DefWindowProcW(w,msg,wp,lp);
 }
 static void wait_audio(Machine& m,Host& h){
@@ -1924,7 +1977,7 @@ void Machine::present(){auto h=static_cast<Host*>(host);
     compose_panel(*this);
 #ifdef _WIN32
     if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
-        h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,nullptr);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
+        h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,this);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
     std::vector<uint32_t> rgb(width*height);
     for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++){auto p=scanout.data()+(y*width+x)*3;rgb[y*width+x]=(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
     BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-int(height);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
@@ -3723,11 +3776,19 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
                 for(uint32_t i=count;i--;){
                     slot=slot?slot-1:63;
                     const auto& sample=ring.samples[slot];
-                    if(sampling&&sample.reports)fault(r[15],r[3],"touch report region filtering is not implemented");
                     uint8_t* record=k.touch_data_buffer.data()+i*0x90;
                     std::memcpy(record,&sample.timestamp,8);
                     std::memcpy(record+8,&sample.status,4);
                     std::memset(record+12,0,4);
+                    // 3.74 0x81004438 filters by the region assigned at
+                    // sampling, then copies a 16-byte report. Force is off.
+                    if(sampling&&sample.contact&&(r[3]&1)){
+                        record[12]=1;
+                        std::memset(record+16,0,16);
+                        record[16]=sample.id;
+                        std::memcpy(record+18,&sample.x,2);
+                        std::memcpy(record+20,&sample.y,2);
+                    }
                 }
                 // 0x81004a86 copies the whole shared records to the caller.
                 std::memcpy(ptr(r[1],count*0x90,true),k.touch_data_buffer.data(),count*0x90);

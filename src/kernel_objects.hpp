@@ -74,7 +74,13 @@ struct KernelObjects {
         uint8_t touch_sampling_mask=0;
         // SceTouch 3.74 rings at +0xa8+port*0x3498: 64 samples of 0xd0 bytes,
         // zeroed with the record. Only host panel frames (D25) advance them.
-        struct TouchSample {uint64_t timestamp=0;uint32_t status=0,reports=0;};
+        struct TouchSample {
+            uint64_t timestamp=0;
+            uint32_t status=0;
+            bool contact=false;
+            uint8_t id=0;
+            uint16_t x=0,y=0;
+        };
         struct TouchRing {std::array<TouchSample,64> samples{};uint32_t next=0;};
         std::array<TouchRing,2> touch_rings{};
         // D36 SceNetPs 3.74 per-process state. Its process-create handler 0x81001a78 adds the node
@@ -472,6 +478,14 @@ struct KernelObjects {
     // An empty category is RegMgr's watch-everything marker (0xfffe) set when a slot starts with no category.
     struct RegistryCallback {int callback;std::vector<std::string> categories;bool started=false;};
     std::array<std::optional<RegistryCallback>,16> registry_callbacks;
+};
+
+// Single pointer in the host window. A drag cannot cross guest applications.
+struct FrontPointer {
+    int owner=-1;
+    uint8_t id=0;
+    void release(KernelObjects&,uint64_t);
+    void update(KernelObjects&,uint64_t,bool press,int x,int y,int width,int height);
 };
 
 // Loads the initial CPU image or a new inactive process. No scheduler,

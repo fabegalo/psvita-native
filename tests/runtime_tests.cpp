@@ -1437,13 +1437,38 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.touch_data_buffer[0x20]=0x55;
         check(peek(0,0x4000,1,0)==1&&touch.read(0x4020,1)==0x55,"unwritten report bytes come from the shared buffer");
         k.touch_data_buffer[0x20]=0;
-        front.samples[1].reports=1;
-        check(peek(0,0x4000,1,0)==1&&!touch.read(0x400c,4),"reports are withheld while sampling is off");
+        FrontPointer pointer;
+        pointer.update(k,250,true,9,1,10,10);
+        check(front.next==2,"no host contact while sampling is off");
         sampling(true,0,1);
-        {
-            bool failed=false;try{peek(0,0x4000,1,0);}catch(const Fault&){failed=true;}
-            check(failed,"enabled report filtering stops explicitly");
-        }
+        pointer.update(k,300,true,959,0,960,544);
+        pointer.update(k,400,false,0,543,960,544);
+        pointer.release(k,500);
+        check(peek(0,0x4000,3,1)==3&&record(0)[3]==1&&record(1)[3]==1&&record(2)[3]==0&&
+              record(0)[0]==300&&record(1)[0]==400&&record(2)[0]==500&&
+              touch.read(0x4010,1)==touch.read(0x40a0,1)&&touch.read(0x4011,1)==0&&
+              touch.read(0x4012,2)==1919&&touch.read(0x4014,2)==0&&zero(0x4016,10)&&
+              touch.read(0x40a2,2)==0&&touch.read(0x40a4,2)==1087,"front drag, report layout and release");
+        check(peek(0,0x4000,3,2)==3&&!record(0)[3]&&!record(1)[3],"unselected region hides contacts");
+        check(peek(0,0x4000,3,1)==3&&record(0)[3]==1,"repeated peek preserves contact history");
+        sampling(true,0,0);
+        check(peek(0,0x4000,3,1)==3&&!record(0)[3],"reports are withheld while sampling is off");
+        sampling(true,0,1);
+        activate(0,0,0);
+        pointer.update(k,510,true,1,1,2,2);
+        check(front.next==5,"disabled region rejects new presses");
+        activate(0,0,1);
+        pointer.update(k,520,true,0,0,2,2);
+        pointer.update(k,530,false,-1,0,2,2);
+        check(pointer.owner==-1&&front.next==7&&!front.samples[6].contact,"leaving panel ends capture");
+        front.next=63;
+        pointer.update(k,540,true,0,0,2,2);
+        k.foreground[1]=2;
+        pointer.update(k,550,false,1,1,2,2);
+        check(front.next==1&&front.samples[63].contact&&!front.samples[0].contact&&
+              !k.processes.at(2).touch_rings[0].next&&pointer.owner==-1,"ring wraps and drag stays local");
+        k.foreground[1]=-1;
+        k.touch_data_buffer={};
         sampling(true,0,0);front=KernelObjects::Process::TouchRing{};
         k.thread_process[touch.current]=2;
         k.processes.at(1).touch_rings[0].samples[63]={5,1,0};

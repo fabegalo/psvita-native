@@ -1359,7 +1359,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(term(0x3ed0,pid,callback_uid)==0&&term(0x3ed0,pid,callback_uid)==0&&term(0x3ed0,pid,callback_uid)==0x80029005u,"unregistration removes one match at a time");
     }
     ipc.imports.emplace(0x3200,Import{0x3200,1,1,"_sceAppMgrGetStatusByName"});
-    auto app_status=[&](){endpoint.r[15]=0x3200;endpoint.r[0]=0;endpoint.r[1]=0x1500;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
+    auto app_status=[&](uint32_t name=0,uint32_t out=0x1500){endpoint.r[15]=0x3200;endpoint.r[0]=name;endpoint.r[1]=out;endpoint.r[2]=0x1200;ipc.service(endpoint);return endpoint.r[0];};
     std::memset(ipc.ptr(0x1500,128,true),0xaa,128);
     check(app_status()==0x80802012,"direct-entry process has no invented AppMgr launch context");
     check(std::all_of(ipc.ptr(0x1500,128),ipc.ptr(0x1500,128)+128,[](uint8_t v){return v==0;}),"original syscall copies its zero status block on context absence");
@@ -1905,6 +1905,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto put=[&](std::size_t offset,uint32_t value){std::memcpy(expected.data()+offset,&value,4);};
         std::memcpy(expected.data()+0xc,"NPXS19999",9);put(0x30,0x1002);put(0x34,1);put(0x38,1);expected[0x71]=2;put(0x78,1);
         check(app_status()==0&&std::memcmp(ipc.ptr(0x1500,128),expected.data(),128)==0,"shell status follows the reset and declared slot fields");
+        auto& capability=apps.processes.at(1).capability;
+        const auto saved=capability;capability.emplace();
+        constexpr uint32_t name=0x1600;
+        std::memset(ipc.ptr(name,32,true),'A',32);
+        check(app_status(name)==0x8002710bu&&!std::memcmp(ipc.ptr(0x1500,128),expected.data(),128),"unterminated application name fails before permission and copyout");
+        ipc.write(name+31,0,1);
+        const std::array<uint8_t,128> zeros{};
+        check(app_status(name,0)==0x8080201cu&&app_status(name)==0x8080201cu&&!std::memcmp(ipc.ptr(0x1500,128),zeros.data(),128),"named lookup checks permission before output and copies zero status on denial");
+        capability->at(0)=0x40;
+        std::memcpy(ipc.ptr(name,10,true),"NPXS19999",10);
+        check(app_status(name,0)==0x80802016u&&app_status(name)==0&&!std::memcmp(ipc.ptr(0x1500,128),expected.data(),128),"system program resolves the declared name to the same status");
+        ipc.write(name,'n',1);
+        check(app_status(name)==0x80802012u&&!std::memcmp(ipc.ptr(0x1500,128),zeros.data(),128),"name comparison is case-sensitive and clears status on miss");
+        ipc.write(name,0,1);
+        check(app_status(name)==0x80802012u,"an empty name does not select the caller by PID");
+        ipc.write(name,'N',1);capability=saved;
     }
     {
         // AppMgr 3.74 AppDataMount 0x81033cdc: the 16-byte name is copied out on failure as well.

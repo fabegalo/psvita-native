@@ -802,6 +802,28 @@ static std::optional<size_t> application_slot(Machine& m,Cpu& c,uint32_t id){
     if(shell&&(selector==-5||selector==-6))return 0;
     return {};
 }
+// AppMgr 3.74 user wrappers copy at most 32 bytes, including the terminator.
+static bool copy_application_name(Machine& m,uint32_t address,std::string& name){
+    if(!address)return true;
+    for(unsigned i=0;i<0x20;i++){
+        auto byte=m.read(address+i,1);
+        if(!byte)return true;
+        name+=char(byte);
+    }
+    return false;
+}
+// 0x81003150 prefers positive, even IDs with bit 12 set, then any positive ID.
+// Names are case-sensitive (SceSysmem strncmp). Preserve slot order within both passes.
+static std::optional<size_t> named_application_slot(const KernelObjects& k,const std::string& name){
+    std::optional<size_t> fallback;
+    for(size_t i=0;i<k.applications.size();i++){
+        const auto& app=k.applications[i];
+        if(!app||int32_t(app->id)<=0||app->name!=name)continue;
+        if((app->id&0x1001)==0x1000)return i;
+        if(!fallback)fallback=i;
+    }
+    return fallback;
+}
 // AppMgr 3.74 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
 // 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero: +0x40 rests on
 // +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list copy +0x50 is entry +0x3c,
@@ -4352,9 +4374,8 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
     }
     else if(n=="_sceAppMgrDeclareShellProcess2"){
         // AppMgr 3.74 0x8103566c copies the ignored option before the bounded name and permission check.
-        ptr(r[1],8);std::string name;bool terminated=!r[0];
-        if(r[0])for(unsigned i=0;i<0x20;i++){auto byte=read(r[0]+i,1);if(!byte){terminated=true;break;}name+=char(byte);}
-        if(!terminated)result=0x8002710bu;
+        ptr(r[1],8);std::string name;
+        if(!copy_application_name(*this,r[0],name))result=0x8002710bu;
         else{
             const auto pid=int(process_id(*this,c));auto& kernel=*kernel_objects;
             const auto& auth=kernel.processes.at(pid).auth_id;
@@ -4721,17 +4742,17 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="_sceAppMgrGetStatusByName"){
-        // The original DriverUser wrapper supplies the ignored 3.74 option words.
-        ptr(r[2],8);
-        if(r[0])fault(r[15],im.nid,"named application status requires process permission checks");
-        if(!r[1])result=0x80802016u;
+        // 3.74 0x810353c8 -> 0x8101065c. Only a null name selects the caller by PID.
+        ptr(r[2],8);std::string name;
+        if(!copy_application_name(*this,r[0],name))result=0x8002710bu;
         else{
-            const auto pid=int(process_id(*this,c));auto& k=*kernel_objects;
-            auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
             std::array<uint8_t,128> status{};
-            if(app==k.applications.end())result=0x80802012u; // Direct entry: the zero block is still copied out.
-            else application_status(*this,c,im.nid,size_t(app-k.applications.begin()),status);
-            std::memcpy(ptr(r[1],128,true),status.data(),128);
+            if(r[0]&&!is_system_program(*this,c,im.nid))result=0x8080201cu;
+            else if(!r[1])result=0x80802016u;
+            else if(auto slot=r[0]?named_application_slot(*kernel_objects,name):application_slot(*this,c,0xfffffffeu))
+                application_status(*this,c,im.nid,*slot,status);
+            else result=0x80802012u;
+            if(r[1])std::memcpy(ptr(r[1],128,true),status.data(),128);
         }
     }
     else if(im.library==0x8af17416u&&im.nid==0x332c9d98u){

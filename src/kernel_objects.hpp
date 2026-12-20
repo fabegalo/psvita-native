@@ -9,15 +9,28 @@
 #include <string>
 #include <vector>
 #include "storage.hpp"
+#include <psvn/runtime.hpp>
 
 namespace psvn {
-struct Cpu;
-enum class StartupContext;
+class ProcessMemoryScope;
 struct KernelObjects {
     explicit KernelObjects(StartupContext context);
     const StartupContext startup_context;
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
+    // D4: the current process uses Machine's hot memory fields. A loader may
+    // temporarily select the private mappings of a process with no threads.
+    struct AddressSpace {
+        std::vector<Region> memory;
+        std::array<size_t,4> recent_regions{};
+        std::map<int,std::pair<uint32_t,uint32_t>> blocks;
+        uint32_t next_memory=0x90000000,timer_base=0;
+        bool exclusive_outstanding=false;
+    private:
+        friend class ProcessMemoryScope;
+        void exchange(Machine& machine) noexcept;
+    };
+    int memory_process=1;
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
@@ -40,7 +53,9 @@ struct KernelObjects {
         struct NetPeer {uint32_t address;uint16_t port,local_port;std::array<uint8_t,16> key{};uint32_t references=1;};
         struct NetContext {uint32_t sockets=0,most_sockets=0;bool limit_checked=false;uint16_t port=0x4a0e;
             std::array<uint8_t,16> key{};uint32_t flags=0;std::vector<NetPeer> peers;};
-        std::optional<NetContext> net=NetContext{};};
+        std::optional<NetContext> net=NetContext{};
+        AddressSpace address_space{};
+    };
     std::map<int,Process> processes{{1,{}}};
     // SceTouch 3.74 BSS buffer 0x81009a78: 64 SceTouchData records shared by
     // every caller; fields a sample does not rewrite keep earlier bytes.
@@ -404,5 +419,16 @@ struct KernelObjects {
     // An empty category is RegMgr's watch-everything marker (0xfffe) set when a slot starts with no category.
     struct RegistryCallback {int callback;std::vector<std::string> categories;bool started=false;};
     std::array<std::optional<RegistryCallback>,16> registry_callbacks;
+};
+
+// Loader access only. Never schedule guest or device work in this scope.
+class ProcessMemoryScope {
+    Machine& machine;
+    KernelObjects::AddressSpace& space;
+public:
+    ProcessMemoryScope(Machine&,int pid);
+    ~ProcessMemoryScope();
+    ProcessMemoryScope(const ProcessMemoryScope&)=delete;
+    ProcessMemoryScope& operator=(const ProcessMemoryScope&)=delete;
 };
 }

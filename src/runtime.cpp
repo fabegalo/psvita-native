@@ -1448,6 +1448,31 @@ Machine::~Machine(){auto h=static_cast<Host*>(host);
 #endif
     delete h;
 }
+void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
+    memory.swap(m.memory);
+    recent_regions.swap(m.recent_regions);
+    blocks.swap(m.blocks);
+    std::swap(next_memory,m.next_memory);
+    std::swap(timer_base,m.timer_base);
+    std::swap(exclusive_outstanding,m.exclusive_outstanding);
+}
+static KernelObjects::AddressSpace& loader_space(Machine& m,int pid){
+    auto& k=*m.kernel_objects;
+    const auto process=k.processes.find(pid);
+    if(pid<=1||process==k.processes.end())throw Fault("loader requires a registered secondary process");
+    if(k.memory_process!=1||k.native_batch)throw Fault("process mapping requires a quiescent loader boundary");
+    for(const auto& [thread,owner]:k.thread_process)
+        if(owner==pid)throw Fault("cannot stage mappings for a process with guest threads");
+    return process->second.address_space;
+}
+ProcessMemoryScope::ProcessMemoryScope(Machine& m,int pid):machine(m),space(loader_space(m,pid)){
+    space.exchange(machine);
+    machine.kernel_objects->memory_process=pid;
+}
+ProcessMemoryScope::~ProcessMemoryScope(){
+    space.exchange(machine);
+    machine.kernel_objects->memory_process=1;
+}
 void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data,uint32_t count){
     if(!size||count>size||uint64_t(base)+size>0x100000000ull)throw Fault("invalid memory mapping");
     for(auto& r:memory)if(uint64_t(base)<uint64_t(r.base)+r.size&&uint64_t(r.base)<uint64_t(base)+size)throw Fault("overlapping memory mapping");
@@ -5649,7 +5674,9 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     return true;
 }
 #undef PSVN_SERVICE_LOCALS
-bool Machine::service_call(Cpu& c){auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
+bool Machine::service_call(Cpu& c){
+    if(kernel_objects->memory_process!=1)throw Fault("guest service during process image staging");
+    auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
@@ -5677,7 +5704,9 @@ void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> argumen
 }
 void Machine::finish_service(Cpu& c,uint32_t result){c.exclusive=false;c.r[0]=result;c.r[15]=c.r[14];service_redirected=true;}
 void gxm_display_step(Machine&,Cpu&);
-void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
+void Machine::dispatch(Cpu& c,unsigned budget){
+    if(kernel_objects->memory_process!=1)throw Fault("guest dispatch during process image staging");
+    while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
         complete_thread(*this,current,int(c.r[0]));return;
@@ -5703,6 +5732,7 @@ void Machine::dispatch(Cpu& c,unsigned budget){while(budget&&running){
     if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
 }}
 int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int id){
+    if(kernel_objects->memory_process!=1)throw Fault("thread creation during process image staging");
     if(!id)id=next_id++;if(threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
     Thread t{};t.id=id;t.priority=priority;t.stack_base=allocate(stack_size);t.stack_size=stack_size;
     t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=libkernel_addresses[0]?libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
@@ -5832,6 +5862,7 @@ static void run_ready(Machine& machine,unsigned budget){
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
 }
 void Machine::run(uint32_t entry,unsigned seconds){
+    if(kernel_objects->memory_process!=1)throw Fault("process start during image staging");
     // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
     uint32_t main_priority=0x10000100,main_stack=1024*1024;
     if(process_param&&read(process_param+4,4)==0x32505350u&&read(process_param,4)>=0x1c){

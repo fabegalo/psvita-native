@@ -17,6 +17,57 @@ namespace psvn {void initialize_process_capability(Machine&,const std::array<uin
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
+    {
+        Machine console;auto& kernel=*console.kernel_objects;
+        kernel.processes.try_emplace(2);kernel.processes.try_emplace(3);
+        const uint32_t va=0x81000000;
+        console.map(va,4096,6);console.write(va,0x11111111,4);
+        const auto shell_page=console.allocate(4096);
+        console.blocks[42]={shell_page,4096};console.timer_base=0x92000000;
+        console.microseconds=7200;console.threads.try_emplace(1);
+        auto& cpu=console.threads.at(1).cpu;
+        console.load_exclusive(cpu,va,4);
+        auto cache=console.recent_regions;
+        bool overlap_attempted=false,rejected=false;
+        try{
+            ProcessMemoryScope setup(console,2);
+            check(kernel.memory_process==2&&console.memory.empty()&&console.blocks.empty()&&!console.timer_base&&
+                  !console.exclusive_outstanding,"secondary mappings inherit no shell state");
+            console.map(va,4096,6);console.write(va,0x22222222,4);
+            check(console.allocate(8192)==shell_page,"guest allocators can use the same virtual address");
+            console.blocks[43]={shell_page,8192};
+            overlap_attempted=true;
+            console.map(va,4,6);
+        }catch(const Fault&){rejected=true;}
+        check(overlap_attempted&&rejected&&kernel.memory_process==1&&console.recent_regions==cache&&console.read(va,4)==0x11111111&&
+              console.blocks.contains(42)&&!console.blocks.contains(43)&&console.timer_base==0x92000000&&
+              console.next_memory==shell_page+4096&&console.exclusive_outstanding&&cpu.exclusive,
+              "a failed secondary mapping restores the shell cache, memory, timer and monitor");
+        {
+            ProcessMemoryScope setup(console,2);
+            check(console.read(va,4)==0x22222222&&console.next_memory==shell_page+8192&&console.blocks.contains(43),
+                  "process memory persists between loader accesses");
+            rejected=false;try{ProcessMemoryScope nested(console,3);}catch(const Fault&){rejected=true;}
+            check(rejected&&kernel.memory_process==2,"nested selection cannot disturb the active mapping");
+            rejected=false;try{console.dispatch(cpu,1);}catch(const Fault&){rejected=true;}
+            check(rejected,"an unlaunched image cannot dispatch guest code");
+            rejected=false;try{console.create_thread(va,4096,0x60);}catch(const Fault&){rejected=true;}
+            check(rejected&&console.next_id==2,"staging cannot allocate a guest thread");
+            rejected=false;try{console.service_call(cpu);}catch(const Fault&){rejected=true;}
+            check(rejected,"shell imports are unavailable while accessing an inactive image");
+        }
+        check(console.current==1&&console.threads.size()==1&&console.microseconds==7200&&console.read(va,4)==0x11111111,
+              "one kernel, clock and scheduler survive guest image staging");
+        kernel.native_batch=KernelObjects::NativeBatch{0,&cpu,0};
+        rejected=false;try{ProcessMemoryScope active(console,2);}catch(const Fault&){rejected=true;}
+        kernel.native_batch.reset();
+        check(rejected&&console.read(va,4)==0x11111111,"a live native batch retains its address space");
+        kernel.thread_process[9]=3;
+        for(int pid:{1,3,99}){
+            rejected=false;try{ProcessMemoryScope invalid(console,pid);}catch(const Fault&){rejected=true;}
+            check(rejected&&kernel.memory_process==1,"only inactive registered secondary processes can be staged");
+        }
+    }
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
     accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();
     counted_module.state=ModuleState::started;counted_module.code_base=0x1000;counted_module.code_size=4;

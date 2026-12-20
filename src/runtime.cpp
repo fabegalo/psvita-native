@@ -1676,6 +1676,36 @@ static void invalidate_reservations(Machine& m,uint32_t owner,uint32_t address,u
     m.exclusive_outstanding=held;
     k.view_reservations=held&&!k.block_views.empty();
 }
+static uint8_t* view_address(Machine& m,int process,const decltype(Machine::blocks)& blocks,
+                             Region& r,uint32_t a,uint32_t n,bool write,uint32_t pc){
+    auto& k=*m.kernel_objects;
+    for(const auto& [uid,v]:k.block_views)if(auto entry=blocks.find(uid);entry!=blocks.end()&&entry->second.first==r.base){
+        if(process!=int(v.process))m.fault(pc,a,"memory block view belongs to another process");
+        auto& source=published_region(m,v.owner,v.source);
+        if(source.base!=v.source_base||source.size!=v.size||r.size!=v.size||r.base!=v.base||
+           !(source.flags&(write?2u:4u)))m.fault(pc,a,"invalid shared memory access");
+        if(write&&n&&(m.exclusive_outstanding||k.view_reservations))
+            invalidate_reservations(m,v.owner,v.source_base+(a-v.base),n);
+        return source.data.data()+(a-v.base);
+    }
+    m.fault(pc,a,"memory block view lost its backing");
+}
+// A blocked vector receive keeps addresses in the receiving process.
+// Never exchange the active AOT image in the middle of a sender's syscall.
+static uint8_t* pipe_destination(Machine& m,int pid,uint32_t address,uint32_t size){
+    auto& k=*m.kernel_objects;
+    if(pid==k.memory_process)return m.ptr(address,size,true);
+    auto& space=k.processes.at(pid==1?k.memory_process:pid).address_space;
+    const auto pc=m.threads.at(m.current).cpu.r[15];
+    for(auto& r:space.memory){
+        if(address<r.base||uint64_t(address)+size>uint64_t(r.base)+r.size)continue;
+        if(!(r.flags&2))m.fault(pc,address,"message pipe destination not writable");
+        if(r.data.empty())return view_address(m,pid,space.blocks,r,address,size,true,pc);
+        if(space.exclusive_outstanding||k.view_reservations)invalidate_reservations(m,uint32_t(pid),address,size);
+        return r.data.data()+(address-r.base);
+    }
+    m.fault(pc,address,"unmapped message pipe destination");
+}
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     const auto contains=[&](const Region& r){return a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size;};
     Region* hit=nullptr;
@@ -1693,18 +1723,7 @@ uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     if(hit){auto& r=*hit;const uint32_t pc=(write&&!(r.flags&2))||r.data.empty()?pc_of():0u;
     if(!write&&timer_base&&r.base==timer_base){auto h=static_cast<Host*>(host);auto ticks=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count());std::memcpy(r.data.data(),&ticks,8);}
     if(write&&!(r.flags&2))fault(pc,a,"write to protected memory; executable changes require offline AOT invalidation");
-    if(r.data.empty()){
-        for(const auto& [uid,v]:kernel_objects->block_views)if(auto entry=blocks.find(uid);entry!=blocks.end()&&entry->second.first==r.base){
-            if(kernel_objects->thread_process.at(current)!=int(v.process))fault(pc,a,"memory block view belongs to another process");
-            auto& source=published_region(*this,v.owner,v.source);
-            if(source.base!=v.source_base||source.size!=v.size||r.size!=v.size||r.base!=v.base||
-               !(source.flags&(write?2u:4u)))fault(pc,a,"invalid shared memory access");
-            if(write&&n&&(exclusive_outstanding||kernel_objects->view_reservations))
-                invalidate_reservations(*this,v.owner,v.source_base+(a-v.base),n);
-            return source.data.data()+(a-v.base);
-        }
-        fault(pc,a,"memory block view lost its backing");
-    }
+    if(r.data.empty())return view_address(*this,kernel_objects->thread_process.at(current),blocks,r,a,n,write,pc);
     if(write&&n&&(exclusive_outstanding||kernel_objects->view_reservations))
         invalidate_reservations(*this,uint32_t(kernel_objects->memory_process),a,n);
     if(!write&&!(r.flags&4))throw Fault("memory is not readable");return r.data.data()+a-r.base;}
@@ -2924,12 +2943,24 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         };
         // Copy into a receiver's vectors from its position on.
         auto deliver=[&](KernelObjects::PipeReceiver& w,uint32_t count,const std::function<uint8_t()>& next){
-            for(uint32_t i=0;i<count;i++){
+            for(uint32_t left=count;left;){
                 while(w.index<w.parts.size()&&w.offset>=w.parts[w.index].second){w.index++;w.offset=0;}
-                write(w.parts[w.index].first+w.offset++,next(),1);
+                const auto [base,size]=w.parts.at(w.index);
+                const auto run=std::min(left,size-w.offset);
+                if(uint64_t(base)+w.offset+run>0x100000000ull)fault(r[15],base,"wrapping message pipe destination");
+                if(w.process==kernel_objects->memory_process){
+                    for(uint32_t i=0;i<run;i++)write(base+w.offset+i,next(),1);
+                }else{
+                    auto out=pipe_destination(*this,w.process,base+w.offset,run);
+                    for(uint32_t i=0;i<run;i++)out[i]=next();
+                }
+                w.offset+=run;left-=run;
             }
             w.remaining-=count;
-            if(w.result_address){ptr(w.result_address,4,true);write(w.result_address,w.total-w.remaining,4);}
+            if(w.result_address){
+                const auto amount=w.total-w.remaining;
+                std::memcpy(pipe_destination(*this,w.process,w.result_address,4),&amount,4);
+            }
         };
         auto waiting=receivers.find(current);
         bool resumed=false;
@@ -2997,6 +3028,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             }
             else{
                 KernelObjects::PipeReceiver w{uid,mode,parts,uint32_t(total),uint32_t(total),result_address,blocking?threads.at(current).priority:0,blocking?kernel_objects->lw_sequence++:0};
+                w.process=kernel_objects->memory_process;
                 bool must_queue=false;
                 if(!queue.empty()){
                     // A queued receiver is ahead: TryReceive fails (0x80028223) and Receive queues behind it, unless attribute 0x2
@@ -6030,6 +6062,12 @@ static bool private_preload_service(const Import& im){
                (im.nid==0x7fa945adu&&im.name=="_sceKernelLockMutex")||
                (im.nid==0x1a372ec8u&&im.name=="sceKernelUnlockMutex")||
                (im.nid==0x0e1cb9f6u&&im.name=="sceKernelOpenMsgPipe")||
+               (im.nid==0xe6b761d1u&&im.name=="sceKernelSignalSema")||
+               (im.nid==0xa2d81f9eu&&im.name=="sceKernelCloseSema")||
+               (im.nid==0x1305a065u&&im.name=="sceKernelCloseMsgPipe")||
+               (im.nid==0x45389b6bu&&im.name=="_sceKernelWaitSema")||
+               (im.nid==0x03cfcf00u&&im.name=="_sceKernelTryReceiveMsgPipeVector")||
+               (im.nid==0x5e65e454u&&im.name=="_sceKernelSendMsgPipeVector")||
                (im.nid==0x70e2a6d2u&&im.name=="sceKernelGetMsgPipeCreatorId");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";

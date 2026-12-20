@@ -492,6 +492,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     std::memcpy(m.ptr(0x1520,7,true),"upload",7);c.r[15]=0x30c0;c.r[0]=0x1520;
                     check(m.service(c)&&k.message_pipe_handles.at(int(c.r[0]))==pipe&&k.message_pipes.at(pipe).opens==2,
                           "Shell opens the child's published pipe by name");
+                    const auto opened_pipe=c.r[0];
                     const auto mutex=m.mutexes.begin()->first;
                     m.imports.emplace(0x30b0,Import{0x30b0,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
                     c.r[15]=0x30b0;c.r[0]=uint32_t(mutex);c.r[1]=1;c.r[2]=0;
@@ -532,6 +533,64 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         check(!m.store_exclusive(worker,alias,4,0xab),"uncontended exclusive write through a writable view");
                     }
                     m.current=1;check(m.read(0x5000,4)==0xab,"owner sees the committed store");
+                    // Queue a scatter receive in Shell. Sender and receiver have
+                    // identical private VAs for payload and result.
+                    m.imports.emplace(0x30d0,Import{0x30d0,0x859a24b1,0x3dd9e4ab,"_sceKernelReceiveMsgPipeVector"});
+                    m.write(0x1880,0x1800,4);m.write(0x1884,2,4);
+                    m.write(0x1888,0x1804,4);m.write(0x188c,2,4);
+                    m.write(0x1890,1,4);m.write(0x1894,0x1810,4);
+                    c.r[15]=0x30d0;c.r[0]=opened_pipe;c.r[1]=0x1880;c.r[2]=2;c.r[3]=0x1890;
+                    check(m.service(c)&&k.pipe_receivers.at(1).process==1&&m.threads.at(1).state==Thread::waiting,
+                          "queued receiver captures its process");
+                    m.load_exclusive(shell,0x1800,4);
+                    m.current=id;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        m.imports.emplace(0x3264,Import{0x3264,0x859a24b1,0x5e65e454,"_sceKernelSendMsgPipeVector"});
+                        m.write(0x1800,0x44332211,4);m.write(0x1804,0x55,4);m.write(0x1810,0xaa,4);
+                        m.write(0x1880,0x1800,4);m.write(0x1884,4,4);
+                        m.write(0x1890,1,4);m.write(0x1894,0x1814,4);
+                        worker.r[15]=0x3264;worker.r[0]=uint32_t(pipe);worker.r[1]=0x1880;worker.r[2]=1;worker.r[3]=0x1890;
+                        check(m.service(worker)&&!worker.r[0]&&m.read(0x1814,4)==4&&m.read(0x1810,4)==0xaa&&
+                              m.read(0x1800,4)==0x44332211&&m.read(0x1804,4)==0x55,
+                              "send completes in the child without overwriting its private data");
+                        m.imports.emplace(0x3268,Import{0x3268,0x859a24b1,0xe6b761d1,"sceKernelSignalSema"});
+                        m.imports.emplace(0x326c,Import{0x326c,0x859a24b1,0xa2d81f9e,"sceKernelCloseSema"});
+                        m.imports.emplace(0x3270,Import{0x3270,0x859a24b1,0x1305a065,"sceKernelCloseMsgPipe"});
+                        const auto opened_sema=uint32_t(k.semaphore_handles.begin()->first);
+                        m.semaphores.at(43).count=0;
+                        worker.r[15]=0x3268;worker.r[0]=43;worker.r[1]=1;
+                        check(m.service(worker)&&worker.r[0]==0xc0028101u&&!m.semaphores.at(43).count,
+                              "sending child cannot signal a foreign semaphore by direct UID");
+                        worker.r[15]=0x3268;worker.r[0]=opened_sema;worker.r[1]=1;
+                        check(m.service(worker)&&!worker.r[0]&&m.semaphores.at(43).count==1,"signal through the child handle");
+                        m.imports.emplace(0x3274,Import{0x3274,0x859a24b1,0x45389b6b,"_sceKernelWaitSema"});
+                        worker.r[15]=0x3274;worker.r[0]=opened_sema;worker.r[1]=1;worker.r[2]=0;
+                        check(m.service(worker)&&!worker.r[0]&&!m.semaphores.at(43).count,"child can consume the published token");
+                        worker.r[15]=0x326c;worker.r[0]=opened_sema;
+                        check(m.service(worker)&&!worker.r[0]&&k.semaphore_handles.empty()&&m.semaphores.at(43).opens==1,
+                              "child close preserves the other process's semaphore reference");
+                        worker.r[15]=0x3270;worker.r[0]=uint32_t(k.message_pipe_handles.begin()->first);
+                        check(m.service(worker)&&!worker.r[0]&&k.message_pipe_handles.empty()&&k.message_pipes.at(pipe).opens==1,
+                              "child close preserves the other process's pipe reference");
+                    }
+                    m.current=1;
+                    check(!shell.exclusive&&m.read(0x1800,4)==0x2211&&m.read(0x1804,4)==0x4433&&
+                          m.read(0x1810,4)==4&&m.threads.at(1).state==Thread::ready&&m.service(c)&&!c.r[0]&&
+                          k.pipe_receivers.empty(),"scatter delivery wakes Shell and invalidates the receiver reservation");
+                    m.imports.emplace(0x30d4,Import{0x30d4,0x859a24b1,0x5e65e454,"_sceKernelSendMsgPipeVector"});
+                    c.r[15]=0x30d4;c.r[0]=opened_pipe;c.r[1]=0x1880;c.r[2]=2;c.r[3]=0x1890;
+                    m.write(0x1800,0xaabb,2);m.write(0x1804,0xccdd,2);
+                    check(m.service(c)&&!c.r[0]&&k.message_pipes.at(pipe).used==4,"Shell queues the reply");
+                    m.current=id;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        m.imports.emplace(0x3278,Import{0x3278,0x859a24b1,0x03cfcf00,"_sceKernelTryReceiveMsgPipeVector"});
+                        worker.r[15]=0x3278;worker.r[0]=uint32_t(pipe);worker.r[1]=0x1880;worker.r[2]=1;worker.r[3]=0x1890;
+                        check(m.service(worker)&&!worker.r[0]&&!k.message_pipes.at(pipe).used&&m.read(0x1800,4)==0xccddaabb,
+                              "child receives the actual Shell response from the pipe ring");
+                    }
+                    m.current=1;
                 }
                 m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0x3f7b9bb5,"SceAppMgr"});
                 c.r[15]=0x3081;c.r[0]=0x1500;

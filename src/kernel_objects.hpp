@@ -434,7 +434,7 @@ struct KernelObjects {
         size_t index=0;uint32_t offset=0;bool woken=false,expired=false;uint32_t left=0;
         // The CB variant (0x8101533c with cb=1): a callback notification takes the receiver off the queue (0x800280a2);
         // it runs its callbacks and re-enters the receive against the same absolute deadline.
-        bool callbacks=false,callback_woken=false;};
+        bool callbacks=false,callback_woken=false;int process=1;};
     std::map<int,PipeReceiver> pipe_receivers;
     std::set<int> semaphore_creators; // direct UIDs in the selected process
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.

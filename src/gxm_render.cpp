@@ -3,6 +3,7 @@
 #include "kernel_objects.hpp"
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -282,10 +283,27 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         clip_x0=int((region>>16)&0xff)*32;clip_x1=std::min(clip_x1,int(region&0xff)*32+31);
         clip_y0=int((region_y>>16)&0xff)*32;clip_y1=std::min(clip_y1,int(region_y&0xff)*32+31);
     }else if(region&0xc0000000u)stop("GXM region clip modes other than none and outside are not implemented");
-    // The prepared primary only reads PA and this draw's uniforms. With no
-    // iterators or queries every covered sample has the same zeroed PA. Shade
-    // lazily so clipped draws still execute nothing, and blend per destination.
-    const bool uniform_only=iterated.empty()&&queries.empty();
+    // For constant finite F32 inputs, positive perspective weights cannot
+    // cancel. The double interpolation rounds back to that same F32 before
+    // optional F16 packing. Compare bits to distinguish signed zeros.
+    auto constant_inputs=[&]{
+        if(!queries.empty())return false;
+        if(iterated.empty())return true;
+        if(std::fegetround()!=FE_TONEAREST)return false;
+        for(const auto& v:vertices){
+            if(!(v.inverse_w>0&&std::isfinite(v.inverse_w)))return false;
+            for(const auto& input:iterated)for(uint32_t k=0;k<input.components;k++){
+                const auto n=input.offset+k;
+                const float value=v.varyings[n];
+                if(!std::isfinite(value)||std::bit_cast<uint32_t>(value)!=std::bit_cast<uint32_t>(vertices.front().varyings[n]))
+                    return false;
+            }
+        }
+        return true;
+    };
+    // Only PA and draw uniforms feed the primary. Keep shading lazy for
+    // clipped draws and blend the packed result per destination.
+    const bool constant_color=constant_inputs();
     std::optional<uint32_t> uniform_color;
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
         // shortcut: 8 subpixel bits and a top-left fill rule; SGX rasterization rules are not hardware-verified.
@@ -339,7 +357,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
             if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
             uint32_t rgba;
-            if(uniform_only){
+            if(constant_color){
                 if(!uniform_color)uniform_color=shade(w0,w1,w2);
                 rgba=*uniform_color;
             }else rgba=shade(w0,w1,w2);

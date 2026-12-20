@@ -9,7 +9,8 @@ void register_test_programs(psvn::Gxm&);
 
 // Replay a two-triangle quad through the software draw path with a padded color surface.
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
-                              uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr){
+                              uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr,
+                              uint32_t(*pixel)(uint32_t)=nullptr){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -45,7 +46,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
-        if(m.read(0x7000+i*4,4)!=(i%stride<width?color:0u))throw Fault("packed draw color or padding");
+        if(m.read(0x7000+i*4,4)!=(i%stride<width?(pixel?pixel(i%stride):color):0u))throw Fault("packed draw color or padding");
 }
 
 // A LINEAR P8_ABGR texture in unit 0 (CLAMP, one shared filter) with palette
@@ -82,8 +83,42 @@ int main() {
         check_packed_draw(gxm.shaders[0],counted(gxm.shaders[4]),0xff0080ffu);
         check(calls==1,"one uniform-only shade for both triangles");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
-        check(calls==16*8,"iterated inputs are shaded per covered sample");
-        check_packed_draw(gxm.shaders[9],gxm.shaders[10],0x400080ffu);
+        check(calls==1,"constant F32 iterator across both triangles");
+        check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);
+        check(calls==1,"constant F16 iterator across both triangles");
+        // Replace just the red vertex output with an x ramp. The varying
+        // reaches each pixel center at (x+0.5)/16 in both strip triangles.
+        auto ramp=gxm.shaders[9];
+        static const auto vertex_program=ramp.execute;
+        ramp.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+            vertex_program(pa,sa,out);
+            out[4]=out[0]>>31?0u:0x3f800000u;
+        };
+        check_packed_draw(ramp,counted(gxm.shaders[10]),0,0,0,nullptr,[](uint32_t x){
+            return 0x40008000u|((2*x+1)*255+16)/32;
+        });
+        check(calls==16*8,"varying inputs are shaded per covered sample");
+        auto perspective=gxm.shaders[9];
+        perspective.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+            vertex_program(pa,sa,out);
+            if(out[0]>>31)for(unsigned i=0;i<4;i++)
+                out[i]=std::bit_cast<uint32_t>(std::bit_cast<float>(out[i])*3.f);
+        };
+        check_packed_draw(perspective,counted(gxm.shaders[10]),0x400080ffu);
+        check(calls==1,"constant iterator with different positive vertex w");
+        auto special=gxm.shaders[9];
+        special.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+            vertex_program(pa,sa,out);
+            out[4]=out[0]&0x80000000u;
+        };
+        check_packed_draw(special,counted(gxm.shaders[10]),0x40008000u);
+        check(calls==16*8,"opposite signed zeros are distinct iterator inputs");
+        special.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+            vertex_program(pa,sa,out);
+            out[4]=0x7fc00000u;
+        };
+        check(stopped([&]{check_packed_draw(special,counted(gxm.shaders[10]),0);})&&calls==0,
+              "nonfinite iterator still stops at F16 conversion before shading");
         // SRC_ALPHA, ONE_MINUS_SRC_ALPHA color and ONE, ONE_MINUS_SRC_ALPHA alpha over
         // R=0x60 G=0x40 B=0x20 A=0xff: R=1*a+0.376*(1-a)=0x88, G=0x50, B=0x18, A=0xff.
         check_packed_draw(gxm.shaders[9],gxm.shaders[10],0xff185088u,0x5154110fu,0xff204060u);

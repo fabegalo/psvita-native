@@ -182,6 +182,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 m.map(0x5000,4096,6);m.write(0x5000,0x1234,4);
                 m.blocks.emplace(45,std::pair{0x5000u,4096u});
                 k.named_blocks.emplace("published",KernelObjects::NamedBlock{45,1,0x30,{}});
+                k.rtc_base_tick=0x100000000ull;
+                k.registry_parameters.emplace(42,"/TEST/profile");
+                k.registry.emplace("/TEST/profile",12);
             }
             m.imports.emplace(0x3090,Import{0x3090,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
             c.r[15]=0x3091;c.r[0]=4;
@@ -228,14 +231,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto& main=g.modules[0];main.code_base=0x3000;main.code_size=4;
             main.execute=[](Machine& machine,Cpu& cpu,unsigned){
                 const auto& k=*machine.kernel_objects;
-                check(k.path_launch&&k.path_launch->main_started&&machine.current==k.processes.at(k.memory_process).main_thread&&
+                if(cpu.r[15]==0x3003){
+                    check(!cpu.r[0]&&!machine.read(0x1a30,4)&&machine.read(0x1a00,4)==0x6543210&&
+                          machine.modules.at(4).state==ModuleState::started&&machine.modules.at(4).references==1&&
+                          k.system_modules.at(0x80000008).references==1&&k.module_starts.empty(),
+                          "demand module releases its caller only after returning status in the child");
+                    cpu.instructions++;machine.running=false;return;
+                }
+                check(k.path_launch&&k.applications[1]->main_started&&machine.current==k.processes.at(k.memory_process).main_thread&&
                       machine.modules.front().state==ModuleState::started&&machine.modules.at(1).state==ModuleState::started&&
                       !cpu.r[0]&&!cpu.r[1]&&cpu.r[15]==0x3001&&machine.read(0x1101,1)==0xcd,
                       "main executes only after the final successful initializer, without synthetic arguments");
                 cpu.r[0]=0;cpu.r[1]=0x1580;cpu.r[2]=0x1540;cpu.r[15]=0x3250;
                 check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x15b8,4)==1&&machine.read(0x15bc,4)==1,
                       "the child reports active and started separately");
-                cpu.instructions++;machine.running=false;
+                machine.write(0x1a00,0x6543210,4);machine.write(0x1a14,0x1234567,4);
+                machine.write(0x1a24,0x1a30,4);machine.write(0x1a30,0xffffffffu,4);
+                cpu.r[0]=0x80000008;cpu.r[1]=24;cpu.r[2]=0x1a00;cpu.r[3]=0x1a20;cpu.r[14]=0x3003;cpu.r[15]=0x3404;
+                check(machine.service(cpu)&&machine.threads.at(machine.current).state==Thread::waiting&&
+                      machine.read(0x1a30,4)==0xffffffffu,"the requester waits with no early status write");
+                cpu.instructions++;
             };
             if(mode==LaunchCase::preload||mode==LaunchCase::services){
                 g.modules.push_back(Module{"later",0x3201,{}});
@@ -377,6 +392,60 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 register_module_path(g,1,"os0:us/later.suprx",false);
                 if(mode!=LaunchCase::services)g.imports.emplace(0x3000,Import{0x3000,1,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
                 if(mode==LaunchCase::services){
+                    g.modules.push_back(Module{"demand",0x3401,{}});
+                    auto& demand=g.modules.back();demand.dependency=true;demand.code_base=0x3400;demand.code_size=4;
+                    demand.execute=[](Machine& machine,Cpu& cpu,unsigned){
+                        const auto& k=*machine.kernel_objects;
+                        check(k.memory_process!=1&&k.thread_process.at(machine.current)==k.memory_process&&
+                              machine.modules.at(4).state==ModuleState::starting&&cpu.r[0]==24&&cpu.r[1]==cpu.r[13]&&
+                              machine.threads.at(machine.current).stack_size==0x4000&&machine.read(cpu.r[1],4)==0x6543210&&
+                              machine.read(cpu.r[1]+20,4)==0x1234567,"system module worker receives its own argument copy");
+                        machine.write(cpu.r[1],0,4);
+                        const auto published=k.named_blocks.size(),allocated=machine.blocks.size();
+                        cpu.r[15]=0x3294;cpu.r[0]=0;cpu.r[1]=0x0c20d060u;cpu.r[2]=0x3000;cpu.r[3]=0x1b00;
+                        bool rejected=false;try{machine.service(cpu);}catch(const Fault&){rejected=true;}
+                        check(rejected&&machine.blocks.size()==allocated,"child cannot publish an unaudited allocation");
+                        cpu.r[3]=0;
+                        check(machine.service(cpu)&&machine.blocks.size()==allocated+1&&k.named_blocks.size()==published,
+                              "child system module has private user memory");
+                        machine.write(0x1a44,cpu.r[0],4);cpu.r[15]=0x322c;cpu.r[1]=0x1a48;
+                        check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1a48,4)>=0x90000000u,
+                              "block base resolved inside the calling image");
+                        auto query=[&](uint32_t stub,uint32_t key){
+                            cpu.r[0]=key;cpu.r[1]=0x1a50;cpu.r[15]=stub;
+                            check(machine.service(cpu),"child profile query");return cpu.r[0];
+                        };
+                        check(!query(0x3414,42)&&machine.read(0x1a50,4)==12&&
+                              !query(0x3418,0x1a58)&&machine.read(0x1a5c,4)==1&&
+                              machine.read(0x1a58,4)==uint32_t(machine.microseconds),
+                              "the same console registry and clock write to the selected image");
+                        check(query(0x341c,0)==0x10000&&!query(0x3420,0)&&query(0x3424,2)==1,
+                              "model, program class and capability are queried by the system worker");
+                        auto& permission=machine.kernel_objects->processes.at(k.memory_process).capability->at(0);
+                        permission=0;
+                        check(query(0x3424,2)==0x80010058u,"VshBridge checks child capability separately");
+                        permission=0x40;
+#ifdef _WIN32
+                        cpu.r[15]=0x3408;check(machine.service(cpu)&&cpu.r[0],"child stdout registered");
+                        const auto out=cpu.r[0];machine.write(0x1a40,out,4);
+                        cpu.r[15]=0x3408;check(machine.service(cpu)&&out==cpu.r[0],"stable child stdout");
+                        cpu.r[15]=0x340c;check(machine.service(cpu)&&out!=cpu.r[0],"child stdin is independent");
+                        cpu.r[15]=0x3410;check(machine.service(cpu)&&cpu.r[0]==0xffffffffu,"no extra debug terminal");
+#endif
+                        cpu.instructions++;cpu.r[0]=0;cpu.r[15]=0x3214;
+                        check(machine.service(cpu),"demand module exits through the same child LibKernel");
+                    };
+                    register_module_path(g,4,"vs0:sys/external/demand.suprx",true);
+                    const uint32_t list[]={4};register_system_module(g,0x80000008,0x42,list,1);
+                    g.imports.emplace(0x3414,Import{0x3414,0x0b351269,0x347c1bdb,"sceRegMgrSystemParamGetInt"});
+                    g.imports.emplace(0x3418,Import{0x3418,0x3503487e,0x247ee33b,"_sceRtcGetCurrentTick"});
+                    g.imports.emplace(0x341c,Import{0x341c,0x37fe725a,0xa2cb322f,"sceKernelGetModelForCDialog"});
+                    g.imports.emplace(0x3420,Import{0x3420,0x8af17416,0x5f22e192,"sceAppMgrIsNonGameProgram"});
+                    g.imports.emplace(0x3424,Import{0x3424,0x35c5acd4,0x9b38eaec,"vshKernelCheckModelCapability"});
+                    g.imports.emplace(0x3408,Import{0x3408,0x2dd91812,0xe5aa625c,"sceKernelGetStdout"});
+                    g.imports.emplace(0x340c,Import{0x340c,0x2dd91812,0xc1727f59,"sceKernelGetStdin"});
+                    g.imports.emplace(0x3410,Import{0x3410,0x2dd91812,0x2d635a00,"sceKernelGetExtraTty"});
+                    g.imports.emplace(0x3404,Import{0x3404,0x03fcf19d,0xc3c26339,"sceSysmoduleLoadModuleInternalWithArg"});
                     g.imports.emplace(0x3204,Import{0x3204,0x2dd91812,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
                     g.imports.emplace(0x3208,Import{0x3208,0x2dd91812,0x2f73d72f,"_sceKernelGetTimer5Reg"});
                     g.imports.emplace(0x320c,Import{0x320c,0xb07b6a3f,0xbf371a98,"_sceKernelBacktrace"});
@@ -485,8 +554,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   "activation replies only after scheduling and never leaks child memory");
             const auto pid=k.path_launch->staged_pid;
             const auto& process=k.processes.at(pid);
-            check(k.path_launch->main_started==started&&m.threads.at(process.main_thread).state==(started?Thread::ready:Thread::dormant)&&
-                  m.threads.at(process.main_thread).cpu.instructions==unsigned(started)&&
+            check(k.applications[1]->main_started==started&&m.threads.at(process.main_thread).state==(started?Thread::ready:Thread::dormant)&&
+                  m.threads.at(process.main_thread).cpu.instructions==2u*unsigned(started)&&
                   std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& ev){return ev[0]==0x12;})==int(started),
                   "only successful preload releases main and queues one startup event");
             if(scenario==LaunchCase::debug)
@@ -504,6 +573,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       "only successful initializers advance the process preload list in table order");
                 if(scenario==LaunchCase::services)
                     check(modules.at(1).state==ModuleState::started&&modules.at(1).references==1&&
+                          modules.at(4).instructions==1&&k.system_modules.empty()&&!m.read(0x1a30,4)&&
                           process.address_space.memory.front().data[0x101]==0xcd&&process.address_space.memory.front().data[0x103]==0x5a&&
                           process.dialog_threads.size()==1&&m.threads.at(*process.dialog_threads.begin()).state==Thread::exited&&
                           m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,
@@ -521,7 +591,34 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[0]==k.display_owner[1],
                       "activation retains the shell overlay on each head");
                 m.current=1;
+                m.imports.emplace(0x30f4,Import{0x30f4,0x8af17416,0xda66ae0e,"_sceAppMgrGetRunningAppIdListForShell"});
+                auto list=[&](uint32_t limit,uint32_t bytes,uint32_t output=0x1b00){
+                    m.write(0x1bf0,bytes,4);c.r[0]=output;c.r[1]=limit;c.r[2]=0x1bf0;c.r[15]=0x30f4;
+                    m.service(c);return c.r[0];
+                };
+                std::memset(m.ptr(0x1b00,81,true),0xff,81);
+                check(list(20,80)==unsigned(started)&&m.read(0x1b00,4)==(started?0x1004u:0u)&&
+                      !m.read(0x1b4c,4)&&m.read(0x1b50,1)==0xff,"Shell list includes only started processes");
                 if(scenario==LaunchCase::services){
+#ifdef _WIN32
+                    uint32_t child_output;std::memcpy(&child_output,process.address_space.memory.front().data.data()+0xa40,4);
+                    m.imports.emplace(0x30f8,Import{0x30f8,0x2dd91812,0xe5aa625c,"sceKernelGetStdout"});
+                    m.imports.emplace(0x30fc,Import{0x30fc,0xf2ff276e,0x34efd876,"sceIoWrite"});
+                    c.r[15]=0x30f8;check(m.service(c)&&child_output&&c.r[0]!=child_output,"separate Shell stdout handle");
+                    c.r[15]=0x30fc;c.r[0]=child_output;c.r[1]=0x1a40;c.r[2]=0;
+                    bool refused=false;try{m.service(c);}catch(const Fault&){refused=true;}
+                    check(refused,"Shell cannot write to another process's console descriptor");
+#endif
+                    uint32_t heap;std::memcpy(&heap,process.address_space.memory.front().data.data()+0xa44,4);
+                    check(!m.blocks.contains(int(heap))&&process.address_space.blocks.at(int(heap)).second==0x3000,
+                          "child private allocations are absent from Shell's block table");
+                    check(list(21,84)==0x8002710bu&&m.read(0x1b00,4)==0x1004&&list(21,84,0)==0x80802016u,
+                          "oversize and null Shell lists do not write");
+                    m.write(0x1b00,0xffffffffu,4);
+                    check(list(0,2)==1&&m.read(0x1b00,4)==0xffff1004u,"post-store count test and descriptor byte limit");
+                    m.current=process.main_thread;
+                    check(list(1,4)==0x8080201cu&&!m.read(0x1b00,4),"only Shell can list running applications");
+                    m.current=1;
                     m.imports.emplace(0x30f0,Import{0x30f0,0x8af17416,0x55c60d20,"SceAppMgr"});
                     std::memset(m.ptr(0x1700,129,true),0xff,129);
                     c.r[15]=0x30f0;c.r[0]=0x1700;

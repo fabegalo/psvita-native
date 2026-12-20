@@ -822,7 +822,7 @@ static bool known_audio_routing(const KernelObjects& k,bool allow_activation){
     for(size_t i=1;i<k.applications.size();++i){
         const auto& app=k.applications[i];const auto& entry=k.running_applications[i];
         if(i==k.path_launch->slot){
-            if(!app||!entry||app->type!=(preload?(k.path_launch->main_started?0x12u:0x32u):0x31u)||app->pid!=pid||
+            if(!app||!entry||app->type!=(preload?(app->main_started?0x12u:0x32u):0x31u)||app->pid!=pid||
                entry->pid!=pid||entry->id!=app->id||entry->flags!=unsigned(preload))return false;
         }else if(app||entry)return false;
     }
@@ -895,7 +895,7 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
     if(!slot&&k.shell_pid&&*k.shell_pid==app.pid&&app.type==0x12)status[0x71]=2;
     else if(slot&&k.path_launch&&k.path_launch->replied&&k.path_launch->slot==slot&&
             k.path_launch->staged_pid==app.pid&&k.applications[0]&&k.shell_pid==k.applications[0]->pid&&
-            (app.type==0x31||(app.type==(k.path_launch->main_started?0x12u:0x32u)&&k.path_launch->preload_thread))){
+            (app.type==0x31||(app.type==(app.main_started?0x12u:0x32u)&&k.path_launch->preload_thread))){
         // No-option Path4, 0x8100b7b8 -> 0x8100b864 records the caller PID
         // and app ID. 0x81002a6c also copies +0x548 (descriptor +0x44,
         // set at 0x8100d070), +0x138 (class 1) and zeroed extra arguments.
@@ -903,7 +903,7 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
         // 0x81002ab0..2ae6 sets +0x38 from the foreground nibble.
         // +0x3c tests the separate process-start state (+0xaa0), still
         // one during preload and set to two only after ProcessMgr returns.
-        put(0x3c,k.path_launch->main_started);put(0x4c,1);status[0x71]=1;
+        put(0x3c,app.main_started);put(0x4c,1);status[0x71]=1;
     }else m.fault(c.r[15],nid,"AppMgr status layout/lifecycle is not implemented for this slot");
     std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
     put(0x30,app.id);put(0x34,uint32_t(app.pid));put(0x38,(app.type&0xf)==2);
@@ -1530,8 +1530,9 @@ struct Host {
     FrontPointer pointer;
     HWND window=nullptr;HWAVEOUT wave=nullptr;WAVEHDR header{};std::vector<int16_t> samples;
     unsigned rate=0,channels=0,frames=0;int volume[2]={32768,32768};
-    std::map<int,FILE*> files;
-    std::array<int,3> standard_files{};
+    // Host streams are shared, Vita descriptors are process-local.
+    struct Tty {std::map<int,FILE*> files;std::array<int,3> standard_files{};};
+    std::map<int,Tty> tty;
 #endif
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
 };
@@ -1622,7 +1623,9 @@ static bool scheduled_child_thread(const KernelObjects& k,int pid,int id){
     if(!launch||launch->staged_pid!=pid||!launch->preload_thread||!id||
        !k.thread_process.contains(id)||k.thread_process.at(id)!=pid)return false;
     const auto& process=k.processes.at(pid);
-    return process.dialog_threads.contains(id)||id==(launch->main_started?process.main_thread:launch->preload_thread);
+    const auto& app=k.applications.at(launch->slot);
+    if(!app||app->pid!=pid)return false;
+    return process.dialog_threads.contains(id)||k.module_starts.contains(id)||id==(app->main_started?process.main_thread:launch->preload_thread);
 }
 static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMemoryScope::Access access){
     auto& k=*m.kernel_objects;
@@ -1635,7 +1638,8 @@ static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMem
     }else{
         const auto& launch=k.path_launch;
         if(!launch||launch->staged_pid!=pid||!launch->activation_caller||
-           (m.threads.at(process->second.main_thread).state==Thread::dormant)==launch->main_started||
+           !k.applications.at(launch->slot)||k.applications.at(launch->slot)->pid!=pid||
+           (m.threads.at(process->second.main_thread).state==Thread::dormant)==k.applications.at(launch->slot)->main_started||
            (launch->preload_thread?!scheduled_child_thread(k,pid,m.current):
                m.current!=launch->activation_caller||m.threads.at(m.current).state!=Thread::waiting))
             throw Fault("unrequested process preload mapping");
@@ -5323,6 +5327,24 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else{const auto size=std::min<std::size_t>(path.size()+1,0x20);std::memcpy(ptr(r[1],uint32_t(size),true),path.c_str(),size);}
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0xda66ae0eu&&n=="_sceAppMgrGetRunningAppIdListForShell"){
+        // AppMgr 3.74 0x81035fa0 copies the descriptor independently of the
+        // count. 0x81011a50 tests process startup, not the foreground nibble.
+        ptr(r[2],8);const auto bytes=read(r[2],4);
+        std::array<uint32_t,20> ids{};
+        if(r[0]&&bytes>sizeof(ids))result=0x8002710bu;
+        else{
+            const auto& k=*kernel_objects;
+            if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201cu;
+            else if(!r[0])result=0x80802016u;
+            else for(const auto& app:k.applications){
+                if(!app||app->pid<0||!(app->pid&1)||!app->main_started)continue;
+                ids.at(result++)=app->id;
+                if(result>=r[1])break;
+            }
+            if(r[0]&&bytes)std::memcpy(ptr(r[0],bytes,true),ids.data(),bytes);
+        }
+    }
     else if(im.library==0x8af17416u&&im.nid==0xef34ca42u&&n=="_sceAppMgrAppParamGetString"){
         // 3.74 0x8103344c copies the 16-byte descriptor and copies back
         // through the first NUL, including a single zero byte on error.
@@ -5449,7 +5471,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         // Processmgr 3.74 leaves this slot at -1 unless the extra debug TTY is opened.
         if(descriptor!=-1){
 #ifdef _WIN32
-            if(!static_cast<Host*>(host)->files.contains(descriptor))fault(r[15],im.nid,"extra TTY descriptor has no registered stream");
+            if(!static_cast<Host*>(host)->tty[kernel_objects->memory_process].files.contains(descriptor))fault(r[15],im.nid,"extra TTY descriptor has no registered stream");
 #else
             fault(r[15],im.nid,"extra TTY adapter unavailable");
 #endif
@@ -5459,8 +5481,8 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelGetStdin"||n=="sceKernelGetStdout"||n=="sceKernelGetStderr"){
 #ifdef _WIN32
         unsigned index=n=="sceKernelGetStdin"?0:n=="sceKernelGetStdout"?1:2;
-        auto h=static_cast<Host*>(host);auto& uid=h->standard_files[index];
-        if(!uid){uid=next_id++;h->files.emplace(uid,index==0?stdin:index==1?stdout:stderr);}
+        auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];auto& uid=tty.standard_files[index];
+        if(!uid){uid=next_id++;tty.files.emplace(uid,index==0?stdin:index==1?stdout:stderr);}
         result=uint32_t(uid);
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
@@ -5833,21 +5855,25 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
 #ifdef _WIN32
         if(n=="_sceIoOpen")ptr(r[3],8);
         auto path=user_path(0);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,("filesystem device/mount unsupported: "+path+" flags="+std::to_string(r[1])).c_str());
-        auto h=static_cast<Host*>(host);result=next_id++;h->files[int(result)]=(r[1]&3)==1?stdin:stdout;
+        auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];result=next_id++;tty.files[int(result)]=(r[1]&3)==1?stdin:stdout;
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
     }
     else if(n=="sceIoWrite"){
 #ifdef _WIN32
-        auto h=static_cast<Host*>(host);auto f=h->files.find(int(r[0]));if(f==h->files.end())fault(r[15],im.nid,"unknown tty descriptor");result=uint32_t(std::fwrite(ptr(r[1],r[2]),1,r[2],f->second));std::fflush(f->second);
+        auto& files=static_cast<Host*>(host)->tty[kernel_objects->memory_process].files;
+        auto f=files.find(int(r[0]));if(f==files.end())fault(r[15],im.nid,"unknown tty descriptor");
+        result=uint32_t(std::fwrite(ptr(r[1],r[2]),1,r[2],f->second));std::fflush(f->second);
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
     }
     else if(n=="sceIoClose"){
 #ifdef _WIN32
-        if(!static_cast<Host*>(host)->files.erase(int(r[0])))fault(r[15],im.nid,"unknown tty descriptor");
+        auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];
+        if(!tty.files.erase(int(r[0])))fault(r[15],im.nid,"unknown tty descriptor");
+        for(auto& uid:tty.standard_files)if(uid==int(r[0]))uid=0;
 #else
         fault(r[15],im.nid,"host tty adapter unavailable");
 #endif
@@ -6192,10 +6218,20 @@ static bool active_child_thread(const Machine& m,const Cpu& cpu){
 // 3.74 LibKernel module_start 0x810011f8. Reuse the same HLE and
 // validate the library, NID and dispatch name before passing it the child.
 // A simple thread delay stores only a wake time. run_ready restores the
-// child mapping before resuming. No deferred guest writes are admitted.
+// child mapping before resuming. Module completion writes the status in
+// the requesting process before leaving the worker's mapping.
 static bool private_child_service(const Import& im){
+    // Paf queries the console profile in its own module_start. VshBridge
+    // still checks the calling SELF before returning capability bits.
+    if(im.library==0x0b351269u)return im.nid==0x347c1bdbu&&im.name=="sceRegMgrSystemParamGetInt";
+    if(im.library==0x35c5acd4u)return im.nid==0x9b38eaecu&&im.name=="vshKernelCheckModelCapability";
+    if(im.library==0x3503487eu)return im.nid==0x247ee33bu&&im.name=="_sceRtcGetCurrentTick";
+    if(im.library==0x03fcf19du)return im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg";
     if(im.library==0x2dd91812u)
-        return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
+        return (im.nid==0xe5aa625cu&&im.name=="sceKernelGetStdout")||
+               (im.nid==0xc1727f59u&&im.name=="sceKernelGetStdin")||
+               (im.nid==0x2d635a00u&&im.name=="sceKernelGetExtraTty")||
+               (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
                (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
                (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam")||
                (im.nid==0xec8ddaadu&&im.name=="sceKernelCDialogSetLeaseLimit")||
@@ -6206,14 +6242,16 @@ static bool private_child_service(const Import& im){
     // DriverUser reads the shared motion state. Its lwmutex work areas
     // and UID lookup belong to the selected address space.
     if(im.library==0x37fe725au)
-        return (im.nid==0x832b4a65u&&im.name=="sceKernelGetSubbudgetInfo")||
+        return (im.nid==0xa2cb322fu&&im.name=="sceKernelGetModelForCDialog")||
+               (im.nid==0x832b4a65u&&im.name=="sceKernelGetSubbudgetInfo")||
                (im.nid==0xb9d5ebdeu&&im.name=="sceKernelAllocMemBlock")||
                (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
     if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
     if(im.library==0x67e45817u)return im.nid==0x8154d696u&&im.name=="sceRegMgrUtilityGetInt";
     if(im.library==0x8af17416u)
-        return (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
+        return (im.nid==0x5f22e192u&&im.name=="sceAppMgrIsNonGameProgram")||
+               (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
                (im.nid==0xef34ca42u&&im.name=="_sceAppMgrAppParamGetString");
@@ -6250,8 +6288,10 @@ bool Machine::service_call(Cpu& c){
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     if(kernel_objects->memory_process!=1){
         if(!private_child_service(im))fault(r[15],im.nid,("child process service not audited: "+n).c_str());
-        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u)
-            fault(r[15],im.nid,"unverified child memory partition");
+        // Plain USER_MAIN_RW comes from the active image's private block
+        // table. A publication or a CDRAM reservation is a different path.
+        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&(r[1]!=0x0c20d060u||r[3]))
+            fault(r[15],im.nid,"unverified child memory partition or options");
         if(n=="_sceKernelLockMutex"||n=="sceKernelUnlockMutex"){
             // ShellSvc serializes private objects. A contended lock can
             // queue a guest address, which cannot outlive this mapping.
@@ -6371,7 +6411,23 @@ static bool begin_module_start(Machine& machine,Cpu& caller,size_t index,KernelO
     if(request.return_uid)request.caller_result=uint32_t(module.uid);
     if(!module.entry){module.state=ModuleState::started;module.references=1;return false;}
     const auto size=uint32_t(request.arguments.size());
-    int id=machine.create_thread(module.entry,1024*1024,initial_priority(machine,0x10000100));
+    auto& k=*machine.kernel_objects;
+    const int priority=initial_priority(machine,0x10000100);
+    int id;
+    if(k.memory_process==1)id=machine.create_thread(module.entry,1024*1024,priority);
+    else{
+        // ModuleMgr 3.74 0x810018f8..1926, system program with default
+        // start options. Keep the stack, TLS and copied args in this image.
+        const auto& process=k.processes.at(k.memory_process);
+        const auto pc=module.entry&~1u;
+        if(!request.system||!process.auth_id||((*process.auth_id>>32)&0xfff00000u)!=0x28000000u||
+           k.thread_process.at(request.caller)!=k.memory_process||!module.execute||
+           pc<module.code_base||pc-module.code_base>=module.code_size||size>0x4000-16)
+            machine.fault(caller.r[15],uint32_t(module.uid),"unsupported child system module start context");
+        id=machine.next_id++;
+        auto worker=thread_context(machine,id,module.entry,0x4000,priority);
+        k.thread_process.emplace(id,k.memory_process);machine.threads.emplace(id,std::move(worker));
+    }
     auto& cpu=machine.threads.at(id).cpu;
     if(size){cpu.r[13]=(cpu.r[13]-size)&~7u;std::memcpy(machine.ptr(cpu.r[13],size,true),request.arguments.data(),size);}
     cpu.r[0]=size;cpu.r[1]=size?cpu.r[13]:0;
@@ -6399,6 +6455,12 @@ static bool continue_system_load(Machine& machine,Cpu& caller,KernelObjects::Mod
 static void finish_module_starts(Machine& machine){
     auto& starts=machine.kernel_objects->module_starts;
     for(auto start=starts.begin();start!=starts.end();){
+        // UIDs are console-wide. Module indices, pointers and reference
+        // counts belong to the caller's currently selected address space.
+        auto& k=*machine.kernel_objects;
+        if(k.thread_process.at(start->first)!=k.memory_process){++start;continue;}
+        if(k.thread_process.at(start->second.caller)!=k.memory_process)
+            throw Fault("module start caller belongs to a different process");
         auto& thread=machine.threads.at(start->first);
         if(thread.state!=Thread::exited){++start;continue;}
         auto& module=machine.modules.at(start->second.module);
@@ -6741,7 +6803,7 @@ static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch)
     auto& app=*k.applications.at(launch.slot);
     auto& main=m.threads.at(process.main_thread);
     auto& image=m.modules.front();
-    if(launch.main_started||!launch.startup||app.type!=0x32||app.pid!=launch.staged_pid||
+    if(app.main_started||!launch.startup||app.type!=0x32||app.pid!=launch.staged_pid||
        main.state!=Thread::dormant||main.cpu.instructions||main.cpu.r[15]!=launch.startup->entry||
        !image.uid||image.state!=ModuleState::mapped||image.entry!=launch.startup->entry||
        std::any_of(process.preload_order.begin(),process.preload_order.end(),
@@ -6761,7 +6823,7 @@ static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch)
     main.state=Thread::ready;
     // AppMgr 0x8100131a sets +0xaa0 to two, then 0x81001346 changes
     // the lifecycle bits while retaining the active foreground nibble.
-    launch.main_started=true;
+    app.main_started=true;
     app.type=(app.type&~0xff0u)|0x10;
 }
 static void run_ready(Machine& machine,unsigned budget){
@@ -6797,7 +6859,8 @@ static void run_ready(Machine& machine,unsigned budget){
         ProcessMemoryScope child(machine,owner,ProcessMemoryScope::Access::preload);
         auto& thread=machine.threads.at(selected);
         machine.native(machine,thread.cpu,budget);
-        if(thread.state==Thread::exited&&selected==k.path_launch->preload_thread){
+        if(thread.state==Thread::exited&&k.module_starts.contains(selected))finish_module_starts(machine);
+        else if(thread.state==Thread::exited&&selected==k.path_launch->preload_thread){
             auto& module=machine.modules.at(k.path_launch->preload_module);
             if(thread.exit_status){
                 module.state=ModuleState::failed;

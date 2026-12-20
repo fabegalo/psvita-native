@@ -192,7 +192,9 @@ struct KernelObjects {
         uint32_t recommended_orientation_active=0,shell_orientation=1;
         // AppMgr 3.74 0x81012be0 resets +0xad0..+0xae4 and +0xaf4. Slot 5
         // holds one of two mutually exclusive transitions.
-        std::array<uint8_t,7> pending_events{};};
+        std::array<uint8_t,7> pending_events{};
+        // AppMgr entry +0xaa0 reaches state 2 on process startup, independent of foreground.
+        bool main_started=false;};
     // AppMgr 3.74 0x810127fc: a separate FIFO with four 64-byte notification requests.
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
@@ -202,7 +204,7 @@ struct KernelObjects {
     // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
-        int activation_caller=0,preload_thread=0;size_t preload_module=0;bool main_started=false;};
+        int activation_caller=0,preload_thread=0;size_t preload_module=0;};
     std::optional<PathLaunch> path_launch;
     // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
     // (0x81003246) without consuming a generation.

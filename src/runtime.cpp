@@ -1306,7 +1306,8 @@ static bool consume_event(Machine& m,KernelObjects::EventFlag& flag,const Kernel
     return true;
 }
 static const char* budget_name(ProcessBudget budget){return budget==ProcessBudget::full_game?"full-game":budget==ProcessBudget::other?"other":"unspecified";}
-static void record_startup(std::ostream& out,const KernelObjects& kernel){
+static void record_startup(std::ostream& out,const Machine& m){
+    const auto& kernel=*m.kernel_objects;
     out<<"startup_context="<<(kernel.startup_context==StartupContext::direct_entry?"direct-entry":"unspecified")<<" wakeup_factor=";
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
@@ -1323,9 +1324,14 @@ static void record_startup(std::ostream& out,const KernelObjects& kernel){
     out<<"rtc_base_tick="<<(kernel.rtc_base_tick?std::to_string(*kernel.rtc_base_tick):"none")<<" rtc_conf="<<kernel.rtc_date_format<<","<<kernel.rtc_time_format<<","<<kernel.rtc_time_zone_minutes<<","<<kernel.rtc_dst_minutes<<" appmgr_date_time_conf=";
     for(auto byte:kernel.appmgr_date_time_conf)out<<"0123456789abcdef"[byte>>4]<<"0123456789abcdef"[byte&15];
     if(const auto& launch=kernel.path_launch;launch&&launch->startup){
-        const auto& space=kernel.processes.at(launch->staged_pid).address_space;
+        const auto& process=kernel.processes.at(launch->staged_pid);
+        const auto& space=process.address_space;
         out<<"\nappmgr_path4_staged_modules="<<std::dec<<space.modules.size()<<" entry=0x"<<std::hex<<launch->startup->entry
            <<" priority=0x"<<launch->startup->priority<<" stack=0x"<<launch->startup->stack<<std::dec;
+        if(auto it=m.threads.find(process.main_thread);it!=m.threads.end())
+            out<<" budget="<<budget_name(space.process_budget)<<" main_thread="<<it->first
+               <<" effective_priority="<<it->second.priority<<" dormant="<<(it->second.state==Thread::dormant)
+               <<" instructions="<<it->second.cpu.instructions;
         if(auto& app=kernel.applications[launch->slot];app)
             out<<" reserved_id=0x"<<std::hex<<app->id<<" state=0x"<<app->type<<std::dec;
     }
@@ -1478,6 +1484,7 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     service_host_time.swap(m.service_host_time);
     libkernel_addresses.swap(m.libkernel_addresses);
     std::swap(process_param,m.process_param);
+    std::swap(process_budget,m.process_budget);
     auto& k=*m.kernel_objects;
     module_loader_process.swap(k.module_loader_process);
     system_modules.swap(k.system_modules);
@@ -1673,7 +1680,7 @@ static void write_frame(const Machine& m){
     }
     evidence<<"guest_microseconds="<<microseconds<<" host_draw_microseconds="<<gxm.draw_host_microseconds<<" host_idle_microseconds="<<idle_host_microseconds<<"\n";
     evidence<<"process_budget="<<budget_name(process_budget)<<"\n";
-    record_startup(evidence,*kernel_objects);
+    record_startup(evidence,*this);
     evidence<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     evidence<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
     write_frame(*this);
@@ -2990,7 +2997,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
     else if(n=="_sceKernelStartThread"){
         auto thread=threads.find(int(r[0]));
         if(!r[0])result=0x80028022u;
-        else if(thread==threads.end()||!kernel_objects->thread_process.count(int(r[0])))result=0xc0028021u;
+        else if(thread==threads.end()||!kernel_objects->thread_process.contains(int(r[0]))||
+                kernel_objects->thread_process.at(int(r[0]))!=int(process_id(*this,c)))result=0xc0028021u;
         else if(thread->second.state!=Thread::dormant)fault(r[15],r[0],"starting a thread that is not dormant is not audited");
         else{
             // The argument block is copied to the top of the new thread's stack; r0/r1 carry its size and address.
@@ -5830,14 +5838,22 @@ void Machine::dispatch(Cpu& c,unsigned budget){
     kernel_objects->native_batch.reset();auto used=c.instructions-before;module->instructions+=used;
     if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
 }}
+// Allocate in the selected image. The owner and runnable state are published
+// only after the complete stack and thread-local record exist.
+static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority){
+    if(m.threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
+    Thread t{};t.id=id;t.priority=priority;t.stack_base=m.allocate(stack_size);t.stack_size=stack_size;
+    t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=m.libkernel_addresses[0]?m.libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
+    t.cpu.tls=m.allocate(4096);t.cpu.tpidruro=t.cpu.tls+0x800;
+    m.write(t.cpu.tls+4,uint32_t(id),4);m.write(t.cpu.tls+8,t.stack_base,4);m.write(t.cpu.tls+12,stack_size,4);
+    m.write(t.cpu.tls+28,std::random_device{}(),4);
+    return t;
+}
 int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int id){
     if(kernel_objects->memory_process!=1)throw Fault("thread creation during process image staging");
-    if(!id)id=next_id++;if(threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
-    Thread t{};t.id=id;t.priority=priority;t.stack_base=allocate(stack_size);t.stack_size=stack_size;
-    t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=libkernel_addresses[0]?libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
-    t.cpu.tls=allocate(4096);t.cpu.tpidruro=t.cpu.tls+0x800;
-    write(t.cpu.tls+4,uint32_t(id),4);write(t.cpu.tls+8,t.stack_base,4);write(t.cpu.tls+12,stack_size,4);
-    write(t.cpu.tls+28,std::random_device{}(),4);kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
+    if(!id)id=next_id++;
+    auto t=thread_context(*this,id,entry,stack_size,priority);
+    kernel_objects->thread_process[id]=int(process_id(*this,t.cpu));threads.emplace(id,t);return id;
 }
 // A demand module is loaded here: it receives its UID and its exports become reachable while
 // module_start runs (ModuleMgr links a library at load, before the start). Returns whether the
@@ -5935,7 +5951,8 @@ void expire_timers(Machine& machine){
     }
 }
 static KernelObjects::Startup process_startup(Machine& m,uint32_t entry){
-    // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
+    // ProcessMgr 3.74 0x81001a8c..0x81001ab8, no launch overrides:
+    // nonpositive signed priorities and zero stack sizes keep the defaults.
     KernelObjects::Startup startup{entry};
     const auto process_param=m.process_param;
     if(process_param&&m.read(process_param+4,4)==0x32505350u&&m.read(process_param,4)>=0x1c){
@@ -5944,8 +5961,10 @@ static KernelObjects::Startup process_startup(Machine& m,uint32_t entry){
         const auto size=m.read(process_param,4);
         if(size>=0x34||(size>=0x20&&!(size&3)))
             m.kernel_objects->processes.at(m.kernel_objects->memory_process).compiled_sdk=m.read(process_param+12,4);
-        if(auto value=m.read(process_param+0x14,4))startup.priority=m.read(value,4);
-        if(auto value=m.read(process_param+0x18,4))startup.stack=m.read(value,4);
+        if(auto value=m.read(process_param+0x14,4))
+            if(auto priority=m.read(value,4);int32_t(priority)>0)startup.priority=priority;
+        if(auto value=m.read(process_param+0x18,4))
+            if(auto stack=m.read(value,4))startup.stack=stack;
     }
     return startup;
 }
@@ -5968,17 +5987,38 @@ static void prepare_path_launch(Machine& m){
     // Keep an internal staging key distinct from the guest-visible slot.
     // Publish neither a slot nor a generation if the image cannot be read.
     const int pid=m.next_id;
+    if(pid<=1||pid>0x7ffffffd||k.thread_process.contains(pid+1)||m.threads.contains(pid+1))
+        throw Fault("unavailable process launch identifiers");
+    const int tid=pid+1;
     stage_process_image_by_path(m,pid,launch.path);
     try{
         ProcessMemoryScope child(m,pid);
-        launch.startup=process_startup(m,m.modules.front().entry);
-    }catch(...){k.processes.erase(pid);throw;}
+        // AppMgr 3.74 0x8100d04c..0x8100d072 selects class 1 for r2=0.
+        // 0x8100269a -> 0x81001f04 creates a process of type 0x01000000.
+        m.process_budget=ProcessBudget::full_game;
+        // ModuleMgr 0x810032be reads object+0xbc (module record+0xb4,
+        // export 0x935cd196). ProcessMgr 0x81001b64 creates, not starts,
+        // this thread. Only the preload worker starts it at 0x81003210.
+        const auto& main=m.modules.front();
+        const auto pc=main.entry&~1u;
+        if(pc<main.code_base||pc-main.code_base>=main.code_size)
+            throw Fault("process entry outside its main AOT module");
+        const auto startup=process_startup(m,main.entry);
+        auto thread=thread_context(m,tid,startup.entry,startup.stack,initial_priority(m,startup.priority));
+        thread.state=Thread::dormant;
+        k.processes.at(pid).main_thread=tid;
+        k.thread_process.emplace(tid,pid);
+        m.threads.emplace(tid,thread);
+        launch.startup=startup;
+    }catch(...){
+        k.thread_process.erase(tid);k.processes.erase(pid);throw;
+    }
     launch.staged_pid=pid;
     launch.slot=slot;
-    ++m.next_id;
+    m.next_id+=2;
     *free=std::move(pending);
     k.application_generation=(k.application_generation+1)&0x7fff;
-    m.fault(launch.pc,launch.nid,"AppMgr Path4 image staged and application reserved, process startup not implemented");
+    m.fault(launch.pc,launch.nid,"AppMgr Path4 main thread dormant, process preload and activation not implemented");
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
@@ -6004,6 +6044,8 @@ static void run_ready(Machine& machine,unsigned budget){
         return;
     }
     if(selected!=machine.current){auto previous=machine.threads.find(machine.current);if(previous!=machine.threads.end())previous->second.cpu.exclusive=false;}
+    if(machine.kernel_objects->thread_process.at(selected)!=machine.kernel_objects->memory_process)
+        throw Fault("ready thread requires its own process mapping");
     machine.current=selected;machine.native(machine,machine.threads.at(selected).cpu,budget);
     if(machine.kernel_objects->path_launch)prepare_path_launch(machine);
 }
@@ -6013,7 +6055,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     // The process image and its preloaded modules are loaded before the main thread starts;
     // demand modules receive their UID when an original request loads them.
     for(size_t index=0;index<modules.size();index++)if(!modules[index].uid&&!(modules[index].dependency&&demand_module(*this,index)))modules[index].uid=next_id++;
-    create_thread(entry,startup.stack,initial_priority(*this,startup.priority),1);
+    kernel_objects->processes.at(1).main_thread=create_thread(entry,startup.stack,initial_priority(*this,startup.priority),1);
     auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
     for(size_t index=0;index<modules.size();index++)if(auto& module=modules[index];module.dependency&&!demand_module(*this,index)){
         module.state=ModuleState::starting;
@@ -6033,7 +6075,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};
     std::ofstream receipt("session.txt");summary(receipt);summary(std::cout);
     receipt<<"process_budget="<<budget_name(process_budget)<<"\n";
-    record_startup(receipt,*kernel_objects);
+    record_startup(receipt,*this);
     receipt<<"message_pipes="<<kernel_objects->message_pipes.size()<<" message_pipe_bytes="<<kernel_objects->pipe_bytes<<"\n";
     receipt<<"power_locks="<<kernel_objects->power_locks<<" power_lock_processes="<<std::count_if(kernel_objects->processes.begin(),kernel_objects->processes.end(),[](const auto& process){return process.second.power_suspend_locks!=0;})<<"\n";
     for(size_t index=0;index<modules.size();index++){auto& module=modules[index];auto path=kernel_objects->module_paths.find(index);

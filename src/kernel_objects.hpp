@@ -37,6 +37,7 @@ struct KernelObjects {
         decltype(Machine::service_host_time) service_host_time;
         decltype(Machine::libkernel_addresses) libkernel_addresses{};
         uint32_t process_param=0;
+        ProcessBudget process_budget=ProcessBudget::unspecified;
         std::map<std::size_t,int> module_loader_process;
         std::map<uint32_t,SystemModule> system_modules;
         std::map<std::size_t,ModulePath> module_paths;
@@ -72,6 +73,7 @@ struct KernelObjects {
         struct NetContext {uint32_t sockets=0,most_sockets=0;bool limit_checked=false;uint16_t port=0x4a0e;
             std::array<uint8_t,16> key{};uint32_t flags=0;std::vector<NetPeer> peers;};
         std::optional<NetContext> net=NetContext{};
+        int main_thread=0; // ProcessMgr 3.74 +0x6c
         AddressSpace address_space{};
     };
     std::map<int,Process> processes{{1,{}}};
@@ -169,7 +171,7 @@ struct KernelObjects {
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
-    struct Startup {uint32_t entry,priority=0x10000100,stack=1024*1024;};
+    struct Startup {uint32_t entry,priority=0x10000100,stack=0x40000;};
     // Copied syscall inputs survive the return from the native batch. The
     // private image is not a running application or a foreground owner.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;

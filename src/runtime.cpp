@@ -3274,6 +3274,15 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelGetModelForCDialog"||n=="sceKernelGetModel")result=kernel_objects->model_info&0xffff0000u;
     // AppMgr 3.74 0x81032044 -> 0x81014cfc calls ksceSblACMgrIsDevelopmentMode (ACMgr 0x81000b8c) with no caller check.
     else if(n=="sceAppMgrIsDevelopmentMode")result=(kernel_objects->dip_switches[159/32]>>(159%32))&1u;
+    else if(im.library==0xc436f916u&&im.nid==0x282027b7u){
+        // RegMgr 3.74 sceRegMgrIsBlueScreen: the user wrapper at 0x8100d460
+        // substitutes 0x80010058 for unprivileged callers. On an initialized
+        // store, 0x810041fa normalizes only RegMgr errors and classifies their
+        // low 15 bits. The optional kernel event does not change this result.
+        auto error=is_system_program(*this,c,im.nid)?r[0]:0x80010058u;
+        if((error>>16)==0x800du)error&=~0x8000u;
+        result=error-0x800d2711u<=0x271au;
+    }
     else if(n=="vshSblSsIsDevelopmentMode"){
         // VshBridge 3.74 0x81001da4: a non-system caller gets IsSystemProgram's 0; otherwise ACMgr 0x81000b8c returns
         // ksceKernelCheckDipsw(159).

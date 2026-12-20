@@ -164,18 +164,22 @@ def key_records(settings,paths,product_code=None):
 REGMGR_374='b6a7959e7d96b0a031fa773b828c45bc2ca37b4dc9c32aa9fcd4d34d4cf00fa5'
 
 
-def ranged_defaults(settings,product_code,budget):
-    """3.74 reset, fourth category only: two decimal digits per bound (0x810037e4),
-    formatted with a leading zero (0x8100398c), inclusive upper bound (0x81003ae8).
-    Only plain, uncached base records with audited default sources can be instantiated."""
+def ranged_defaults(settings,product_code,budget,*,nested=False):
+    """RegMgr 3.74 reset parses bounds at 0x810037e4. Its third and fourth
+    category loops emit two decimal digits (0x81003952, 0x8100398c) and
+    include the upper bound (0x81003af8, 0x81003ae8). Integer caches are inline."""
     instances={}
+    pattern=(r'((?:/[A-Za-z0-9_]+){2})/([0-9]{2})-([0-9]{2})/([A-Za-z0-9_]+/[A-Za-z0-9_]+)' if nested else
+             r'((?:/[A-Za-z0-9_]+){3})/([0-9]{2})-([0-9]{2})/([A-Za-z0-9_]+)')
     for template,sections in settings.items():
         if '-' not in template or list(sections)!=['REG-BAS']:continue
-        match=re.fullmatch(r'((?:/[A-Za-z0-9_]+){3})/([0-9]{2})-([0-9]{2})/([A-Za-z0-9_]+)',template)
+        match=re.fullmatch(pattern,template)
         if not match:continue
         parent,first,last,name=match.groups()
         fields=sections['REG-BAS']
-        if fields[2:5]!=['0','16416','0']:continue
+        if nested:
+            if fields[3:5]!=['32','0'] or (fields[2]!='0' and fields[:3]!=['0','4','1']):continue
+        elif fields[2:5]!=['0','16416','0']:continue
         if fields[0]=='0':
             if fields[1]!='4' or fields[14]!='1':continue
         elif fields[0] not in ('1','2') or fields[14:16]!=['0','0']:continue

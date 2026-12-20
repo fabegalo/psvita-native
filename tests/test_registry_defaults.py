@@ -148,8 +148,16 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory);saved=psvn.ROOT;psvn.ROOT=base
             try:
-                head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,0x03730000,1)
-                data=bytes(head)+struct.pack('<4Q',0x100,0xa0,5,0)+b'3.73\n'
+                head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,0x03730000,3)
+                def part(number,version=0x01000010):
+                    buf=bytearray(0xa4)
+                    struct.pack_into('<4sIIIQ',buf,0,b'SCE\0',3,0x30040,0,0x20)
+                    struct.pack_into('<II8xQQQ',buf,0x20,4,0x17,version,4,4)
+                    struct.pack_into('<4Q',buf,0x70,4*(number-1),4,number,2)
+                    return bytes(buf)
+                data=bytes(head)+struct.pack('<4Q',0x100,0xe0,5,0)
+                data+=struct.pack('<4Q',0x302,0xe5,0xa4,2)+struct.pack('<4Q',0x303,0x189,0xa4,2)
+                data+=b'3.73\n'+part(1)+part(2)
                 digest=hashlib.sha256(data).hexdigest()
                 mount=base/'firmware'/('sa0-'+digest)/'sa0';mount.mkdir(parents=True)
                 source=mount.parent/'PSP2UPDAT.PUP';output=base/'sa0-version.txt'
@@ -157,7 +165,15 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 self.assertEqual(psvn.console_sa0_version(mount,output),'')
                 source.write_bytes(data)
                 self.assertEqual(psvn.console_sa0_version(mount,output),str(output))
-                self.assertEqual(output.read_text(),f'psvn-sa0-version 1\nversion 0x03730000\nsource pup\nfirmware-sha256 {digest}\n')
+                self.assertEqual(output.read_text(),f'psvn-sa0-version 1\nversion 0x01000010\nsource pup\nfirmware-sha256 {digest}\n')
+                entries=psvn.pup_metadata(source,head,len(data))['entries']
+                for tail in (part(1),part(2,0x01000011)):
+                    source.write_bytes(data[:-0xa4]+tail)
+                    with self.assertRaises(psvn.ContentError):psvn.sa0_component_version(source,entries)
+                source.write_bytes(data[:-0x148]+part(1,0x01000011)+part(2,0x01000011))
+                self.assertEqual(psvn.sa0_component_version(source,entries),0x01000011)
+                for bad in (entries[:1],entries[:2],entries[:2]+[dict(entries[2],size=0x22)]):
+                    with self.assertRaises(psvn.ContentError):psvn.sa0_component_version(source,bad)
                 source.write_bytes(data+b'x')
                 with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):psvn.console_sa0_version(mount,output)
                 with self.assertRaisesRegex(ValueError,'installed partition'):psvn.console_sa0_version(base,output)
@@ -383,6 +399,21 @@ class RegistryDefaultsChecks(unittest.TestCase):
         skipping['/A/B/C/00-03/overlay']={**fields(2,4,0,0),'REG-UC2':fields(2,4,0,0)['REG-BAS']}
         self.assertEqual(registry.ranged_defaults(skipping,0x104,64),([],[]))
 
+    def test_nested_category_ranges_are_one_based_inclusive_and_independent(self):
+        def flags(cached='1'):
+            return {'REG-BAS':['0','4',cached,'32','0']+['0']*9+['1','0','']}
+        rows={'/A/B/01-30/C/flag':flags(),'/A/B/01-30/D/port':flags('0')}
+        rows['/A/B/01-30/D/port']['REG-BAS'][15]='8080'
+        values,attrs=registry.ranged_defaults(rows,0x104,60,nested=True)
+        self.assertEqual(len(values),60)
+        self.assertEqual(dict(values)['/A/B/01/C/flag'],0)
+        self.assertEqual(dict(values)['/A/B/30/D/port'],8080)
+        self.assertEqual(attrs[0],('/A/B/01/C/flag',0,4,32,0,1))
+        with self.assertRaisesRegex(psvn.ContentError,'budget'):registry.ranged_defaults(rows,0x104,59,nested=True)
+        with self.assertRaisesRegex(psvn.ContentError,'collides'):
+            registry.ranged_defaults({**rows,'/A/B/01/C/flag':flags()},0x104,60,nested=True)
+        self.assertEqual(registry.ranged_defaults({'/A/B/01-30/C/flag':flags('2')},0x104,60,nested=True),([],[]))
+
     def test_range_records_only_on_fresh_creation(self):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
@@ -402,6 +433,14 @@ class RegistryDefaultsChecks(unittest.TestCase):
             self.assertTrue(new.endswith(b'bin /A/B/C/00/x 000000\nbin /A/B/C/01/x 000000\n'))
             new_attrs=psvn.registry_attributes(attrs,extended,store).read_bytes()
             self.assertIn(b'/A/B/C/01/x 2 3 16416 0 0\n',new_attrs)
+            full=dict(extended,nested=([('/A/B/01/C/x',0),('/A/B/02/C/x',1)],
+                                       [(f'/A/B/{i:02d}/C/x',0,4,32,0,1) for i in (1,2)]))
+            self.assertEqual(psvn.registry_store(store,full).read_bytes(),new)
+            self.assertEqual(psvn.registry_attributes(attrs,full,store).read_bytes(),new_attrs)
+            fresh=psvn.registry_store(root/'new.txt',full)
+            self.assertIn(b'/A/B/02/C/x 0 4 32 0 1',psvn.registry_attributes(attrs,full,fresh).read_bytes())
+            fresh.write_bytes(fresh.read_bytes().split(b'int /A/B/02/C/x ')[0])
+            with self.assertRaisesRegex(psvn.ContentError,'incomplete'):psvn.registry_attributes(attrs,full,fresh)
             updated=new.replace(b'00/x 000000',b'00/x 123456')
             store.write_bytes(updated)
             self.assertEqual(psvn.registry_store(store,extended).read_bytes(),updated)

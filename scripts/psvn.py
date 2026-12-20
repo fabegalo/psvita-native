@@ -340,6 +340,41 @@ def console_sa0_version(directory,output):
     return installed_version(source,digest,output,'psvn-sa0-version')
 
 
+def sa0_component_version(source,entries):
+    """Read public SPKG metadata following each SCE header, not the PUP release number."""
+    parts={}
+    with source.open('rb') as f:
+        for entry in entries:
+            if not 0x300<=entry['id']<0x400:continue
+            offset,size=entry['offset'],entry['size']
+            if size<0x20:raise ContentError('truncated SCE package')
+            f.seek(offset)
+            sce=f.read(0x20)
+            if sce[:4]!=b'SCE\0' or u32(sce,4)!=3 or u16(sce,10)!=3:continue
+            start=u64(sce,0x10)
+            if start<0x20 or start+0x80>size:raise ContentError('SPKG header outside PUP entry')
+            f.seek(offset+start)
+            header=f.read(0x80)
+            if u32(header,4)!=0x17:continue
+            version=u64(header,0x10)
+            position,length,number,count=struct.unpack_from('<4Q',header,0x50)
+            if (u32(header,0)!=4 or not 0<version<=0xffffffff or not 1<=number<=count<=len(entries)
+                    or number in parts or not length or length!=u64(header,0x18)
+                    or position+length>0xffffffffffffffff or u64(header,0x20)!=size-start-0x80):
+                raise ContentError('invalid system data SPKG part')
+            parts[number]=(count,version,position,length)
+    if not parts:raise ContentError('no system data SPKG in PUP')
+    position=0
+    version=next(iter(parts.values()))[1]
+    bcd_version(version)
+    for number in range(1,len(parts)+1):
+        part=parts.get(number)
+        if not part or part[:3]!=(len(parts),version,position):
+            raise ContentError('incomplete or inconsistent system data SPKG')
+        position+=part[3]
+    return version
+
+
 def installed_version(source,digest,output,magic):
     with source.open('rb') as f:
         head=f.read(4096);f.seek(0)
@@ -349,6 +384,7 @@ def installed_version(source,digest,output,magic):
     word=metadata['system_version']
     if metadata.get('version')!=bcd_version(word):
         raise ContentError(f'PUP header version {word:#010x} disagrees with its version.txt {metadata.get("version")!r} (D41)')
+    if magic=='psvn-sa0-version':word=sa0_component_version(source,metadata['entries'])
     output.write_bytes(f'{magic} 1\nversion {word:#010x}\nsource pup\nfirmware-sha256 {digest}\n'.encode('ascii'))
     return str(output)
 
@@ -881,11 +917,14 @@ def registry_manifest(path,product_code=None):
             if path in typed_paths:bindings[identifier]=path
         attributes=registry_defaults.key_records(settings,[path for path,_ in keys+strings+binaries],product_code)
         first_boot=registry_defaults.first_boot_layout(elf,info,settings,string_paths,attributes,product_code)
-        ranged=None
+        ranged=nested=None
         if first_boot and inputs[2]['sha256']==registry_defaults.REGMGR_374:
-            ranged=registry_defaults.ranged_defaults(settings,product_code,4096-len(first_boot[1]))
+            budget=4096-len(first_boot[1])
+            ranged=registry_defaults.ranged_defaults(settings,product_code,budget)
+            nested=registry_defaults.ranged_defaults(settings,product_code,budget-len(ranged[0]),nested=True)
+            if dict(ranged[0]).keys() & dict(nested[0]).keys():raise ContentError('overlapping registry category ranges')
         return dict(sha256=hashlib.sha256(raw).hexdigest(),values=resolved,bindings=bindings,source_sha256=inputs[0]['sha256'],product_code=product_code,keys=keys,strings=strings,binaries=binaries,
-                    attributes=attributes,first_boot=first_boot,ranged=ranged)
+                    attributes=attributes,first_boot=first_boot,ranged=ranged,nested=nested)
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid registry manifest: {exc}') from exc
 
 
@@ -935,8 +974,9 @@ def registry_store(path,registry):
     if registry.get('first_boot'):
         header=f'psvn-registry 5 {identity}'
         strings+=f'str {registry["first_boot"][0]} @80\n'
-        if registry.get('ranged'):
-            values,attributes=registry['ranged']
+        for group in ('ranged','nested'):
+            if not registry.get(group):continue
+            values,attributes=registry[group]
             for (key,value),row in zip(values,attributes,strict=True):
                 kind=('int','str','bin')[row[1]]
                 binaries+=f'{kind} {key} {value if kind=="int" else value.hex()}\n'
@@ -953,10 +993,11 @@ def registry_attributes(path,registry,store=None):
         with Path(store).open('rb') as source:first=source.readline(128)
         if first.startswith(b'psvn-registry 5 '):
             generator,rows=registry['first_boot']
-            # Earlier v5 stores have no ranges. Never backfill them or accept partial ranges.
-            if registry.get('ranged'):
-                extra=registry['ranged'][1]
-                expected={row[0].encode('ascii') for row in extra}
+            # Earlier v5 stores have either no ranges or just the terminal ones.
+            # Never backfill a store or accept a partial generation.
+            groups=[registry[g][1] for g in ('ranged','nested') if registry.get(g) and registry[g][1]]
+            if groups:
+                expected={row[0].encode('ascii') for group in groups for row in group}
                 found=set()
                 with Path(store).open('rb') as source:
                     maximum=4+282+1+2*0x7c0+2  # type and space, path, space, hex payload, CRLF
@@ -964,8 +1005,12 @@ def registry_attributes(path,registry,store=None):
                         if i>4096 or len(line)>maximum:raise ContentError('registry store outside record budget')
                         fields=line.split(None,2)
                         if len(fields)>1 and fields[1] in expected:found.add(fields[1])
-                if found and found!=expected:raise ContentError('incomplete registry category range')
-                if found:rows=rows+extra
+                for group in groups:
+                    if not found:break
+                    keys={row[0].encode('ascii') for row in group}
+                    if not keys<=found:raise ContentError('incomplete registry category range')
+                    rows=rows+group
+                    found-=keys
             header=f'psvn-registry-attributes 3 {registry["source_sha256"]} {generator}'
     path.write_bytes((header+'\n'+''.join(f'{key} {kind} {size} {access} {modes} {cached}\n' for key,kind,size,access,modes,cached in rows)).encode('ascii'))
     return path

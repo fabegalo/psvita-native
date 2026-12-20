@@ -2265,6 +2265,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "a wait parks the PC on the stub, writes no result and clears the redirect flag");
     }
     {
+        Machine reg;Cpu cpu;
+        reg.imports.emplace(0x3000,Import{0x3000,0xc436f916,0x282027b7,"sceRegMgrIsBlueScreen"});
+        auto& caps=reg.kernel_objects->processes.at(1).capability.emplace();
+        auto query=[&](uint32_t code){cpu.r[15]=0x3000;cpu.r[14]=0x4000;cpu.r[0]=code;reg.service(cpu);return cpu.r[0];};
+        check(!query(0x800d2711),"unprivileged RegMgr caller uses the substituted access error");
+        caps[0]=0x40;
+        check(!query(0x80af0002)&&!query(0x800e2711)&&!query(0)&&!query(0x800d2710)&&!query(0x800d4e2c),
+              "other facilities and both exclusive neighbors are outside the registry failure range");
+        check(query(0x800d2711)==1&&query(0x800d4e2b)==1&&query(0x800da711)==1&&query(0x800dce2b)==1,
+              "RegMgr normalizes flagged errors at both inclusive bounds");
+    }
+    {
         Machine packages;packages.map(0x1000,4096,6);Cpu cpu;
         packages.imports.emplace(0x3000,Import{0x3000,0x8e3ec2e1,0x31406c49,"sceSblUsGetSpkgInfo"});
         auto& k=*packages.kernel_objects;

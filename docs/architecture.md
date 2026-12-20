@@ -1919,9 +1919,12 @@ any source change. SNVS contents and any other Syscon state are not fabricated.
 A NULL buffer stops, because its copy-in error is not audited.
 
 The D19 system-data installation has an independent version. For the logical
-console, `sceSblUsGetSpkgInfo` type 0x17 uses the revision of its selected
-`firmware/sa0-<sha256>/PSP2UPDAT.PUP`. The launcher verifies the digest,
-BCD version and version.txt and binds the record to the sibling `sa0` mount.
+console, `sceSblUsGetSpkgInfo` type 0x17 uses the component version at SPKG +0x10
+in `firmware/sa0-<sha256>/PSP2UPDAT.PUP`. The launcher verifies the PUP digest,
+BCD release and version.txt and binds the record to the sibling `sa0` mount.
+All parts must agree on component version and cover one contiguous range.
+The twelve parts in the 3.73 data PUP report 0x01000010. Passing the PUP
+release number instead triggers Shell error 0x80af0002 at 0x8140b8fe.
 A missing source stops the query. Other package types remain unaudited.
 This models the installed data revision at the HLE boundary. Hardware
 UpdateMgr 3.74 also consults the eMMC partition map and Syscon record 3

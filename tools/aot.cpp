@@ -413,9 +413,11 @@ static std::string emit(const arm_insn& i) {
         bool float_equal_zero=unary==(thumb?0xffb90500u:0xf3b90500u);
         bool absolute=unary==(thumb?0xffb90700u:0xf3b90700u);
         bool greater_zero=unary==(thumb?0xffb90400u:0xf3b90400u);
-        if(negative||absolute||le||lt||greater_zero||equal_zero||float_equal_zero){
+        bool signed_less_zero=unary==(thumb?0xffb90200u:0xf3b90200u);
+        if(negative||absolute||le||lt||greater_zero||equal_zero||float_equal_zero||signed_less_zero){
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid unary NEON quad group");
             auto operation=equal_zero?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]?0u:0xffffffffu;":
+                signed_less_zero?"c.v["+lit(2*d)+"+j]=0u-(c.v["+lit(2*m)+"+j]>>31);":
                 (negative||absolute)?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]"+(negative?"^0x80000000u;":"&0x7fffffffu;"):
                 "c.fp_binary("+lit(float_equal_zero?21:greater_zero?24:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,~0u);";
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
@@ -429,11 +431,13 @@ static std::string emit(const arm_insn& i) {
         bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);
         bool sub32=(w&0xffb00f10u)==(thumb?0xff200800u:0xf3200800u);
         bool greater32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xff200300u:0xf3200300u);
-        if(add32||sub32||greater32||equal32){
+        bool signed_greater32=(w&0xffb00f10u)==(thumb?0xef200300u:0xf2200300u);
+        if(add32||sub32||greater32||signed_greater32||equal32){
             unsigned dest=((w>>12)&15)|((w>>18)&16),left=((w>>16)&15)|((w>>3)&16),right=(w&15)|((w>>1)&16),words=w&64?4:2;
             if(words==4&&((dest|left|right)&1))throw std::runtime_error("invalid NEON integer quad group");
             return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t a=c.v["+lit(left*2)+"+j],b=c.v["+lit(right*2)+"+j];"
-                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":sub32?"a-b":equal32?"a==b?0xffffffffu:0u":"a>b?0xffffffffu:0u")+";}}";
+                   "c.v["+lit(dest*2)+"+j]="+(add32?"a+b":sub32?"a-b":equal32?"a==b?0xffffffffu:0u":
+                   signed_greater32?"(a^0x80000000u)>(b^0x80000000u)?0xffffffffu:0u":"a>b?0xffffffffu:0u")+";}}";
         }
         bool reciprocal=i.mode==ARM_T32?(w&0xffbf0f90u)==0xffbb0500u:(w&0xffbf0f90u)==0xf3bb0500u;
         bool root=unary==(thumb?0xffbb0580u:0xf3bb0580u);
@@ -465,6 +469,18 @@ static std::string emit(const arm_insn& i) {
             unsigned source=w&15,dest=(w>>(i.mode==ARM_T32?8:12))&15;
             if(source==15||dest==15||(i.mode==ARM_T32&&(source==13||dest==13||(h&15)!=source)))throw std::runtime_error("invalid RBIT register encoding");
             return "{uint32_t value="+R(source)+",result=0;for(unsigned bit=0;bit<32;bit++)result|=((value>>bit)&1u)<<(31-bit);"+D(dest,"result")+"}";
+        }
+        // Advanced SIMD VNEG (integer), A1/T1. Unsigned subtraction
+        // wraps independently in each lane, including the signed minimum.
+        if((w&0xffb30f90u)==(thumb?0xffb10380u:0xf3b10380u)){
+            const unsigned dest=((w>>12)&15)|((w>>18)&16),source=(w&15)|((w>>1)&16);
+            const unsigned size=(w>>18)&3,words=(w&64)?4:2;
+            if(size==3||(words==4&&((dest|source)&1)))throw std::runtime_error("invalid NEON VNEG integer encoding");
+            const unsigned width=8u<<size;
+            const auto mask=lit(0xffffffffu>>(32-width));
+            return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t x=c.v["+lit(source*2)+"+j],out=0;"
+                "for(unsigned b=0;b<32;b+="+lit(width)+")out|=((0u-(x>>b))&"+mask+")<<b;"
+                "c.v["+lit(dest*2)+"+j]=out;}}";
         }
         bool logical=i.mode==ARM_T32?(w&0xef800f10u)==0xef000110u:(w&0xfe800f10u)==0xf2000110u;
         if(logical){

@@ -124,6 +124,13 @@ struct KernelObjects {
     uint32_t mtp_usb_port=0;
     std::optional<uint32_t> mtp_owner; // MtpIf 3.74 +0x48, initialized to -1, claimed before descriptor validation.
     std::optional<std::array<uint8_t,0x24>> mtp_serial_descriptor; // Device-only data, never written to diagnostics.
+    struct UsbMtp {
+        // Driver-private memory. No guest address or PC USB device is exposed.
+        std::vector<uint8_t> arena;
+        uint32_t events=0;
+        std::set<int> connection_waiters;
+        uint32_t udcd_state=0; // Bus 2 state while the driver is started.
+    } usb_mtp;
     std::optional<int> shell_pid;
     // AppMgr 3.74 0x8108425c: set to 1 by each foreground update that adopts a process (0x81038cc4).
     uint32_t shell_render_port=0;
@@ -330,7 +337,13 @@ struct KernelObjects {
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};
-    struct Timer {std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;std::optional<TimerEvent> event;std::vector<int> callbacks;};
+    struct TimerWait {int thread;uint32_t pattern_out,data_out;};
+    struct Timer {
+        std::string name;uint32_t attributes;bool running=false;uint64_t accumulated=0,started=0;
+        std::optional<TimerEvent> event;std::vector<int> callbacks;
+        bool signaled=false;
+        std::optional<TimerWait> wait;
+    };
     std::map<int,Timer> timers;
     // ThreadMgr 3.74 binds a callback to its creating thread; CB semaphore waits deliver notifications.
     struct Callback {std::string name;uint32_t function,argument;int thread;uint32_t notify_count=0;

@@ -317,11 +317,15 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     }
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
-        // libgxm 3.74 0x81019b3c/0x81019fb4 validate only the base format through the 0x8102200c table (U8U8U8U8
-        // and P4/P8: valid, supported, 4-byte aligned, linear-capable). Bit 31 goes to word 0 and the swizzle to word 3.
+        // libgxm 3.74 0x81019b3c/0x81019fb4 validate the base format through the 0x8102200c table.
+        // Non-extended formats except reserved index 0x16 have version 0
+        // and neither exclusion bit (0x8100bf40/0x8100c04c). The halfword
+        // at +12 is the data alignment, independent of the stride alignment.
         const uint32_t base=c.r[2]&~0x7000u;
-        if(base!=0x0c000000&&base!=0x94000000&&base!=0x95000000&&c.r[2]!=0x5000)stop("GXM linear texture format is not implemented");
-        if(c.r[1]&3)return 0x805b0005;
+        const bool direct=!(base&~0x1f000000u)&&base!=0x16000000;
+        if(!direct&&base!=0x94000000&&base!=0x95000000)stop("GXM linear texture format is not implemented");
+        const unsigned alignment=direct&&base>=0x1b000000?8:4;
+        if(c.r[1]&(alignment-1))return 0x805b0005;
         m.ptr(c.r[13],8);
         uint32_t width=c.r[3],height=argument(4),last=argument(5);
         if(!width||!height||width>4096||height>4096)return 0x805b0003;

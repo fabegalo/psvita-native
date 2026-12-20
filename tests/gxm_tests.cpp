@@ -49,6 +49,26 @@ int main(){try{
               call("sceGxmTextureGetFormat",{t})==0x5000,"linear U8_1RRR preserves the channel swizzle");
         check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x5000,8,8,16})&&
               m.read(t+4,4)==0xc0007007&&call("sceGxmTextureGetFormat",{t})==0x5000,"strided U8_1RRR shares format packing");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x0b006000,32,4,1})&&m.read(t,4)==0x03e00090&&
+              m.read(t+4,4)==0x6b01f003&&m.read(t+12,4)==0xe0000000&&
+              call("sceGxmTextureGetFormat",{t})==0x0b006000,"linear F16_R000 preserves its swizzle");
+        check(call("sceGxmTextureInitLinear",{t,0x10002,0x0b006000,32,4,1})==0x805b0005&&
+              m.read(t+8,4)==0x10000,"F16 still requires four-byte alignment and rejects before writing");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x0b005000,32,4,64})&&
+              m.read(t+4,4)==0xcb01f003&&call("sceGxmTextureGetFormat",{t})==0x0b005000,
+              "strided F16_1RRR preserves its swizzle");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x1b002000,64,2,1})&&m.read(t+4,4)==0x7b03f001&&
+              call("sceGxmTextureGetFormat",{t})==0x1b002000,"four-channel F16 format and swizzle");
+        check(call("sceGxmTextureInitLinear",{t,0x10004,0x1b002000,64,2,1})==0x805b0005&&
+              !call("sceGxmTextureInitLinearStrided",{t,0x10000,0x1b002000,64,2,516}),
+              "eight-byte data alignment is distinct from four-byte stride alignment");
+        for(unsigned i=0;i<32;i++)if(i!=0x16){
+            const uint32_t format=(i<<24)|0x7000;
+            check(!call("sceGxmTextureInitLinear",{t,0x10000,format,4,4,1})&&
+                  call("sceGxmTextureGetFormat",{t})==format,"linear non-extended format packing");
+            check(call("sceGxmTextureInitLinear",{t,0x10004,format,4,4,1})==(i<0x1b?0u:0x805b0005u),
+                  "linear format table alignment");
+        }
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x0c001000,8,8,1})&&m.read(t,4)==0x03e00090&&
               m.read(t+4,4)==0x6c007007&&m.read(t+12,4)==0x90000000&&
               call("sceGxmTextureGetFormat",{t})==0x0c001000,"linear U8U8U8U8_ARGB keeps its swizzle");
@@ -132,6 +152,7 @@ int main(){try{
     check(call("sceGxmTransferFill",{0xffffffff,0x60000,0x10000,0,0,1025,1,32,0,0,0})==0x805b0003,"hardware rectangle size bound");
     check(call("sceGxmTransferFill",{0xffffffff,0x60000,0x10001,0,0,1,1,32,0,0,0})==0x805b0005,"pixel alignment error");
     auto blocked=[&](auto body){bool stopped=false;try{body();}catch(const Fault&){stopped=true;}check(stopped,"unsupported GXM effect must stop");};
+    blocked([&]{call("sceGxmTextureInitLinear",{0x1900,0x10000,0x16000000,8,8,1});});
     blocked([&]{call("sceGxmTransferFill",{0xffffffff,0x60000,0x20000,0,0,1,1,32,0,0,0});});
     blocked([&]{call("sceGxmTransferFill",{0xffffffff,0x60000,0x11ff8,0,0,2,2,32,0,0,0});});
     check(m.read(0x11ff8,4)==0&&m.read(0x10000,4)==0&&m.gxm.pixels==pixels,"bad final row makes no partial pixel writes");

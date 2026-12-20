@@ -777,6 +777,70 @@ static void prepare_mtp_serial_descriptor(Machine& machine,Cpu& cpu){
     if(leaf)std::copy_n(leaf->begin()+31,33,bytes.begin()+2);
     else for(size_t i=2;i<bytes.size();i+=2)bytes[i]=0x30;
 }
+// ThreadMgr 3.74 0x81029e50: the wrapper copies the matched bits and
+// optional 64-bit user data back to the caller. Timers supply zero data.
+static void timer_output(Machine& m,uint32_t pattern,uint32_t data){
+    if(pattern)m.write(pattern,0x8000,4);
+    if(data){m.write(data,0,4);m.write(data+4,0,4);}
+}
+static uint32_t start_usb_mtp(Machine& m,Cpu& c){
+    auto& usb=m.kernel_objects->usb_mtp;
+    if(usb.udcd_state)return 0x80543602u; // UsbMtp 3.74 0x81002428
+    prepare_mtp_serial_descriptor(m,c);
+    if(!(usb.events&2)){
+        // 0x810005fa..0x81000692: two 64-byte aligned descriptor sets,
+        // followed by the control and transfer area. Only model the packet
+        // sizes and interrupt intervals consumed by this disconnected driver.
+        usb.arena.resize(0x11000);
+        for(size_t base:{0u,0xc0u}){
+            const size_t endpoints=base+0x24+0x54; // 0x81000076
+            const uint16_t bulk=base==0?512:64; // 0x81000128..0x810001be
+            usb.arena[base+7]=64;
+            for(size_t offset:{4u,0x14u}){
+                usb.arena[endpoints+offset]=uint8_t(bulk);
+                usb.arena[endpoints+offset+1]=uint8_t(bulk>>8);
+            }
+            usb.arena[endpoints+0x24]=64;
+            usb.arena[endpoints+0x26]=base==0?4:1;
+        }
+        usb.events|=2;
+    }
+    // 0x81002440 waits for initialization, not cable insertion. The driver
+    // start callback clears pending stop signals (0x81000230).
+    usb.events&=~0x1f000u;
+    // UDCD 3.74 0x81006b04..0x81006b1a -> 0x81009018 publishes the
+    // initial bus state before any cable event. The disconnected HLE
+    // controller has no external peer, enumeration or transfer completion.
+    usb.udcd_state=0x2000|0x100|0x10|1;
+    return 0;
+}
+static void finish_usb_waits(Machine& m,bool stopping){
+    auto& waiting=m.kernel_objects->usb_mtp.connection_waiters;
+    std::erase_if(waiting,[&](int id){
+        auto found=m.threads.find(id);
+        if(found==m.threads.end()||found->second.state!=Thread::waiting)return true;
+        auto& thread=found->second;
+        const bool expired=m.microseconds>=thread.wake;
+        if(!expired&&!stopping)return false;
+        // UsbMtp 0x810022d4..0x81002310 maps ThreadMgr timeout or
+        // event 0x1000 to different driver errors, even if Stop clears it.
+        thread.cpu.r[0]=expired?0x80543605u:0x80543606u;
+        thread.wake=0;thread.state=Thread::ready;
+        return true;
+    });
+}
+static uint32_t stop_usb_mtp(Machine& m){
+    auto& usb=m.kernel_objects->usb_mtp;
+    if(!usb.udcd_state)return 0x8054360cu;
+    usb.udcd_state=0;
+    usb.events|=0x1f000; // 0x8100250c..0x81002530
+    if(!usb.connection_waiters.empty()){
+        m.poll();
+        finish_usb_waits(m,true);
+    }
+    usb.events&=~0x1001u;
+    return 0;
+}
 static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::string& path,uint32_t nid){
     const auto& kernel=*machine.kernel_objects;auto found=kernel.registry_attributes.find(path);
     if(found==kernel.registry_attributes.end())machine.fault(cpu.r[15],nid,("registry store has no RegMgr attributes for "+path).c_str());
@@ -1005,6 +1069,7 @@ static void grant_semaphore(Machine& m,int uid){
 // ThreadMgr 3.74 timer callback 0x81010790 on an event flag wait: time left 0, the wake hook 0x8100ef70
 // writes the pattern at expiry to the output, and the waiter returns 0x80028005; nothing is rescanned.
 void expire_event_flag_waits(Machine& m){
+    if(!m.kernel_objects->usb_mtp.connection_waiters.empty())finish_usb_waits(m,false);
     for(auto& [uid,flag]:m.kernel_objects->event_flags){
         std::erase_if(flag.waiting,[&](const auto& wait){
             if(!wait.deadline||m.microseconds<wait.deadline)return false;
@@ -2843,6 +2908,28 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             }
         }
     }
+    else if(im.library==0x859a24b1u&&im.nid==0x4e0ea70du){
+        // _sceKernelWaitEvent -> 0x8102c898 -> 0x8101d220. Support
+        // the untimed timer bit, distinct from ThreadMgr event flags.
+        auto packed=ptr(r[3],16,false);
+        uint32_t data,timeout;
+        std::memcpy(&data,packed,4);std::memcpy(&timeout,packed+4,4);
+        auto it=kernel_objects->timers.find(int(r[0]));
+        if(it==kernel_objects->timers.end())fault(r[15],r[0],"WaitEvent on a non-timer object is not audited");
+        if(timeout||r[1]!=0x8000)fault(r[15],r[1],"timed or non-timer event mask is not audited");
+        auto& timer=it->second;
+        if(r[2])ptr(r[2],4,true);
+        if(data)ptr(data,8,true);
+        if(timer.signaled){
+            timer_output(*this,r[2],data);
+            if(timer.attributes&0x100)timer.signaled=false; // 0x8101d43a
+        }else{
+            if(timer.wait)fault(r[15],r[0],"multiple simultaneous timer event waiters are not audited");
+            auto& thread=threads.at(current);
+            timer.wait=KernelObjects::TimerWait{current,r[2],data};
+            thread.wake=0;thread.state=Thread::waiting;
+        }
+    }
     else if(n=="_sceKernelCreateTimer"){
         // ThreadMgr 3.74 user path: attributes beyond 0x2980, then option sizes above 4, are rejected.
         if(r[1]&~0x2980u)result=0x8002000eu;
@@ -2869,7 +2956,10 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             // Start and stop return whether the timer was already running.
             if(n=="sceKernelStartTimer"){result=timer.running;if(!timer.running){timer.running=true;timer.started=microseconds;}}
             else if(n=="sceKernelStopTimer"){result=timer.running;if(timer.running){timer.running=false;timer.accumulated+=microseconds-timer.started;}}
-            else if(n=="sceKernelDeleteTimer")kernel_objects->timers.erase(found);
+            else if(n=="sceKernelDeleteTimer"){
+                if(timer.wait)fault(r[15],r[0],"timer deletion with a pending wait is not audited");
+                kernel_objects->timers.erase(found);
+            }
             else if(r[1]>1)result=0x8002000cu;
             else if(!r[2])result=0x80020006u;
             else{
@@ -4700,6 +4790,22 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0xa84bde8au&&im.nid==0xfcd31220u){
+        // SceUdcd 3.74 0x81009a0c calls 0x81008cf0 on bus 2.
+        if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"alternate UDCD access checks are not audited");
+        if(!r[0])result=0x8024300au;
+        else{
+            const uint32_t state=kernel_objects->usb_mtp.udcd_state;
+            if(!state)fault(r[15],im.nid,"UDCD state before startup or after shutdown is not audited");
+            // USB charging preference +0x11e8 starts in BSS. The setter
+            // 0x81008e78 is not implemented. No call has enabled it.
+            const uint32_t fields[]={state&0x3000,state&0x700,state&0x30,state&8?1u:state&7,0};
+            // The wrapper copies 24 bytes but only defines the first five
+            // words. Validate the full span and preserve the reserved tail
+            // instead of exposing host stack contents.
+            std::memcpy(ptr(r[0],0x18,true),fields,sizeof(fields));
+        }
+    }
     else if(im.library==0x5efa4138u&&im.nid==0x352f61b9u){
         // MtpIf 3.74 0x81000c40 -> 0x81000604. Only system programs can get the
         // static descriptor for index 1. Its identity survives across callers.
@@ -4715,6 +4821,23 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             result=port;
         }
     }
+    else if(im.library==0x5efa4138u&&(im.nid==0xa9c97661u||im.nid==0x1e0156beu)){
+        // MtpIf 0x81000590/0x81000558, driver table +0x28/+0x1c.
+        // UsbMtp 0x810004d0 sets bit 0 and signals it together on attachment.
+        // No connection is implied by the bus's CONNECTION_NEW (also bit 0).
+        auto& usb=kernel_objects->usb_mtp;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!kernel_objects->mtp_usb_port||r[0]!=kernel_objects->mtp_usb_port)result=0x80543603u;
+        else if(im.nid==0xa9c97661u)result=usb.events&1;
+        else if(!usb.udcd_state)result=0x8054360cu;
+        else if(usb.events&1)result=0;
+        else if(!r[1])fault(r[15],im.nid,"zero MTP event flag timeout depends on the unaudited process version");
+        else{
+            poll();auto& thread=threads.at(current);
+            thread.wake=microseconds+r[1];thread.state=Thread::waiting;
+            usb.connection_waiters.insert(current);
+        }
+    }
     else if(im.library==0x5efa4138u&&(im.nid==0x1624280eu||im.nid==0xd3c974d9u)){
         // MtpIf 3.74 0x81000b78/0x81000ba8. For user threads (ThreadMgr 0x8102e81a,
         // 0x81000c78), StartPort 0x81000618 claims by PID before descriptor validation.
@@ -4728,13 +4851,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             else{
                 if(start)owner=pid;else owner.reset();
                 if(!kernel_objects->mtp_usb_port||r[0]!=kernel_objects->mtp_usb_port)result=0x80543603u;
-                // UsbMtp 0x810024cc -> 0x8100256a. No supported transition has activated the driver.
-                else if(!start)result=0x8054360cu;
-                else{
-                    // 0x81002440 waits for bit 2, set only after initialization at 0x81000692.
-                    prepare_mtp_serial_descriptor(*this,c);
-                    fault(r[15],im.nid,"sceMtpIfStartPort requires UsbMtp buffer initialization and UDCD startup");
-                }
+                else result=start?start_usb_mtp(*this,c):stop_usb_mtp(*this);
             }
         }
     }
@@ -4767,7 +4884,10 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // D39 AppMgr teardown 0x81018470 releases the pid's mounts and removes their overlays.
         app_mount_teardown(*this,c,im.nid,int(pid));
         // MtpIf 3.74 process callbacks 0x81000028/0x81000050 release only the owner's slot.
-        if(kernel_objects->mtp_owner==pid)kernel_objects->mtp_owner.reset();
+        if(kernel_objects->mtp_owner==pid){
+            stop_usb_mtp(*this);
+            kernel_objects->mtp_owner.reset();
+        }
         kernel_objects->processes.at(int(pid)).net.reset();
         for(auto&[id,t]:threads)t.state=Thread::exited;kernel_objects->io_thread_priorities.clear();threads.at(current).exit_status=int(r[0]);process_exit_status=int(r[0]);process_exited=true;running=false;result=r[0];
     }
@@ -5019,7 +5139,7 @@ static void finish_module_starts(Machine& machine){
 }
 // ThreadMgr 3.74 0x8101a1e8/0x8101a32e: set and pulse both notify with
 // the event UID and zero argument. Repeats advance from the previous deadline
-// with a 200 us minimum (0x8101a29e). Timer waits remain unsupported.
+// with a 200 us minimum (0x8101a29e).
 void expire_timers(Machine& machine){
     auto& kernel=*machine.kernel_objects;
     for(auto& [uid,timer]:kernel.timers){
@@ -5027,10 +5147,25 @@ void expire_timers(Machine& machine){
         const auto elapsed=timer.accumulated+(machine.microseconds-timer.started);
         auto& event=*timer.event;
         if(elapsed<event.deadline)continue;
+        // Set (0x8101dcf8) latches 0x8000. Pulse (0x8101e370) only
+        // delivers to a current waiter. Auto-clear consumes one occurrence.
+        timer.signaled=!event.type; // Pulse also clears an older set bit (0x8101e4bc).
+        bool consumed=false;
+        if(timer.wait){
+            const auto wait=*timer.wait;
+            auto thread=machine.threads.find(wait.thread);
+            if(thread!=machine.threads.end()&&thread->second.state==Thread::waiting){
+                timer_output(machine,wait.pattern_out,wait.data_out);
+                thread->second.cpu.r[0]=0;thread->second.state=Thread::ready;
+                if(timer.attributes&0x100){timer.signaled=false;consumed=true;}
+            }
+            timer.wait.reset();
+        }
         uint64_t count=1;
         if(event.repeat){
             const auto period=std::max<uint64_t>(200,event.interval);
             count+=(elapsed-event.deadline)/period;
+            if(!event.type&&consumed&&count>1)timer.signaled=true;
             if(count>(UINT64_MAX-event.deadline)/period)machine.fault(0,uint32_t(uid),"timer repeat overflow");
             event.deadline+=period*count;
         }else timer.event.reset();

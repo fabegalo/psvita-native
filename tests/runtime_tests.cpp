@@ -341,6 +341,30 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
     {
+        Machine m;Cpu c;m.map(0x1000,0x1000,6);
+        auto& t=m.kernel_objects->timers[9];t.attributes=0x100;t.running=true;
+        auto& worker=m.threads.emplace(m.current,Thread{}).first->second;
+        m.imports.emplace(0x9000,Import{0x9000,0x859a24b1u,0x4e0ea70du,"_sceKernelWaitEvent"});
+        m.write(0x1010,0x1030,4);m.write(0x1030,55,4);m.write(0x1034,66,4);
+        auto wait=[&]{
+            c.r[0]=9;c.r[1]=0x8000;c.r[2]=0x1020;c.r[3]=0x1010;c.r[15]=0x9000;m.service(c);
+        };
+        t.event=KernelObjects::TimerEvent{1,0,10,10};
+        wait();m.microseconds=9;expire_timers(m);
+        check(worker.state==Thread::waiting&&!m.read(0x1020,4)&&m.read(0x1030,4)==55,"timer wait cannot return early");
+        m.microseconds=10;expire_timers(m);
+        check(worker.state==Thread::ready&&!worker.cpu.r[0]&&m.read(0x1020,4)==0x8000&&
+              !m.read(0x1030,4)&&!m.read(0x1034,4)&&!t.signaled&&!t.wait,"timer pulse wakes exactly one waiter with zero data");
+        t.signaled=true;t.event=KernelObjects::TimerEvent{1,0,10,20};m.microseconds=20;expire_timers(m);
+        check(!t.signaled,"pulse without a waiter is not latched");
+        t.event=KernelObjects::TimerEvent{0,0,10,30};m.microseconds=30;expire_timers(m);
+        check(t.signaled,"set latches before a wait");
+        wait();check(worker.state==Thread::ready&&!t.signaled&&!c.r[0],"auto-clear consumes latched timer");
+        m.write(0x1014,0x1040,4);
+        bool rejected=false;try{wait();}catch(const Fault&){rejected=true;}
+        check(rejected&&!t.wait,"unsupported timed wait cannot consume an event");
+    }
+    {
         Machine mtp,other;Cpu cpu;auto& k=*mtp.kernel_objects;
         auto call=[&](Machine& console,uint32_t index,bool start=false){
             console.imports.insert_or_assign(0x2000,Import{0x2000,0x5efa4138u,start?0x1624280eu:0x352f61b9u,"SceMtpIf"});
@@ -391,15 +415,55 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(stops(mtp,port,"neither imported nor declared absent")&&leaves.empty()&&!k.mtp_serial_descriptor,
               "missing 0x112 is not declared absent");
         leaves[0x112]=std::nullopt;
-        check(stops(mtp,port,"UDCD startup")&&!leaves.at(0x112)&&k.mtp_serial_descriptor,
-              "declared absence reaches the driver boundary without a USB connection");
+        auto& usb=k.usb_mtp;
+        check(usb.arena.empty()&&!usb.events&&!usb.udcd_state,"no driver activation on failed initialization");
+        check(!call(mtp,port,true)&&!leaves.at(0x112)&&k.mtp_serial_descriptor&&usb.udcd_state==0x2111&&usb.events==2,
+              "driver ready with cable disconnected and no established connection");
+        check(usb.arena.size()==0x11000&&usb.arena[0x7d]==2&&usb.arena[0x9e]==4&&
+              usb.arena[0xc0+0x7c]==64&&usb.arena[0xc0+0x9e]==1,"bulk and interrupt descriptors at both speeds");
+        check(call(mtp,port,true)==0x80543602u&&usb.udcd_state==0x2111,"same-owner repeated start is busy");
+        mtp.map(0x10000,0x1000,6);
+        auto device_state=[&](uint32_t out){
+            mtp.imports.insert_or_assign(0x2010,Import{0x2010,0xa84bde8a,0xfcd31220,"sceUdcdGetDeviceState"});
+            cpu.r[15]=0x2010;cpu.r[0]=out;mtp.service(cpu);return cpu.r[0];
+        };
+        mtp.write(0x10014,0xaaaaaaaau,4);
+        check(device_state(0)==0x8024300au&&!device_state(0x10000)&&mtp.read(0x10000,4)==0x2000&&
+              mtp.read(0x10004,4)==0x100&&mtp.read(0x10008,4)==0x10&&mtp.read(0x1000c,4)==1&&
+              !mtp.read(0x10010,4)&&mtp.read(0x10014,4)==0xaaaaaaaau,"UDCD masks and reserved tail");
+        bool short_out=false;
+        try{device_state(0x10fec);}catch(const Fault&){short_out=true;}
+        check(short_out&&!mtp.read(0x10fec,4),"UDCD validates all 24 bytes before copyout");
+        check(!stop(port)&&!k.mtp_owner&&!usb.udcd_state&&usb.events==0x1e002,"stop retires bus and wakes waits");
+        check(stop(port)==0x80543602u&&!call(mtp,port,true)&&usb.events==2,"restart clears stop signals");
         const auto& serial=*k.mtp_serial_descriptor;
         check(serial[0]==0x24&&serial[1]==3,"USB string descriptor header");
         for(size_t i=2;i<serial.size();i+=2)check(serial[i]==0x30&&!serial[i+1],"UsbMtp lookup error pattern");
-        mtp.threads.emplace(mtp.current,Thread{});
+        auto connection=[&](uint32_t descriptor,bool wait,uint32_t timeout){
+            mtp.imports.insert_or_assign(0x200c,Import{0x200c,0x5efa4138u,wait?0x1e0156beu:0xa9c97661u,"SceMtpIf"});
+            cpu.r[15]=0x200c;cpu.r[0]=descriptor;cpu.r[1]=timeout;mtp.service(cpu);return cpu.r[0];
+        };
+        auto& worker=mtp.threads.emplace(mtp.current,Thread{}).first->second;
+        check(connection(0,false,0)==0x80543603u&&!connection(port,false,0),"started bus is not an MTP connection");
+        bool zero_wait=false;
+        try{connection(port,true,0);}catch(const Fault& e){zero_wait=std::string(e.what()).find("zero MTP")!=std::string::npos;}
+        check(zero_wait&&usb.connection_waiters.empty(),"zero duration is not silently treated as an expired deadline");
+        connection(port,true,1000000);
+        check(worker.state==Thread::waiting&&worker.wake==mtp.microseconds+1000000,"connection wait yields its thread");
+        mtp.microseconds=worker.wake-1;expire_event_flag_waits(mtp);
+        check(worker.state==Thread::waiting,"no early MTP timeout");
+        mtp.microseconds++;expire_event_flag_waits(mtp);
+        check(worker.state==Thread::ready&&worker.cpu.r[0]==0x80543605u&&!worker.wake,"MTP timeout mapping");
+        connection(port,true,1000000);
+        mtp.threads.emplace(77,Thread{});k.thread_process[77]=7;
+        const auto owner_thread=mtp.current;mtp.current=77;
+        check(!stop(port)&&worker.state==Thread::ready&&worker.cpu.r[0]==0x80543606u&&usb.connection_waiters.empty(),
+              "port stop interrupts connection wait");
+        mtp.current=owner_thread;
+        check(connection(port,true,1000)==0x8054360cu&&!call(mtp,port,true),"inactive driver rejects wait");
         mtp.imports.emplace(0x2004,Import{0x2004,1,1,"sceKernelExitProcess"});
         cpu.r[15]=0x2004;cpu.r[0]=0;mtp.service(cpu);
-        check(mtp.process_exited&&!k.mtp_owner&&k.mtp_usb_port==port,"owner exit releases the claim, not the static identity");
+        check(mtp.process_exited&&!k.mtp_owner&&!usb.udcd_state&&k.mtp_usb_port==port,"owner exit releases the claim, not the static identity");
         check(!other.kernel_objects->mtp_usb_port,"a second console has its own descriptor state");
         other.kernel_objects->processes.at(1).capability.emplace()[0]=0x40;
         other.next_id=77;
@@ -409,8 +473,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto& imported=other.kernel_objects->idstorage.emplace()[0x112].emplace();
         for(size_t i=0;i<imported.size();i++)imported[i]=uint8_t(i);
         const auto before=imported;
-        check(stops(other,77,"UDCD startup")&&imported==before&&other.kernel_objects->mtp_serial_descriptor,
-              "imported data stays read-only and does not imply success");
+        check(!call(other,77,true)&&imported==before&&other.kernel_objects->mtp_serial_descriptor&&
+              other.kernel_objects->usb_mtp.udcd_state==0x2111&&!usb.udcd_state,
+              "a second disconnected controller uses its own read-only identity");
         const auto& actual=*other.kernel_objects->mtp_serial_descriptor;
         check(actual[0]==0x24&&actual[1]==3&&!actual.back()&&std::equal(actual.begin()+2,actual.end()-1,before.begin()+31),
               "UsbMtp serial copies the exact lookup slice and final zero byte");

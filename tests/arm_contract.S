@@ -449,3 +449,25 @@ vext_thumb:
 .arm
     vsub.i32 d0, d1, d2
     bx lr
+.thumb
+    vneg.s32 d22, d27
+    vneg.s16 q1, q1
+    bx lr
+.balign 4
+.arm
+    vneg.s8 d0, d1
+    vneg.s32 q8, q9
+    bx lr
+.thumb
+    .inst.w 0xfff963eb // invalid: odd Dm for quad VNEG.S32
+    .inst.w 0xfffd63ab // invalid: reserved size
+    vcgt.s32 d19, d17, d26
+    vclt.s32 d23, d22, #0
+    bx lr
+.balign 4
+.arm
+    vcgt.s32 q1, q1, q3
+    vclt.s32 q8, q8, #0
+    bx lr
+.thumb
+    .inst.w 0xef6133ea // invalid: unaligned VCGT quad group

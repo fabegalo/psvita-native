@@ -442,6 +442,32 @@ int main(){try{
     if(shifts.v[2]!=0xf8000000u||shifts.v[3]!=0x40u)throw Fault("Thumb VSHL.S32 by register: arithmetic right and left lanes");
     shifts.r[15]=0x154d;shifts.v[6]=0xe0u;shifts.v[7]=0x20u;reachable_code(reached,shifts,1);
     if(shifts.v[2]!=~0u||shifts.v[3]!=0)throw Fault("Thumb VSHL.S32 amounts beyond the lane width fill with the sign");
+    Cpu neg;neg.r[15]=0x1555;neg.fpscr=0x8000000u;
+    neg.v[54]=1;neg.v[55]=0x80000000u;neg.v[4]=0x00018000;neg.v[7]=0xffff0000;
+    reachable_code(reached,neg,2);
+    if(neg.v[44]!=~0u||neg.v[45]!=0x80000000u||neg.v[4]!=0xffff8000u||neg.v[7]!=0x10000||
+       neg.fpscr!=0x8000000u)throw Fault("Thumb VNEG minimum, in-place lanes and FPSCR");
+    neg.r[15]=0x1560;neg.v[2]=0xff018000u;neg.v[36]=9;neg.v[39]=~0u;
+    reachable_code(reached,neg,2);
+    if(neg.v[0]!=0x01ff8000u||neg.v[32]!=0xfffffff7u||neg.v[35]!=1)throw Fault("ARM VNEG bytes and high quad");
+    for(auto at:{0x156du,0x1571u}){
+        neg.r[15]=at;stopped=false;
+        try{reachable_code(reached,neg,1);}catch(const Fault&){stopped=true;}
+        if(!stopped)throw Fault("invalid VNEG encoding executed");
+    }
+    Cpu cmp;cmp.r[15]=0x1575;cmp.v[34]=~0u;cmp.v[35]=0;cmp.v[52]=0;cmp.v[53]=0x80000000u;
+    cmp.v[44]=0x80000000u;cmp.v[45]=0;
+    reachable_code(reached,cmp,2);
+    if(cmp.v[38]||cmp.v[39]!=~0u||cmp.v[46]!=~0u||cmp.v[47])throw Fault("Thumb signed NEON lane comparisons");
+    cmp.r[15]=0x1580;cmp.v[4]=~0u;cmp.v[5]=0x7fffffffu;cmp.v[6]=0;cmp.v[7]=0x80000000u;
+    cmp.v[12]=~0u;cmp.v[13]=~0u;cmp.v[14]=1;cmp.v[15]=0;
+    cmp.v[32]=1;cmp.v[33]=0;cmp.v[34]=~0u;cmp.v[35]=0x80000000u;
+    reachable_code(reached,cmp,2);
+    if(cmp.v[4]||cmp.v[5]!=~0u||cmp.v[6]||cmp.v[7]||cmp.v[32]||cmp.v[33]||
+       cmp.v[34]!=~0u||cmp.v[35]!=~0u)throw Fault("ARM signed NEON quad compares in place");
+    cmp.r[15]=0x158d;stopped=false;
+    try{reachable_code(reached,cmp,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("invalid VCGT executed");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

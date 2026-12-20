@@ -4688,6 +4688,27 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0x5efa4138u&&im.nid==0x352f61b9u){
+        // MtpIf 3.74 0x81000c40 -> 0x81000604. Only system programs can get the
+        // static descriptor for index 1. Its identity survives across callers.
+        // libmtp (0x810065e8) passes it straight back to StartPort. Use the console
+        // handle namespace, never a host pointer or the driver's unrelocated address.
+        if(!is_system_program(*this,c,im.nid)||r[0]!=1)result=0;
+        else{
+            auto& port=kernel_objects->mtp_usb_port;
+            if(!port){
+                if(next_id<=0||next_id==0x7fffffff)fault(r[15],im.nid,"no available MTP descriptor handle");
+                port=uint32_t(next_id++);
+            }
+            result=port;
+        }
+    }
+    else if(im.library==0x5efa4138u&&im.nid==0x1624280eu){
+        // 0x81000b78 denies non-system callers before 0x81000618 handles ownership,
+        // checks descriptor identity and dispatches to UsbMtp (0x8100241c).
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else fault(r[15],im.nid,"sceMtpIfStartPort requires port ownership and USB driver state");
+    }
     else if(n=="sceKernelPowerLock"||n=="sceKernelPowerUnlock"){
         if(r[0]||!threads.contains(current))fault(r[15],im.nid,"unsupported power lock type/calling thread");
         auto& process=kernel_objects->processes.at(int(process_id(*this,c)));

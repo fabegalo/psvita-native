@@ -341,6 +341,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     m.bindings.emplace(0x3020,0x4001);c.r[15]=0x3021;c.r[0]=123;c.r[14]=0x5001;
     check(m.service(c)&&c.r[15]==0x4001&&c.r[14]==0x5001&&c.r[0]==123,"original import binding preserves ABI registers/mode");
     {
+        Machine mtp,other;Cpu cpu;auto& k=*mtp.kernel_objects;
+        auto call=[&](Machine& console,uint32_t index,bool start=false){
+            console.imports.insert_or_assign(0x2000,Import{0x2000,0x5efa4138u,start?0x1624280eu:0x352f61b9u,"SceMtpIf"});
+            cpu.r[15]=0x2000;cpu.r[0]=index;console.service(cpu);return cpu.r[0];
+        };
+        const int first=mtp.next_id;
+        bool missing=false;
+        try{call(mtp,1);}catch(const Fault& e){missing=std::string(e.what()).find("capabilities")!=std::string::npos;}
+        check(missing&&!k.mtp_usb_port,"GetPort requires original process capabilities");
+        auto& caps=k.processes.at(1).capability.emplace();
+        check(!call(mtp,1)&&call(mtp,1,true)==0x80010058u,"MTP lookup and start have distinct permission failures");
+        caps[0]=0x40;
+        check(!call(mtp,0)&&!call(mtp,2)&&!call(mtp,~0u)&&!k.mtp_usb_port&&mtp.next_id==first,
+              "only index one names the USB descriptor, failed lookups allocate nothing");
+        const auto port=call(mtp,1);
+        check(port&&call(mtp,1)==port&&mtp.next_id==first+1,"the static port has exactly one identity");
+        bool unmapped=false;
+        try{mtp.read(port,1);}catch(const Fault&){unmapped=true;}
+        check(unmapped,"the kernel identity does not map the descriptor in guest user memory");
+        k.thread_process[mtp.current]=7;
+        auto& second=k.processes[7].capability.emplace();
+        check(!call(mtp,1)&&call(mtp,port,true)==0x80010058u,"a known port cannot bypass per-process access");
+        second[0]=0x40;
+        check(call(mtp,1)==port&&mtp.next_id==first+1,"system processes on the console share one port");
+        bool stopped=false;
+        try{call(mtp,port,true);}catch(const Fault& e){stopped=std::string(e.what()).find("sceMtpIfStartPort")!=std::string::npos;}
+        check(stopped&&call(mtp,1)==port,"StartPort stops before claiming the descriptor or reporting success");
+        check(!other.kernel_objects->mtp_usb_port,"a second console has its own descriptor state");
+        other.kernel_objects->processes.at(1).capability.emplace()[0]=0x40;
+        other.next_id=77;
+        check(call(other,1)==77&&call(mtp,1)==port,"descriptor allocation is local to the console");
+    }
+    {
         Machine power;Cpu cpu;auto& k=*power.kernel_objects;
         power.imports.emplace(0x2000,Import{0x2000,0x1082da7f,0x04b7766e,"scePowerRegisterCallback"});
         power.imports.emplace(0x2004,Import{0x2004,0x1082da7f,0xdfa8baf8,"scePowerUnregisterCallback"});

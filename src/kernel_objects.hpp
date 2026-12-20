@@ -120,6 +120,8 @@ struct KernelObjects {
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
+    // One opaque MtpIf USB descriptor per console, independent of connection or ownership.
+    uint32_t mtp_usb_port=0;
     std::optional<int> shell_pid;
     // AppMgr 3.74 0x8108425c: set to 1 by each foreground update that adopts a process (0x81038cc4).
     uint32_t shell_render_port=0;

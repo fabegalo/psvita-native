@@ -1185,6 +1185,13 @@ void expire_semaphore_waits(Machine& m){
         grant_semaphore(m,waiter.sema);
     }
 }
+// At equal timestamps ThreadMgr 3.74 0x8101ae74 queries Sysroot 0xCAE820B2,
+// routed through Sysmem 0x8102131c to ProcessMgr 0x81000a68. Older processes
+// arm a timer instead of returning immediately, which needs separate scheduling.
+static void require_immediate_timeout(Machine& m,Cpu& c,uint32_t uid){
+    const auto sdk=m.kernel_objects->processes.at(int(process_id(m,c))).compiled_sdk;
+    if(!sdk||*sdk<0x02100000u)m.fault(c.r[15],uid,"zero wait with an older or missing process SDK needs the legacy ThreadMgr timer");
+}
 static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callbacks,uint32_t timeout_address,uint64_t deadline){
     if(callbacks&&run_callback(m,c,[=](Machine& m,Cpu& c,int){wait_semaphore(m,c,uid,need,callbacks,timeout_address,deadline);}))return;
     auto& object=m.semaphores.at(uid);auto first=sema_waiter(m,uid);
@@ -1193,9 +1200,7 @@ static void wait_semaphore(Machine& m,Cpu& c,int uid,uint32_t need,bool callback
     if(!ahead&&need<=uint32_t(object.count)){object.count-=int(need);m.finish_service(c,0);return;}
     if(!m.threads.contains(m.current))m.fault(c.r[15],uint32_t(uid),"semaphore wait outside a guest thread");
     if(timeout_address&&m.microseconds>=deadline){
-        // 0x8101ae28: a deadline already passed times out without queueing. One exactly at the current
-        // time (a zero timeout) also arms a timer for older processes, by a sysroot value not yet audited.
-        if(m.microseconds==deadline)m.fault(c.r[15],uint32_t(uid),"zero semaphore timeout depends on the unaudited sysroot process version");
+        if(m.microseconds==deadline)require_immediate_timeout(m,c,uint32_t(uid));
         m.write(timeout_address,0,4);
         if(callbacks)finish_after_callbacks(m,c,0x80028005u);else m.finish_service(c,0x80028005u);return;
     }
@@ -2165,7 +2170,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
                     if(owner!=threads.end()&&owner->second.state==Thread::exited)fault(r[15],uid,"mutex owned by an exited thread needs the unimplemented exit release");
                     const uint64_t deadline=microseconds+timeout;
                     if(r[2]&&microseconds>=deadline){
-                        if(microseconds==deadline)fault(r[15],uid,"zero mutex timeout depends on the unaudited sysroot process version");
+                        if(microseconds==deadline)require_immediate_timeout(*this,c,uid);
                         write(r[2],0,4);result=0x80028005u;
                     }
                     else{
@@ -3041,8 +3046,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             auto& flag=found->second;
             KernelObjects::EventWait request{current,r[1],r[2],output,timeout,timeout?microseconds+timeout_value:0};
             if(!consume_event(*this,flag,request)){
-                // A deadline at the current time (zero timeout) depends on the unaudited sysroot process version,
-                // and its immediate path (0x8101041e) keeps the single-waiter ownership.
+                // Even the modern immediate path (0x8101041e) keeps the single-waiter ownership.
                 if(timeout&&!timeout_value)fault(r[15],im.nid,"zero event flag timeout is not audited");
                 flag.waiting.push_back(request);
                 auto& thread=threads.at(current);thread.state=Thread::waiting;if(timeout)thread.wake=request.deadline;
@@ -5431,6 +5435,11 @@ void Machine::run(uint32_t entry,unsigned seconds){
     // The process parameter names the main thread priority and stack size; absent fields keep the defaults.
     uint32_t main_priority=0x10000100,main_stack=1024*1024;
     if(process_param&&read(process_param+4,4)==0x32505350u&&read(process_param,4)>=0x1c){
+        // ModuleMgr 3.74 0x81003a9e/0x81003bbe takes PSP2 +0xc once at load.
+        // ProcessMgr 0x81001a44 passes the process field as the fifth argument.
+        const auto size=read(process_param,4);
+        if(size>=0x34||(size>=0x20&&!(size&3)))
+            kernel_objects->processes.at(1).compiled_sdk=read(process_param+12,4);
         if(auto value=read(process_param+0x14,4))main_priority=read(value,4);
         if(auto value=read(process_param+0x18,4))main_stack=read(value,4);
     }

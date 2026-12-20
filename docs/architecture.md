@@ -2066,8 +2066,11 @@ Timed semaphore waits (`_sceKernelWaitSema` 0x8102a710, core 0x81011bc0):
   (0x81011944).
 - A callback notify writes back the time left, and the re-entered wait keeps the
   same deadline.
-- A deadline that falls exactly on the current time (zero timeout, tokens not
-  available) depends on an unaudited sysroot process version, so it stops.
+- For semaphores and mutexes, a deadline equal to the current time expires
+  immediately at compiled SDK 0x02100000 or later (ThreadMgr 0x8101ae88).
+  Sysroot 0xCAE820B2 reads the calling process's SDK, copied by ModuleMgr from
+  the main PSP2 parameter at load. A missing SDK or the earlier timer path
+  still stops. An immediate take that fits needs no SDK lookup.
 
 Timed event flag waits (`_sceKernelWaitEventFlag` 0x8102a39c, core 0x8100f0e4)
 use the same deadline and write-back scheme:

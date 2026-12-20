@@ -1044,6 +1044,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(timed(first,2,500)==0x80028005u&&!sema.read(0x1180,4)&&wait(third,shared_uid,1)==0&&waiters.empty(),"the expired wait returns 0x80028005 with no time left");
             sema.semaphores.at(int(shared_uid)).count=1;
             check(timed(first,1,0)==0&&!sema.read(0x1180,4)&&!sema.semaphores.at(int(shared_uid)).count,"a zero timeout does not block a take that fits");
+            auto& sdk=objects.processes.at(objects.thread_process.at(first)).compiled_sdk;
+            for(auto version:{std::optional<uint32_t>{},std::optional<uint32_t>{0x020fffff}}){
+                sdk=version;
+                bool legacy=false;try{timed(first,1,0);}catch(const Fault& e){legacy=std::string(e.what()).find("legacy ThreadMgr timer")!=std::string::npos;}
+                check(legacy&&waiters.empty(),"an older or unavailable SDK cannot select modern immediate expiry");
+            }
+            sdk=0x02100000u;
+            check(timed(first,1,0)==0x80028005u&&waiters.empty()&&!sema.read(0x1180,4)&&!sema.semaphores.at(int(shared_uid)).count,
+                  "at SDK 2.10 a zero timeout on an empty semaphore expires without queueing");
             sema.threads.at(third).state=Thread::exited;
         }
         objects.callbacks.emplace(900,KernelObjects::Callback{"cb",0x5001,0x77,first,2,9});
@@ -2249,6 +2258,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!unlock(a,700,1)&&lock(d,700,1,0x1104)==0&&locks.read(0x1104,4)==200&&locks.mutexes.at(700).owner==d,"a hand-off writes back the time left");
         unlock(d,700,1);locks.write(0x1100,0,4);
         check(!lock(b,700,1,0x1100)&&locks.mutexes.at(700).owner==b,"a zero timeout takes an unowned mutex");
+        locks.kernel_objects->processes.at(1).compiled_sdk=0x03740011u;
+        check(lock(a,700,1,0x1100)==0x80028005u&&!waiters.contains(a)&&locks.mutexes.at(700).owner==b&&!locks.read(0x1100,4),
+              "a modern zero-timeout mutex wait expires without hand-off");
         locks.threads.at(b).state=Thread::exited;stopped=false;try{lock(a,700,1);}catch(const Fault&){stopped=true;}
         check(stopped,"waiting on a mutex held by an exited thread stops before the unimplemented exit release");
     }

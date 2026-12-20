@@ -759,6 +759,14 @@ bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
     if(!capability)machine.fault(cpu.r[15],nid,"process has no prepared original SELF capabilities");
     return ((*capability)[0]&0x40)!=0;
 }
+static bool registered_shell(const KernelObjects& k,int pid){
+    return k.processes.at(pid).auth_id==0x2800000000000001ull&&k.shell_pid==pid&&
+           k.applications[0]&&k.applications[0]->pid==pid;
+}
+static bool has_other_applications(const KernelObjects& k){
+    return std::any_of(k.applications.begin()+1,k.applications.end(),[](const auto& app){return app.has_value();})||
+           std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](const auto& app){return app.has_value();});
+}
 // AppMgr 3.74 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
 // 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero: +0x40 rests on
 // +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list copy +0x50 is entry +0x3c,
@@ -4035,6 +4043,23 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else if(!r[0])result=0x80802016u;
         if(r[0])write(r[0],result?0:kernel_objects->recommended_orientation,4);
     }
+    else if(im.library==0x8af17416u&&im.nid==0x3f7b9bb5u){
+        // _sceAppMgrGetCurrentBgmState2, 3.74 0x81035744 -> 0x81007844. The wrapper
+        // copies all 32 bytes of the cleared temporary even on a permission denial.
+        if(!r[0])result=0x80802016u;
+        else{
+            const auto& k=*kernel_objects;
+            std::array<uint32_t,8> state{};
+            if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
+            else{
+                if(has_other_applications(k))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
+                // 0x810089d4 initializes 0x8107df84..8c to PID -1 and two 0xffff
+                // fields. Without a BGM owner the application lookup yields ID -1.
+                state={~0u,0xffff,0xffff,~0u};
+            }
+            std::memcpy(ptr(r[0],sizeof(state),true),state.data(),sizeof(state));
+        }
+    }
     else if(im.library==0x8af17416u&&im.nid==0x55c60d20u){
         // AppMgr 3.74 0x8103585c/0x81008cdc: null fails first; otherwise the
         // zeroed 0x80-byte temporary is copied out even on a permission denial.
@@ -4046,8 +4071,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 const auto& k=*kernel_objects;
                 // Foreground update 0x81005ef8 stores audio routing 0 when no
                 // application exists or the sole shell is foreground.
-                if(std::any_of(k.applications.begin()+1,k.applications.end(),[](auto& app){return app.has_value();})||
-                   std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](auto& app){return app.has_value();}))
+                if(has_other_applications(k))
                     fault(r[15],im.nid,"AppMgr audio routing state with other applications is not audited");
                 // Module init 0x81008992: block 0x8107dee4 is zeroed, +8 is -1 and
                 // orientation +0x10 starts at 1. Prioritized chat (+0) and both
@@ -4090,8 +4114,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         const auto pid=int(process_id(*this,c));auto& k=*kernel_objects;
         const bool receive=im.nid==0xe0dadf51u;
         std::array<uint32_t,16> event{};
-        if(k.processes.at(pid).auth_id!=0x2800000000000001ull||k.shell_pid!=pid||
-           !k.applications[0]||k.applications[0]->pid!=pid)result=0x8080201fu;
+        if(!registered_shell(k,pid))result=0x8080201fu;
         else if(!receive){
             result=uint32_t(k.shell_events.size());
             poll();if(k.shell_watchdog)k.shell_watchdog->refreshed=microseconds;
@@ -4108,7 +4131,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         const auto& auth=kernel.processes.at(pid).auth_id;
         if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
         // AppMgr 3.74 0x810095f4 requires both shell authority and the registered calling shell process.
-        if(*auth!=0x2800000000000001ull||kernel.shell_pid!=pid||!kernel.applications[0]||kernel.applications[0]->pid!=pid)
+        if(!registered_shell(kernel,pid))
             result=0x8080201cu;
         else{
             if(!kernel.running_applications[0]||kernel.running_applications[0]->pid!=pid||

@@ -1895,6 +1895,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability.emplace();
         check(!app_call(crashed,uint32_t(*apps.shell_pid))&&!app_call(crashed,77)&&!app_call(crashed,0xffffffffu),"a running shell and other pids are not a crashed shell");
         (*capability)[0]=0x40;
+        constexpr uint32_t bgm=0x3f7b9bb5;
+        std::memset(ipc.ptr(0x1500,33,true),0xaa,33);
+        auto& auth=apps.processes.at(1).auth_id;
+        auth=0x2800000000000002ull;
+        check(app_call(bgm,0)==0x80802016u&&ipc.read(0x1500,1)==0xaa,"null BGM output fails before shell authorization");
+        check(app_call(bgm,0x1500)==0x8080201fu&&ipc.read(0x1500,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
+              "denied BGM query copies a cleared 32-byte temporary");
+        auth=0x2800000000000001ull;apps.shell_pid.reset();
+        check(app_call(bgm,0x1500)==0x8080201fu,"BGM requires a registered shell even with its original authority");
+        apps.shell_pid=1;std::memset(ipc.ptr(0x1500,32,true),0xaa,32);
+        check(!app_call(bgm,0x1500)&&ipc.read(0x1500,4)==~0u&&ipc.read(0x1504,4)==0xffff&&ipc.read(0x1508,4)==0xffff&&
+              ipc.read(0x150c,4)==~0u&&ipc.read(0x1510,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
+              "sole shell reports no BGM owner and preserves the byte past the state");
         constexpr uint32_t app_mgr_state=0x55c60d20;
         std::memset(ipc.ptr(0x1500,0x81,true),0xaa,0x81);
         check(app_call(app_mgr_state,0)==0x80802016&&ipc.read(0x1500,4)==0xaaaaaaaa,"AppMgr state rejects null before privilege");
@@ -1907,6 +1920,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         apps.running_applications[1]=KernelObjects::RunningApplication{0x1003,2,"other",0};blocked=false;
         try{app_call(app_mgr_state,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("audio routing")!=std::string::npos;}
         check(blocked,"AppMgr state with another application stops on unaudited routing");
+        blocked=false;try{app_call(bgm,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("BGM ownership")!=std::string::npos;}
+        check(blocked,"a second running application cannot silently inherit an idle BGM state");
         apps.running_applications[1].reset();
         (*capability)[0]=0;std::memset(ipc.ptr(0x1500,0x80,true),0xaa,0x80);
         check(app_call(app_mgr_state,0x1500)==0x8080201f&&ipc.read(0x1508,4)==0&&ipc.read(0x157c,4)==0,"AppMgr state denial still copies the zeroed temporary");

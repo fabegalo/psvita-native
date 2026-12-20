@@ -68,6 +68,71 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(rejected&&kernel.memory_process==1,"only inactive registered secondary processes can be staged");
         }
     }
+    {
+        Machine m;auto& k=*m.kernel_objects;
+        auto load=[](Machine& guest){
+            const bool root=guest.kernel_objects->memory_process==1;
+            const uint32_t id=root?1:2,stub=root?0x3000:0x8000;
+            initialize_process_auth(guest,id);
+            std::array<uint8_t,32> fields{};fields[0]=uint8_t(id);
+            initialize_process_capability(guest,fields);
+            initialize_process_attribute(guest,fields);
+            guest.map(0x1000,4096,5);
+            guest.modules.push_back(Module{root?"shell":"setup",0x1001,{}});
+            auto& main=guest.modules.back();main.code_base=0x1000;main.code_size=4;
+            if(root)main.execute=[](Machine&,Cpu& cpu,unsigned){cpu.r[0]=1;cpu.instructions++;};
+            else main.execute=[](Machine&,Cpu& cpu,unsigned){cpu.r[0]=2;cpu.instructions++;};
+            guest.modules.push_back(Module{"provider",0x1101,{}});
+            auto& provider=guest.modules.back();provider.dependency=true;provider.code_base=0x1100;provider.code_size=4;
+            provider.execute=guest.modules.front().execute;
+            register_module_path(guest,1,root?"vs0:root":"vs0:child",true);
+            const uint32_t entries[]={1};register_system_module(guest,10,id,entries,1);
+            guest.imports.emplace(stub,Import{stub,1,id,"test"});
+            guest.bindings.emplace(stub+4,0x1101);
+            guest.process_param=id;guest.libkernel_addresses[0]=stub;
+        };
+        stage_process_image(m,1,load);
+        m.threads.emplace(1,Thread{});auto& cpu=m.threads.at(1).cpu;
+        auto root=m.modules[0].execute;
+        m.native=[](Machine& guest,Cpu& c,unsigned n){guest.dispatch(c,n);};
+        m.modules[0].state=ModuleState::started;
+        cpu.r[15]=0x3005;check(m.service(cpu)&&cpu.r[15]==0x1101,"root stub resolves before staging");
+        auto* pages=m.service_pages.data();
+        k.module_loader_process.emplace(1,1);
+        bool rejected=false;
+        try{stage_process_image(m,2,[](Machine& g){initialize_process_auth(g,22);g.map(0x1000,4,5);g.map(0x1000,4,5);});}
+        catch(const Fault&){rejected=true;}
+        check(rejected&&!k.processes.contains(2)&&m.modules[0].execute==root&&m.service_pages.data()==pages,
+              "a failed image load discards only its own metadata and mappings");
+        rejected=false;
+        try{stage_process_image(m,2,[](Machine& g){
+            g.map(0x1000,4096,6);g.modules.push_back(Module{"bad",0x1001,{}});
+            auto& module=g.modules[0];module.code_base=0x1000;module.code_size=4;
+            module.execute=[](Machine&,Cpu&,unsigned){};
+        });}catch(const Fault&){rejected=true;}
+        check(rejected&&!k.processes.contains(2),"an executable shell page cannot validate a non-executable child page");
+        stage_process_image(m,2,load);
+        rejected=false;try{stage_process_image(m,2,load);}catch(const Fault&){rejected=true;}
+        check(rejected&&k.processes.at(2).auth_id==2&&k.processes.at(1).auth_id==1&&
+              k.processes.at(2).capability->at(0)==2&&k.processes.at(1).attribute->at(0)==1,"process metadata cannot replace the caller");
+        {
+            ProcessMemoryScope child(m,2);
+            check(m.modules.size()==2&&m.modules[0].execute!=root&&!m.native&&m.modules[0].state==ModuleState::mapped&&
+                  k.module_paths.at(1).path=="vs0:child"&&k.system_modules.at(10).flags==2&&k.module_loader_process.empty()&&
+                  m.process_param==2&&m.libkernel_addresses[0]==0x8000&&m.imports.at(0x8000).nid==2&&m.service_host_time.empty(),
+                  "same virtual addresses select independent executable metadata");
+            cpu.r[15]=0x3005;check(!m.service(cpu),"root page is absent in equal-sized child tables");
+            cpu.r[15]=0x8005;rejected=false;try{m.service(cpu);}catch(const Fault&){rejected=true;}
+            check(rejected&&cpu.r[15]==0x8005,"child page is recognized but cannot execute a service during staging");
+        }
+        check(m.service_pages.data()==pages&&m.service_host_time.at(0x3004).second==1&&m.process_param==1&&
+              m.libkernel_addresses[0]==0x3000&&k.module_paths.at(1).path=="vs0:root"&&k.system_modules.at(10).flags==1&&
+              k.module_loader_process.at(1)==1&&!m.service(cpu),"root linkage, filter and counters restored");
+        cpu.r[15]=0x1001;m.native(m,cpu,1);
+        check(cpu.r[0]==1&&m.modules[0].instructions==1,"only restored root code dispatches");
+        rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
+        check(rejected,"staging does not reopen root initialization");
+    }
     Machine accounted;accounted.threads.emplace(1,Thread{});auto& accounted_cpu=accounted.threads.at(1).cpu;accounted_cpu.r[15]=0x1001;
     accounted.modules.push_back(Module{"owned-accounting",0x1001,{}});auto& counted_module=accounted.modules.back();
     counted_module.state=ModuleState::started;counted_module.code_base=0x1000;counted_module.code_size=4;

@@ -52,6 +52,24 @@ def variable_module(provider=False):
 
 
 class BundleChecks(unittest.TestCase):
+    def test_image_symbols_and_private_loader(self):
+        def image(digit):
+            return [(b'ABCD',dict(sha256=digit*64,entry=0x81000001,imports=[],
+                     segments=[dict(address=0x81000000,flags=5,offset=0,size=4,filesz=4)]))]
+        root=psvn.image_symbols(image('a'),primary=True)
+        child=psvn.image_symbols(image('b'),primary=False)
+        other=psvn.image_symbols(image('c'),primary=False)
+        self.assertEqual(root[1],['native_81000000'])
+        self.assertEqual(len({x[0] for x in (root,child,other)}),3)
+        self.assertEqual(len({x[1][0] for x in (root,child,other)}),3)
+        generated='\n'.join(psvn.process_loader(image('b'),{},[],None,{},{},*child))
+        self.assertIn('void '+child[0]+'(Machine&m)',generated)
+        self.assertIn('.execute='+child[1][0]+';',generated)
+        self.assertNotIn('m.gxm',generated)
+        self.assertNotIn('main(',generated)
+        with self.assertRaises(psvn.ContentError):
+            psvn.image_symbols(image('-'),primary=False)
+
     def test_vs0_inventory(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(psvn,'ROOT',Path(tmp)):
             revision=Path(tmp)/'firmware'/'revision'

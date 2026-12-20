@@ -18,14 +18,28 @@ struct KernelObjects {
     const StartupContext startup_context;
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
-    // D4: the current process uses Machine's hot memory fields. A loader may
-    // temporarily select the private mappings of a process with no threads.
+    struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};
+    struct ModulePath {std::string path;bool demand=false;};
+    // D4: an image owns the mappings and the AOT routes that refer to them.
+    // Machine holds the selected image so native code needs no extra lookup.
     struct AddressSpace {
         std::vector<Region> memory;
         std::array<size_t,4> recent_regions{};
         std::map<int,std::pair<uint32_t,uint32_t>> blocks;
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
+        decltype(Machine::modules) modules;
+        decltype(Machine::imports) imports;
+        decltype(Machine::bindings) bindings;
+        decltype(Machine::native) native;
+        decltype(Machine::service_pages) service_pages;
+        size_t service_pages_keys=size_t(-1);
+        decltype(Machine::service_host_time) service_host_time;
+        decltype(Machine::libkernel_addresses) libkernel_addresses{};
+        uint32_t process_param=0;
+        std::map<std::size_t,int> module_loader_process;
+        std::map<uint32_t,SystemModule> system_modules;
+        std::map<std::size_t,ModulePath> module_paths;
     private:
         friend class ProcessMemoryScope;
         void exchange(Machine& machine) noexcept;
@@ -337,12 +351,10 @@ struct KernelObjects {
     std::map<std::size_t,int> module_loader_process;
     // SceSysmodule 3.74 IDs whose whole module list is prepared, in load order, with the
     // process reference count of the ID.
-    struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};
     std::map<uint32_t,SystemModule> system_modules;
     // D33: original firmware paths of prepared modules (device form, e.g. vs0:sys/external/x.suprx).
     // Demand modules are outside the process preload set and stay mapped, without a UID or
     // linked exports, until an original open names their path or a system load names their ID.
-    struct ModulePath {std::string path;bool demand=false;};
     std::map<std::size_t,ModulePath> module_paths;
     struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
     // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
@@ -420,6 +432,10 @@ struct KernelObjects {
     struct RegistryCallback {int callback;std::vector<std::string> categories;bool started=false;};
     std::array<std::optional<RegistryCallback>,16> registry_callbacks;
 };
+
+// Loads the initial CPU image or a new inactive process. No scheduler,
+// foreground or AppMgr transition is implied by successful staging.
+void stage_process_image(Machine&,int pid,void(*load)(Machine&));
 
 // Loader access only. Never schedule guest or device work in this scope.
 class ProcessMemoryScope {

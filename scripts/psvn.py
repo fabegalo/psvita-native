@@ -1314,6 +1314,76 @@ def console_clock(path,pinned=None):
     return tick
 
 
+def image_symbols(modules,*,primary):
+    # The standalone root keeps its existing cache keys. Linked process images
+    # can have exactly the same VAs, including every AOT translation part.
+    identity=modules[0][1]['sha256']
+    if not re.fullmatch('[0-9a-f]{64}',identity):raise ContentError('invalid process image identity')
+    prefix='native_' if primary else f'native_{identity}_'
+    return f'load_image_{identity}',[f'{prefix}{next(s["address"] for s in m["segments"] if s["flags"]&1):08x}' for _,m in modules]
+
+
+def translate_image(modules,folder,symbols,translator):
+    sources=[]
+    for index,(image,metadata) in enumerate(modules):
+        if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
+        code=next(s for s in metadata['segments'] if s['flags']&1)
+        raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
+        symbol=symbols[index]
+        native=folder/f'{symbol}.cpp';sources.append(symbol)
+        entry_file=folder/f'entries_{index}.txt'
+        generated=[native]
+        if code['filesz']>262144:
+            generated.extend(folder/f'{symbol}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
+            sources.extend(path.stem for path in generated[1:])
+        before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
+        # Translation repeats discovery under the same executable-text evidence.
+        evidence=folder/f'relocations_{index}.txt'
+        subprocess.run([str(translator),str(raw),hex(code['address']),str(native),symbol,str(entry_file)]+
+                       (['-',str(evidence)] if evidence.is_file() else []),check=True)
+        for path,(digest,stamp) in before.items():
+            if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
+    return sources
+
+
+def process_loader(modules,bindings,parameters,process,systems,names,loader,symbols):
+    # This function emits only private CPU image state. Registry and GPU
+    # bootstrap belong to the shared console and must never run for a child.
+    lines=[]
+    if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
+    if len(modules)>1:lines.append('namespace psvn {void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}')
+    for field in ('capability','attribute'):
+        if process and field in process:lines.append('namespace psvn {void initialize_process_'+field+'(Machine&,const std::array<uint8_t,32>&);}')
+    lines.extend(f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols)
+    lines.append(f'void {loader}(Machine&m){{')
+    if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
+    for field in ('capability','attribute'):
+        if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')
+    if parameters:lines.append(f'm.process_param={parameters[0]}u;')
+    for index,(image,metadata) in enumerate(modules):
+        code=next(s for s in metadata['segments'] if s['flags']&1)
+        symbol=symbols[index]
+        lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
+        lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
+        if index:lines.append(f'register_module_path(m,{index}u,"{metadata["firmware_path"]}",{str(metadata["lifecycle"]!="preload").lower()});')
+        for i,s in enumerate(metadata['segments']):
+            if not s['size']:
+                # A LOAD segment without memory (audiocodec, jpegencarm data) maps nothing.
+                if s['filesz']:raise ContentError(f'{metadata["name"]}: segment file bytes exceed its memory size')
+                continue
+            data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
+            lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
+            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{len(data)}u);')
+        for im in metadata['imports']:
+            name=names.get((im['library'],im['nid']),'unresolved')
+            lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+    for identifier,item in sorted(systems.items()):
+        lines.append(f'{{static const uint32_t list[]={{{",".join(f"{i}u" for i in item["modules"])}}};register_system_module(m,{identifier:#x}u,{item["flags"]:#x}u,list,{len(item["modules"])}u);}}')
+    for stub,target in sorted(bindings.items()):lines.append(f'm.bindings.emplace({stub}u,{target}u);')
+    lines.append('}')
+    return lines
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
     parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
@@ -1415,58 +1485,17 @@ def prepare(args,elf,info):
     lines=['#include <psvn/runtime.hpp>','using namespace psvn;']
     lines.extend(f'void {symbol}(Gxm&);' for symbol in shader_sources)
     lines.append('void register_blocked_gxp(Gxm&);')
+    lines.append('namespace psvn {void stage_process_image(Machine&,int,void(*)(Machine&));}')
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
-    if process:lines.append('namespace psvn {void initialize_process_auth(Machine&,uint64_t);}')
-    if len(modules)>1:lines.append('namespace psvn {void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}')
-    for field in ('capability','attribute'):
-        if process and field in process:lines.append('namespace psvn {void initialize_process_'+field+'(Machine&,const std::array<uint8_t,32>&);}')
-    symbols=[f'native_{next(s["address"] for s in metadata["segments"] if s["flags"]&1):08x}' for _,metadata in modules]
-    lines += [f'void {symbol}(Machine&,Cpu&,unsigned);' for symbol in symbols]
+    loader,symbols=image_symbols(modules,primary=True)
+    sources=list(shader_sources.values())+['gxp_blocked']
+    sources.extend(translate_image(modules,folder,symbols,ROOT/'build/psvn-aot.exe'))
+    lines.extend(process_loader(modules,bindings,parameters,process,systems,names,loader,symbols))
     lines += ['static void native_code(Machine&m,Cpu&c,unsigned budget){m.dispatch(c,budget);}', 'static void load(Machine&m){']
     lines.extend(f'{symbol}(m.gxm);' for symbol in shader_sources)
     lines.append('register_blocked_gxp(m.gxm);')
     if registry:lines.extend(f'initialize_registry_parameter(m,{identifier}u,"{path}");' for identifier,path in registry['bindings'].items())
-    if process:lines.append(f'initialize_process_auth(m,0x{process["auth_id"]:016x}ull);')
-    for field in ('capability','attribute'):
-        if process and field in process:lines.append('initialize_process_'+field+'(m,{'+','.join(map(str,process[field]))+'});')
-    if parameters:lines.append(f'm.process_param={parameters[0]}u;')
-    sources=list(shader_sources.values())+['gxp_blocked']
-    for index,(image,metadata) in enumerate(modules):
-        if metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
-        code=next(s for s in metadata['segments'] if s['flags']&1)
-        raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
-        symbol=symbols[index]
-        native=folder/f'{symbol}.cpp';sources.append(symbol)
-        entry_file=folder/f'entries_{index}.txt'
-        generated=[native]
-        if code['filesz']>262144:
-            generated.extend(folder/f'{symbol}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
-            sources.extend(path.stem for path in generated[1:])
-        before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
-        # Translation repeats discovery under the same executable-text evidence.
-        evidence=folder/f'relocations_{index}.txt'
-        subprocess.run([str(ROOT/'build/psvn-aot.exe'),str(raw),hex(code['address']),str(native),symbol,str(entry_file)]+
-                       (['-',str(evidence)] if evidence.is_file() else []),check=True)
-        for path,(digest,stamp) in before.items():
-            if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
-        lines.append(f'm.modules.push_back(Module{{"{metadata["sha256"]}",{metadata["entry"] or 0}u,{{}}}});')
-        lines.append(f'm.modules.back().code_base={code["address"]}u;m.modules.back().code_size={code["filesz"]}u;m.modules.back().execute={symbol};m.modules.back().dependency={str(index!=0).lower()};')
-        if index:lines.append(f'register_module_path(m,{index}u,"{metadata["firmware_path"]}",{str(metadata["lifecycle"]!="preload").lower()});')
-        for i,s in enumerate(metadata['segments']):
-            if not s['size']:
-                # A LOAD segment without memory (audiocodec, jpegencarm data) maps nothing.
-                if s['filesz']:raise ContentError(f'{metadata["name"]}: segment file bytes exceed its memory size')
-                continue
-            data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
-            lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
-            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{len(data)}u);')
-        for im in metadata['imports']:
-            name=names.get((im['library'],im['nid']),'unresolved')
-            lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
-    for identifier,item in sorted(systems.items()):
-        lines.append(f'{{static const uint32_t list[]={{{",".join(f"{i}u" for i in item["modules"])}}};register_system_module(m,{identifier:#x}u,{item["flags"]:#x}u,list,{len(item["modules"])}u);}}')
-    for stub,target in sorted(bindings.items()):lines.append(f'm.bindings.emplace({stub}u,{target}u);')
-    lines+=['}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
+    lines+=[f'stage_process_image(m,1,{loader});','}',f'int main(int argc,char**argv){{return run_app(argc,argv,load,native_code,{info["entry"]}u);}}']
     load=folder/'load.cpp'
     text='\n'.join(lines)+'\n'
     if not load.is_file() or load.read_text(encoding='utf-8')!=text:

@@ -206,30 +206,35 @@ static void persist_registry_record(const std::string& file,const char* type,con
     if(error)throw Fault(("registry store replace failed: "+error.message()).c_str());
 }
 static void persist_registry_value(const std::string& file,const std::string& path,uint32_t value){persist_registry_record(file,"int",path,std::to_string(value));}
+// During a scoped load the root can already own threads. loader_space has
+// checked that the selected process has none and is not executing.
+static bool late_image_load(const Machine& m){
+    return m.kernel_objects->memory_process==1&&!m.threads.empty();
+}
 void initialize_process_auth(Machine& machine,uint64_t auth_id){
-    auto& process=machine.kernel_objects->processes.at(1);
-    if(!machine.threads.empty()||process.auth_id)throw Fault("invalid or late process metadata bootstrap");
+    auto& process=machine.kernel_objects->processes.at(machine.kernel_objects->memory_process);
+    if(late_image_load(machine)||process.auth_id)throw Fault("invalid or late process metadata bootstrap");
     process.auth_id=auth_id;
 }
 void initialize_process_capability(Machine& machine,const std::array<uint8_t,32>& capability){
-    auto& process=machine.kernel_objects->processes.at(1);
-    if(!machine.threads.empty()||!process.auth_id||process.capability)throw Fault("invalid or late process capability bootstrap");
+    auto& process=machine.kernel_objects->processes.at(machine.kernel_objects->memory_process);
+    if(late_image_load(machine)||!process.auth_id||process.capability)throw Fault("invalid or late process capability bootstrap");
     process.capability=capability;
 }
 void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>& attribute){
-    auto& process=machine.kernel_objects->processes.at(1);
-    if(!machine.threads.empty()||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
+    auto& process=machine.kernel_objects->processes.at(machine.kernel_objects->memory_process);
+    if(late_image_load(machine)||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
     process.attribute=attribute;
 }
 void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
     auto& paths=machine.kernel_objects->module_paths;
-    if(!machine.threads.empty()||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
+    if(late_image_load(machine)||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
        std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;}))throw Fault("invalid or late module path registration");
     paths.emplace(index,KernelObjects::ModulePath{path,demand});
 }
 void register_system_module(Machine& machine,uint32_t identifier,uint32_t flags,const uint32_t* list,uint32_t count){
     auto& paths=machine.kernel_objects->module_paths;
-    if(!machine.threads.empty()||!count||count>64||machine.kernel_objects->system_modules.contains(identifier))throw Fault("invalid or late system module registration");
+    if(late_image_load(machine)||!count||count>64||machine.kernel_objects->system_modules.contains(identifier))throw Fault("invalid or late system module registration");
     KernelObjects::SystemModule entry{flags,{},0};
     for(uint32_t i=0;i<count;i++){
         auto path=paths.find(list[i]);
@@ -1455,6 +1460,21 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(next_memory,m.next_memory);
     std::swap(timer_base,m.timer_base);
     std::swap(exclusive_outstanding,m.exclusive_outstanding);
+    modules.swap(m.modules);
+    imports.swap(m.imports);
+    bindings.swap(m.bindings);
+    native.swap(m.native);
+    // The page filter is keyed only by the number of imports and bindings.
+    // Two different images can have identical counts but disjoint pages.
+    service_pages.swap(m.service_pages);
+    std::swap(service_pages_keys,m.service_pages_keys);
+    service_host_time.swap(m.service_host_time);
+    libkernel_addresses.swap(m.libkernel_addresses);
+    std::swap(process_param,m.process_param);
+    auto& k=*m.kernel_objects;
+    module_loader_process.swap(k.module_loader_process);
+    system_modules.swap(k.system_modules);
+    module_paths.swap(k.module_paths);
 }
 static KernelObjects::AddressSpace& loader_space(Machine& m,int pid){
     auto& k=*m.kernel_objects;
@@ -1472,6 +1492,37 @@ ProcessMemoryScope::ProcessMemoryScope(Machine& m,int pid):machine(m),space(load
 ProcessMemoryScope::~ProcessMemoryScope(){
     space.exchange(machine);
     machine.kernel_objects->memory_process=1;
+}
+void stage_process_image(Machine& m,int pid,void(*load)(Machine&)){
+    auto& k=*m.kernel_objects;
+    if(!load||pid<=0||k.memory_process!=1||k.native_batch)throw Fault("invalid process image load boundary");
+    auto load_image=[&]{
+        load(m);
+        if(m.modules.empty())throw Fault("missing process image");
+        for(size_t i=0;i<m.modules.size();++i){
+            const auto& module=m.modules[i];
+            if(module.dependency!=(i!=0)||!module.execute||!module.code_size||module.state!=ModuleState::mapped)
+                throw Fault("incomplete or already started process image");
+            if(std::none_of(m.memory.begin(),m.memory.end(),[&](const Region& region){
+                return (region.flags&1)&&module.code_base>=region.base&&
+                       uint64_t(module.code_base)+module.code_size<=uint64_t(region.base)+region.size;
+            }))throw Fault("native module has no executable mapping in this process");
+        }
+    };
+    if(pid==1){
+        if(!m.threads.empty()||!m.modules.empty())throw Fault("root process is already loaded");
+        load_image();
+        return;
+    }
+    if(!k.processes.try_emplace(pid).second)throw Fault("process is already registered");
+    try{
+        ProcessMemoryScope scope(m,pid);
+        load_image();
+    }catch(...){
+        // Scope restores the entire caller image before partial state is discarded.
+        k.processes.erase(pid);
+        throw;
+    }
 }
 void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data,uint32_t count){
     if(!size||count>size||uint64_t(base)+size>0x100000000ull)throw Fault("invalid memory mapping");

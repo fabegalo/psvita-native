@@ -271,6 +271,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     cpu.r[15]=0x3234;
                     check(machine.service(cpu)&&cpu.r[0]==uint32_t(machine.kernel_objects->path_launch->staged_pid)&&cpu.r[0]!=1,
                           "child sees its own PID during preload");
+                    cpu.r[0]=0x1500;cpu.r[1]=0x2000;cpu.r[2]=0;cpu.r[3]=0;cpu.r[15]=0x3238;
+                    check(machine.service(cpu)&&int(cpu.r[0])>0&&
+                          machine.mutexes.at(int(cpu.r[0])).process==uint32_t(machine.kernel_objects->path_launch->staged_pid),
+                          "private mutex belongs to the child process");
                     cpu.r[15]=0x321c;
                     check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
                     cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
@@ -289,6 +293,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x321c,Import{0x321c,0x1f766ac7,0xe8a3e48e,"sceMotionDevIsReady"});
                     g.map(0x5000,4096,6);
                     g.imports.emplace(0x3228,Import{0x3228,0x37fe725a,0x8eb8dfbb,"sceKernelOpenMemBlock"});
+                    g.imports.emplace(0x3238,Import{0x3238,0x859a24b1,0x92667ae5,"_sceKernelCreateMutex"});
                     g.imports.emplace(0x3234,Import{0x3234,0x859a24b1,0x9dcb4b7a,"sceKernelGetProcessId"});
                     g.imports.emplace(0x3230,Import{0x3230,0x2dd91812,0xce0f02f0,"sceKernelIsGameBudget"});
                     g.imports.emplace(0x322c,Import{0x322c,0x37fe725a,0xb8ef5818,"sceKernelGetMemBlockBase"});
@@ -393,6 +398,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       "activation retains the shell overlay on each head");
                 m.current=1;
                 if(scenario==LaunchCase::services){
+                    const auto mutex=m.mutexes.begin()->first;
+                    m.imports.emplace(0x30b0,Import{0x30b0,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
+                    c.r[15]=0x30b0;c.r[0]=uint32_t(mutex);c.r[1]=1;c.r[2]=0;
+                    bool denied=false;try{m.service(c);}catch(const Fault&){denied=true;}
+                    check(denied&&!m.mutexes.at(mutex).owner,"Shell cannot lock a child's private mutex by UID");
+                    m.imports.emplace(0x30b4,Import{0x30b4,0x859a24b1,0xcc14fa59,"_sceKernelCreateCond"});
+                    c.r[15]=0x30b4;c.r[0]=0x1300;c.r[1]=0;c.r[2]=uint32_t(mutex);c.r[3]=0;
+                    check(m.service(c)&&c.r[0]==0xc0028141u&&k.conds.empty(),
+                          "a foreign mutex UID cannot back a Shell condition variable");
+                    m.imports.emplace(0x30b8,Import{0x30b8,0x859a24b1,0xcb78710d,"sceKernelDeleteMutex"});
+                    c.r[15]=0x30b8;c.r[0]=uint32_t(mutex);
+                    denied=false;try{m.service(c);}catch(const Fault&){denied=true;}
+                    check(denied&&m.mutexes.contains(mutex),"a foreign mutex UID cannot be deleted");
                     auto& shell=m.threads.at(1).cpu;
                     auto& worker=m.threads.at(id).cpu;
                     m.load_exclusive(shell,0x5000,4);
@@ -2902,7 +2920,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         locks.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
         locks.imports.emplace(0x3010,Import{0x3010,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
         const int a=locks.create_thread(0x2001,4096,0x60),b=locks.create_thread(0x2001,4096,0x60),d=locks.create_thread(0x2001,4096,0x50);
-        locks.mutexes[700]=Machine::Mutex{a,1,false,"fifo",0,0};locks.mutexes[701]=Machine::Mutex{a,1,true,"prio",0x2002,0};
+        locks.mutexes[700]=Machine::Mutex{a,1,false,"fifo",0,1};locks.mutexes[701]=Machine::Mutex{a,1,true,"prio",0x2002,1};
         auto& waiters=locks.kernel_objects->mutex_waiters;Cpu call;
         auto lock=[&](int thread,uint32_t uid,uint32_t count,uint32_t timeout=0){locks.current=thread;call.r[15]=0x3000;call.r[14]=0x4000;call.r[0]=uid;call.r[1]=count;call.r[2]=timeout;locks.service(call);return call.r[0];};
         auto unlock=[&](int thread,uint32_t uid,uint32_t count){locks.current=thread;Cpu other;other.r[15]=0x3010;other.r[14]=0x4000;other.r[0]=uid;other.r[1]=count;locks.service(other);return other.r[0];};
@@ -2950,7 +2968,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         conds.imports.emplace(0x3014,Import{0x3014,0x859a24b1,0x879e6ebd,"sceKernelDeleteCond"});
         conds.imports.emplace(0x3018,Import{0x3018,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
         const int a=conds.create_thread(0x2001,4096,0x60),b=conds.create_thread(0x2001,4096,0x60),d=conds.create_thread(0x2001,4096,0x50);
-        conds.mutexes[800]=Machine::Mutex{a,1,true,"m",0x2,0};
+        conds.mutexes[800]=Machine::Mutex{a,1,true,"m",0x2,1};
         for(uint32_t i=0;i<5;i++)conds.write(0x1000+i,i<4?"cond"[i]:0,1);
         Cpu call;
         auto svc=[&](int thread,uint32_t at,uint32_t r0,uint32_t r1=0,uint32_t r2=0,uint32_t r3=0){

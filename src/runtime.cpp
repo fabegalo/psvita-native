@@ -1203,9 +1203,11 @@ static std::pair<PublishedClass,int> find_published(Machine& m,const std::string
     for(auto& [uid,object]:m.mutexes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::mutex,uid};
     return {PublishedClass::none,0};
 }
-static int mutex_uid(Machine& m,uint32_t handle){
+static int mutex_uid(Machine& m,Cpu& cpu,uint32_t handle){
     auto opened=m.kernel_objects->mutex_handles.find(int(handle));
-    return opened==m.kernel_objects->mutex_handles.end()?int(handle):opened->second;
+    if(opened!=m.kernel_objects->mutex_handles.end())return opened->second;
+    auto direct=m.mutexes.find(int(handle));
+    return direct!=m.mutexes.end()&&direct->second.process==process_id(m,cpu)?direct->first:-1;
 }
 static int event_flag_uid(Machine& m,uint32_t handle){
     auto opened=m.kernel_objects->event_flag_handles.find(int(handle));
@@ -1545,8 +1547,9 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(process_budget,m.process_budget);
     auto& k=*m.kernel_objects;
     // ThreadMgr shares the published object and open count, but the
-    // handle returned by sceKernelOpenSema belongs to the opener.
+    // handles returned by sceKernelOpenSema/OpenMutex belong to the opener.
     semaphore_handles.swap(k.semaphore_handles);
+    mutex_handles.swap(k.mutex_handles);
     module_loader_process.swap(k.module_loader_process);
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
@@ -2504,7 +2507,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         }
         else{
             uint32_t timeout=0;if(r[2]){ptr(r[2],4,true);timeout=read(r[2],4);}
-            const int uid=mutex_uid(*this,r[0]);auto found=mutexes.find(uid);
+            const int uid=mutex_uid(*this,c,r[0]);auto found=mutexes.find(uid);
             if(found==mutexes.end())fault(r[15],r[0],"unknown mutex UID is not audited");
             auto& v=found->second;
             if(int32_t(r[1])<=0||(r[1]>1&&!v.recursive))result=0x8002000fu;
@@ -2537,7 +2540,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){
         // ThreadMgr 3.74 sceKernelUnlockMutex 0x8102d81c -> 0x8100e6cc: count checks (0x8002000f) precede ownership;
         // at zero the owner clears and the head waiter takes the mutex.
-        const int uid=mutex_uid(*this,r[0]);auto found=mutexes.find(uid);
+        const int uid=mutex_uid(*this,c,r[0]);auto found=mutexes.find(uid);
         if(found==mutexes.end())fault(r[15],r[0],"unknown mutex UID is not audited");
         auto& v=found->second;
         if(int32_t(r[1])<=0||(r[1]>1&&!v.recursive))result=0x8002000fu;
@@ -2545,7 +2548,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         else if(v.owner!=current||r[1]>uint32_t(v.count))fault(r[15],im.nid,"mutex ownership mismatch");
         else{v.count-=int(r[1]);if(!v.count){v.owner=0;hand_off_mutex(*this,uid);}}
     }
-    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");
+    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.process!=process_id(*this,c)||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");
         // The mutex destroy hook (0x8100dbd2) wakes the waiters of every bound cond with 0x800281A2 and unbinds them.
         if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
             fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
@@ -2583,7 +2586,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         // 0xC0028141. Core 0x810200c4: user attributes outside 0x2080 0x8002000E; openable (0x80) conds depend on the
         // process SDK version (0xCAE820B2); option size > 4 0x8002000B; 2048 conds per process 0xC002450D.
         uint32_t option_size=0;if(r[3]){ptr(r[3],4);option_size=read(r[3],4);}
-        const uint32_t pid=process_id(*this,c);const int mutex=mutex_uid(*this,r[2]);
+        const uint32_t pid=process_id(*this,c);const int mutex=mutex_uid(*this,c,r[2]);
         if(!r[0])result=0x80020006u;
         else if(!mutexes.contains(mutex)){
             if(r[1]&~0x2080u||(r[3]&&option_size>4))fault(r[15],im.nid,"error precedence of a non-mutex UID with other invalid cond arguments is not modelled");
@@ -5978,7 +5981,8 @@ static bool private_preload_service(const Import& im){
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
                (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
-               (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId");
+               (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId")||
+               (im.nid==0x92667ae5u&&im.name=="_sceKernelCreateMutex");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }

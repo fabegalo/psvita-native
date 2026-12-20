@@ -30,6 +30,7 @@ struct KernelObjects {
         bool exclusive_outstanding=false;
         decltype(Machine::lwmutexes) lwmutexes;
         std::map<int,int> semaphore_handles;
+        std::map<int,int> mutex_handles;
         decltype(Machine::modules) modules;
         decltype(Machine::imports) imports;
         decltype(Machine::bindings) bindings;

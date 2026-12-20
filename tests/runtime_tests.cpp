@@ -2771,6 +2771,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             for(unsigned i=0;i<27;i++)model_query.write(0x9040+i,"sdstor0:int-lp-ign-userext"[i],1);
             for(unsigned i=0;i<24;i++)model_query.write(0x9060+i,"sdstor0:int-lp-ign-user"[i],1);
             auto open=[&](uint32_t path){model_cpu.r[15]=0x3fe0;model_cpu.r[0]=path;model_cpu.r[1]=1;model_cpu.r[2]=0;model_cpu.r[3]=0x9100;model_query.service(model_cpu);return model_cpu.r[0];};
+            constexpr char xmc[]="sdstor0:xmc-lp-ign-entire";
+            std::memcpy(model_query.ptr(0x90a0,sizeof xmc,true),xmc,sizeof xmc);
+            k.media_empty.emplace(std::set<std::string>{"gcd"});
+            blocked=false;try{open(0x90a0);}catch(const Fault&){blocked=true;}check(blocked,"game slot does not establish xmc status");
+            k.media_empty->insert("mcd");
+            check(open(0x90a0)==0x80010013u&&k.sdstor_active==0x14,"raw xmc lookup sees the empty memory card without changing activation");
+            model_query.write(0x90a8,'z',1);
+            blocked=false;try{open(0x90a0);}catch(const Fault&){blocked=true;}check(blocked,"unknown raw medium stays unsupported");
+            k.media_empty.reset();
             check(open(0x9080)==0x80010016u,"empty paths fail before mount lookup");
             model_query.write(0x9080,'x',1);
             check(open(0x9080)==0x80010016u,"relative paths without a device are invalid");
@@ -2864,6 +2873,23 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(control(0xffffffffu,0x20000020u,0,4)==uint32_t(-22)&&control(0xffffffffu,0x20000020u,0x6390,4)==0&&k.net.control==1&&model_query.read(0x6390,4)==1,
                 "global control 0x20000020 stores the console word and copies nothing out");
             k.net.control=0;
+            {
+                auto event=[&](uint32_t uid,bool remove=false,uint32_t reset=1){
+                    model_query.write(0x6390,uid,4);model_query.write(0x6394,reset,4);
+                    return control(~0u,remove?0x20000007u:0x20000003u,0x6390,8);};
+                auto& slots=k.net.events;
+                check(control(~0u,0x20000003u,0,8)==uint32_t(-22)&&control(~0u,0x20000007u,0x6390,7)==uint32_t(-22),
+                    "SceNetPs global events need both words");
+                check(!event(116)&&slots[0].callback==116&&model_query.read(0x6390,4)==116,"register a global event without copy-out");
+                slots[0].pending=7;
+                check(!event(116)&&slots[0].pending==7&&!slots[1].callback,"duplicate registration keeps the original state");
+                check(!event(116,true)&&event(116,true)==uint32_t(-5)&&!event(116,false,0)&&slots[0].pending==7,
+                    "only the first removal succeeds and re-registration can retain pending events");
+                check(!event(116,true)&&!event(116)&&!slots[0].pending,"new registration may clear pending events");
+                slots[1].callback=117;slots[2].callback=118;
+                check(event(119)==uint32_t(-17)&&!event(116),"duplicate lookup precedes the three-slot limit");
+                slots={};
+            }
             // Global 0x20000019 sets the calling process's thread record flag (+0x50); nothing is copied out.
             for(auto [word,value]:{std::pair<uint32_t,uint32_t>{0x63a0,uint32_t(model_query.current)},{0x63a4,0},{0x63a8,1},{0x63ac,0xaaaaaaaau}})model_query.write(word,value,4);
             check(control(0xffffffffu,0x20000019u,0x63a0,11)==uint32_t(-22)&&!k.net.thread_flags.contains(model_query.current),"fewer than 12 bytes is -22");

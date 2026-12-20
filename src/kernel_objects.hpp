@@ -262,7 +262,10 @@ struct KernelObjects {
         std::vector<NetInterface> interfaces{{"lo0",0x8008,1,0x81a8}};std::vector<NetRoute> routes;
         // SceNetPs 3.74 per-thread records (list 0x810317d4+0x18, created on first use by 0x810002c0), keyed by the
         // thread's GUID: +0x50 is the value global control 0x20000019 sets.
-        std::map<int,uint32_t> thread_flags;};
+        std::map<int,uint32_t> thread_flags;
+        // SceNetPs 3.74 global events (0x810332e8 + 0x68, stride 0x38).
+        struct Event {std::optional<uint32_t> callback;uint64_t pending=0;};
+        std::array<Event,3> events{};};
     NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
     struct MountEvent {uint32_t mount,mask;std::vector<int> callbacks;uint32_t error_info=0;};

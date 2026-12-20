@@ -342,13 +342,16 @@ static bool released_mount_device(Machine& m,const std::string& device){
     if(device.size()==14&&device.starts_with("td")&&hex(2))return true;
     return device.size()==16&&device.starts_with("PD")&&hex(2)&&device.ends_with("d0")&&!m.kernel_objects->pfs_drives.contains(device.substr(0,15));
 }
+static uint32_t empty_slot_error(Machine& m,Cpu& c,uint32_t nid,const char* slot){
+    const auto& empty=m.kernel_objects->media_empty;
+    if(!empty||!empty->contains(slot))m.fault(c.r[15],nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
+    return 0x80010013u;
+}
 static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,const std::string& device){
     if(released_mount_device(m,device))return 0x80010013u;
     const char* slot=device=="ux0"?"mcd":device=="gro0"?"gcd":nullptr;
     if(!slot)return std::nullopt;
-    const auto& empty=m.kernel_objects->media_empty;
-    if(!empty||!empty->contains(slot))m.fault(c.r[15],nid,("removable-media slot is not declared empty (D13): "+std::string(slot)).c_str());
-    return 0x80010013u;
+    return empty_slot_error(m,c,nid,slot);
 }
 // D34/D37 writable mounts: ur0 (exFAT) and vd0 (FAT16). Any other device stops for the named operation.
 static bool writable_device(const std::string& device){return device=="ur0"||device=="vd0";}
@@ -3554,10 +3557,40 @@ bool Machine::services_network(Cpu& c,ServiceCall& call){
         // Commands with 0x30000000 bits copy len bytes in (0x81005e28) and 0x2xxxxxxx ones copy nothing out.
         // Global 0x20000020 (0x81008d32) stores the first word in the console word 0x8103119c and returns 0.
         if(int32_t(r[0])>=0)fault(r[15],r[0],"SceNetPs socket control is not audited");
+        // SceNetPs global callback registration (0x81008e06 -> 0x81005498)
+        // and removal (0x81008df6 -> 0x81005554). Both copy in, neither copies out.
+        if(r[1]==0x20000003u||r[1]==0x20000007u){
+            if(r[3]>0x800)fault(r[15],r[3],"large SceNetPs control buffers depend on the unaudited pool headroom");
+            if(r[2]&&r[3])ptr(r[2],r[3]);
+            if(!r[2]||r[3]<8)result=uint32_t(-22);
+            else{
+                auto& k=*kernel_objects;auto& events=k.net.events;
+                const auto uid=read(r[2],4);
+                auto match=std::find_if(events.begin(),events.end(),[&](const auto& e){return e.callback==uid;});
+                if(r[1]==0x20000007u){
+                    if(match==events.end())result=uint32_t(-5);
+                    else{match->callback.reset();result=0;}
+                }else if(match!=events.end())result=0;
+                else{
+                    auto slot=std::find_if(events.begin(),events.end(),[](const auto& e){return !e.callback;});
+                    if(slot==events.end())result=uint32_t(-17);
+                    else{
+                        // 0x8102a5bc snapshots kscePUIDtoGUID(0,uid) for later notification.
+                        auto cb=k.callbacks.find(int(uid));
+                        if(cb==k.callbacks.end()||!k.thread_process.contains(cb->second.thread)||
+                           k.thread_process.at(cb->second.thread)!=int(process_id(*this,c)))
+                            fault(r[15],uid,"SceNetPs registration needs a callback owned by this process");
+                        slot->callback=uid;
+                        if(read(r[2]+4,4))slot->pending=0;
+                        result=0;
+                    }
+                }
+            }
+        }
         // Global 0x20000019 (0x81008ad2): len > 11 (-22), then kscePUIDtoGUID(0, word 0) (-22 when it fails) and
         // 0x810004c8 sets +0x50 of that thread's SceNetPs record, created on first use, to word 2 (any value); word 1 is
         // ignored. libnet's NID 0x9dbd2f60 sends {thread, 0, 0 or 1}; SceShell's NP worker threads exit when it fails.
-        if(r[1]==0x20000019u){
+        else if(r[1]==0x20000019u){
             if(!r[2])fault(r[15],r[1],"the copy-in error of a NULL SceNetPs control buffer is not audited");
             if(r[3]>0x800)fault(r[15],r[3],"large SceNetPs control buffers depend on the unaudited pool headroom");
             ptr(r[2],r[3]);
@@ -4513,6 +4546,11 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         return path.size()<0x400&&!path.starts_with('/')&&path.find(':')==std::string::npos;
     }()){
         result=0x80010016u;
+    }
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&user_path(0)=="sdstor0:xmc-lp-ign-entire"){
+        // D13: SdStor 3.74 resolves xmc to the handheld memory card slot (0x81001566).
+        // Without a medium the lookup has no partition (0x810014a6 -> 0x81003354 -> 0x8100342c).
+        result=empty_slot_error(*this,c,im.nid,"mcd");
     }
     else if((n=="sceIoOpen"||n=="_sceIoOpen")&&user_path(0).rfind("sdstor0:",0)==0){
         // D14: the SdStor 3.74 lookup vop (0x810032e1) returns 0x80010013 when the eMMC partition table has no such partition;

@@ -6265,7 +6265,8 @@ static bool private_child_service(const Import& im){
         return (im.nid==0xb4c5ef9eu&&im.name=="_sceKernelLoadModule")||
                (im.nid==0x72cd301fu&&im.name=="_sceKernelStartModule");
     if(im.library==0x03fcf19du)
-        return (im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg")||
+        return (im.nid==0x2399bf45u&&im.name=="sceSysmoduleLoadModuleInternal")||
+               (im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg")||
                (im.nid==0x79a0160au&&im.name=="sceSysmoduleLoadModule");
     if(im.library==0x2dd91812u)
         return (im.nid==0xe5aa625cu&&im.name=="sceKernelGetStdout")||

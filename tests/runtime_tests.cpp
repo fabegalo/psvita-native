@@ -265,6 +265,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         bool blocked=false;try{machine.service(cpu);}catch(const Fault&){blocked=true;}
                         check(blocked&&k.system_modules.at(0x80000008).references==1,"an internal ID cannot use the public loader");
                     }
+                    cpu.r[0]=0x80000008;cpu.r[1]=0xffffffff;cpu.r[2]=0xffffffff;cpu.r[3]=0xffffffff;cpu.r[15]=0x3490;
+                    check(machine.service(cpu)&&!cpu.r[0]&&k.system_modules.at(0x80000008).references==2&&
+                          machine.modules.at(4).references==3,"internal load without arguments only retains the ID");
                     const auto waiter=int(machine.read(0x1c40,4));
                     check(machine.threads.at(waiter).state==Thread::waiting&&k.lw_waiters.at(waiter).mutex_work==0x1400&&
                           !machine.read(0x1400,4),"waiting releases the child's private mutex");
@@ -555,6 +558,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x3480,Import{0x3480,0x2cbed2c6,0x310f0725,"sceNetSyscallIoctl"});
                     g.imports.emplace(0x3484,Import{0x3484,0x2cbed2c6,0x8c3fbc87,"sceNetSyscallIcmConnect"});
                     g.imports.emplace(0x3488,Import{0x3488,0x2cbed2c6,0x1ebc2e28,"sceNetSyscallClose"});
+                    g.imports.emplace(0x3490,Import{0x3490,0x03fcf19d,0x2399bf45,"sceSysmoduleLoadModuleInternal"});
                     g.imports.emplace(0x348c,Import{0x348c,0x7b13bcf7,0x5ab126a7,"_sceSblGcAuthMgrAdhocBB224Init"});
                     g.imports.emplace(0x3460,Import{0x3460,0x2cbed2c6,0xea0c1b71,"sceNetSyscallControl"});
                     g.imports.emplace(0x3458,Import{0x3458,0x03fcf19d,0x79a0160a,"sceSysmoduleLoadModule"});

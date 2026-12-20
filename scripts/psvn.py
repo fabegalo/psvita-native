@@ -587,12 +587,37 @@ def indexed_functions(address,words,indices,refs,layout):
     return tuple(functions)
 
 
+def range_callbacks(image,segment,refs,layout,address):
+    # The range dispatcher compares a 32-bit selector against inclusive
+    # bounds, steps 20 bytes and calls through +8. Require sorted, disjoint
+    # high-half ranges, two callbacks and an optional third on each row.
+    start=segment['offset']-segment['address']
+    end=segment['address']+segment['filesz']
+    callbacks=[];previous=-1
+    for row in range(address,min(end-19,address+65*20),20):
+        if row in refs or row+4 in refs:return ()
+        words=struct.unpack_from('<5I',image,start+row)
+        low,high=words[:2]
+        if not high:
+            # The dispatcher can still test a pointer on the terminal row.
+            if any(words) or any(row+i in refs for i in (8,12,16)):return ()
+            return tuple(callbacks) if row-address>=3*20 else ()
+        if low<=previous or low&0xffff or high!=low+0xffff or not all(words[2:4]):return ()
+        functions=indexed_functions(row,words,range(2,5),refs,layout)
+        if not functions:return ()
+        callbacks.extend(functions);previous=high
+    return ()
+
+
 def callback_rows(image,metadata,refs,layout,address):
-    """Recognize a reached, initialized array of tagged callback records."""
-    if not layout or address&3 or not any(address+n in refs for n in (16,20,24,28)):return ()
+    """Recognize a reached, initialized array of callback records."""
+    if not layout or address&3:return ()
     for segment in metadata['segments']:
         base=segment['address']
-        if segment['flags']!=6 or not base<=address<base+segment['filesz']:continue
+        if not base<=address<base+segment['filesz']:continue
+        if segment['flags']==5 and address>=layout[0] and address+8 in refs and address+12 in refs:
+            return range_callbacks(image,segment,refs,layout,address)
+        if segment['flags']!=6 or not any(address+n in refs for n in (16,20,24,28)):return ()
         # The dispatch loop advances by 32 bytes and stops on the first zero
         # tag. A tag alone ends the array, even when later fields are nonzero.
         # Limit the walk to initialized file bytes and 64 records.

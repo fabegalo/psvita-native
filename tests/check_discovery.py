@@ -315,6 +315,41 @@ with tempfile.TemporaryDirectory() as directory:
         psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
+    # A range table follows indexed code. Allow gaps, repeated callbacks
+    # and a null third slot. Never cross the all-zero terminal row.
+    for omit in ('','entry','index','flags','order','low','high','bound','pair','single','mode','label',
+                 'relocation','double','sentinel','tail','truncated'):
+        data=bytearray(192)
+        data[:10]=movw(0,0,0x1060)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:26]=bytes.fromhex('70477047704770477047')
+        data[28:30]=bytes.fromhex('7047')
+        edges=[(0x1001,0x1060,'code'),(0x1005,0x1060,'code')]
+        for i,tag in enumerate((1,4,7)):
+            low=tag<<16
+            if i==1 and omit=='order':low=0x10000
+            at=96+i*20
+            struct.pack_into('<II',data,at,low+(i==1 and omit=='low'),low+0xffff-(i==1 and omit=='high'))
+            for off,pc in ((8,0x1011),(12,0x1013),(16,0x1015 if i!=1 else 0)):
+                if not pc or (i==1 and omit=='pair' and off==12):continue
+                if i==2 and off==16:pc={'mode':0x1016,'label':0x101b}.get(omit,0x1017)
+                struct.pack_into('<I',data,at+off,pc)
+                if (i,off,omit)!=(1,8,'relocation'):edges.append((0x1000+at+off,pc,'data'))
+        if omit=='bound':edges.append((0x1078,0x4ffff,'data'))
+        if omit=='double':edges.append((0x1068,0x1013,'data'))
+        if omit=='single':data[116:136]=bytes(20);edges=[e for e in edges if not 0x1074<=e[0]<0x1088]
+        if omit=='sentinel':edges.append((0x10a4,0,'data'))
+        if omit=='tail':struct.pack_into('<I',data,172,1)
+        if omit=='truncated':del data[175:]
+        else:struct.pack_into('<I',data,176,0x1019);edges.append((0x10b0,0x1019,'data'))
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x1020)):
+            at=40+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101d if omit=='entry' else 0x1001,data,edges)
+        mod[1]['segments'][0].update(program_header=0,flags=7 if omit=='flags' else 5)
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[40,96])
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+        assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
     def bl(at,target):
         delta=target-(at+4);s=delta>>24&1
         return struct.pack('<2H',0xf000|s<<10|delta>>12&0x3ff,

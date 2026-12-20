@@ -3316,6 +3316,22 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         if((error>>16)==0x800du)error&=~0x8000u;
         result=error-0x800d2711u<=0x271au;
     }
+    else if(im.library==0x35c5acd4u&&(im.nid==0x25b77e4fu||im.nid==0x64db80c8u)){
+        // VshBridge 3.74 0x810007b0/0x810007f4 checks the system capability before PUID conversion.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{
+            auto& k=*kernel_objects;const int uid=int(r[0]),pid=int(process_id(*this,c));
+            auto cb=k.callbacks.find(uid);
+            if(cb==k.callbacks.end()||!k.thread_process.contains(cb->second.thread)||k.thread_process.at(cb->second.thread)!=pid)
+                fault(r[15],r[0],"Ctrl listener requires a callback owned by the caller");
+            // Ctrl 0x810054c4 stores the first free pair, accepts duplicates and
+            // returns zero even if all 16 slots are in use. 0x810055c8 clears all matches.
+            if(im.nid==0x25b77e4fu){
+                for(auto& slot:k.ctrl_listeners)if(!slot){slot=KernelObjects::CtrlListener{uid,pid};break;}
+            }else for(auto& slot:k.ctrl_listeners)if(slot&&slot->callback==uid)slot.reset();
+            result=0;
+        }
+    }
     else if(n=="vshSblSsIsDevelopmentMode"){
         // VshBridge 3.74 0x81001da4: a non-system caller gets IsSystemProgram's 0; otherwise ACMgr 0x81000b8c returns
         // ksceKernelCheckDipsw(159).
@@ -4903,6 +4919,28 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0xc3aeab67u&&(im.nid==0x9a820167u||im.nid==0x0585ea80u)){
+        // SceUsbd 3.74 0x81005168/0x810052b8. Translate the calling process's UID
+        // before consulting the single slot. Registration requires ThreadMgr class 8.
+        auto& k=*kernel_objects;auto& slot=k.usb_listener;
+        const int uid=int(r[0]),pid=int(process_id(*this,c));
+        auto cb=k.callbacks.find(uid);
+        if(cb==k.callbacks.end()){
+            if(!threads.contains(uid)||!k.thread_process.contains(uid)||k.thread_process.at(uid)!=pid)
+                fault(r[15],r[0],"USBD cannot translate this process UID");
+            result=im.nid==0x9a820167u?0x80240003u:0;
+        }else if(!k.thread_process.contains(cb->second.thread)||k.thread_process.at(cb->second.thread)!=pid)
+            fault(r[15],r[0],"USBD callback is not owned by the caller");
+        else if(im.nid==0x0585ea80u){
+            if(slot&&slot->process==pid&&slot->callback==uid)slot.reset();
+            result=0;
+        }else if(slot)result=0x80240005u;
+        else{
+            // Bit 0 requests enumeration of already attached USB devices (0x81005208).
+            // The console has no attached peripherals, so no immediate event is queued.
+            slot=KernelObjects::UsbListener{uid,pid,r[1]};result=0;
+        }
+    }
     else if(im.library==0xa84bde8au&&im.nid==0xfcd31220u){
         // SceUdcd 3.74 0x81009a0c calls 0x81008cf0 on bus 2.
         if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"alternate UDCD access checks are not audited");

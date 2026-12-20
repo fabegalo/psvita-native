@@ -365,6 +365,33 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(rejected&&!t.wait,"unsupported timed wait cannot consume an event");
     }
     {
+        Machine host,other;Cpu cpu;auto& k=*host.kernel_objects;
+        host.threads.try_emplace(1);
+        k.callbacks.emplace(100,KernelObjects::Callback{"usb",0x8001,0,1});
+        k.callbacks.emplace(101,KernelObjects::Callback{"other",0x9001,0,1});
+        auto listener=[&](uint32_t id,bool remove=false,uint32_t flags=1){
+            host.imports.insert_or_assign(0x2000,Import{0x2000,0xc3aeab67u,remove?0x0585ea80u:0x9a820167u,"SceUsbd"});
+            cpu.r[15]=0x2000;cpu.r[0]=id;cpu.r[1]=flags;host.service(cpu);return cpu.r[0];};
+        check(listener(1)==0x80240003u&&!k.usb_listener,"USBD requires a callback, not a thread");
+        check(!listener(100)&&k.usb_listener&&k.usb_listener->process==1&&k.usb_listener->flags==1&&
+            !k.callbacks.at(100).notify_count&&!other.kernel_objects->usb_listener,"USB registration on an empty host bus");
+        check(listener(100)==0x80240005u&&listener(101)==0x80240005u&&listener(1)==0x80240003u,"USBD class before duplicate check");
+        check(!listener(101,true)&&k.usb_listener->callback==100,"unregistering a different callback preserves the slot");
+        check(!listener(100,true)&&!k.usb_listener&&!listener(101,false,0)&&!k.usb_listener->flags,"USBD slot reuse");
+        bool blocked=false;try{listener(999);}catch(const Fault&){blocked=true;}
+        check(blocked&&k.usb_listener->callback==101,"unknown UID cannot replace the USB callback");
+        auto ctrl=[&](uint32_t id,bool remove=false){
+            host.imports.insert_or_assign(0x2004,Import{0x2004,0x35c5acd4u,remove?0x64db80c8u:0x25b77e4fu,"SceVshBridge"});
+            cpu.r[15]=0x2004;cpu.r[0]=id;host.service(cpu);return cpu.r[0];};
+        auto& caps=k.processes.at(1).capability.emplace();
+        check(ctrl(999)==0x80010058u&&ctrl(999,true)==0x80010058u,"Ctrl checks access before translating UIDs");
+        caps[0]=0x40;
+        for(unsigned i=0;i<16;++i)check(!ctrl(100)&&k.ctrl_listeners[i]&&k.ctrl_listeners[i]->process==1,"Ctrl admits duplicates");
+        check(!ctrl(101)&&k.ctrl_listeners.back()->callback==100&&!k.callbacks.at(100).notify_count,"a full Ctrl list is unchanged");
+        check(!ctrl(100,true)&&!k.ctrl_listeners.front()&&!k.ctrl_listeners.back()&&!ctrl(101)&&
+            k.ctrl_listeners.front()->callback==101&&k.usb_listener->callback==101,"Ctrl removes all matches and reuses its first slot");
+    }
+    {
         Machine mtp,other;Cpu cpu;auto& k=*mtp.kernel_objects;
         auto call=[&](Machine& console,uint32_t index,bool start=false){
             console.imports.insert_or_assign(0x2000,Import{0x2000,0x5efa4138u,start?0x1624280eu:0x352f61b9u,"SceMtpIf"});

@@ -874,8 +874,13 @@ mask to all ones; registration (0x810008ac) notifies status AND that mask AND
 the caller class mask. The run-local `--power-callback-state` measurement is
 retired. Charging, low battery, suspend and resume events are never generated.
 [VitaSDK](https://github.com/vitasdk/vita-headers/blob/c00157c2abd6dfa05c126e7f2f4efb29e8431ba6/include/psp2common/power.h)
-names the bits and both permission masks. Battery telemetry and physical
-power transitions remain unimplemented.
+names the bits and both permission masks. The virtual handheld starts at
+100% charge and uses the ScePower software scale (3.74 0x81007800 and
+0x81007950). The [Sony status bar guide](https://manuals.playstation.net/document/en/psvita/basic/screens.html)
+documents five levels. Without a critical event, levels 1–4 use inclusive
+upper bounds of 34%, 54%, 69% and 100%. This deterministic choice does
+not identify a physical Syscon revision. Controller-supplied level pairs,
+host telemetry and physical power transitions remain unsupported.
 
 ### D30 — Read-only vs0 resources (approved 2026-12-14)
 

@@ -87,10 +87,12 @@ struct KernelObjects {
     // Physical transitions (charging, suspend, resume, low battery) are never generated.
     struct PowerState {
         bool battery_present=false,external_power=false;
+        // D29 virtual handheld: start full. No discharge, charging or host telemetry.
+        std::optional<uint32_t> battery_percent{};
         // sceKernelGetModel class: handheld 0x10000 (PCH-1000/2000) or PS TV 0x20000.
         static std::optional<PowerState> initial(uint32_t model_info){
             switch(model_info&0xffff0000u){
-            case 0x10000u: return PowerState{true,false};
+            case 0x10000u: return PowerState{true,false,100};
             case 0x20000u: return PowerState{false,true};
             default: return std::nullopt;
             }

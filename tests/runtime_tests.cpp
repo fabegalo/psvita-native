@@ -552,6 +552,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(PowerState::initial(0x10200)->status()==0x100&&PowerState::initial(0x20000)->status()==0x1000&&
               !PowerState::initial(0x20000)->battery_present&&!PowerState::initial(0x30000)&&!PowerState::initial(0),
               "D29 profiles by model class: PS TV has external power and no battery; unknown classes have none");
+        auto level=[&](uint32_t nid){
+            power.imports.insert_or_assign(0x2008,Import{0x2008,0x1082da7f,nid,"ScePower"});
+            cpu.r[15]=0x2008;power.service(cpu);return cpu.r[0];
+        };
+        constexpr uint32_t current_level=0xea3e3715u,max_level=0x1db00f10u;
+        check(level(max_level)==4&&level(current_level)==4&&!cb.notify_count,"a full virtual battery does not trigger an event on read");
+        for(auto [percent,expected]:std::array<std::pair<unsigned,unsigned>,6>{{{34,1},{35,2},{54,2},{55,3},{69,3},{70,4}}}){
+            k.power_state->battery_percent=percent;
+            check(level(current_level)==expected&&level(max_level)==4&&level(0x2085d15d)==percent&&!level(0x1e490401),
+                  "ScePower level, percent and charging queries agree at each software threshold");
+        }
+        k.power_state=PowerState::initial(0x20000);
+        bool missing_charge=false;try{level(current_level);}catch(const Fault&){missing_charge=true;}
+        check(missing_charge,"a PS TV does not inherit the handheld battery");
+        k.power_state=PowerState::initial(0x10100);
         check(!call(true,12)&&cb.notify_argument==0x100&&cb.notify_id==~0u&&
               call(true,12)==0x802b0001&&cb.notify_count==1,"normal caller receives battery presence once");
         check(!call(false,12)&&!cb.power_mask&&cb.notify_count==1,"removal preserves pending notifications");

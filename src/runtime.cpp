@@ -3333,6 +3333,24 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             }
         }
     }
+    else if(im.library==0x1082da7fu&&(im.nid==0x1db00f10u||im.nid==0xea3e3715u||
+                                     im.nid==0x1e490401u||im.nid==0x2085d15du)){
+        // ScePower 3.74 0x81007950 and 0x81007800. D29 uses the handheld
+        // software scale (Baryon <= 0x01040104), without a critical event.
+        // A controller supplying its own level pair is a different path.
+        const auto& state=kernel_objects->power_state;
+        if(!state||!state->battery_present||!state->battery_percent||*state->battery_percent>100)
+            fault(r[15],im.nid,"battery level requires a virtual handheld charge");
+        const uint32_t percent=*state->battery_percent;
+        if(im.nid==0x1db00f10u)result=4;
+        else if(im.nid==0xea3e3715u)result=percent<=34?1u:percent<=54?2u:percent<=69?3u:4u;
+        else if(im.nid==0x2085d15du)result=percent; // 0x810076ec reads the same charge word.
+        else{
+            // 0x810072bc: without external power or a charge event, the charging bit is clear.
+            if(state->external_power)fault(r[15],im.nid,"handheld charging events are not audited");
+            result=0;
+        }
+    }
     else if(n=="scePowerGetBusClockFrequency"||n=="scePowerGetArmClockFrequency"||n=="scePowerGetGpuXbarClockFrequency"||n=="scePowerGetGpuClockFrequency"){
         // Power 3.74 returns the caller's process-local request (+0x28 bus, +0x2c ARM, +0x30 GPU
         // crossbar, +0x34 GPU). 0x81004b80 sets 222/333/111 MHz at process creation, plus GPU 111

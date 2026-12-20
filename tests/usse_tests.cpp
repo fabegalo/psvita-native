@@ -93,7 +93,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==13,"shader registration");
+        check(gxm.shaders.size()==14,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -214,6 +214,14 @@ int main() {
             std::array<uint32_t,4> pa{};std::array<uint32_t,16> sa{};std::array<uint32_t,4> out{};
             for(auto& value:pa)value=u(next());
             for(auto& value:sa)value=u(next());
+            auto inputs=pa;
+            gxm.run_shader_primary(gxm.shaders.at(13).gxp,inputs,sa,out);
+            check(inputs[0]==pa[1]&&inputs[1]==pa[1]&&inputs[2]==pa[2]&&inputs[3]==pa[3],
+                  "VMOV.F32 captures all lanes before writing the destination");
+            check(out[0]==u(f(pa[1])+f(sa[0]))&&out[1]==u(f(pa[1])+f(sa[1]))&&
+                  out[2]==u(-f(pa[2])+f(sa[2]))&&out[3]==u(-f(pa[3])+f(sa[3])),
+                  "V32ADD reads the swizzled internal lanes and applies signs before addition");
+            out={};
             gxm.run_shader_primary(gxm.shaders.at(7).gxp,pa,sa,out);
             for(unsigned lane=0;lane<4;lane++){
                 float sum=f(sa[12+lane]);

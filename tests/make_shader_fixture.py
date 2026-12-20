@@ -187,6 +187,12 @@ if __name__ == '__main__':
     programs.append(bytes(varying))
     programs.append(fixture(0x190000, 4, 8, 4, three_source()))
     programs.append(textured())
+    # VMOV.F32 PA0-3 -> i0, then broadcast PA1 in place before adding.
+    save = 0x38800d0000000000 | (4 << 35) | (2 << 30) | (15 << 24) | (60 << 18)
+    broadcast = 0x38800d0000000000 | (1 << 35) | (2 << 32) | (2 << 30) | (3 << 24)
+    programs.append(fixture(0x190000, 4, 4, 4, [PHASE, save, broadcast,
+                    vnmad(True, (1, 0), (2, 0), (3, 0), 3, op=1),
+                    vnmad(True, (1, 1), (0, 60), (3, 1), 3, op=1, swizzle1=2 | 3 << 3, m=1), EMIT]))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

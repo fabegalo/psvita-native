@@ -245,16 +245,32 @@ class Lowering:
                 writes.append(f'{register}=({register}&0xffffu)|(v{high}<<16)')
         return writes
 
+    def move_f32(self, word):
+        """Unconditional, single F32 move. NOSCHED does not alter register data."""
+        # No predicate, synchronization, repeat, condition or extra sources.
+        fields = (1 << 43) | (15 << 35) | (15 << 30) | (15 << 24) | (63 << 18) | (63 << 6)
+        if word & ~fields != 0x3880050000000000:
+            raise ShaderError('instruction form is not implemented')
+        dest = operand(DEST_BANKS, 0, bits(word, 33, 32), bits(word, 23, 18), True)
+        source = operand(SOURCE_BANKS, 0, bits(word, 31, 30), bits(word, 11, 6), True)
+        swizzle = VEC4_SWIZZLES[0][bits(word, 38, 35)]
+        mask = bits(word, 27, 24)
+        if not mask or (dest[0] != 'internal' and mask & 12):
+            raise ShaderError('invalid VMOV.F32 write mask')
+        lanes = [lane for lane in range(4) if mask >> lane & 1]
+        values = [self.channel(source, swizzle, lane) for lane in lanes]
+        self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+
     def vnmad(self, word):
-        """V32NMAD/V16NMAD: one two-source vector operation per written lane. MUL is
-        implemented; an F16 product is exact in F32 and rounds once to F16."""
+        """V32NMAD/V16NMAD: one two-source vector operation per written lane. F32 ADD
+        and both MUL widths are implemented; an F16 product is exact in F32 and rounds once to F16."""
         f32 = bool(word >> 59 & 1)
         operation = bits(word, 14, 12)
         name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
         unpredicated(bits(word, 58, 56))
         if word >> 52 & 1:
             raise ShaderError(f'{name} syncstart is not implemented')
-        if operation:
+        if operation and not (f32 and operation == 1):
             raise ShaderError(f'{name} is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
@@ -267,11 +283,12 @@ class Lowering:
         if not mask:
             raise ShaderError(f'{name} with an empty write mask is not implemented')
         if f32:
+            op = '+' if operation else '*'
             if dest[0] != 'internal' and mask & 0b1100:
                 raise ShaderError(f'{name} writes to Z/W of a unified-store destination are not implemented')
             lanes = [lane for lane in range(4) if mask >> lane & 1]
             values = [f'psvn::usse_move_f32(std::bit_cast<uint32_t>('
-                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)}))*'
+                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)})){op}'
                       f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src2, swizzle2, lane, absolute2)}))))'
                       for lane in lanes]
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
@@ -533,6 +550,8 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     operations = None
     if top == 0b00111:
         operations = fragment_move(word, primary, secondary) if fragment else vertex_move(word, primary, secondary, outputs)
+        if operations is None:
+            return lowering.move_f32(word)
     elif top == 0b00001 and not fragment:
         operations = vertex_mul(word, primary, outputs)
     if operations is None and top in (0b00001, 0b00010):

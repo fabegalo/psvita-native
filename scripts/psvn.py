@@ -1495,7 +1495,10 @@ def linked_application_sfo(inventory,description):
         raise ContentError('unsupported linked PARAM.SFO application fields')
     if fields.get('INSTALL_DIR_SAVEDATA',title)!=title:
         raise ContentError('linked application with a separate save directory is not audited')
-    return dict(title=title,category=category,attribute=attribute),data
+    # AppMgr 3.74 0x810151c2..0x8101521a initializes the second word to zero if absent.
+    attribute2=fields.get('ATTRIBUTE2',0)
+    if not isinstance(attribute2,int):raise ContentError('invalid linked PARAM.SFO ATTRIBUTE2')
+    return dict(title=title,category=category,attribute=attribute,attribute2=attribute2),data
 
 
 def verify_prepared_artifact(receipt,artifact,identity):
@@ -1638,9 +1641,9 @@ def prepare(args,elf,info):
         body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets,ordered_preload=True)
         if sfo:
             fields,data=sfo
-            body.insert(0,'namespace psvn {void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);}')
+            body.insert(0,'namespace psvn {void initialize_application_info(Machine&,const char*,const char*,uint32_t,uint32_t,const uint8_t*,uint32_t);}')
             body.insert(-1,'static const uint8_t application_sfo[]={'+','.join(map(str,data))+'};')
-            body.insert(-1,f'initialize_application_info(m,"{fields["title"]}","{fields["category"]}",{fields["attribute"]}u,application_sfo,sizeof(application_sfo));')
+            body.insert(-1,f'initialize_application_info(m,"{fields["title"]}","{fields["category"]}",{fields["attribute"]}u,{fields["attribute2"]}u,application_sfo,sizeof(application_sfo));')
         (directory/'load.cpp').write_text('\n'.join(['#include <psvn/runtime.hpp>','using namespace psvn;',*body])+'\n',encoding='utf-8')
         sources.append('linked/load')
         lines.append(f'void {child}(Machine&);')

@@ -226,12 +226,12 @@ void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>&
     if(late_image_load(machine)||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
     process.attribute=attribute;
 }
-void initialize_application_info(Machine& m,const char* title,const char* category,uint32_t attribute,const uint8_t* data,uint32_t size){
+void initialize_application_info(Machine& m,const char* title,const char* category,uint32_t attribute,uint32_t attribute2,const uint8_t* data,uint32_t size){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(k.memory_process);
     if(k.memory_process==1||!process.auth_id||process.application_info||!title||!category||!data||!size||size>65536)
         throw Fault("invalid linked application metadata");
-    process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,{data,data+size}};
+    process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,attribute2,{data,data+size}};
 }
 void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
     auto& paths=machine.kernel_objects->module_paths;
@@ -807,7 +807,7 @@ static bool has_other_applications(const KernelObjects& k){
 // AppMgr 3.74 0x81007012 recomputes audio after inserting the PID.
 // 0x810062b6 skips a running entry with +0x28 clear (0x81006e40).
 // Only the registered Shell routes audio until activation changes the list.
-static bool unchanged_audio_routing(const KernelObjects& k,bool bgm_query=false){
+static bool known_audio_routing(const KernelObjects& k,bool allow_activation){
     if(!has_other_applications(k))return true;
     if(!k.path_launch||!k.path_launch->replied||!k.shell_pid||!k.running_applications[0]||
        k.running_applications[0]->pid!=*k.shell_pid||k.running_applications[0]->flags!=1)return false;
@@ -815,7 +815,7 @@ static bool unchanged_audio_routing(const KernelObjects& k,bool bgm_query=false)
     // sets +0x28, but 0x810062bc skips negative BGM priorities until a
     // separate acquisition. This does not imply unchanged audio routing.
     const int pid=k.path_launch->staged_pid;
-    const bool preload=bgm_query&&k.path_launch->preload_thread;
+    const bool preload=allow_activation&&k.path_launch->preload_thread;
     const std::array<int32_t,7> expected=preload?std::array<int32_t,7>{*k.shell_pid,pid,pid,pid,0,-1,0}:
         std::array<int32_t,7>{*k.shell_pid,-1,-1,-1,0,-1,0};
     if(k.foreground!=expected)return false;
@@ -894,11 +894,15 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
     auto put=[&](std::size_t offset,uint32_t value){std::memcpy(status.data()+offset,&value,4);};
     if(!slot&&k.shell_pid&&*k.shell_pid==app.pid&&app.type==0x12)status[0x71]=2;
     else if(slot&&k.path_launch&&k.path_launch->replied&&k.path_launch->slot==slot&&
-            k.path_launch->staged_pid==app.pid&&app.type==0x31&&k.applications[0]&&k.shell_pid==k.applications[0]->pid){
+            k.path_launch->staged_pid==app.pid&&k.applications[0]&&k.shell_pid==k.applications[0]->pid&&
+            (app.type==0x31||(app.type==0x32&&k.path_launch->preload_thread))){
         // No-option Path4, 0x8100b7b8 -> 0x8100b864 records the caller PID
         // and app ID. 0x81002a6c also copies +0x548 (descriptor +0x44,
         // set at 0x8100d070), +0x138 (class 1) and zeroed extra arguments.
         put(0,uint32_t(k.applications[0]->pid));put(0x44,k.applications[0]->id);
+        // 0x81002ab0..2ae6 sets +0x38 from the foreground nibble.
+        // +0x3c tests the separate process-start state (+0xaa0), still
+        // one during preload and set to two only after ProcessMgr returns.
         put(0x4c,1);status[0x71]=1;
     }else m.fault(c.r[15],nid,"AppMgr status layout/lifecycle is not implemented for this slot");
     std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
@@ -1211,11 +1215,14 @@ static int mutex_uid(Machine& m,Cpu& cpu,uint32_t handle){
 }
 static int event_flag_uid(Machine& m,uint32_t handle){
     auto opened=m.kernel_objects->event_flag_handles.find(int(handle));
-    return opened==m.kernel_objects->event_flag_handles.end()?int(handle):opened->second;
+    if(opened!=m.kernel_objects->event_flag_handles.end())return opened->second;
+    auto direct=m.kernel_objects->event_flags.find(int(handle));
+    return direct!=m.kernel_objects->event_flags.end()&&int(direct->second.creator)==m.kernel_objects->memory_process?direct->first:-1;
 }
 static int semaphore_uid(Machine& m,uint32_t handle){
     auto opened=m.kernel_objects->semaphore_handles.find(int(handle));
-    return opened==m.kernel_objects->semaphore_handles.end()?int(handle):opened->second;
+    if(opened!=m.kernel_objects->semaphore_handles.end())return opened->second;
+    return m.kernel_objects->semaphore_creators.contains(int(handle))?int(handle):-1;
 }
 // ThreadMgr 3.74 0x810125a8 hands tokens to queued waiters in order until one does not fit; a timed
 // waiter records the time left (0x8101b032) when it is granted.
@@ -1547,9 +1554,12 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(process_budget,m.process_budget);
     auto& k=*m.kernel_objects;
     // ThreadMgr shares the published object and open count, but the
-    // handles returned by sceKernelOpenSema/OpenMutex belong to the opener.
+    // handles returned by open-by-name belong to the opener.
     semaphore_handles.swap(k.semaphore_handles);
     mutex_handles.swap(k.mutex_handles);
+    message_pipe_handles.swap(k.message_pipe_handles);
+    event_flag_handles.swap(k.event_flag_handles);
+    semaphore_creators.swap(k.semaphore_creators);
     module_loader_process.swap(k.module_loader_process);
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
@@ -1565,7 +1575,7 @@ static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMem
     }else{
         const auto& launch=k.path_launch;
         if(!launch||launch->staged_pid!=pid||!launch->activation_caller||
-           m.threads.at(launch->activation_caller).state!=Thread::waiting||
+           (!launch->preload_thread&&m.threads.at(launch->activation_caller).state!=Thread::waiting)||
            m.threads.at(process->second.main_thread).state!=Thread::dormant||
            m.current!=(launch->preload_thread?launch->preload_thread:launch->activation_caller))
             throw Fault("unrequested process preload mapping");
@@ -2763,7 +2773,8 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         else{
             if((r[1]&0x80)&&find_published(*this,name.text).first!=PublishedClass::none)
                 fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
-            int uid=next_id++;semaphores.emplace(uid,Semaphore{name.text,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
+            int uid=next_id++;semaphores.emplace(uid,Semaphore{name.text,r[1],int(r[2]),int(r[2]),int(maximum)});
+            kernel_objects->semaphore_creators.insert(uid);result=uint32_t(uid);
         }
     }
     else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"||n=="sceKernelOpenMutex"){
@@ -2859,7 +2870,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         const int uid=semaphore_uid(*this,r[0]);auto found=semaphores.find(uid);
         bool waiters=std::any_of(kernel_objects->sema_waiters.begin(),kernel_objects->sema_waiters.end(),[&](auto& w){return w.second.sema==uid&&!w.second.granted&&!w.second.expired;});
         if(found==semaphores.end())result=0xc0028101u;
-        else if(n=="sceKernelDeleteSema"){if(uid!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened semaphore is not audited");if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");semaphores.erase(found);}
+        else if(n=="sceKernelDeleteSema"){if(uid!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened semaphore is not audited");if(waiters)fault(r[15],im.nid,"semaphore deletion with waiters is not implemented");kernel_objects->semaphore_creators.erase(uid);semaphores.erase(found);}
         else{
             auto& object=found->second;
             if(!r[1]||r[1]>0x7fffffffu)fault(r[15],im.nid,"semaphore token request outside supported range");
@@ -2940,7 +2951,8 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         const int uid=opened==kernel_objects->message_pipe_handles.end()?int(r[0]):opened->second;
         auto found=kernel_objects->message_pipes.find(uid);
         const uint32_t allowed=blocking?(send?0x11u:0x111u):send?0x1u:0x101u;
-        if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
+        if(found==kernel_objects->message_pipes.end()||
+           (opened==kernel_objects->message_pipe_handles.end()&&found->second.creator!=process_id(*this,c)))result=0xc0028221u;
         else if(!r[1])result=0x80020006u;
         else if(!r[2])result=0x8002000fu;
         else if(mode&~allowed)result=0x80020010u;
@@ -3020,6 +3032,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceKernelDeleteMsgPipe"||n=="sceKernelGetMsgPipeInfo"||n=="_sceKernelGetMsgPipeInfo"){
         auto found=kernel_objects->message_pipes.find(int(r[0]));
+        if(found!=kernel_objects->message_pipes.end()&&found->second.creator!=process_id(*this,c))found=kernel_objects->message_pipes.end();
         if(kernel_objects->message_pipe_handles.contains(int(r[0]))||(n=="sceKernelDeleteMsgPipe"&&found!=kernel_objects->message_pipes.end()&&found->second.opens))
             fault(r[15],im.nid,"info or deletion through an opened message pipe is not audited");
         if(found==kernel_objects->message_pipes.end())result=0xc0028221u;
@@ -3044,7 +3057,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(name.empty()||name.size()>31||(r[1]&~0x3080u)||r[3])fault(r[15],im.nid,"event flag name/attributes/options unsupported");
         if(r[1]&0x80)for(auto&[uid,existing]:kernel_objects->event_flags)if((existing.attributes&0x80)&&existing.name==name)
             fault(r[15],im.nid,"duplicate published event flag name requires namespace lifetime support");
-        int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2]});result=uint32_t(uid);
+        int uid=next_id++;kernel_objects->event_flags.emplace(uid,KernelObjects::EventFlag{name,r[1],r[2],r[2],process_id(*this,c)});result=uint32_t(uid);
     }
     else return false;
     return true;
@@ -4492,7 +4505,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             std::array<uint32_t,8> state{};
             if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
             else{
-                if(!unchanged_audio_routing(k,true))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
+                if(!known_audio_routing(k,true))fault(r[15],im.nid,"AppMgr BGM ownership with other applications is not audited");
                 // 0x810089d4 initializes 0x8107df84..8c to PID -1 and two 0xffff
                 // fields. Without a BGM owner the application lookup yields ID -1.
                 state={~0u,0xffff,0xffff,~0u};
@@ -4524,9 +4537,12 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
             else{
                 const auto& k=*kernel_objects;
-                // Foreground update 0x81005ef8 stores audio routing 0 when no
-                // application exists or only the shell routes audio.
-                if(!unchanged_audio_routing(k))
+                // 0x81006e64 clears +0x70 on insertion. Activation alone
+                // is insufficient for 0x81005e16..24 to select a chat owner,
+                // and +0x134 is still -1 (0x810089f2). The null case at
+                // 0x810067aa therefore stores zero at state+0xc via
+                // 0x81006394 and 0x81005fba, even after the PID changes.
+                if(!known_audio_routing(k,true))
                     fault(r[15],im.nid,"AppMgr audio routing state with other applications is not audited");
                 // Module init 0x81008992: block 0x8107dee4 is zeroed, +8 is -1 and
                 // orientation +0x10 starts at 1. Both impose states (+4, +0x14) start clear.
@@ -4745,7 +4761,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         // foreground application would require deactivation and resume.
         auto& k=*kernel_objects;
         if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
-        else if(!unchanged_audio_routing(k))fault(r[15],im.nid,"AppMgr concurrent activation not audited");
+        else if(!known_audio_routing(k,false))fault(r[15],im.nid,"AppMgr concurrent activation not audited");
         else if(auto slot=application_slot(*this,c,r[0])){
             auto& launch=k.path_launch;
             if(!launch||!launch->replied||launch->activation_caller||*slot!=launch->slot||
@@ -5168,6 +5184,28 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             if(result)write(r[1],0,1);
             else{const auto size=std::min<std::size_t>(path.size()+1,0x20);std::memcpy(ptr(r[1],uint32_t(size),true),path.c_str(),size);}
         }
+    }
+    else if(im.library==0x8af17416u&&im.nid==0xdc7f8de5u&&n=="_sceAppMgrAppParamGetInt"){
+        // AppMgr 3.74 0x810333f8 -> 0x81025c48. Only Shell may read
+        // ATTRIBUTE and ATTRIBUTE2. Selectors 15 and 17 at 0x81025d3e
+        // and 0x81025d5a load the corresponding words at app+0x824/828.
+        // The syscall copies a zero-initialized word even on lookup errors.
+        auto& k=*kernel_objects;
+        const int caller=int(process_id(*this,c)),pid=r[0]?int(r[0]):caller;
+        uint32_t value=0;
+        if(r[1]!=15&&r[1]!=17)fault(r[15],im.nid,"unverified AppMgr integer parameter");
+        if(!registered_shell(k,caller))result=0x80800009u;
+        else if(!r[2])result=0x80800001u;
+        else if(auto app=std::find_if(k.applications.begin(),k.applications.end(),
+                                     [pid](const auto& item){return item&&item->pid==pid;});app==k.applications.end())
+            result=0x80802012u;
+        else{
+            const auto& process=k.processes.at(pid);
+            if(!k.path_launch||!k.path_launch->replied||k.path_launch->staged_pid!=pid||!process.application_info)
+                fault(r[15],im.nid,"AppMgr integer parameter requires adopted Path4 metadata");
+            value=r[1]==15?process.application_info->attribute:process.application_info->attribute2;
+        }
+        if(r[2])write(r[2],value,4);
     }
     else if(n=="_sceAppMgrGetStatusByName"){
         // 3.74 0x810353c8 -> 0x8101065c. Only a null name selects the caller by PID.
@@ -5969,12 +6007,15 @@ static bool private_preload_service(const Import& im){
         return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
                (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
                (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam")||
-               (im.nid==0xce0f02f0u&&im.name=="sceKernelIsGameBudget");
+               (im.nid==0xce0f02f0u&&im.name=="sceKernelIsGameBudget")||
+               (im.nid==0x7aa73378u&&im.name=="sceKernelPowerLock")||
+               (im.nid==0x466c0cbdu&&im.name=="sceKernelPowerUnlock");
     // DriverUser reads the shared motion state. Its lwmutex work areas
     // and UID lookup belong to the selected address space.
     if(im.library==0x37fe725au)
         return (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
+    if(im.library==0x8af17416u)return im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName";
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
         return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
@@ -5982,7 +6023,14 @@ static bool private_preload_service(const Import& im){
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
                (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
                (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId")||
-               (im.nid==0x92667ae5u&&im.name=="_sceKernelCreateMutex");
+               (im.nid==0x92667ae5u&&im.name=="_sceKernelCreateMutex")||
+               (im.nid==0x2aac8bfdu&&im.name=="_sceKernelCreateMsgPipeWithLR")||
+               (im.nid==0x0d76458eu&&im.name=="_sceKernelCreateSema")||
+               (im.nid==0x38aa5e8eu&&im.name=="_sceKernelCreateEventFlag")||
+               (im.nid==0x7fa945adu&&im.name=="_sceKernelLockMutex")||
+               (im.nid==0x1a372ec8u&&im.name=="sceKernelUnlockMutex")||
+               (im.nid==0x0e1cb9f6u&&im.name=="sceKernelOpenMsgPipe")||
+               (im.nid==0x70e2a6d2u&&im.name=="sceKernelGetMsgPipeCreatorId");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }
@@ -5993,6 +6041,15 @@ bool Machine::service_call(Cpu& c){
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     if(kernel_objects->memory_process!=1){
         if(!private_preload_service(im))fault(r[15],im.nid,("process preload service not audited: "+n).c_str());
+        if(n=="_sceKernelLockMutex"||n=="sceKernelUnlockMutex"){
+            // ShellSvc serializes private objects. A contended lock can
+            // queue a guest address, which cannot outlive this mapping.
+            const auto id=mutex_uid(*this,c,r[0]);
+            auto mutex=mutexes.find(id);
+            if(mutex==mutexes.end()||(mutex->second.attributes&0x80)||
+               (mutex->second.owner&&mutex->second.owner!=current)||mutex_head(*this,id))
+                fault(r[15],im.nid,"shared or contended preload mutex");
+        }
         if(n=="sceKernelExitThread"&&std::any_of(kernel_objects->thread_end_waits.begin(),kernel_objects->thread_end_waits.end(),
            [&](const auto& wait){return wait.second.target==current;}))
             fault(r[15],im.nid,"preload worker has an unaudited thread-end waiter");
@@ -6491,7 +6548,17 @@ static void run_ready(Machine& machine,unsigned budget){
     machine.native(machine,machine.threads.at(selected).cpu,budget);
     if(auto& launch=k.path_launch;launch){
         if(!launch->replied)prepare_path_launch(machine);
-        else if(launch->activation_caller&&!launch->preload_thread)start_process_preload(machine,*launch);
+        else if(launch->activation_caller&&!launch->preload_thread){
+            start_process_preload(machine,*launch);
+            // AppMgr 3.74 signals its worker (0x8100e8be). With zero
+            // Path4 flags, +0x13c bit 1 is clear, so 0x8100e8d6 and
+            // 0x81009930..9948 release the application reference and
+            // return immediately, without waiting for process startup.
+            auto& caller=machine.threads.at(launch->activation_caller);
+            caller.cpu.r[0]=0;
+            caller.cpu.r[15]=caller.cpu.r[14];
+            caller.state=Thread::ready;
+        }
     }
 }
 void Machine::run(uint32_t entry,unsigned seconds){

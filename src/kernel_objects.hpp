@@ -31,6 +31,9 @@ struct KernelObjects {
         decltype(Machine::lwmutexes) lwmutexes;
         std::map<int,int> semaphore_handles;
         std::map<int,int> mutex_handles;
+        std::map<int,int> message_pipe_handles;
+        std::map<int,int> event_flag_handles;
+        std::set<int> semaphore_creators;
         decltype(Machine::modules) modules;
         decltype(Machine::imports) imports;
         decltype(Machine::bindings) bindings;
@@ -55,7 +58,7 @@ struct KernelObjects {
     std::map<std::string,ImageLoader> prepared_images;
     struct ApplicationInfo {
         std::string title,category;
-        uint32_t attribute;
+        uint32_t attribute,attribute2;
         std::vector<uint8_t> sfo;
     };
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
@@ -433,6 +436,7 @@ struct KernelObjects {
         // it runs its callbacks and re-enters the receive against the same absolute deadline.
         bool callbacks=false,callback_woken=false;};
     std::map<int,PipeReceiver> pipe_receivers;
+    std::set<int> semaphore_creators; // direct UIDs in the selected process
     // Process handles from sceKernelOpenMsgPipe: handle -> the creator's UID of the same object.
     std::map<int,int> message_pipe_handles;
     std::map<int,int> semaphore_handles; // sceKernelOpenSema handle -> creator UID
@@ -440,7 +444,7 @@ struct KernelObjects {
     std::map<int,int> mutex_handles; // sceKernelOpenMutex handle -> creator UID
     uint32_t pipe_bytes=0;
     struct EventWait {int thread;uint32_t bits,mode,output;uint32_t timeout_address=0;uint64_t deadline=0;};
-    struct EventFlag {std::string name;uint32_t attributes,initial,pattern;std::vector<EventWait> waiting{};uint32_t opens=0;};
+    struct EventFlag {std::string name;uint32_t attributes,initial,pattern,creator;std::vector<EventWait> waiting{};uint32_t opens=0;};
     std::map<int,EventFlag> event_flags;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};
@@ -473,7 +477,7 @@ void stage_process_image(Machine&,int pid,void(*load)(Machine&));
 void register_process_image(Machine&,const char* path,KernelObjects::ImageLoader);
 void stage_process_image_by_path(Machine&,int pid,const std::string& path);
 
-void initialize_application_info(Machine&,const char*,const char*,uint32_t,const uint8_t*,uint32_t);
+void initialize_application_info(Machine&,const char*,const char*,uint32_t,uint32_t,const uint8_t*,uint32_t);
 // Only the scheduler selects a registered child for preload. Staging
 // still excludes all threads and never schedules guest or device work.
 class ProcessMemoryScope {

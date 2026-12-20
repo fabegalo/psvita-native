@@ -177,7 +177,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.display_owner.fill({-1,1});
             m.lwmutexes.emplace(0x1400,42);
             m.semaphores.emplace(43,Machine::Semaphore{"published",0x2080,1,1,1,1});
-            k.semaphore_handles.emplace(44,43);
+            k.semaphore_creators.insert(43);k.semaphore_handles.emplace(44,43);
             if(scenario==LaunchCase::services){
                 m.map(0x5000,4096,6);m.write(0x5000,0x1234,4);
                 m.blocks.emplace(45,std::pair{0x5000u,4096u});
@@ -217,7 +217,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             initialize_process_attribute(g,{});
             initialize_process_capability(g,{0x40});
             static const uint8_t sfo[]={1,2,3};
-            if(mode!=LaunchCase::defaults)initialize_application_info(g,"TEST00001","gda",0x1000,sfo,sizeof sfo);
+            if(mode!=LaunchCase::defaults)initialize_application_info(g,"TEST00001","gda",0x1000,0x4021,sfo,sizeof sfo);
             g.map(0x1000,4096,6);g.map(0x3000,4096,5);
             g.process_param=0x1100;g.write(0x1100,0x34,4);g.write(0x1104,0x32505350,4);
             g.write(0x110c,0x03740011,4);g.write(0x1118,0x1130,4);g.write(0x1130,0x18000,4);
@@ -275,6 +275,43 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(machine.service(cpu)&&int(cpu.r[0])>0&&
                           machine.mutexes.at(int(cpu.r[0])).process==uint32_t(machine.kernel_objects->path_launch->staged_pid),
                           "private mutex belongs to the child process");
+                    const auto uid=cpu.r[0];
+                    cpu.r[1]=1;cpu.r[2]=0;cpu.r[15]=0x3248;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.mutexes.at(int(uid)).owner==machine.current,
+                          "preload worker acquires its own private mutex");
+                    cpu.r[0]=uid;cpu.r[1]=1;cpu.r[15]=0x324c;
+                    check(machine.service(cpu)&&!cpu.r[0]&&!machine.mutexes.at(int(uid)).owner,
+                          "preload worker releases its own private mutex");
+                    std::memcpy(machine.ptr(0x1520,7,true),"upload",7);
+                    machine.write(0x1540,32,4);machine.write(0x1548,0x3203,4);
+                    cpu.r[0]=0x1520;cpu.r[1]=0x40;cpu.r[2]=0x83;cpu.r[3]=0x1540;cpu.r[15]=0x323c;
+                    check(machine.service(cpu)&&int(cpu.r[0])>0&&machine.kernel_objects->message_pipes.at(int(cpu.r[0])).caller==0x3203,
+                          "preload publishes its message pipe and preserves the caller");
+                    machine.write(0x1540,1,4);
+                    cpu.r[0]=0x1520;cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x1540;cpu.r[15]=0x3240;
+                    check(machine.service(cpu)&&machine.kernel_objects->semaphore_creators.contains(int(cpu.r[0]))&&
+                          !machine.kernel_objects->semaphore_creators.contains(43),"only the child's direct semaphore UID is active");
+                    auto& kernel=*machine.kernel_objects;const auto pid=kernel.path_launch->staged_pid;
+                    cpu.r[0]=0x1520;cpu.r[15]=0x3254;
+                    check(machine.service(cpu)&&cpu.r[0]==uint32_t(pid),"pipe lookup returns the publishing PID");
+                    cpu.r[0]=0x1520;cpu.r[15]=0x3258;
+                    check(machine.service(cpu)&&kernel.message_pipe_handles.contains(int(cpu.r[0])),"child opens its own published pipe");
+                    cpu.r[0]=0;cpu.r[15]=0x325c;
+                    check(machine.service(cpu)&&!cpu.r[0]&&kernel.processes.at(pid).power_locks==1&&
+                          !kernel.processes.at(1).power_locks&&kernel.power_locks==1,"power lock belongs to the child");
+                    cpu.r[0]=0;cpu.r[15]=0x3260;
+                    check(machine.service(cpu)&&!cpu.r[0]&&!kernel.processes.at(pid).power_locks&&!kernel.power_locks,
+                          "child power lock balances the shared suspend counter");
+                    std::memcpy(machine.ptr(0x1520,6,true),"event",6);
+                    cpu.r[0]=0x1520;cpu.r[1]=0x1080;cpu.r[2]=0;cpu.r[3]=0;cpu.r[15]=0x3244;
+                    check(machine.service(cpu)&&int(cpu.r[0])>0&&
+                          machine.kernel_objects->event_flags.at(int(cpu.r[0])).creator==uint32_t(machine.kernel_objects->path_launch->staged_pid),
+                          "the child owns the event flag it publishes");
+                    cpu.r[0]=0;cpu.r[1]=0x1580;cpu.r[2]=0x1540;cpu.r[15]=0x3250;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x15b0,4)==0x1004&&
+                          machine.read(0x15b4,4)==uint32_t(machine.kernel_objects->path_launch->staged_pid)&&
+                          machine.read(0x15b8,4)==1&&!machine.read(0x15bc,4),
+                          "active app status selects the child PID before process startup finishes");
                     cpu.r[15]=0x321c;
                     check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
                     cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
@@ -293,6 +330,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x321c,Import{0x321c,0x1f766ac7,0xe8a3e48e,"sceMotionDevIsReady"});
                     g.map(0x5000,4096,6);
                     g.imports.emplace(0x3228,Import{0x3228,0x37fe725a,0x8eb8dfbb,"sceKernelOpenMemBlock"});
+                    g.imports.emplace(0x323c,Import{0x323c,0x859a24b1,0x2aac8bfd,"_sceKernelCreateMsgPipeWithLR"});
+                    g.imports.emplace(0x3248,Import{0x3248,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
+                    g.imports.emplace(0x3254,Import{0x3254,0x859a24b1,0x70e2a6d2,"sceKernelGetMsgPipeCreatorId"});
+                    g.imports.emplace(0x3258,Import{0x3258,0x859a24b1,0x0e1cb9f6,"sceKernelOpenMsgPipe"});
+                    g.imports.emplace(0x325c,Import{0x325c,0x2dd91812,0x7aa73378,"sceKernelPowerLock"});
+                    g.imports.emplace(0x3260,Import{0x3260,0x2dd91812,0x466c0cbd,"sceKernelPowerUnlock"});
+                    g.imports.emplace(0x3250,Import{0x3250,0x8af17416,0x46998afc,"_sceAppMgrGetStatusByName"});
+                    g.imports.emplace(0x324c,Import{0x324c,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
+                    g.imports.emplace(0x3244,Import{0x3244,0x859a24b1,0x38aa5e8e,"_sceKernelCreateEventFlag"});
+                    g.imports.emplace(0x3240,Import{0x3240,0x859a24b1,0x0d76458e,"_sceKernelCreateSema"});
                     g.imports.emplace(0x3238,Import{0x3238,0x859a24b1,0x92667ae5,"_sceKernelCreateMutex"});
                     g.imports.emplace(0x3234,Import{0x3234,0x859a24b1,0x9dcb4b7a,"sceKernelGetProcessId"});
                     g.imports.emplace(0x3230,Import{0x3230,0x2dd91812,0xce0f02f0,"sceKernelIsGameBudget"});
@@ -333,6 +380,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto& shell=m.modules.front();shell.code_base=0x3000;shell.code_size=4;
         shell.execute=[](Machine& g,Cpu& cpu,unsigned){
             if(cpu.r[15]==0x3003){
+                if(g.kernel_objects->path_launch->preload_thread){
+                    check(!cpu.r[0]&&g.kernel_objects->memory_process==1&&g.read(0x1100,1)=='X'&&
+                          !g.threads.at(g.kernel_objects->path_launch->preload_thread).cpu.instructions,
+                          "Shell can run after activation signals the worker and before initialization finishes");
+                    g.write(0x1102,'R',1);g.threads.at(g.current).state=Thread::waiting;
+                    return;
+                }
                 check(g.kernel_objects->path_launch->replied&&cpu.r[0]==uint32_t(g.kernel_objects->path_launch->staged_pid),
                       "scheduler returns the PID at the original LR after adoption");
                 if(g.imports.contains(0x3090)){
@@ -360,9 +414,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         }
         if(preload){
             check(stopped&&k.path_launch&&k.path_launch->activation_caller==1&&k.memory_process==1&&
-                  !k.native_batch&&m.threads.at(1).state==Thread::waiting&&m.threads.at(1).cpu.r[15]==0x3091&&
+                  !k.native_batch&&m.threads.at(1).state==Thread::waiting&&
+                  m.threads.at(1).cpu.r[15]==(scenario==LaunchCase::debug?0x3091u:0x3003u)&&
+                  (m.read(0x1102,1)=='R')==(scenario!=LaunchCase::debug)&&
                   m.modules.size()==1&&m.imports.at(0x3000).nid==0x8fe4f651&&m.read(0x1100,1)=='X',
-                  "activation cannot return success or leak child memory when blocked");
+                  "activation replies only after scheduling and never leaks child memory");
             const auto pid=k.path_launch->staged_pid;
             const auto& process=k.processes.at(pid);
             check(m.threads.at(process.main_thread).state==Thread::dormant,"preload cannot skip the main thread start contract");
@@ -398,6 +454,44 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       "activation retains the shell overlay on each head");
                 m.current=1;
                 if(scenario==LaunchCase::services){
+                    m.imports.emplace(0x30f0,Import{0x30f0,0x8af17416,0x55c60d20,"SceAppMgr"});
+                    std::memset(m.ptr(0x1700,129,true),0xff,129);
+                    c.r[15]=0x30f0;c.r[0]=0x1700;
+                    check(m.service(c)&&!c.r[0]&&m.read(0x1708,4)==0xffffffffu&&!m.read(0x170c,4)&&
+                          !m.read(0x177c,4)&&m.read(0x1780,1)==0xff,"activation alone does not establish a chat owner");
+                    m.imports.emplace(0x30c4,Import{0x30c4,0x8af17416,0xdc7f8de5,"_sceAppMgrAppParamGetInt"});
+                    auto attribute=[&](uint32_t target,uint32_t output=0x1700,uint32_t field=15){
+                        c.r[0]=target;c.r[1]=field;c.r[2]=output;c.r[15]=0x30c4;m.service(c);return c.r[0];
+                    };
+                    m.write(0x1704,0xff,1);
+                    check(!attribute(uint32_t(pid))&&m.read(0x1700,4)==0x1000&&m.read(0x1704,1)==0xff,
+                          "Shell reads the verified child ATTRIBUTE with an exact four-byte copy");
+                    check(!attribute(uint32_t(pid),0x1700,17)&&m.read(0x1700,4)==0x4021,
+                          "selector 17 returns the independent ATTRIBUTE2 word");
+                    check(attribute(0x12343)==0x80802012u&&!m.read(0x1700,4)&&attribute(uint32_t(pid),0)==0x80800001u,
+                          "AppParamGetInt clears stale values on misses and checks null output");
+                    m.current=id;
+                    check(attribute(uint32_t(pid))==0x80800009u,"only the Shell may query selector 15");
+                    m.current=1;
+                    m.imports.emplace(0x30c8,Import{0x30c8,0x859a24b1,0x5840162c,"sceKernelDeleteEventFlag"});
+                    c.r[0]=uint32_t(k.event_flags.begin()->first);c.r[15]=0x30c8;
+                    check(m.service(c)&&c.r[0]==0xc00280e1u&&!k.event_flags.empty(),"foreign event flag UID cannot be deleted");
+                    m.imports.emplace(0x30cc,Import{0x30cc,0x859a24b1,0xdb32948a,"sceKernelDeleteSema"});
+                    auto sema=*process.address_space.semaphore_creators.begin();
+                    c.r[0]=uint32_t(sema);c.r[15]=0x30cc;
+                    check(m.service(c)&&c.r[0]==0xc0028101u&&m.semaphores.contains(sema),"foreign semaphore UID cannot be deleted");
+                    auto pipe=k.message_pipes.begin()->first;
+                    check(k.message_pipe_handles.empty()&&process.address_space.message_pipe_handles.size()==1,
+                          "child pipe handles do not enter Shell");
+                    check(k.message_pipes.at(pipe).creator==uint32_t(pid)&&k.semaphore_creators.size()==1&&k.semaphore_creators.contains(43),
+                          "published objects retain creator identity across process switches");
+                    m.imports.emplace(0x30bc,Import{0x30bc,0x859a24b1,0xe78bccf7,"sceKernelDeleteMsgPipe"});
+                    c.r[15]=0x30bc;c.r[0]=uint32_t(pipe);
+                    check(m.service(c)&&c.r[0]==0xc0028221u&&k.message_pipes.contains(pipe),"Shell cannot delete the child's pipe by direct UID");
+                    m.imports.emplace(0x30c0,Import{0x30c0,0x859a24b1,0x0e1cb9f6,"sceKernelOpenMsgPipe"});
+                    std::memcpy(m.ptr(0x1520,7,true),"upload",7);c.r[15]=0x30c0;c.r[0]=0x1520;
+                    check(m.service(c)&&k.message_pipe_handles.at(int(c.r[0]))==pipe&&k.message_pipes.at(pipe).opens==2,
+                          "Shell opens the child's published pipe by name");
                     const auto mutex=m.mutexes.begin()->first;
                     m.imports.emplace(0x30b0,Import{0x30b0,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
                     c.r[15]=0x30b0;c.r[0]=uint32_t(mutex);c.r[1]=1;c.r[2]=0;
@@ -3021,6 +3115,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         try{dispatch.service(call);}catch(const Fault& error){stopped=true;reason=error.what();}
         check(stopped&&reason.find("unimplemented import: sceTestServiceNoGroupHandles")!=std::string::npos&&call.r[0]==0x77&&call.r[15]==0x3010,
               "an import no group handles stops with the registers untouched");
+        dispatch.kernel_objects->semaphore_creators.insert(900);
         dispatch.semaphores[900]=Machine::Semaphore{"s",0,0,0,1};
         call.r[15]=0x3020;call.r[14]=0x4001;call.r[0]=900;call.r[1]=1;call.r[2]=0;
         check(dispatch.service(call)&&call.r[15]==0x3020&&call.r[0]==900&&dispatch.threads.at(waiter).state==Thread::waiting&&!dispatch.service_redirected,

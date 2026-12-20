@@ -352,6 +352,40 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             fp.code->execute(fpa,fsa,{});
             return usse_pack_u8n_f16(fpa[0],fpa[1]);
         };
+        // For a uniform source with no blending, a covered row is one interval.
+        // Each fixed-point edge changes by a constant per pixel. Intersect the
+        // three integer intervals with the clipped row, retaining the same
+        // top-left ties and the first covered sample for lazy shading.
+        if(constant_color&&!blend_copy){
+            if(x0>x1||y0>y1)return;
+            const int64_t step=flip?256:-256;
+            const int64_t d0=(dy-by)*step,d1=(ay-dy)*step,d2=(by-ay)*step;
+            const int64_t px=int64_t(x0)*256+128;
+            for(int y=y0;y<=y1;y++){
+                const int64_t py=int64_t(y)*256+128;
+                const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
+                int64_t first=x0,last=x1;
+                auto intersect=[&](int64_t w,int64_t delta,bool inclusive){
+                    const int64_t minimum=inclusive?0:1;
+                    if(w<minimum){
+                        if(delta<=0)return false;
+                        first=std::max(first,x0+1+(minimum-1-w)/delta);
+                    }else if(delta<0)last=std::min(last,x0+(w-minimum)/-delta);
+                    return first<=last;
+                };
+                if(!intersect(w0,d0,t0)||!intersect(w1,d1,t1)||!intersect(w2,d2,t2))continue;
+                if(!uniform_color){
+                    const auto offset=first-x0;
+                    uniform_color=shade(w0+offset*d0,w1+offset*d1,w2+offset*d2);
+                }
+                const auto pixels=size_t(last-first+1);
+                const uint32_t rgba=*uniform_color;
+                auto* row=surface+4*(size_t(y)*context.stride+size_t(first));
+                for(size_t i=0;i<pixels;i++)std::memcpy(row+4*i,&rgba,4);
+                gxm.fragments+=pixels;
+            }
+            return;
+        }
         for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
             const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
             const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);

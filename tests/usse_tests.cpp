@@ -10,7 +10,7 @@ void register_test_programs(psvn::Gxm&);
 // Replay a two-triangle quad through the software draw path with a padded color surface.
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
                               uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr,
-                              uint32_t(*pixel)(uint32_t)=nullptr){
+                              uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -47,6 +47,31 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
         if(m.read(0x7000+i*4,4)!=(i%stride<width?(pixel?pixel(i%stride):color):0u))throw Fault("packed draw color or padding");
+    if(!compare_spans)return;
+    // A source-only blend goes through the independent per-pixel coverage path.
+    // Compare the entire padded surface and fragment counts, including overlaps.
+    uint32_t seed=0x4571;
+    auto coordinate=[&](){seed=1664525u*seed+1013904223u;return float(int(seed>>23)-256)/256.f;};
+    for(unsigned trial=0;trial<128;trial++){
+        for(unsigned i=0;i<8;i++)put(0x5000+4*i,std::bit_cast<uint32_t>(coordinate()));
+        // Exercise both windings, clipping, horizontal ties and degenerate edges.
+        if(trial%4==0)for(unsigned i=0;i<4;i++)put(0x5004+8*i,std::bit_cast<uint32_t>(i<2?-0.375f:0.375f));
+        if(trial%7==0)for(unsigned i=0;i<2;i++)put(0x5008+4*i,m.read(0x5000+4*i,4));
+        put(ctx+500,std::bit_cast<uint32_t>(trial%3?8.f:-16.f));
+        put(ctx+508,std::bit_cast<uint32_t>(trial%5?4.f:8.f));
+        auto render=[&](bool scalar){
+            std::fill_n(m.ptr(0x7000,height*stride*4,true),height*stride*4,0xa5);
+            put(fp+104,scalar?0x2180:0);put(0x2180,0x0f);
+            g.fragments=0;
+            if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"}))throw Fault("triangle coverage replay");
+            return g.fragments;
+        };
+        const auto covered=render(false);
+        std::array<uint8_t,height*stride*4> expected{};
+        std::copy_n(m.ptr(0x7000,expected.size()),expected.size(),expected.begin());
+        if(render(true)!=covered||!std::equal(expected.begin(),expected.end(),m.ptr(0x7000,expected.size())))
+            throw Fault("uniform triangle span differs from scalar coverage");
+    }
 }
 
 // A LINEAR P8_ABGR texture in unit 0 (CLAMP, one shared filter) with palette
@@ -82,6 +107,7 @@ int main() {
         };
         check_packed_draw(gxm.shaders[0],counted(gxm.shaders[4]),0xff0080ffu);
         check(calls==1,"one uniform-only shade for both triangles");
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,nullptr,nullptr,true);
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

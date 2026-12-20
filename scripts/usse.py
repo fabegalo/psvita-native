@@ -272,15 +272,15 @@ class Lowering:
         self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
 
     def vnmad(self, word):
-        """V32NMAD/V16NMAD: one two-source vector operation per written lane. F32 ADD
-        and both MUL widths are implemented; an F16 product is exact in F32 and rounds once to F16."""
+        """V32NMAD/V16NMAD: one two-source vector operation per written lane.
+        MUL, ADD, MIN and MAX for F32, MUL for F16; an F16 product is exact in F32 and rounds once to F16."""
         f32 = bool(word >> 59 & 1)
         operation = bits(word, 14, 12)
         name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
         unpredicated(bits(word, 58, 56))
         if word >> 52 & 1:
             raise ShaderError(f'{name} syncstart is not implemented')
-        if operation and not (f32 and operation == 1):
+        if operation and not (f32 and operation in (1, 5, 6)):
             raise ShaderError(f'{name} is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
@@ -293,14 +293,23 @@ class Lowering:
         if not mask:
             raise ShaderError(f'{name} with an empty write mask is not implemented')
         if f32:
-            op = '+' if operation else '*'
             if dest[0] != 'internal' and mask & 0b1100:
                 raise ShaderError(f'{name} writes to Z/W of a unified-store destination are not implemented')
             lanes = [lane for lane in range(4) if mask >> lane & 1]
-            values = [f'psvn::usse_move_f32(std::bit_cast<uint32_t>('
-                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)})){op}'
-                      f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(src2, swizzle2, lane, absolute2)}))))'
-                      for lane in lanes]
+            values = []
+            for lane in lanes:
+                left = self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)
+                right = self.channel(src2, swizzle2, lane, absolute2)
+                x = f'std::bit_cast<float>(psvn::usse_move_f32({left}))'
+                y = f'std::bit_cast<float>(psvn::usse_move_f32({right}))'
+                if operation in (5, 6):
+                    # The finite-input path keeps the left operand on ties.
+                    # shortcut: SGX signed-zero tie behaviour is not hardware-verified.
+                    op = 'min' if operation == 5 else 'max'
+                    result = f'std::{op}({x},{y})'
+                else:
+                    result = f'{x}+{y}' if operation else f'{x}*{y}'
+                values.append(f'psvn::usse_move_f32(std::bit_cast<uint32_t>({result}))')
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
             return
         if 'internal' in (dest[0], src1[0], src2[0]):
@@ -594,4 +603,6 @@ def generate(data):
               *operations, '}', f'void {symbol}(psvn::Gxm& gxm){{',
               '    static constexpr uint8_t image[]={' + ','.join(map(str, data)) + '};',
               '    gxm.shaders.push_back({image,' + ','.join(map(str, registers)) + f',{symbol}_primary}});', '}']
+    if any('std::min(' in line or 'std::max(' in line for line in operations):
+        source.insert(1, '#include <algorithm>')
     return symbol, '\n'.join(source) + '\n'

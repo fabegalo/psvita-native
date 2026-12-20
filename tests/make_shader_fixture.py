@@ -198,6 +198,10 @@ if __name__ == '__main__':
     programs.append(fixture(0x190000, 4, 4, 4, [PHASE,
                     vmad2((1, 0), (1, 0), (1, 4), (3, 0), 3, b=1),
                     vnmad(False, (1, 1), (1, 15), (2, 1), 15, swizzle1=0x249, b=1), EMIT]))
+    programs.append(fixture(0x190000, 4, 4, 4, [PHASE,
+                    vnmad(True, (0, 60), (2, 0), (3, 0), 15, op=6),
+                    vnmad(True, (1, 0), (0, 60), (3, 0), 3, op=5, o=1),
+                    vnmad(True, (1, 1), (0, 60), (3, 1), 3, op=5, o=1, swizzle1=2 | 3 << 3), EMIT]))
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

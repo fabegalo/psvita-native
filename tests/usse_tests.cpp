@@ -93,7 +93,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==15,"shader registration");
+        check(gxm.shaders.size()==16,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -213,6 +213,15 @@ int main() {
             gxm.run_shader_primary(gxm.shaders.at(14).gxp,pa,sa,out);
             check(out[0]==u(4.5f)&&out[1]==u(-11.f)&&out[2]==pa[2]&&out[3]==pa[3],
                   "SGX constant registers select F32 words and packed F16 halves");
+        }
+        {
+            std::array<uint32_t,4> pa{u(-4.f),u(5.f),u(0.5f),u(-0.75f)},sa{u(-1.f),u(-2.f),u(-3.f),u(-4.f)},out{};
+            auto program=gxm.shaders.at(15).gxp;
+            gxm.run_shader_primary(program,pa,sa,out);
+            check(out==std::array<uint32_t,4>{u(-1.f),u(2.f),u(0.5f),u(-0.75f)},
+                  "V32MAX and V32MIN with internal lanes and absolute source");
+            pa[1]=0x7fc00000u;
+            check(stopped([&]{gxm.run_shader_primary(program,pa,sa,out);}),"V32MAX rejects NaN before selection");
         }
         uint32_t seed=0x2545f491u;
         auto next=[&]{seed=seed*1664525u+1013904223u;return float(int32_t(seed>>8)%8001-4000)/1000.f;};

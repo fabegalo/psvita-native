@@ -745,6 +745,13 @@ Processmgr/boot code and dependencies, or preserve the stop. The declared virtua
 context permits progress without inventing factory data, but is not a physical
 boot trace and must not be reused as metadata for a different launch path.
 
+For a no-option Path4 system launch the app supplies its own metadata.
+AppMgr 3.74 at 0x81001ebe derives the display flags from ATTRIBUTE bits
+29 and 30. ProcessMgr writes those flags and the launch name at +0x408 and
++0x4c0. Sysroot reads the latter through ProcessMgr 0x81000aac. Display
+0x810040bc compares seven retail identifiers. Only verified system titles
+outside that namespace use the flags directly.
+
 ### D19 — Read-only system assets (approved 2026-12-13)
 
 Selective IoFileMgr HLE exposes original installed `sa0:` files to the same

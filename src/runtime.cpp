@@ -226,12 +226,12 @@ void initialize_process_attribute(Machine& machine,const std::array<uint8_t,32>&
     if(late_image_load(machine)||!process.auth_id||process.attribute)throw Fault("invalid or late process attribute bootstrap");
     process.attribute=attribute;
 }
-void initialize_application_info(Machine& m,const char* title,const char* category,uint32_t attribute,uint32_t attribute2,const uint8_t* data,uint32_t size){
+void initialize_application_info(Machine& m,const char* title,const char* category,uint32_t attribute,uint32_t attribute2,uint32_t attribute_minor,const uint8_t* data,uint32_t size){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(k.memory_process);
     if(k.memory_process==1||!process.auth_id||process.application_info||!title||!category||!data||!size||size>65536)
         throw Fault("invalid linked application metadata");
-    process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,attribute2,{data,data+size}};
+    process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,attribute2,attribute_minor,{data,data+size}};
 }
 void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
     auto& paths=machine.kernel_objects->module_paths;
@@ -822,7 +822,7 @@ static bool known_audio_routing(const KernelObjects& k,bool allow_activation){
     for(size_t i=1;i<k.applications.size();++i){
         const auto& app=k.applications[i];const auto& entry=k.running_applications[i];
         if(i==k.path_launch->slot){
-            if(!app||!entry||app->type!=(preload?0x32u:0x31u)||app->pid!=pid||
+            if(!app||!entry||app->type!=(preload?(k.path_launch->main_started?0x12u:0x32u):0x31u)||app->pid!=pid||
                entry->pid!=pid||entry->id!=app->id||entry->flags!=unsigned(preload))return false;
         }else if(app||entry)return false;
     }
@@ -895,7 +895,7 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
     if(!slot&&k.shell_pid&&*k.shell_pid==app.pid&&app.type==0x12)status[0x71]=2;
     else if(slot&&k.path_launch&&k.path_launch->replied&&k.path_launch->slot==slot&&
             k.path_launch->staged_pid==app.pid&&k.applications[0]&&k.shell_pid==k.applications[0]->pid&&
-            (app.type==0x31||(app.type==0x32&&k.path_launch->preload_thread))){
+            (app.type==0x31||(app.type==(k.path_launch->main_started?0x12u:0x32u)&&k.path_launch->preload_thread))){
         // No-option Path4, 0x8100b7b8 -> 0x8100b864 records the caller PID
         // and app ID. 0x81002a6c also copies +0x548 (descriptor +0x44,
         // set at 0x8100d070), +0x138 (class 1) and zeroed extra arguments.
@@ -903,7 +903,7 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
         // 0x81002ab0..2ae6 sets +0x38 from the foreground nibble.
         // +0x3c tests the separate process-start state (+0xaa0), still
         // one during preload and set to two only after ProcessMgr returns.
-        put(0x4c,1);status[0x71]=1;
+        put(0x3c,k.path_launch->main_started);put(0x4c,1);status[0x71]=1;
     }else m.fault(c.r[15],nid,"AppMgr status layout/lifecycle is not implemented for this slot");
     std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
     put(0x30,app.id);put(0x34,uint32_t(app.pid));put(0x38,(app.type&0xf)==2);
@@ -1564,6 +1564,13 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     system_modules.swap(k.system_modules);
     module_paths.swap(k.module_paths);
 }
+static bool scheduled_child_thread(const KernelObjects& k,int pid,int id){
+    const auto& launch=k.path_launch;
+    if(!launch||launch->staged_pid!=pid||!launch->preload_thread||!id||
+       !k.thread_process.contains(id)||k.thread_process.at(id)!=pid)return false;
+    const auto& process=k.processes.at(pid);
+    return process.dialog_threads.contains(id)||id==(launch->main_started?process.main_thread:launch->preload_thread);
+}
 static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMemoryScope::Access access){
     auto& k=*m.kernel_objects;
     const auto process=k.processes.find(pid);
@@ -1575,9 +1582,9 @@ static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMem
     }else{
         const auto& launch=k.path_launch;
         if(!launch||launch->staged_pid!=pid||!launch->activation_caller||
-           (!launch->preload_thread&&m.threads.at(launch->activation_caller).state!=Thread::waiting)||
-           m.threads.at(process->second.main_thread).state!=Thread::dormant||
-           m.current!=(launch->preload_thread?launch->preload_thread:launch->activation_caller))
+           (m.threads.at(process->second.main_thread).state==Thread::dormant)==launch->main_started||
+           (launch->preload_thread?!scheduled_child_thread(k,pid,m.current):
+               m.current!=launch->activation_caller||m.threads.at(m.current).state!=Thread::waiting))
             throw Fault("unrequested process preload mapping");
     }
     return process->second.address_space;
@@ -2415,11 +2422,34 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
 }
 
 // Service group 2/8: SysMem blocks, system version (D41), ThreadMgr mutexes, conds, lwmutexes, lwconds, semaphores, message pipes and event flag creation.
+// 3.74 ProcessMgr 0x81008164 initializes a 9 MiB user dialog
+// partition. The user stack, its guard, TLS and dialog blocks share it.
+static void require_dialog_space(Machine& m,uint32_t bytes){
+    auto& k=*m.kernel_objects;
+    const auto& process=k.processes.at(k.memory_process);
+    uint64_t used=bytes;
+    for(const auto& [uid,size]:process.dialog_blocks)used+=size;
+    for(int id:process.dialog_threads)used+=m.threads.at(id).stack_size+8192u;
+    if(m.process_budget!=ProcessBudget::full_game||used>9*1024*1024)
+        throw Fault("common dialog partition unavailable or exhausted");
+}
 bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
-    if(n=="sceKernelAllocMemBlock"){
+    if(im.library==0x37fe725au&&im.nid==0x832b4a65u&&n=="sceKernelGetSubbudgetInfo"){
+        // Sysmem 3.74 0x81006b76..0x81006b8a checks DIP 159
+        // (0x81018f78) before even copying the 12-byte argument.
+        if(kernel_objects->dip_switches[159/32]&(1u<<(159%32)))
+            fault(r[15],im.nid,"development subbudget descriptors are not audited");
+        result=0x80020012u;
+    }
+    else if(n=="sceKernelAllocMemBlock"){
         bool cdram=r[1]==0x09408060u;
-        bool main_rw=r[1]==0x0c20d060u||r[1]==0x0c208060u;
+        const bool dialog=r[1]==0x0e20d060u;
+        if(dialog){
+            if(r[3])fault(r[15],im.nid,"unverified dialog block options");
+            require_dialog_space(*this,r[2]);
+        }
+        bool main_rw=dialog||r[1]==0x0c20d060u||r[1]==0x0c208060u;
         if((!cdram&&!main_rw)||!r[2]||r[2]%(cdram?262144:4096))fault(r[15],im.nid,"memory block type/alignment unsupported");
         std::string name;
         KernelObjects::NamedBlock shared{};
@@ -2465,6 +2495,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(cdram)a=allocate_cdram(r[2]);
         else a=allocate_main(*this,r[2],6,false,alignment);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
+        if(dialog)kernel_objects->processes.at(kernel_objects->memory_process).dialog_blocks.emplace(id,r[2]);
         if(r[3]&&!plain_option){
             shared.source=id;
             kernel_objects->named_blocks.emplace(name,shared);
@@ -2494,6 +2525,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             if(fb!=k.shared_fb.end())fb->reset();
             k.block_views.erase(b->first);
             std::erase_if(k.named_blocks,[&](const auto& entry){return entry.second.source==b->first;});
+            k.processes.at(k.memory_process).dialog_blocks.erase(b->first);
             memory.erase(std::remove_if(memory.begin(),memory.end(),[a](auto&x){return x.base==a;}),memory.end());blocks.erase(b);
             if(a>=0x90000000&&a<0xa0000000)next_memory=std::min(next_memory,a);
         }
@@ -3096,6 +3128,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
 }
 
 // Service group 3/8: RTC, callbacks, threads, module open/load/start, kernel lwmutex/lwcond waits, timers, event flags, power and QA flags.
+static int create_dialog_thread(Machine&,uint32_t entry,uint32_t stack_size,int priority);
 bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(n=="_sceRtcGetCurrentTick"){
@@ -3157,8 +3190,17 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         // zeroes the 0x1c-byte record before copying them (0x810062a8, 0x8100647c).
         // A size/attribute pair with no flags selects the ordinary stack and TLS.
         const uint32_t option_size=option?read(option,4):0;
+        // ThreadMgr 3.74 0x81006494..64ea tests bits 1 and 2 of
+        // SceKernelThreadOptParam to select uStackMemType and uTLSMemType.
+        // Both must name USER_CDIALOG_RW for the paired allocation.
+        constexpr uint32_t dialog_rw=0x0e20d060;
+        if(option_size==0x1c)ptr(option,0x1c);
+        const bool dialog=option_size==0x1c&&read(option+4,4)==6&&
+                          read(option+12,4)==dialog_rw&&read(option+16,4)==dialog_rw;
         if(option_size>0x1c)result=0x8002000bu;
-        else if(option&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
+        else if(dialog&&process_budget!=ProcessBudget::full_game)fault(r[15],option,"no verified common dialog partition");
+        else if(!dialog&&kernel_objects->memory_process!=1)fault(r[15],option,"unverified process thread memory types");
+        else if(option&&!dialog&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
         else if(affinity&~0xf0000u)result=0x80028025u;
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
         else if(attributes&0x05785fffu)result=0x8002000eu;
@@ -3174,7 +3216,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             else if(stack>0x2000000u)fault(r[15],stack,"thread stacks above 32 MiB depend on the process SDK version");
             else if(!((stack+0xfffu)&~0xfffu))result=0x80028024u;
             else{
-                int id=create_thread(r[1],(stack+0xfffu)&~0xfffu,int(priority));
+                const auto aligned=(stack+0xfffu)&~0xfffu;
+                int id=dialog?create_dialog_thread(*this,r[1],aligned,int(priority)):create_thread(r[1],aligned,int(priority));
                 threads.at(id).state=Thread::dormant;
                 result=uint32_t(id);
             }
@@ -3185,6 +3228,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         if(!r[0])result=0x80028022u;
         else if(thread==threads.end()||!kernel_objects->thread_process.contains(int(r[0]))||
                 kernel_objects->thread_process.at(int(r[0]))!=int(process_id(*this,c)))result=0xc0028021u;
+        else if(kernel_objects->memory_process!=1&&!kernel_objects->processes.at(kernel_objects->memory_process).dialog_threads.contains(thread->first))
+            fault(r[15],r[0],"only ProcessMgr may release the process main thread");
         else if(thread->second.state!=Thread::dormant)fault(r[15],r[0],"starting a thread that is not dormant is not audited");
         else{
             // The argument block is copied to the top of the new thread's stack; r0/r1 carry its size and address.
@@ -4681,9 +4726,9 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         }else if(!r[0])result=0x80802016u;
         else if(k.shell_events.empty())result=0x80802015u;
         else{
-            // 0x81014bc6: process creation (2) and orientation (0x11)
-            // both return the FIFO entry without signalling a semaphore.
-            if(k.shell_events.front()[0]!=0x11&&k.shell_events.front()[0]!=2)
+            // 0x81014bc6: creation (2), orientation (0x11) and startup
+            // (0x12) return the FIFO entry without signalling a semaphore.
+            if(k.shell_events.front()[0]!=0x11&&k.shell_events.front()[0]!=2&&k.shell_events.front()[0]!=0x12)
                 fault(r[15],im.nid,"unaudited Shell event delivery");
             event=k.shell_events.front();k.shell_events.pop_front();
         }
@@ -5217,6 +5262,25 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else{const auto size=std::min<std::size_t>(path.size()+1,0x20);std::memcpy(ptr(r[1],uint32_t(size),true),path.c_str(),size);}
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0xef34ca42u&&n=="_sceAppMgrAppParamGetString"){
+        // 3.74 0x8103344c copies the 16-byte descriptor and copies back
+        // through the first NUL, including a single zero byte on error.
+        // Selector 12 at 0x81025eb4 reads +0x900 (TITLE_ID at metadata
+        // +0x378, 0x81015144..0x81015182). Nonzero foreign PIDs have
+        // separate permissions at 0x81025e14.
+        const auto pid=int(process_id(*this,c));
+        ptr(r[3],16);
+        const auto capacity=read(r[3],4);
+        if((r[0]&&int(r[0])!=pid)||r[1]!=12)fault(r[15],im.nid,"unverified AppMgr string target or selector");
+        const auto& k=*kernel_objects;
+        const auto& title=k.processes.at(pid).appmgr_title_id;
+        if(!r[2])result=0x80800001u;
+        else if(!k.path_launch||k.path_launch->staged_pid!=pid||!k.path_launch->replied||!title||title->size()!=9)
+            fault(r[15],im.nid,"AppMgr string requires adopted Path4 metadata");
+        else if(capacity<10)result=0x80801000u;
+        else std::memcpy(ptr(r[2],10,true),title->c_str(),10);
+        if(result&&r[2])write(r[2],0,1);
+    }
     else if(im.library==0x8af17416u&&im.nid==0xdc7f8de5u&&n=="_sceAppMgrAppParamGetInt"){
         // AppMgr 3.74 0x810333f8 -> 0x81025c48. Only Shell may read
         // ATTRIBUTE and ATTRIBUTE2. Selectors 15 and 17 at 0x81025d3e
@@ -5225,8 +5289,9 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         auto& k=*kernel_objects;
         const int caller=int(process_id(*this,c)),pid=r[0]?int(r[0]):caller;
         uint32_t value=0;
-        if(r[1]!=15&&r[1]!=17)fault(r[15],im.nid,"unverified AppMgr integer parameter");
-        if(!registered_shell(k,caller))result=0x80800009u;
+        if(r[1]<15||r[1]>17)fault(r[15],im.nid,"unverified AppMgr integer parameter");
+        if(r[1]==16&&caller!=pid)fault(r[15],im.nid,"unverified foreign button assignment query");
+        if(r[1]!=16&&!registered_shell(k,caller))result=0x80800009u;
         else if(!r[2])result=0x80800001u;
         else if(auto app=std::find_if(k.applications.begin(),k.applications.end(),
                                      [pid](const auto& item){return item&&item->pid==pid;});app==k.applications.end())
@@ -5235,7 +5300,20 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             const auto& process=k.processes.at(pid);
             if(!k.path_launch||!k.path_launch->replied||k.path_launch->staged_pid!=pid||!process.application_info)
                 fault(r[15],im.nid,"AppMgr integer parameter requires adopted Path4 metadata");
-            value=r[1]==15?process.application_info->attribute:process.application_info->attribute2;
+            const auto& info=*process.application_info;
+            if(r[1]!=16)value=r[1]==15?info.attribute:info.attribute2;
+            else{
+                // 3.74 0x8101570e -> 0x81025d48: ATTRIBUTE_MINOR bits
+                // 0..1 override the cached 0x229142 button preference.
+                const auto mode=info.attribute_minor&3u;
+                if(mode)value=mode>=2;
+                else{
+                    const auto binding=k.registry_parameters.find(0x229142);
+                    if(binding==k.registry_parameters.end()||!k.registry.contains(binding->second))
+                        fault(r[15],im.nid,"AppMgr requires the firmware button assignment");
+                    value=k.registry.at(binding->second)!=0; // 0x8102557e
+                }
+            }
         }
         if(r[2])write(r[2],value,4);
     }
@@ -5279,7 +5357,24 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
 // Service group 7/8: budget, TLS, Clib, TTYs and IoFileMgr open/read/write/stat/devctl.
 bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
-    if(n=="sceKernelIsGameBudget"){
+    if(im.library==0x2dd91812u&&im.nid==0x143bc4d6u&&n=="sceKernelIsCDialogAvailable"){
+        // ProcessMgr 3.74 0x81008430 tests budget+0x1c. The built-in
+        // full-game budget gets partition 0x10064 (9 MiB) from
+        // 0x81008164 -> 0x81007d5e -> 0x81007dd2. Creation failure
+        // aborts budget initialization. Other descriptors may differ.
+        if(process_budget==ProcessBudget::unspecified||
+           (process_budget==ProcessBudget::other&&!registered_shell(*kernel_objects,int(process_id(*this,c)))))
+            fault(r[15],im.nid,"unknown process common dialog partition");
+        result=process_budget==ProcessBudget::full_game;
+    }
+    else if(im.library==0x2dd91812u&&im.nid==0xec8ddaadu&&n=="sceKernelCDialogSetLeaseLimit"){
+        // 0x81006fb0 compares the unsigned request against 0x800 and
+        // the current loan at +0x468 before storing the limit at +0x464.
+        auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
+        if(r[0]>0x800||r[0]<process.dialog_leased)result=0x80024b0bu;
+        else process.dialog_lease_limit=r[0];
+    }
+    else if(n=="sceKernelIsGameBudget"){
         if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
         // Processmgr 3.74 compares the calling process descriptor to its built-in full-game descriptor.
         result=process_budget==ProcessBudget::full_game;
@@ -5891,7 +5986,12 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
         if(kernel_objects->model_info!=0x10100||(kernel_objects->dip_switches[152/32]&(1u<<(152%32)))||!process.display_flags)
             fault(r[15],im.nid,"maximum framebuffer resolution requires an audited display profile and process launch flags");
-        if(process.sysroot_title_id)fault(r[15],im.nid,"Sysroot title-specific display resolution policy is not implemented");
+        // Display 3.74 0x810040bc..0x81004138 compares seven retail
+        // identifiers (all PC-prefixed). Only verified system launches
+        // outside that namespace can rule out every override here.
+        if(process.sysroot_title_id&&(!process.application_info||process.application_info->category!="gda"||
+           process.appmgr_title_id!=process.sysroot_title_id||process.sysroot_title_id->starts_with("PC")))
+            fault(r[15],im.nid,"Sysroot title-specific display resolution policy is not implemented");
         // Display 3.74 0x81004074; D18 direct entry has flags 0 and no Sysroot title lookup/override.
         const auto flags=*process.display_flags;
         const uint32_t maximum_width=flags&2?1920u:flags&1?1280u:960u,maximum_height=flags&2?1088u:flags&1?725u:544u;
@@ -6024,30 +6124,38 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
 #undef PSVN_SERVICE_LOCALS
 // No wait queues, callbacks or deferred guest writes can escape the active
 // process. The first unverified kernel service stops at its actual import.
-static bool active_preload(const Machine& m,const Cpu& cpu){
+static bool active_child_thread(const Machine& m,const Cpu& cpu){
     const auto& k=*m.kernel_objects;
-    return k.path_launch&&k.path_launch->staged_pid==k.memory_process&&
-        k.path_launch->preload_thread==m.current&&m.current&&k.thread_process.at(m.current)==k.memory_process&&
-        &m.threads.at(m.current).cpu==&cpu;
+    return scheduled_child_thread(k,k.memory_process,m.current)&& &m.threads.at(m.current).cpu==&cpu;
 }
 // 3.74 LibKernel module_start 0x810011f8. Reuse the same HLE and
 // validate the library, NID and dispatch name before passing it the child.
 // A simple thread delay stores only a wake time. run_ready restores the
 // child mapping before resuming. No deferred guest writes are admitted.
-static bool private_preload_service(const Import& im){
+static bool private_child_service(const Import& im){
     if(im.library==0x2dd91812u)
         return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
                (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
                (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam")||
+               (im.nid==0xec8ddaadu&&im.name=="sceKernelCDialogSetLeaseLimit")||
+               (im.nid==0x143bc4d6u&&im.name=="sceKernelIsCDialogAvailable")||
                (im.nid==0xce0f02f0u&&im.name=="sceKernelIsGameBudget")||
                (im.nid==0x7aa73378u&&im.name=="sceKernelPowerLock")||
                (im.nid==0x466c0cbdu&&im.name=="sceKernelPowerUnlock");
     // DriverUser reads the shared motion state. Its lwmutex work areas
     // and UID lookup belong to the selected address space.
     if(im.library==0x37fe725au)
-        return (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
+        return (im.nid==0x832b4a65u&&im.name=="sceKernelGetSubbudgetInfo")||
+               (im.nid==0xb9d5ebdeu&&im.name=="sceKernelAllocMemBlock")||
+               (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
-    if(im.library==0x8af17416u)return im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName";
+    if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
+    if(im.library==0x67e45817u)return im.nid==0x8154d696u&&im.name=="sceRegMgrUtilityGetInt";
+    if(im.library==0x8af17416u)
+        return (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
+               (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
+               (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
+               (im.nid==0xef34ca42u&&im.name=="_sceAppMgrAppParamGetString");
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
         return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
@@ -6065,6 +6173,8 @@ static bool private_preload_service(const Import& im){
                (im.nid==0xe6b761d1u&&im.name=="sceKernelSignalSema")||
                (im.nid==0xa2d81f9eu&&im.name=="sceKernelCloseSema")||
                (im.nid==0x1305a065u&&im.name=="sceKernelCloseMsgPipe")||
+               (im.nid==0xc0faf6a3u&&im.name=="sceKernelCreateThreadForUser")||
+               (im.nid==0xc30b1745u&&im.name=="_sceKernelStartThread")||
                (im.nid==0x45389b6bu&&im.name=="_sceKernelWaitSema")||
                (im.nid==0x03cfcf00u&&im.name=="_sceKernelTryReceiveMsgPipeVector")||
                (im.nid==0x5e65e454u&&im.name=="_sceKernelSendMsgPipeVector")||
@@ -6073,12 +6183,14 @@ static bool private_preload_service(const Import& im){
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }
 bool Machine::service_call(Cpu& c){
-    if(kernel_objects->memory_process!=1&&!active_preload(*this,c))throw Fault("guest service during process image staging");
+    if(kernel_objects->memory_process!=1&&!active_child_thread(*this,c))throw Fault("guest service during process image staging");
     auto bound=bindings.find(c.r[15]&~1u);if(bound!=bindings.end()){c.r[15]=bound->second;return true;}
     auto found=imports.find(c.r[15]&~1u);if(found==imports.end())return false;
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     if(kernel_objects->memory_process!=1){
-        if(!private_preload_service(im))fault(r[15],im.nid,("process preload service not audited: "+n).c_str());
+        if(!private_child_service(im))fault(r[15],im.nid,("child process service not audited: "+n).c_str());
+        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u)
+            fault(r[15],im.nid,"unverified child memory partition");
         if(n=="_sceKernelLockMutex"||n=="sceKernelUnlockMutex"){
             // ShellSvc serializes private objects. A contended lock can
             // queue a guest address, which cannot outlive this mapping.
@@ -6118,7 +6230,7 @@ void Machine::call_guest(Cpu& c,uint32_t function,std::array<uint32_t,4> argumen
 void Machine::finish_service(Cpu& c,uint32_t result){c.exclusive=false;c.r[0]=result;c.r[15]=c.r[14];service_redirected=true;}
 void gxm_display_step(Machine&,Cpu&);
 void Machine::dispatch(Cpu& c,unsigned budget){
-    if(kernel_objects->memory_process!=1&&!active_preload(*this,c))throw Fault("guest dispatch during process image staging");
+    if(kernel_objects->memory_process!=1&&!active_child_thread(*this,c))throw Fault("guest dispatch during process image staging");
     while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(kernel_objects->memory_process!=1&&
@@ -6149,14 +6261,36 @@ void Machine::dispatch(Cpu& c,unsigned budget){
 }}
 // Allocate in the selected image. The owner and runnable state are published
 // only after the complete stack and thread-local record exist.
-static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority){
+static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority,bool dialog=false){
     if(m.threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
-    Thread t{};t.id=id;t.priority=priority;t.stack_base=m.allocate(stack_size);t.stack_size=stack_size;
+    Thread t{};t.id=id;t.priority=priority;t.stack_size=stack_size;
+    if(dialog){
+        // 0x81006b28..6b60 reserves the stack plus one protected page.
+        // Reserve a contiguous VA range before mapping its writable part.
+        t.stack_base=allocate_main(m,stack_size+4096,0,true)+4096;
+        m.memory.back().size=4096;m.memory.back().data.resize(4096);
+        m.map(t.stack_base,stack_size,6);
+    }else t.stack_base=m.allocate(stack_size);
     t.cpu.r[13]=(t.stack_base+stack_size-16)&~7u;t.cpu.r[14]=m.libkernel_addresses[0]?m.libkernel_addresses[0]:0xfffffffdu;t.cpu.r[15]=entry;
     t.cpu.tls=m.allocate(4096);t.cpu.tpidruro=t.cpu.tls+0x800;
     m.write(t.cpu.tls+4,uint32_t(id),4);m.write(t.cpu.tls+8,t.stack_base,4);m.write(t.cpu.tls+12,stack_size,4);
     m.write(t.cpu.tls+28,std::random_device{}(),4);
     return t;
+}
+static int create_dialog_thread(Machine& m,uint32_t entry,uint32_t stack_size,int priority){
+    auto& k=*m.kernel_objects;
+    auto& users=k.processes.at(k.memory_process).dialog_threads;
+    require_dialog_space(m,stack_size+8192u);
+    const auto pc=entry&~1u;
+    if(std::none_of(m.modules.begin(),m.modules.end(),[pc](const Module& module){
+        return pc>=module.code_base&&pc-module.code_base<module.code_size&&module.execute&&
+               (module.state==ModuleState::started||module.state==ModuleState::starting);
+    }))throw Fault("dialog thread entry outside an active AOT module");
+    const int id=m.next_id++;
+    auto t=thread_context(m,id,entry,stack_size,priority,true);
+    t.state=Thread::dormant;
+    k.thread_process.emplace(id,k.memory_process);users.insert(id);m.threads.emplace(id,std::move(t));
+    return id;
 }
 int Machine::create_thread(uint32_t entry,uint32_t stack_size,int priority,int id){
     if(kernel_objects->memory_process!=1)throw Fault("thread creation during process image staging");
@@ -6316,6 +6450,12 @@ static void mount_path_application(Machine& m,const KernelObjects::PathLaunch& l
         m.fault(launch.pc,error,"Path4 application mount failed");
     // 0x81015144 TITLE_ID, then 0x8101ee18 copies nine bytes to PLS.
     process.appmgr_title_id=info.title;
+    // AppMgr 3.74 0x81002514 -> 0x81001ebe reads ATTRIBUTE bits
+    // 29:30 for options+0x38. ProcessMgr 0x81004810 -> 0x81001902
+    // stores them at +0x408. Its +0x4c0 name comes from the original
+    // launch descriptor (0x8100191a), also read by Sysroot 0x81000aea.
+    process.display_flags=uint16_t((info.attribute>>29)&3u);
+    process.sysroot_title_id=launch.name;
 }
 // 3.74 0x810174f4 / 0x810175e2: category gda uses the account on ur0.
 // The companion has no separate INSTALL_DIR_SAVEDATA (0x810153aa).
@@ -6534,6 +6674,35 @@ static void start_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
     schedule_preload(m,launch,0);
     m.native=[](Machine& machine,Cpu& cpu,unsigned budget){machine.dispatch(cpu,budget);};
 }
+static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(launch.staged_pid);
+    auto& app=*k.applications.at(launch.slot);
+    auto& main=m.threads.at(process.main_thread);
+    auto& image=m.modules.front();
+    if(launch.main_started||!launch.startup||app.type!=0x32||app.pid!=launch.staged_pid||
+       main.state!=Thread::dormant||main.cpu.instructions||main.cpu.r[15]!=launch.startup->entry||
+       !image.uid||image.state!=ModuleState::mapped||image.entry!=launch.startup->entry||
+       std::any_of(process.preload_order.begin(),process.preload_order.end(),
+                   [&](size_t i){return m.modules.at(i).state!=ModuleState::started;}))
+        throw Fault("invalid process startup transition");
+    // AppMgr 3.74 0x81014a14 publishes a cleared type-0x12 event.
+    // 0x81013bea..13c50 coalesces pending instances, preserving FIFO order.
+    if(std::none_of(k.shell_events.begin(),k.shell_events.end(),[](const auto& e){return e[0]==0x12;})){
+        if(k.shell_events.size()>=180)throw Fault("AppMgr startup event queue overflow");
+        k.shell_events.push_back({0x12});
+    }
+    // ProcessMgr 0x810031d4..3210 releases the existing thread only
+    // after ModuleMgr returns. The no-option Path4 argument length and
+    // pointer at +0x144/+0x544 are both zero (AppMgr 0x8100c152..c166).
+    image.state=ModuleState::started;image.references=1;
+    main.cpu.r[0]=main.cpu.r[1]=0;
+    main.state=Thread::ready;
+    // AppMgr 0x8100131a sets +0xaa0 to two, then 0x81001346 changes
+    // the lifecycle bits while retaining the active foreground nibble.
+    launch.main_started=true;
+    app.type=(app.type&~0xff0u)|0x10;
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
@@ -6562,12 +6731,12 @@ static void run_ready(Machine& machine,unsigned budget){
     const int owner=k.thread_process.at(selected);
     machine.current=selected;
     if(owner!=1){
-        if(!k.path_launch||k.path_launch->preload_thread!=selected||k.path_launch->staged_pid!=owner)
+        if(!scheduled_child_thread(k,owner,selected))
             throw Fault("ready thread requires its own process mapping");
         ProcessMemoryScope child(machine,owner,ProcessMemoryScope::Access::preload);
         auto& thread=machine.threads.at(selected);
         machine.native(machine,thread.cpu,budget);
-        if(thread.state==Thread::exited){
+        if(thread.state==Thread::exited&&selected==k.path_launch->preload_thread){
             auto& module=machine.modules.at(k.path_launch->preload_module);
             if(thread.exit_status){
                 module.state=ModuleState::failed;
@@ -6579,7 +6748,7 @@ static void run_ready(Machine& machine,unsigned budget){
             const auto it=std::find(order.begin(),order.end(),launch.preload_module);
             if(it==order.end())throw Fault("missing active preload module");
             if(!schedule_preload(machine,launch,size_t(it-order.begin())+1))
-                machine.fault(thread.cpu.r[15],uint32_t(module.uid),"process preload completed, main thread start not yet scheduled");
+                finish_process_preload(machine,launch);
         }
         return;
     }

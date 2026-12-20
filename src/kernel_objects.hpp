@@ -58,7 +58,7 @@ struct KernelObjects {
     std::map<std::string,ImageLoader> prepared_images;
     struct ApplicationInfo {
         std::string title,category;
-        uint32_t attribute,attribute2;
+        uint32_t attribute,attribute2,attribute_minor;
         std::vector<uint8_t> sfo;
     };
     struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
@@ -88,6 +88,9 @@ struct KernelObjects {
         std::optional<std::string> appmgr_title_id; // AppMgr PID-local record, distinct from Sysroot
         int main_thread=0; // ProcessMgr 3.74 +0x6c
         std::vector<size_t> preload_order;
+        uint32_t dialog_lease_limit=0,dialog_leased=0; // ProcessMgr +0x464/+0x468
+        std::map<int,uint32_t> dialog_blocks;
+        std::set<int> dialog_threads; // ThreadMgr user stacks and TLS in partition 0x10064
         AddressSpace address_space{};
     };
     std::map<int,Process> processes{{1,{}}};
@@ -193,7 +196,7 @@ struct KernelObjects {
     // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
-        int activation_caller=0,preload_thread=0;size_t preload_module=0;};
+        int activation_caller=0,preload_thread=0;size_t preload_module=0;bool main_started=false;};
     std::optional<PathLaunch> path_launch;
     // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
     // (0x81003246) without consuming a generation.
@@ -477,7 +480,7 @@ void stage_process_image(Machine&,int pid,void(*load)(Machine&));
 void register_process_image(Machine&,const char* path,KernelObjects::ImageLoader);
 void stage_process_image_by_path(Machine&,int pid,const std::string& path);
 
-void initialize_application_info(Machine&,const char*,const char*,uint32_t,uint32_t,const uint8_t*,uint32_t);
+void initialize_application_info(Machine&,const char*,const char*,uint32_t,uint32_t,uint32_t,const uint8_t*,uint32_t);
 // Only the scheduler selects a registered child for preload. Staging
 // still excludes all threads and never schedules guest or device work.
 class ProcessMemoryScope {

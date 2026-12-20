@@ -113,11 +113,14 @@ class BundleChecks(unittest.TestCase):
                 return select()
             selected=bind(blob)
             self.assertEqual(psvn.linked_application_sfo(inventory,selected),
-                             (dict(title='TEST00001',category='gda',attribute=4096,attribute2=0),blob))
+                             (dict(title='TEST00001',category='gda',attribute=4096,attribute2=0,attribute_minor=0),blob))
             keys+=b'ATTRIBUTE2\0'
             with_second=(struct.pack('<4s4I',b'\0PSF',257,84,84+len(keys),4)+blob[20:68]
                          +struct.pack('<HHIII',28,0x404,4,4,20)+keys+values+struct.pack('<I',0x4021))
             self.assertEqual(psvn.linked_application_sfo(inventory,bind(with_second))[0]['attribute2'],0x4021)
+            with_minor=(struct.pack('<4s4I',b'\0PSF',257,84,84+len(keys)+5,4)+with_second[20:84]
+                        +keys.replace(b'ATTRIBUTE2',b'ATTRIBUTE_MINOR')+values+struct.pack('<I',3))
+            self.assertEqual(psvn.linked_application_sfo(inventory,bind(with_minor))[0]['attribute_minor'],3)
             malformed=with_second[:70]+struct.pack('<H',0x004)+with_second[72:]
             with self.assertRaisesRegex(psvn.ContentError,'ATTRIBUTE2'):psvn.linked_application_sfo(inventory,bind(malformed))
             selected=bind(blob)

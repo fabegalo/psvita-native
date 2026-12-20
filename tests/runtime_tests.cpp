@@ -217,7 +217,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             initialize_process_attribute(g,{});
             initialize_process_capability(g,{0x40});
             static const uint8_t sfo[]={1,2,3};
-            if(mode!=LaunchCase::defaults)initialize_application_info(g,"TEST00001","gda",0x1000,0x4021,sfo,sizeof sfo);
+            if(mode!=LaunchCase::defaults)initialize_application_info(g,"TEST00001","gda",0x1000,0x4021,0,sfo,sizeof sfo);
             g.map(0x1000,4096,6);g.map(0x3000,4096,5);
             g.process_param=0x1100;g.write(0x1100,0x34,4);g.write(0x1104,0x32505350,4);
             g.write(0x110c,0x03740011,4);g.write(0x1118,0x1130,4);g.write(0x1130,0x18000,4);
@@ -226,7 +226,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             if(mode==LaunchCase::bad_stack)g.write(0x1130,0x2000000,4);
             g.modules.push_back(Module{"new",mode==LaunchCase::bad_entry?0x3005u:0x3001u,{}});
             auto& main=g.modules[0];main.code_base=0x3000;main.code_size=4;
-            main.execute=[](Machine&,Cpu&,unsigned){check(false,"unstarted process cannot execute");};
+            main.execute=[](Machine& machine,Cpu& cpu,unsigned){
+                const auto& k=*machine.kernel_objects;
+                check(k.path_launch&&k.path_launch->main_started&&machine.current==k.processes.at(k.memory_process).main_thread&&
+                      machine.modules.front().state==ModuleState::started&&machine.modules.at(1).state==ModuleState::started&&
+                      !cpu.r[0]&&!cpu.r[1]&&cpu.r[15]==0x3001&&machine.read(0x1101,1)==0xcd,
+                      "main executes only after the final successful initializer, without synthetic arguments");
+                cpu.r[0]=0;cpu.r[1]=0x1580;cpu.r[2]=0x1540;cpu.r[15]=0x3250;
+                check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x15b8,4)==1&&machine.read(0x15bc,4)==1,
+                      "the child reports active and started separately");
+                cpu.instructions++;machine.running=false;
+            };
             if(mode==LaunchCase::preload||mode==LaunchCase::services){
                 g.modules.push_back(Module{"later",0x3201,{}});
                 g.modules.push_back(Module{"first",0x3101,{}});
@@ -236,6 +246,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 g.modules[1].dependency=g.modules[2].dependency=g.modules[3].dependency=true;
                 g.modules[1].code_base=0x3200;g.modules[1].code_size=4;
                 g.modules[1].execute=[](Machine& machine,Cpu& cpu,unsigned){
+                    const auto& proc=machine.kernel_objects->processes.at(machine.kernel_objects->memory_process);
+                    if(proc.dialog_threads.contains(machine.current)){
+                        check(cpu.r[15]==0x3201&&!cpu.r[0]&&!cpu.r[1]&&machine.read(cpu.tls+4,4)==uint32_t(machine.current)&&
+                              machine.threads.at(machine.current).priority==156,"scheduled dialog worker has its own TLS and full-game priority");
+                        machine.write(0x1103,0x5a,1);cpu.instructions++;cpu.r[15]=0x3214;
+                        check(machine.service(cpu),"dialog worker exits without completing its module initializer");
+                        return;
+                    }
                     if(cpu.r[15]==0x3203){
                         check(!cpu.r[0]&&!machine.threads.at(machine.current).wake&&
                               machine.read(0x1410,4)==uint32_t(machine.lwmutexes.at(0x1400)),
@@ -268,6 +286,32 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           "view resolves the publisher even with a different private mapping at that address");
                     cpu.r[15]=0x3230;
                     check(machine.service(cpu)&&cpu.r[0]==1,"child queries its own full-game budget");
+                    cpu.r[15]=0x329c;cpu.r[0]=1;cpu.r[1]=0xffffffffu;
+                    check(machine.service(cpu)&&cpu.r[0]==0x80020012u,"retail subbudget query rejects before dereferencing output");
+                    cpu.r[15]=0x328c;
+                    check(machine.service(cpu)&&!cpu.r[0],"system process identity is distinct from its full-game budget");
+                    cpu.r[15]=0x3290;cpu.r[0]=0x1920;cpu.r[1]=0x1924;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1920,4)==960&&machine.read(0x1924,4)==544&&
+                          proc.sysroot_title_id=="TEST00001"&&proc.display_flags==0,"Path4 metadata supplies the display query");
+                    cpu.r[15]=0x3294;cpu.r[0]=0;cpu.r[1]=0x0e20d060u;cpu.r[2]=0x20000;cpu.r[3]=0;
+                    check(machine.service(cpu)&&proc.dialog_blocks.at(int(cpu.r[0]))==0x20000&&
+                          machine.blocks.at(int(cpu.r[0])).second==0x20000,"dialog block is local and charged to the partition");
+                    cpu.r[15]=0x3298;cpu.r[0]=1;
+                    check(machine.service(cpu)&&!cpu.r[0]&&proc.dialog_lease_limit==1,"lease limit belongs to the active process");
+                    cpu.r[15]=0x3298;cpu.r[0]=0x801;
+                    check(machine.service(cpu)&&cpu.r[0]==0x80024b0bu&&proc.dialog_lease_limit==1,
+                          "invalid lease size leaves the accepted limit unchanged");
+                    cpu.r[15]=0x327c;
+                    check(machine.service(cpu)&&cpu.r[0]==1,"full-game descriptor includes common dialog memory");
+                    auto title=[&](uint32_t capacity,uint32_t out=0x1900){
+                        machine.write(0x1910,capacity,4);cpu.r[0]=0;cpu.r[1]=12;cpu.r[2]=out;cpu.r[3]=0x1910;cpu.r[15]=0x3280;
+                        machine.service(cpu);return cpu.r[0];
+                    };
+                    std::memset(machine.ptr(0x1900,11,true),0xff,11);
+                    check(!title(10)&&machine.string(0x1900)=="TEST00001"&&machine.read(0x190a,1)==0xff,
+                          "AppMgr returns the current process title ID and terminator only");
+                    check(title(9)==0x80801000u&&!machine.read(0x1900,1)&&machine.read(0x1901,1)=='E'&&
+                          title(10,0)==0x80800001u,"AppMgr handles short title and null output");
                     cpu.r[15]=0x3234;
                     check(machine.service(cpu)&&cpu.r[0]==uint32_t(machine.kernel_objects->path_launch->staged_pid)&&cpu.r[0]!=1,
                           "child sees its own PID during preload");
@@ -314,6 +358,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           "active app status selects the child PID before process startup finishes");
                     cpu.r[15]=0x321c;
                     check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
+                    machine.write(0x1920,0x18,4);machine.write(0x1924,0x10000,4);machine.write(0x1930,0x1940,4);
+                    machine.write(0x1940,0x1c,4);machine.write(0x1944,6,4);
+                    machine.write(0x194c,0x0e20d060,4);machine.write(0x1950,0x0e20d060,4);
+                    cpu.r[0]=0x1520;cpu.r[1]=0x3201;cpu.r[2]=0x100000fc;cpu.r[3]=0x1920;cpu.r[15]=0x3284;
+                    check(machine.service(cpu)&&proc.dialog_threads.contains(int(cpu.r[0]))&&
+                          machine.threads.at(int(cpu.r[0])).state==Thread::dormant,"creation reserves a private dialog stack and TLS");
+                    const int user=int(cpu.r[0]);
+                    cpu.r[1]=0;cpu.r[2]=0;cpu.r[15]=0x3288;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.threads.at(user).state==Thread::ready&&
+                          machine.threads.at(proc.main_thread).state==Thread::dormant,"user start never releases the dormant main");
                     cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
                     check(machine.service(cpu)&&machine.threads.at(machine.current).state==Thread::waiting,
                           "initializer yields while waiting for a motion device");
@@ -321,7 +375,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 register_module_path(g,2,"os0:us/first.suprx",false);
                 register_module_path(g,3,"os0:us/no_entry.suprx",false);
                 register_module_path(g,1,"os0:us/later.suprx",false);
-                g.imports.emplace(0x3000,Import{0x3000,1,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
+                if(mode!=LaunchCase::services)g.imports.emplace(0x3000,Import{0x3000,1,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
                 if(mode==LaunchCase::services){
                     g.imports.emplace(0x3204,Import{0x3204,0x2dd91812,0x56c2e8ff,"_sceKernelRegisterLibkernelAddresses"});
                     g.imports.emplace(0x3208,Import{0x3208,0x2dd91812,0x2f73d72f,"_sceKernelGetTimer5Reg"});
@@ -341,6 +395,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x3244,Import{0x3244,0x859a24b1,0x38aa5e8e,"_sceKernelCreateEventFlag"});
                     g.imports.emplace(0x3240,Import{0x3240,0x859a24b1,0x0d76458e,"_sceKernelCreateSema"});
                     g.imports.emplace(0x3238,Import{0x3238,0x859a24b1,0x92667ae5,"_sceKernelCreateMutex"});
+                    g.imports.emplace(0x329c,Import{0x329c,0x37fe725a,0x832b4a65,"sceKernelGetSubbudgetInfo"});
+                    g.imports.emplace(0x328c,Import{0x328c,0x8af17416,0xfff8f7f0,"sceAppMgrIsGameProgram"});
+                    g.imports.emplace(0x3290,Import{0x3290,0x5ed8f994,0x2ebfc7cb,"_sceDisplayGetMaximumFrameBufResolution"});
+                    g.imports.emplace(0x3294,Import{0x3294,0x37fe725a,0xb9d5ebde,"sceKernelAllocMemBlock"});
+                    g.imports.emplace(0x3298,Import{0x3298,0x2dd91812,0xec8ddaad,"sceKernelCDialogSetLeaseLimit"});
+                    g.imports.emplace(0x3284,Import{0x3284,0x859a24b1,0xc0faf6a3,"sceKernelCreateThreadForUser"});
+                    g.imports.emplace(0x3288,Import{0x3288,0x859a24b1,0xc30b1745,"_sceKernelStartThread"});
+                    g.imports.emplace(0x327c,Import{0x327c,0x2dd91812,0x143bc4d6,"sceKernelIsCDialogAvailable"});
+                    g.imports.emplace(0x3280,Import{0x3280,0x8af17416,0xef34ca42,"_sceAppMgrAppParamGetString"});
                     g.imports.emplace(0x3234,Import{0x3234,0x859a24b1,0x9dcb4b7a,"sceKernelGetProcessId"});
                     g.imports.emplace(0x3230,Import{0x3230,0x2dd91812,0xce0f02f0,"sceKernelIsGameBudget"});
                     g.imports.emplace(0x322c,Import{0x322c,0x37fe725a,0xb8ef5818,"sceKernelGetMemBlockBase"});
@@ -413,7 +476,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             continue;
         }
         if(preload){
-            check(stopped&&k.path_launch&&k.path_launch->activation_caller==1&&k.memory_process==1&&
+            const bool started=scenario==LaunchCase::services;
+            check(stopped!=started&&k.path_launch&&k.path_launch->activation_caller==1&&k.memory_process==1&&
                   !k.native_batch&&m.threads.at(1).state==Thread::waiting&&
                   m.threads.at(1).cpu.r[15]==(scenario==LaunchCase::debug?0x3091u:0x3003u)&&
                   (m.read(0x1102,1)=='R')==(scenario!=LaunchCase::debug)&&
@@ -421,7 +485,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   "activation replies only after scheduling and never leaks child memory");
             const auto pid=k.path_launch->staged_pid;
             const auto& process=k.processes.at(pid);
-            check(m.threads.at(process.main_thread).state==Thread::dormant,"preload cannot skip the main thread start contract");
+            check(k.path_launch->main_started==started&&m.threads.at(process.main_thread).state==(started?Thread::ready:Thread::dormant)&&
+                  m.threads.at(process.main_thread).cpu.instructions==unsigned(started)&&
+                  std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& ev){return ev[0]==0x12;})==int(started),
+                  "only successful preload releases main and queues one startup event");
             if(scenario==LaunchCase::debug)
                 check(!k.path_launch->preload_thread&&k.applications[1]->type==0x31&&
                       !k.running_applications[1]->flags&&k.display_owner[0][0]==-1,"unsupported library selection cannot activate");
@@ -432,12 +499,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(id&&k.thread_process.at(id)==pid&&m.threads.at(id).cpu.instructions==(expected?expected:1)&&
                       modules.at(2).instructions==1&&modules.at(2).state==(scenario==LaunchCase::services?ModuleState::started:ModuleState::starting)&&
                       modules.at(2).uid<modules.at(3).uid&&modules.at(3).uid<modules.at(1).uid&&
-                      !modules.at(3).instructions&&modules.at(1).instructions==expected&&
+                      !modules.at(3).instructions&&modules.at(1).instructions==(expected?expected+1:0)&&
                       process.address_space.memory.front().data[0x100]==0xab,
                       "only successful initializers advance the process preload list in table order");
                 if(scenario==LaunchCase::services)
                     check(modules.at(1).state==ModuleState::started&&modules.at(1).references==1&&
-                          process.address_space.memory.front().data[0x101]==0xcd&&
+                          process.address_space.memory.front().data[0x101]==0xcd&&process.address_space.memory.front().data[0x103]==0x5a&&
+                          process.dialog_threads.size()==1&&m.threads.at(*process.dialog_threads.begin()).state==Thread::exited&&
                           m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,
                           "separate module workers finish in sequence and retain private writes");
                 if(scenario==LaunchCase::services)
@@ -449,7 +517,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(m.threads.at(id).state==Thread::exited&&process.address_space.timer_base==0xb0000000&&
                           !m.timer_base&&!m.libkernel_addresses[0]&&process.address_space.libkernel_addresses[0]==0x3101,
                           "preload exit does not carry the child timer or trampolines into Shell");
-                check(k.applications[1]->type==0x32&&k.running_applications[1]->flags==1&&
+                check(k.applications[1]->type==(started?0x12u:0x32u)&&k.running_applications[1]->flags==1&&
                       k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[0]==k.display_owner[1],
                       "activation retains the shell overlay on each head");
                 m.current=1;
@@ -470,7 +538,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           "selector 17 returns the independent ATTRIBUTE2 word");
                     check(attribute(0x12343)==0x80802012u&&!m.read(0x1700,4)&&attribute(uint32_t(pid),0)==0x80800001u,
                           "AppParamGetInt clears stale values on misses and checks null output");
-                    m.current=id;
+                    m.current=process.main_thread;
+                    k.registry_parameters.emplace(0x229142,"/CONFIG/SYSTEM/button_assign");
+                    auto& minor=k.processes.at(pid).application_info->attribute_minor;
+                    for(auto setting:{0u,1u}){
+                        k.registry["/CONFIG/SYSTEM/button_assign"]=setting;
+                        for(auto mode:{0u,1u,2u,3u}){
+                            minor=mode|0x20;
+                            check(!attribute(0,0x1700,16)&&m.read(0x1700,4)==(mode?unsigned(mode>=2):setting),
+                                  "minor flags override the selected registry's button assignment");
+                        }
+                    }
+                    minor=0;
                     check(attribute(uint32_t(pid))==0x80800009u,"only the Shell may query selector 15");
                     m.current=1;
                     m.imports.emplace(0x30c8,Import{0x30c8,0x859a24b1,0x5840162c,"sceKernelDeleteEventFlag"});
@@ -507,9 +586,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     denied=false;try{m.service(c);}catch(const Fault&){denied=true;}
                     check(denied&&m.mutexes.contains(mutex),"a foreign mutex UID cannot be deleted");
                     auto& shell=m.threads.at(1).cpu;
-                    auto& worker=m.threads.at(id).cpu;
+                    auto& worker=m.threads.at(process.main_thread).cpu;
                     m.load_exclusive(shell,0x5000,4);
-                    m.current=id;
+                    m.current=process.main_thread;
                     {
                         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
                         const auto alias=m.read(0x1510,4);
@@ -523,7 +602,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(m.read(0x501c,4)==0x77&&m.read(0x5020,4)==0x66&&m.read(0x5000,4)==0x1234,
                           "published bytes are shared without exposing private memory");
                     m.write(0x5000,0x89,4);
-                    m.current=id;
+                    m.current=process.main_thread;
                     {
                         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
                         const auto alias=m.read(0x1510,4);
@@ -543,7 +622,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(m.service(c)&&k.pipe_receivers.at(1).process==1&&m.threads.at(1).state==Thread::waiting,
                           "queued receiver captures its process");
                     m.load_exclusive(shell,0x1800,4);
-                    m.current=id;
+                    m.current=process.main_thread;
                     {
                         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
                         m.imports.emplace(0x3264,Import{0x3264,0x859a24b1,0x5e65e454,"_sceKernelSendMsgPipeVector"});
@@ -582,7 +661,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     c.r[15]=0x30d4;c.r[0]=opened_pipe;c.r[1]=0x1880;c.r[2]=2;c.r[3]=0x1890;
                     m.write(0x1800,0xaabb,2);m.write(0x1804,0xccdd,2);
                     check(m.service(c)&&!c.r[0]&&k.message_pipes.at(pipe).used==4,"Shell queues the reply");
-                    m.current=id;
+                    m.current=process.main_thread;
                     {
                         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
                         m.imports.emplace(0x3278,Import{0x3278,0x859a24b1,0x03cfcf00,"_sceKernelTryReceiveMsgPipeVector"});

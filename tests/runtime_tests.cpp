@@ -2724,7 +2724,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"missing vs0 stops");
         k.vs0["vsh/example.rco"].bytes={5,6};
         k.vs0["vsh/example.rco"].stat[8]=2;
-        check(open(2)==0x8001001eu,"vs0 denies writes");
+        check(open(2)==0x8001001eu&&open(0x10002)==0x8001001eu&&open(0x10201)==0x8001001eu,"vs0 denies writes and creation with either suspend policy");
+        for(unsigned flags:{0x10000u,0x14001u,0x20001u}){
+            blocked=false;try{open(flags);}catch(const Fault&){blocked=true;}
+            check(blocked,"a suspend flag never implies read access or enables unrelated open flags");
+        }
+        auto transient=open(0x10001);
+        check(read(transient,3)==2&&io.read(0x1300,2)==0x605&&!read(transient,1),"suspend policy preserves read access and EOF");
+        check(!call("sceIoClose",0xc70b8886,transient),"close transient asset");
         auto asset=open(1);
         auto fstat=[&](){return call("_sceIoGetstatByFd",0xe6c53567,asset,0x1100);};
         check(!fstat()&&io.read(0x1108,4)==2,"descriptor stat reports the opened resource size");
@@ -2732,22 +2739,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(fstat()==0x80010009u&&!io.read(0x1108,4),"foreign descriptor stat clears output");
         check(read(asset,2)==0x80010009u,"vs0 descriptor ownership");
         k.thread_process[io.current]=1;
-        check(read(asset,3)==2&&io.read(0x1300,2)==0x605&&k.vs0_bytes_read==2,"vs0 reads installed bytes");
+        check(read(asset,3)==2&&io.read(0x1300,2)==0x605&&k.vs0_bytes_read==4,"vs0 reads installed bytes");
         check(!call("sceIoClose",0xc70b8886,asset),"close vs0 resource");
         path("vs0:vsh/absent.rco");
-        check(open(1)==0x80010002u,"absent vs0 RCO");
+        check(open(1)==0x80010002u&&open(0x10001)==0x80010002u,"absent vs0 RCO");
         path("vs0:vsh/module.self");
         check(open(1)==0x80010002u,"an absent vs0 file of any type is ENOENT");
         {auto& image=k.vs0["vsh/image.self"];image.executable=true;}
         path("vs0:vsh/image.self");
-        blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"opening a vs0 executable image stops");
+        for(unsigned flags:{1u,0x10001u}){
+            blocked=false;try{open(flags);}catch(const Fault&){blocked=true;}check(blocked,"opening a vs0 executable image stops");
+        }
         k.vs0.erase("vsh/image.self");
         k.pd0_data["systembgm/test.at9"].bytes={9,8,7};
         k.pd0_data["systembgm/test.at9"].stat[8]=3;
         path("pd0:/DATA/SystemBGM/test.at9");
         check(!stat()&&io.read(0x1108,4)==3&&open(2)==0x8001001eu,"pd0 assets have read-only stat and open semantics");
         path("pd0:data/systembgm/test.at9");asset=open(1);
-        check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==2,"pd0 descriptors count only installed data bytes");
+        check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==4,"pd0 descriptors count only installed data bytes");
         auto set_priority=[&](uint32_t fd,uint32_t priority){return call("sceIoSetPriorityForSystem",0x27373135,fd,priority);};
         auto get_priority=[&](uint32_t fd){return call("sceIoGetPriorityForSystem",0xef5432ed,fd);};
         auto& io_access=k.processes.at(1).capability;
@@ -3689,6 +3698,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         strings.imports.emplace(0x300c,Import{0x300c,0xc436f916,0x5b161504,"sceRegMgrGetKeys"});
         strings.imports.emplace(0x3010,Import{0x3010,0xc436f916,0x34e550da,"sceRegMgrSetKeys"});
         strings.imports.emplace(0x3018,Import{0x3018,1,0x1fe8949e,"sceRegMgrUtilityGetStr"});
+        strings.imports.emplace(0x301c,Import{0x301c,0x0b351269,0x877adb3f,"sceRegMgrSystemParamGetStr"});
         initialize_registry_parameter(strings,21,"/CONFIG/NET/short");
         initialize_registry_parameter(strings,22,"/CONFIG/NET/flag");
         initialize_registry_parameter(strings,23,"/CONFIG/NET/hidden");
@@ -3736,6 +3746,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         fill();
         blocked=false;try{call4(0x3000,0x1060,0x1080,0x2000,3);}catch(const Fault&){blocked=true;}
         check(blocked&&bytes(0x2000,16)==std::string(16,'x'),"a RAM-cached string key stops");
+        check(call4(0x301c,21,0,16,0)==0x800d0004u&&call4(0x301c,21,0x2000,15,0)==0x800d000cu&&
+              call4(0x301c,22,0x2000,16,0)==0x800d000bu&&call4(0x301c,23,0x2000,16,0)==0x800d0015u&&
+              bytes(0x2000,16)==std::string(16,'x'),"system parameter string checks buffer, type and access before copying");
+        check(!call4(0x301c,21,0x2000,16,0xffffffffu)&&bytes(0x2000,3)==std::string("AB\0",3)&&bytes(0x2010,1)=="x",
+              "system parameter lookup copies from the current store using the user ABI");
+        fill();
         check(call4(0x3018,21,0,16,0)==0x800d0004u&&call4(0x3018,21,0x2000,15,0)==0x800d000cu&&
               call4(0x3018,22,0x2000,16,0)==0x800d000bu&&call4(0x3018,23,0x2000,16,0)==0x800d0015u&&
               bytes(0x2000,16)==std::string(16,'x'),"string utility NULL, size, type and access errors leave output alone");

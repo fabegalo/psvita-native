@@ -626,14 +626,17 @@ static uint32_t vfs_rename(Machine& m,Cpu& c,uint32_t nid,const std::string& fro
         if(handle.device==source.device&&(handle.key==old_key||handle.key.starts_with(old_key+'/')))handle.key=new_key+handle.key.substr(old_key.size());
     return 0;
 }
+// IoFileMgr 3.74 vfsOpen stores flags & 0x4103 for I/O (0x81008dae), and exFAT uses
+// flags & 3 for access (0x810091dc -> 0x81004020). After VOP_OPEN, IoFileMgr tests bit 16.
+// For system/root callers it clears the descriptor's survive-suspend bit (0x81008dee,
+// 0x81009050). Neither sysevent 0x401 nor process stop is dispatched yet.
+static constexpr uint32_t io_close_on_suspend=0x10000u;
 static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,uint32_t flags,uint32_t mode){
     // 0x81011ee8: without a device separator the path must start with '/'.
     if(!path.starts_with('/')&&path.find(':')==std::string::npos)return 0x80010016u;
     flags&=~0xf0000000u; // 0x81008b4c drops the top nibble silently
-    // 0x10000 (vfsOpen 0x81008dee) only clears the file's survive-suspend bit for system and root programs. That bit is
-    // consulted by the sysevent 0x401 and process-stop handlers, which this runtime never raises, so it changes nothing.
     // 0x4000 (buffering) and the other bits reach unaudited mount and cache rules.
-    if(flags&~0x10f03u)m.fault(c.r[15],nid,"open flag bits beyond access, APPEND, CREAT, TRUNC, EXCL and 0x10000 are not audited");
+    if(flags&~(io_close_on_suspend|0xf03u))m.fault(c.r[15],nid,"open flag bits beyond access, APPEND, CREAT, TRUNC, EXCL and 0x10000 are not audited");
     VfsPath target;
     if(auto error=parse_vfs_path(path,target))return error;
     if(auto error=unmounted_media(m,c,nid,target.device))return *error;
@@ -4497,7 +4500,8 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="sceRegMgrGetKeyStr"||n=="sceRegMgrSetKeyStr"||n=="sceRegMgrGetKeyBin"||
-            n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin"){
+            n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin"||
+            (n=="sceRegMgrSystemParamGetStr"&&im.library==0x0b351269u)){
         // D38 RegMgr 3.74 SDK syscalls (category, name, buffer, size): GetKeyStr 0x8100c908, SetKeyStr 0x8100c80c. System
         // programs only. Get: buffer, then names NULL 0x800d0004; category > 0xff 0x800d000a; name > 0x19 0x800d0014; size
         // clamped to 0x800; the user buffer is not copied in. Set: names NULL; the length limits; buffer NULL or size > 0x7c0
@@ -4507,7 +4511,9 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         // UtilityGetStr 0x8100deec -> 0x8100c354 and UtilityGetBin 0x8100dfa4 -> 0x8100c484 select
         // an enabled table path by ID. Both call the named core (0x810072d8 and 0x810076cc)
         // and copy from the shared pool (0x8100c42e and 0x8100c55e).
-        const bool utility=n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin";
+        // The 3.74 user SystemParamGetStr wrapper (0x8100d988) calls 0x8100c354 directly
+        // with r3=0 for copy-out. The other library exporting this NID has a different wrapper.
+        const bool by_id=n=="sceRegMgrUtilityGetStr"||n=="sceRegMgrUtilityGetBin"||n=="sceRegMgrSystemParamGetStr";
         const bool binary=n=="sceRegMgrGetKeyBin"||n=="sceRegMgrUtilityGetBin";
         auto terminated=[&](uint32_t address,unsigned capacity){
             for(unsigned i=0;i<capacity;i++){
@@ -4516,10 +4522,10 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
             return false;
         };
-        const uint32_t buffer=utility?r[1]:r[2],size=set?r[3]:std::min(utility?r[2]:r[3],0x800u);
+        const uint32_t buffer=by_id?r[1]:r[2],size=set?r[3]:std::min(by_id?r[2]:r[3],0x800u);
         std::string path;
         result=0;
-        if(utility){
+        if(by_id){
             const auto parameter=kernel_objects->registry_parameters.find(r[0]);
             if(parameter==kernel_objects->registry_parameters.end())fault(r[15],im.nid,"registry parameter has no verified firmware binding; explicit setting context is required");
             if(!is_system_program(*this,c,im.nid))fault(r[15],im.nid,"non-system utility registry caller permissions are not audited");
@@ -5010,7 +5016,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         }else{
             if(n=="_sceIoOpen")ptr(r[3],8);
             if(r[1]&0x702)result=0x8001001eu;
-            else if(r[1]!=1)fault(r[15],r[1],"unsupported system asset open flags");
+            else if(r[1]!=1&&r[1]!=(io_close_on_suspend|1u))fault(r[15],r[1],"unsupported system asset open flags");
             else if(file==files.end())result=0x80010002u;
             else{
                 auto owner=process_id(*this,c);

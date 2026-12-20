@@ -332,6 +332,22 @@ class BundleChecks(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'undefined internal register i0.x'):usse.primary_program(bad)
         self.assertIn('gxm.blocked.push_back({image0,"say \\"no\\""});', usse.blocked_source([(b'G', 'say "no"')]))
 
+    def test_linked_gxp_inventory_uses_content_across_private_address_spaces(self):
+        shared = fixture(0x190000, 4, 16, 4, transform())
+        unique = fixture(0x190000, 4, 16, 4, [PHASE, vmad((1, 0), (3, 0), 0b0011), EMIT])
+        def module_image(name, data):
+            segment = dict(address=0x81000000, offset=0, filesz=len(data))
+            return data, dict(name=name, sha256=hashlib.sha256(data).hexdigest(), segments=[segment])
+        parent = [module_image('shell', shared)]
+        child = [module_image('app', unique), module_image('common', shared)]
+        child[1][1]['segments'][0]['address'] = 0x82000000
+        self.assertEqual([x[0] for x in psvn.shader_inventory(parent, None)], [shared])
+        programs = list(psvn.shader_inventory(parent, ({}, child, {}, {}, {})))
+        self.assertEqual([(name, record['address'], data) for data, record, name in programs],
+                         [('shell', 0x81000000, shared), ('app', 0x81000000, unique)])
+        with self.assertRaisesRegex(usse.ShaderError, 'undefined internal register'):
+            usse.generate(programs[1][0])
+
     def test_audited_velf_bit_27_preserves_original_flags_and_relocations(self):
         data,info=self.root(imports=(0x123,3));dependency=bytearray(module(0x123,3))
         struct.pack_into('<I',dependency,52+24,0x08000005)

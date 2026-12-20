@@ -1578,6 +1578,16 @@ def verify_prepared_artifact(receipt,artifact,identity):
         raise ContentError('native artifact integrity mismatch')
 
 
+def shader_inventory(modules,linked):
+    # Linked processes share the offline program catalog, not virtual addresses.
+    # Scan each module in its own mapping and deduplicate by complete GXP bytes.
+    images=[*modules,*linked[1]] if linked else modules
+    names={}
+    for _,m in images:names.setdefault(m['sha256'],m['name'])
+    for data,record in usse.discover(images):
+        yield data,record,names[record['module']]
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
     parameters,inhibit,systems=image_lifecycle(modules)
@@ -1664,10 +1674,9 @@ def prepare(args,elf,info):
             (folder/(shader_sources[symbol]+'.cpp')).write_text(source,encoding='utf-8')
     # Every GXP image in the prepared modules is lowered now, so a draw never waits
     # for another preparation pass. Images that stop keep their reason for the run.
-    names={m['sha256']:m['name'] for _,m in modules}
     blocked=[];report=[]
-    for data,record in usse.discover(modules):
-        where=f'{record["address"]:#010x} {names[record["module"]]} {record["sha256"]}'
+    for data,record,module_name in shader_inventory(modules,linked):
+        where=f'{record["address"]:#010x} {module_name} {record["sha256"]}'
         try:symbol,source=usse.generate(data)
         except usse.ShaderError as exc:
             blocked.append((data,str(exc)));report.append(f'blocked {where} {exc}');continue

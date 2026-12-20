@@ -501,6 +501,32 @@ int main(){try{
     pack.r[15]=0x15ed;stopped=false;
     try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("odd VMULL.P8 destination executed");
+    for(uint32_t start:{0x15f1u,0x1624u}){
+        Cpu sums;sums.r[15]=start;sums.fpscr=0x8000000;auto& v=sums.v;
+        v[32]=0x7f80ff01;v[33]=0x807f0000;v[62]=0x7f7f00ff;v[63]=0xff800000;
+        v[0]=0xff804002;v[1]=0x0a090807;v[2]=0xffff0203;v[3]=0x01010101;v[12]=~0u;
+        v[34]=0xffff8001;v[35]=0x01020304;v[40]=0xabcdefef;v[41]=255;
+        v[42]=0x01020304;v[43]=~0u;v[44]=0x5977fffc;v[45]=~0u;v[47]=0xff00ff00;
+        // For both accumulators, the low D contains {3,2,7,5} and the
+        // high D contains {7,5,65535,65535}. Read both before changing Qd.
+        v[48]=v[56]=0x20003;v[49]=v[50]=v[57]=v[58]=0x50007;v[51]=v[59]=~0u;
+        v[52]=0x12345678;v[53]=0xabcdef01;v[54]=0x98765432;v[55]=0xdeadbeef;
+        v[60]=~0u;v[61]=1;
+        reachable_code(reached,sums,12);
+        if(v[32]!=0xff0000ff||v[33]!=0x00ffffff)throw Fault("VCGE.S8 signed boundaries and equality");
+        if(v[0]!=0x800006||v[1]!=0xfe017f80||v[2]!=0x80007||v[3]!=0xa0009)throw Fault("overlapping VMULL.U8");
+        if(v[12]!=0x85||v[13]!=0x17d81||v[14]!=15||v[15]!=19||v[34]!=0x1fe0081||v[35]!=0x30007||
+           v[36]!=0x27f||v[37]!=10)throw Fault("pairwise widening sums and modular accumulation");
+        if(v[38]!=0xfff1fff1||v[39]!=0xfff1fff1||v[40]!=0xabcdef0f||v[41]!=31)throw Fault("VMVN.I16 and VBIC.I32");
+        if(v[44]!=0x597a0000||v[45]!=1||v[46]!=0xff00ff||v[47]!=~0u)throw Fault("VADDW.U8 lane carries");
+        if(v[48]!=0x20018||v[49]!=0x50011||v[50]!=0xc0000||v[51]!=0x4fffa||
+           v[56]!=0x1ffee||v[57]!=0x4fffd||v[58]!=0xfffe000e||v[59]!=0xfffb0004)throw Fault("overlapping unsigned multiply accumulates");
+        if(v[54]!=0xabcd1234||v[55]!=0xdead9876||v[60]||v[61]!=0x7eff00ff||sums.fpscr!=0x8000000)
+            throw Fault("VSHRN and VPADD read both inputs before writing");
+    }
+    pack.r[15]=0x1659;stopped=false;
+    try{reachable_code(reached,pack,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("odd VMULL.U8 destination executed");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

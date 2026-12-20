@@ -497,3 +497,24 @@ vext_thumb:
     vector_lanes
 .thumb
     .inst.w 0xefc13e29 // invalid: odd destination for VMULL.P8
+.macro vector_sums
+    vcge.s8 d16, d16, d31
+    vmull.u8 q0, d0, d1
+    vpadal.u16 q3, q0
+    vpaddl.u8 d17, d17
+    vpaddl.u16 d18, d17
+    vmvn.i16 d19, #0xe
+    vbic.i32 d20, #0xe0
+    vaddw.u8 q11, q11, d21
+    vmlal.u16 q12, d24, d25
+    vshrn.i32 d27, q13, #16
+    vmlsl.u16 q14, d28, d29
+    vpadd.i32 d30, d30, d31
+    bx lr
+.endm
+    vector_sums
+.balign 4
+.arm
+    vector_sums
+.thumb
+    .inst.w 0xff801caf // invalid: odd destination for VMULL.U8

@@ -401,6 +401,52 @@ static std::string emit(const arm_insn& i) {
                 "c.v["+lit(2*d)+"+j]=(a&65535u)|(b<<16);c.v["+lit(2*m)+"+j]=(a>>16)|(b&0xffff0000u);}}";
         }
         auto dword=[&](unsigned reg){return "(uint64_t(c.v["+lit(2*reg)+"])|(uint64_t(c.v["+lit(2*reg+1)+"])<<32))";};
+        // ARMv7 Advanced SIMD. VCGE.S8 compares the bytes independently.
+        if((w&0xffb00f10u)==(thumb?0xef000310u:0xf2000310u)){
+            if(lanes==4&&((d|n|m)&1))throw std::runtime_error("invalid VCGE.S8 quad group");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++){uint32_t a=c.v["+lit(2*n)+"+j]^0x80808080u,b=c.v["+lit(2*m)+"+j]^0x80808080u,out=0;"
+                "for(unsigned k=0;k<32;k+=8)if(uint8_t(a>>k)>=uint8_t(b>>k))out|=255u<<k;c.v["+lit(2*d)+"+j]=out;}}";
+        }
+        // VPADDL.U8/U16 and VPADAL.U16. A byte pair sums to at most 510,
+        // so the packed halfwords cannot carry into the adjacent result.
+        bool add_pairs8=permute==(thumb?0xffb00280u:0xf3b00280u);
+        bool accumulate_pairs16=permute==(thumb?0xffb40680u:0xf3b40680u);
+        if(add_pairs8||accumulate_pairs16||permute==(thumb?0xffb40280u:0xf3b40280u)){
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid pairwise widening group");
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++){uint32_t x=c.v["+lit(2*m)+"+j];c.v["+lit(2*d)+"+j]"+
+                (accumulate_pairs16?"+=":"=")+(add_pairs8?"(x&0x00ff00ffu)+((x>>8)&0x00ff00ffu)":"(x&65535u)+(x>>16)")+";}}";
+        }
+        // VMULL.U8 and VADDW.U8. Snapshot all narrow sources before
+        // writing an overlapping Qd. Each halfword of VADDW wraps separately.
+        const auto wide_form=w&0xffb00f50u;
+        bool addw=wide_form==(thumb?0xff800100u:0xf3800100u);
+        if(addw||wide_form==(thumb?0xff800c00u:0xf3800c00u)){
+            if((d&1)||(addw&&(n&1)))throw std::runtime_error("invalid NEON widening group");
+            std::string code="{uint64_t x="+dword(m)+";";
+            if(!addw)code+="uint64_t y="+dword(n)+";";
+            code+="for(unsigned j=0;j<4;j++){uint32_t lo=x&255u,hi=(x>>8)&255u;x>>=16;";
+            if(addw)code+="uint32_t a=c.v["+lit(2*n)+"+j];lo=(lo+a)&65535u;hi+=a>>16;";
+            else code+="lo*=y&255u;hi*=(y>>8)&255u;y>>=16;";
+            return code+"c.v["+lit(2*d)+"+j]=lo|(hi<<16);}}";
+        }
+        // VMLAL.U16 and VMLSL.U16 accumulate modular 32-bit products.
+        bool subtract=wide_form==(thumb?0xff900a00u:0xf3900a00u);
+        if(subtract||wide_form==(thumb?0xff900800u:0xf3900800u)){
+            if(d&1)throw std::runtime_error("invalid multiply-long destination");
+            return "{uint64_t a="+dword(n)+",b="+dword(m)+";for(unsigned j=0;j<4;j++){c.v["+lit(2*d)+"+j]"+
+                (subtract?"-=":"+=")+"uint32_t(a&65535u)*uint32_t(b&65535u);a>>=16;b>>=16;}}";
+        }
+        // VSHRN.I32 narrows four words into Dd without rounding.
+        if((w&0xffb00fd0u)==(thumb?0xef900810u:0xf2900810u)){
+            if(m&1)throw std::runtime_error("invalid VSHRN.I32 source");
+            auto shift=lit(32-(h&31));
+            return "{uint32_t out[2];for(unsigned j=0;j<2;j++)out[j]=((c.v["+lit(2*m)+"+2*j]>>"+shift+")&65535u)|"
+                "((c.v["+lit(2*m+1)+"+2*j]>>"+shift+")<<16);c.v["+lit(2*d)+"]=out[0];c.v["+lit(2*d+1)+"]=out[1];}";
+        }
+        if(wide_form==(thumb?0xef200b10u:0xf2200b10u)){
+            return "{uint32_t a=c.v["+lit(2*n)+"]+c.v["+lit(2*n+1)+"],b=c.v["+lit(2*m)+"]+c.v["+lit(2*m+1)+"];"
+                "c.v["+lit(2*d)+"]=a;c.v["+lit(2*d+1)+"]=b;}";
+        }
         // VMULL.P8 widens eight polynomial products with XOR accumulation.
         if((w&0xffb00f50u)==(thumb?0xef800e00u:0xf2800e00u)){
             if(d&1)throw std::runtime_error("invalid VMULL.P8 destination");
@@ -424,11 +470,15 @@ static std::string emit(const arm_insn& i) {
             for(unsigned j=0;j<lanes/2;j++)code+="{uint64_t x="+dword(n+j)+"+"+dword(m+j)+";c.v["+lit(2*d+2*j)+"]=uint32_t(x);c.v["+lit(2*d+2*j+1)+"]=uint32_t(x>>32);}";
             return code+"}";
         }
-        // VORR.I32 modified immediate, cmode 0xx1.
-        if((w&(thumb?0xefb809b0u:0xfeb809b0u))==(thumb?0xef800110u:0xf2800110u)){
-            if(lanes==4&&(d&1))throw std::runtime_error("invalid VORR register group");
-            unsigned imm=(((w>>(thumb?28:24))&1)<<7)|((h&7)<<4)|(w&15);
-            return "{for(unsigned j=0;j<"+lit(lanes)+";j++)c.v["+lit(2*d)+"+j]|="+lit(imm<<(((w>>9)&3)*8))+";}";
+        // VORR/VBIC.I32 (cmode 0xx1) and VMVN.I16 (cmode 10x0).
+        bool invert=(w&(thumb?0xefb80db0u:0xfeb80db0u))==(thumb?0xef800830u:0xf2800830u);
+        if(invert||(w&(thumb?0xefb80990u:0xfeb80990u))==(thumb?0xef800110u:0xf2800110u)){
+            if(lanes==4&&(d&1))throw std::runtime_error("invalid modified immediate register group");
+            uint32_t value=(((w>>(thumb?28:24))&1)<<7)|((h&7)<<4)|(w&15);
+            value<<=((w>>9)&3)*8;
+            if(invert)value|=value<<16;
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++)c.v["+lit(2*d)+"+j]"+(invert?"=":w&32?"&=":"|=")+
+                lit(w&32?~value:value)+";}";
         }
         if((w&0xffbf0f90u)==(thumb?0xffb80000u:0xf3b80000u)){
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VREV64.32 quad group");

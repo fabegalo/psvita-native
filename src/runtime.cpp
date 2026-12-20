@@ -767,6 +767,38 @@ static bool has_other_applications(const KernelObjects& k){
     return std::any_of(k.applications.begin()+1,k.applications.end(),[](const auto& app){return app.has_value();})||
            std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](const auto& app){return app.has_value();});
 }
+// AppMgr 3.74 0x81002ff8 uses the full ID to reject stale handles after indexing.
+// Negative selectors go through 0x81002bd8 instead, over the same 20 slots.
+static std::optional<size_t> application_slot(Machine& m,Cpu& c,uint32_t id){
+    const auto& k=*m.kernel_objects;const auto& apps=k.applications;
+    const auto selector=int32_t(id);
+    if(selector>=0){
+        const auto index=size_t((int32_t(id&0xfff)-2)>>1);
+        if(index<apps.size()&&apps[index]&&apps[index]->id==id)return index;
+        return {};
+    }
+    if(selector==-1)return {};
+    if(selector==-2||selector<-6){
+        const auto pid=selector==-2?int(process_id(m,c)):selector;
+        for(size_t i=0;i<apps.size();i++)if(apps[i]&&apps[i]->pid==pid)return i;
+        return {};
+    }
+    const bool shell=apps[0]&&apps[0]->pid>=0&&(apps[0]->pid&1)&&k.shell_pid==apps[0]->pid;
+    for(size_t i=shell?1:0;i<apps.size();i++){
+        if(!apps[i]||apps[i]->pid==-1)continue;
+        const auto& app=*apps[i];
+        if(selector==-3){
+            if(app.pid>=0&&(app.pid&1)&&(app.type&0xff0)!=0x800)
+                m.fault(c.r[15],id,"AppMgr selector requires the application's +0x138 field");
+        }else if((app.type&0xf)==2){
+            if(selector==-5)m.fault(c.r[15],id,"AppMgr selector requires the application's +0x138 field");
+            return i;
+        }
+    }
+    // Only -5 and -6 fall back to the registered shell. -4 never selects it.
+    if(shell&&(selector==-5||selector==-6))return 0;
+    return {};
+}
 // AppMgr 3.74 0x81002a6c over the shell slot after module-init reset 0x81002968 and declaration
 // 0x8100320c. Fields the reset zeroes and no implemented service changes stay zero: +0x40 rests on
 // +0x1ba4 because +0x1ba8 and +0x1bac reset to 2, and the running-list copy +0x50 is entry +0x3c,
@@ -4575,18 +4607,23 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             std::memcpy(ptr(r[1],128,true),status.data(),128);
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0x332c9d98u){
+        // sceAppMgrGetAppIdByAppId, 3.74 0x81010314: a miss is -1, not an AppMgr error.
+        const auto& k=*kernel_objects;
+        if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
+        else if(auto slot=application_slot(*this,c,r[0]))result=k.applications[*slot]->id;
+        else result=~0u;
+    }
     else if(n=="_sceAppMgrGetStatusByAppId"){
         // AppMgr 3.74 0x81035460 -> 0x810105c0: system programs only (0x8080201f), a null buffer
         // 0x80802016; slot ((id & 0xfff) - 2) >> 1 within 0..0x13 must hold that id (0x81002ff8),
         // otherwise 0x80802012; then 0x81002a6c. The wrapper zeroes 0x80 bytes and copies them out
         // whenever the buffer is not null.
         std::array<uint8_t,128> status{};
-        if(int32_t(r[0])<0)fault(r[15],im.nid,"negative application id lookup 0x81002bd8 is not audited");
-        const int32_t slot=(int32_t(r[0]&0xfff)-2)>>1;auto& k=*kernel_objects;
         if(!is_system_program(*this,c,im.nid))result=0x8080201fu;
         else if(!r[1])result=0x80802016u;
-        else if(slot<0||slot>0x13||!k.applications[size_t(slot)]||k.applications[size_t(slot)]->id!=r[0])result=0x80802012u;
-        else application_status(*this,c,im.nid,size_t(slot),status);
+        else if(auto slot=application_slot(*this,c,r[0]))application_status(*this,c,im.nid,*slot,status);
+        else result=0x80802012u;
         if(r[1])std::memcpy(ptr(r[1],128,true),status.data(),128);
     }
     else return false;

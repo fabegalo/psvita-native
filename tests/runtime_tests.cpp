@@ -1365,6 +1365,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"main"};k.shell_pid=1;
         check(by_id(0x1002,0x1500)==0&&ipc.read(0x1530,4)==0x1002&&ipc.read(0x1534,4)==1&&ipc.string(0x150c)=="main"&&by_id(0x2002,0x1500)==0x80802012u,
               "the shell slot reports its status and other ids do not match it");
+        check(!by_id(uint32_t(-2),0x1500)&&ipc.read(0x1530,4)==0x1002&&by_id(uint32_t(-4),0x1500)==0x80802012u&&
+              !ipc.read(0x1530,4),"status resolves the caller and clears output when the non-shell slot is absent");
         k.applications[0].reset();k.shell_pid.reset();owner.capability=saved;
     }
     {
@@ -1932,10 +1934,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability.emplace();
         check(!app_call(crashed,uint32_t(*apps.shell_pid))&&!app_call(crashed,77)&&!app_call(crashed,0xffffffffu),"a running shell and other pids are not a crashed shell");
         (*capability)[0]=0x40;
+        auto resolve=[&](int id){return app_call(0x332c9d98u,uint32_t(id));};
+        check(resolve(0x1002)==0x1002&&resolve(0x2002)==~0u&&resolve(0)==~0u&&resolve(42)==~0u,
+              "direct lookup requires a matching full ID within the slot table");
+        check(resolve(-1)==~0u&&resolve(-2)==0x1002&&resolve(-3)==~0u&&resolve(-4)==~0u&&resolve(-5)==0x1002&&resolve(-6)==0x1002,
+              "only designated aliases fall back to the sole shell");
+        apps.applications[1]=KernelObjects::Application{0x1004,0x11,3,"other",{}};
+        apps.applications[2]=KernelObjects::Application{0x1006,0x12,5,"target",{}};
+        check(resolve(-4)==0x1006&&resolve(-6)==0x1006&&resolve(0x1004)==0x1004,"non-shell selectors scan by type in table order");
+        blocked=false;try{resolve(-5);}catch(const Fault&){blocked=true;}
+        check(blocked,"unknown application metadata cannot silently select the shell");
+        apps.applications[1].reset();apps.applications[2].reset();
         constexpr uint32_t bgm=0x3f7b9bb5;
         std::memset(ipc.ptr(0x1500,33,true),0xaa,33);
         auto& auth=apps.processes.at(1).auth_id;
         auth=0x2800000000000002ull;
+        check(resolve(-2)==0x8080201fu,"application ID lookup requires shell authority");
         check(app_call(bgm,0)==0x80802016u&&ipc.read(0x1500,1)==0xaa,"null BGM output fails before shell authorization");
         check(app_call(bgm,0x1500)==0x8080201fu&&ipc.read(0x1500,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
               "denied BGM query copies a cleared 32-byte temporary");

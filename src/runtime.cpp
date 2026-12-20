@@ -2820,11 +2820,12 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="_sceRtcGetCurrentNetworkTick"||n=="_sceRtcGetCurrentDebugNetworkTick"||
-            n=="_sceRtcGetCurrentRetainedNetworkTick"){
+            n=="_sceRtcGetCurrentRetainedNetworkTick"||n=="_sceRtcGetCurrentAdNetworkTick"){
         // RTC 3.74: the ordinary (0x81001be0) and retained (0x81006984 -> 0x810067c0 ->
         // 0x81001d08) getters share the network valid bit at +0x78. Debug (0x81001ca0)
         // checks +0xf0. Module start clears both and the VshBridge setters are unsupported.
-        // The wrappers copy out the 1980 tick even on the unsynchronised error.
+        // Ad (0x810068dc -> 0x810067c8 -> 0x81001d70) can try debug first, then ordinary.
+        // All wrappers copy out the 1980 tick even on the unsynchronised error.
         if(!r[0])result=0x80251001u;
         else{ptr(r[0],8,true);write(r[0],0xb3a14000u,4);write(r[0]+4,0x00dddef8u,4);result=0x80251002u;}
     }

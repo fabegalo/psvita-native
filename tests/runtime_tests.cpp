@@ -3075,6 +3075,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     model_cpu.r[15]=0x30fc;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
     check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
           "retained network time stays unsynchronised even with a running local clock");
+    model_query.imports.emplace(0x31ac,Import{0x31ac,0x3503487e,0x76efa8fe,"_sceRtcGetCurrentAdNetworkTick"});
+    model_cpu.r[15]=0x31ac;model_cpu.r[0]=0;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251001u,"Ad network tick rejects a null output");
+    model_query.write(0x6210,~0u,4);model_query.write(0x6214,~0u,4);model_query.write(0x6218,0xa5,1);
+    model_cpu.r[15]=0x31ac;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull&&
+          model_query.read(0x6218,1)==0xa5,"Ad copies only the 1980 tick when neither network clock has been set");
     model_query.imports.emplace(0x30bc,Import{0x30bc,0x3503487e,0x0fc8ac41,"_sceRtcConvertLocalTimeToUtc"});
     auto to_utc=[&](uint32_t local,uint32_t utc){model_cpu.r[15]=0x30bc;model_cpu.r[0]=local;model_cpu.r[1]=utc;model_query.service(model_cpu);return model_cpu.r[0];};
     auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};

@@ -182,6 +182,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 m.map(0x5000,4096,6);m.write(0x5000,0x1234,4);
                 m.blocks.emplace(45,std::pair{0x5000u,4096u});
                 k.named_blocks.emplace("published",KernelObjects::NamedBlock{45,1,0x30,{}});
+                k.lwconds.emplace(0x1c00,KernelObjects::LwCond{"parent",0,0x1400,42,0x41ab});
                 k.rtc_base_tick=0x100000000ull;
                 k.registry_parameters.emplace(42,"/TEST/profile");
                 k.registry.emplace("/TEST/profile",12);
@@ -236,6 +237,41 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           machine.modules.at(4).state==ModuleState::started&&machine.modules.at(4).references==1&&
                           k.system_modules.at(0x80000008).references==1&&k.module_starts.empty(),
                           "demand module releases its caller only after returning status in the child");
+                    const auto& plugin=machine.modules.at(5);
+                    if(plugin.state==ModuleState::mapped){
+                        constexpr char path[]="vs0:/sys/external/plugin.suprx";
+                        std::memcpy(machine.ptr(0x1d00,sizeof(path),true),path,sizeof(path));
+                        machine.write(0x1d40,4,4);
+                        cpu.r[0]=0x1d00;cpu.r[1]=0;cpu.r[2]=0x1d40;cpu.r[15]=0x3450;
+                        check(machine.service(cpu)&&int(cpu.r[0])==plugin.uid&&plugin.state==ModuleState::loaded&&
+                              !plugin.instructions&&k.module_loader_process.at(5)==k.memory_process,
+                              "loading an inventory path with a root separator assigns a local UID without starting");
+                        machine.write(0x1d58,0x1d60,4);
+                        cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x1d50;cpu.r[14]=0x3003;cpu.r[15]=0x3454;
+                        check(machine.service(cpu)&&plugin.state==ModuleState::starting&&
+                              machine.threads.at(machine.current).state==Thread::waiting,"separate module start waits");
+                        cpu.instructions++;return;
+                    }
+                    check(plugin.state==ModuleState::started&&plugin.instructions==1&&!machine.read(0x1d60,4),
+                          "the caller resumes after the plugin returned to its own LibKernel");
+                    cpu.r[0]=4;cpu.r[15]=0x3458;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.modules.at(4).references==3&&plugin.references==2&&
+                          k.system_modules.at(4).references==1,"a public module list retains shared dependencies in order");
+                    cpu.r[0]=4;cpu.r[15]=0x3458;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.modules.at(4).references==3&&plugin.references==2&&
+                          k.system_modules.at(4).references==2,"a second load retains only the public ID");
+                    for(auto id:{0x80000008u,0xc0000008u}){
+                        cpu.r[0]=id;cpu.r[15]=0x3458;
+                        bool blocked=false;try{machine.service(cpu);}catch(const Fault&){blocked=true;}
+                        check(blocked&&k.system_modules.at(0x80000008).references==1,"an internal ID cannot use the public loader");
+                    }
+                    const auto waiter=int(machine.read(0x1c40,4));
+                    check(machine.threads.at(waiter).state==Thread::waiting&&k.lw_waiters.at(waiter).mutex_work==0x1400&&
+                          !machine.read(0x1400,4),"waiting releases the child's private mutex");
+                    cpu.r[0]=0x1c00;cpu.r[15]=0x342c;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.threads.at(waiter).state==Thread::ready&&
+                          k.lw_waiters.empty()&&machine.read(0x1400,4)==uint32_t(waiter)&&machine.read(0x1408,4)==1,
+                          "signal reacquires the private mutex before resuming the user thread");
                     cpu.instructions++;machine.running=false;return;
                 }
                 check(k.path_launch&&k.applications[1]->main_started&&machine.current==k.processes.at(k.memory_process).main_thread&&
@@ -396,11 +432,41 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     auto& demand=g.modules.back();demand.dependency=true;demand.code_base=0x3400;demand.code_size=4;
                     demand.execute=[](Machine& machine,Cpu& cpu,unsigned){
                         const auto& k=*machine.kernel_objects;
+                        if(cpu.r[15]==0x3403){
+                            check(k.processes.at(k.memory_process).ordinary_threads.contains(machine.current)&&
+                                  machine.threads.at(machine.current).stack_size==4096&&!cpu.r[0]&&!cpu.r[1],
+                                  "ordinary user worker starts with its own page and no arguments");
+                            cpu.r[0]=0x1400;cpu.r[1]=1;cpu.r[2]=0;cpu.r[15]=0x3434;
+                            check(machine.service(cpu)&&!cpu.r[0],"user thread locks child work area");
+                            cpu.r[0]=0x1c00;cpu.r[1]=0;cpu.r[15]=0x3438;
+                            check(machine.service(cpu)&&!cpu.r[0],"user thread waits on local condition");
+                            cpu.instructions++;return;
+                        }
                         check(k.memory_process!=1&&k.thread_process.at(machine.current)==k.memory_process&&
                               machine.modules.at(4).state==ModuleState::starting&&cpu.r[0]==24&&cpu.r[1]==cpu.r[13]&&
                               machine.threads.at(machine.current).stack_size==0x4000&&machine.read(cpu.r[1],4)==0x6543210&&
                               machine.read(cpu.r[1]+20,4)==0x1234567,"system module worker receives its own argument copy");
                         machine.write(cpu.r[1],0,4);
+                        machine.write(0x1c00,0x41ab,4);
+                        cpu.r[0]=0x1c00;cpu.r[15]=0x342c;
+                        check(machine.service(cpu)&&cpu.r[0]==0xc00281c1u,"copied Shell condition UID is foreign");
+                        auto create=[&](){
+                            machine.write(0x1c20,0x1400,4);
+                            cpu.r[0]=0x1c00;cpu.r[1]=0x1308;cpu.r[2]=0x2000;cpu.r[3]=0x1c20;cpu.r[15]=0x3428;
+                            check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1c04,4)==uint32_t(machine.lwmutexes.at(0x1400)),
+                                  "condition belongs to the caller's private mutex");
+                        };
+                        create();cpu.r[0]=0x1c00;cpu.r[15]=0x342c;
+                        check(machine.service(cpu)&&!cpu.r[0],"signal a local condition with no waiters");
+                        cpu.r[0]=0x1c00;cpu.r[15]=0x3430;
+                        check(machine.service(cpu)&&!cpu.r[0]&&k.lwconds.empty(),"delete the local condition only");
+                        create();
+                        machine.write(0x1c30,24,4);machine.write(0x1c34,4096,4);
+                        cpu.r[0]=0x1308;cpu.r[1]=0x3403;cpu.r[2]=0x100000e0;cpu.r[3]=0x1c30;cpu.r[15]=0x3284;
+                        check(machine.service(cpu)&&int(cpu.r[0])>0&&machine.threads.at(int(cpu.r[0])).state==Thread::dormant,
+                              "create a normal user thread after preload");
+                        machine.write(0x1c40,cpu.r[0],4);cpu.r[1]=0;cpu.r[2]=0;cpu.r[15]=0x3288;
+                        check(machine.service(cpu)&&!cpu.r[0],"request child user worker startup");
                         const auto published=k.named_blocks.size(),allocated=machine.blocks.size();
                         cpu.r[15]=0x3294;cpu.r[0]=0;cpu.r[1]=0x0c20d060u;cpu.r[2]=0x3000;cpu.r[3]=0x1b00;
                         bool rejected=false;try{machine.service(cpu);}catch(const Fault&){rejected=true;}
@@ -425,6 +491,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         permission=0;
                         check(query(0x3424,2)==0x80010058u,"VshBridge checks child capability separately");
                         permission=0x40;
+                        check(!query(0x345c,14)&&query(0x345c,16)==0x80010016u&&
+                              k.io_thread_priorities.at(machine.current)==14,"worker I/O priority is thread-local and bounded");
+                        machine.write(0x1d70,0x12345678,4);
+                        cpu.r[0]=0xffffffffu;cpu.r[1]=0x14;cpu.r[2]=0x1d70;cpu.r[3]=3;cpu.r[15]=0x3460;
+                        check(machine.service(cpu)&&cpu.r[0]==uint32_t(-22)&&machine.read(0x1d70,4)==0x12345678,
+                              "network bootstrap refuses a short output");
+                        cpu.r[0]=0xffffffffu;cpu.r[3]=4;cpu.r[15]=0x3460;
+                        check(machine.service(cpu)&&!cpu.r[0],"libnet bootstrap runs in the child image");
+                        cpu.r[0]=0xffffffffu;cpu.r[1]=0x20000020;cpu.r[15]=0x3460;
+                        bool denied=false;try{machine.service(cpu);}catch(const Fault&){denied=true;}
+                        check(denied,"libnet seed does not grant other network controls");
+                        auto call=[&](uint32_t stub,uint32_t a,uint32_t b=0,uint32_t c=0,uint32_t d=0){
+                            cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c;cpu.r[3]=d;cpu.r[15]=stub;
+                            check(machine.service(cpu),"child service binding");return cpu.r[0];
+                        };
+                        const auto flag=call(0x3244,0x1520,0,2);
+                        machine.write(0x1e00,0x1e10,4);
+                        check(!call(0x3464,flag,1)&&!call(0x3468,flag,1,5,0x1e00)&&machine.read(0x1e10,4)==3&&
+                              call(0x346c,flag,1,1,0x1e10)==0x800280e3u&&machine.read(0x1e10,4)==2,
+                              "wait reports pre-clear pattern and poll reports remaining bits in child memory");
+                        check(!call(0x3470,flag,0)&&!call(0x3474,flag)&&call(0x3464,flag,1)==0xc00280e1u,
+                              "deleted event flags no longer signal");
+                        check(!call(0x348c,0)&&k.gcauth_adhoc_bb224.has_value()&&!call(0x348c,0),
+                              "NetCtl reuses the console's existing kernel context");
+                        const auto fd=call(0x3478,0x1520,2,6);
+                        check(fd<128&&int(k.net.sockets.at(int(fd)).owner)==k.memory_process&&call(0x347c,0)==1&&
+                              call(0x3480,fd,0x802450c9u,0)==uint32_t(-14)&&!call(0x3484,fd)&&
+                              !call(0x3488,fd)&&call(0x3488,fd)==uint32_t(-9),
+                              "the process owns its full-game socket and sees the console loopback");
 #ifdef _WIN32
                         cpu.r[15]=0x3408;check(machine.service(cpu)&&cpu.r[0],"child stdout registered");
                         const auto out=cpu.r[0];machine.write(0x1a40,out,4);
@@ -436,11 +531,44 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         check(machine.service(cpu),"demand module exits through the same child LibKernel");
                     };
                     register_module_path(g,4,"vs0:sys/external/demand.suprx",true);
+                    g.modules.push_back(Module{"plugin",0x3501,{}});
+                    auto& plugin=g.modules.back();plugin.dependency=true;plugin.code_base=0x3500;plugin.code_size=4;
+                    plugin.execute=[](Machine& machine,Cpu& cpu,unsigned){
+                        check(!cpu.r[0]&&!cpu.r[1]&&machine.modules.at(5).state==ModuleState::starting,
+                              "a separately started plugin receives only its own arguments");
+                        cpu.instructions++;cpu.r[15]=0x3214;check(machine.service(cpu),"plugin thread exit");
+                    };
+                    bool collision=false;try{register_module_path(g,5,"vs0:/sys/external/demand.suprx",true);}
+                    catch(const Fault&){collision=true;}
+                    check(collision,"alternate device root syntax cannot register a second provider");
+                    register_module_path(g,5,"vs0:sys/external/plugin.suprx",true);
+                    g.imports.emplace(0x3450,Import{0x3450,0xeaed1616,0xb4c5ef9e,"_sceKernelLoadModule"});
+                    g.imports.emplace(0x3454,Import{0x3454,0xeaed1616,0x72cd301f,"_sceKernelStartModule"});
+                    g.imports.emplace(0x345c,Import{0x345c,0xf2ff276e,0xb9c9c9cf,"sceIoSetThreadDefaultPriorityForSystem"});
+                    g.imports.emplace(0x3464,Import{0x3464,0x859a24b1,0xec94dff7,"sceKernelSetEventFlag"});
+                    g.imports.emplace(0x3468,Import{0x3468,0x859a24b1,0xfce2f728,"_sceKernelWaitEventFlag"});
+                    g.imports.emplace(0x346c,Import{0x346c,0x859a24b1,0xdab1b1c8,"_sceKernelPollEventFlag"});
+                    g.imports.emplace(0x3470,Import{0x3470,0x859a24b1,0x4cb87ca7,"sceKernelClearEventFlag"});
+                    g.imports.emplace(0x3474,Import{0x3474,0x859a24b1,0x5840162c,"sceKernelDeleteEventFlag"});
+                    g.imports.emplace(0x3478,Import{0x3478,0x2cbed2c6,0x81a120be,"sceNetSyscallSocket"});
+                    g.imports.emplace(0x347c,Import{0x347c,0x2cbed2c6,0x878274ce,"sceNetSyscallGetIfList"});
+                    g.imports.emplace(0x3480,Import{0x3480,0x2cbed2c6,0x310f0725,"sceNetSyscallIoctl"});
+                    g.imports.emplace(0x3484,Import{0x3484,0x2cbed2c6,0x8c3fbc87,"sceNetSyscallIcmConnect"});
+                    g.imports.emplace(0x3488,Import{0x3488,0x2cbed2c6,0x1ebc2e28,"sceNetSyscallClose"});
+                    g.imports.emplace(0x348c,Import{0x348c,0x7b13bcf7,0x5ab126a7,"_sceSblGcAuthMgrAdhocBB224Init"});
+                    g.imports.emplace(0x3460,Import{0x3460,0x2cbed2c6,0xea0c1b71,"sceNetSyscallControl"});
+                    g.imports.emplace(0x3458,Import{0x3458,0x03fcf19d,0x79a0160a,"sceSysmoduleLoadModule"});
+                    const uint32_t shared[]={4,5,4};register_system_module(g,4,1,shared,3);
                     const uint32_t list[]={4};register_system_module(g,0x80000008,0x42,list,1);
                     g.imports.emplace(0x3414,Import{0x3414,0x0b351269,0x347c1bdb,"sceRegMgrSystemParamGetInt"});
                     g.imports.emplace(0x3418,Import{0x3418,0x3503487e,0x247ee33b,"_sceRtcGetCurrentTick"});
                     g.imports.emplace(0x341c,Import{0x341c,0x37fe725a,0xa2cb322f,"sceKernelGetModelForCDialog"});
                     g.imports.emplace(0x3420,Import{0x3420,0x8af17416,0x5f22e192,"sceAppMgrIsNonGameProgram"});
+                    g.imports.emplace(0x3434,Import{0x3434,0x859a24b1,0x9c572180,"_sceKernelLockLwMutex"});
+                    g.imports.emplace(0x3438,Import{0x3438,0x859a24b1,0x18c65756,"_sceKernelWaitLwCond"});
+                    g.imports.emplace(0x3428,Import{0x3428,0x859a24b1,0x940b9ebe,"_sceKernelCreateLwCond"});
+                    g.imports.emplace(0x342c,Import{0x342c,0x859a24b1,0xc37f6983,"_sceKernelSignalLwCond"});
+                    g.imports.emplace(0x3430,Import{0x3430,0x859a24b1,0x75fcf058,"_sceKernelDeleteLwCond"});
                     g.imports.emplace(0x3424,Import{0x3424,0x35c5acd4,0x9b38eaec,"vshKernelCheckModelCapability"});
                     g.imports.emplace(0x3408,Import{0x3408,0x2dd91812,0xe5aa625c,"sceKernelGetStdout"});
                     g.imports.emplace(0x340c,Import{0x340c,0x2dd91812,0xc1727f59,"sceKernelGetStdin"});
@@ -555,7 +683,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             const auto pid=k.path_launch->staged_pid;
             const auto& process=k.processes.at(pid);
             check(k.applications[1]->main_started==started&&m.threads.at(process.main_thread).state==(started?Thread::ready:Thread::dormant)&&
-                  m.threads.at(process.main_thread).cpu.instructions==2u*unsigned(started)&&
+                  m.threads.at(process.main_thread).cpu.instructions==3u*unsigned(started)&&
                   std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& ev){return ev[0]==0x12;})==int(started),
                   "only successful preload releases main and queues one startup event");
             if(scenario==LaunchCase::debug)
@@ -573,7 +701,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       "only successful initializers advance the process preload list in table order");
                 if(scenario==LaunchCase::services)
                     check(modules.at(1).state==ModuleState::started&&modules.at(1).references==1&&
-                          modules.at(4).instructions==1&&k.system_modules.empty()&&!m.read(0x1a30,4)&&
+                          k.lwconds.at(0x1c00).uid==0x41ab&&process.address_space.lwconds.at(0x1c00).uid!=0x41ab&&
+                          k.io_thread_priorities.empty()&&!m.read(0x1d70,4)&&
+                          modules.at(4).instructions==2&&k.system_modules.empty()&&!m.read(0x1a30,4)&&
                           process.address_space.memory.front().data[0x101]==0xcd&&process.address_space.memory.front().data[0x103]==0x5a&&
                           process.dialog_threads.size()==1&&m.threads.at(*process.dialog_threads.begin()).state==Thread::exited&&
                           m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,

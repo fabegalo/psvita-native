@@ -233,11 +233,19 @@ void initialize_application_info(Machine& m,const char* title,const char* catego
         throw Fault("invalid linked application metadata");
     process.application_info=KernelObjects::ApplicationInfo{title,category,attribute,attribute2,attribute_minor,{data,data+size}};
 }
+// The inventory stores vs0:sys/... while callers may use vs0:/sys/...
+// (3.74 InitialSetup 0x8100001e). Match only the optional root separator,
+// preserving every component and the exact prepared provider.
+static std::string module_path_key(std::string path){
+    if((path.starts_with("vs0:/")||path.starts_with("os0:/"))&&(path.size()==5||path[5]!='/'))path.erase(4,1);
+    return path;
+}
 void register_module_path(Machine& machine,uint32_t index,const char* path,bool demand){
     auto& paths=machine.kernel_objects->module_paths;
+    const auto key=module_path_key(path?path:"");
     if(late_image_load(machine)||index>=machine.modules.size()||!machine.modules[index].dependency||!path||!*path||paths.contains(index)||
-       std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;}))throw Fault("invalid or late module path registration");
-    paths.emplace(index,KernelObjects::ModulePath{path,demand});
+       std::any_of(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==key;}))throw Fault("invalid or late module path registration");
+    paths.emplace(index,KernelObjects::ModulePath{key,demand});
     auto& k=*machine.kernel_objects;
     if(!demand&&k.memory_process!=1)k.processes.at(k.memory_process).preload_order.push_back(index);
 }
@@ -1611,6 +1619,8 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     // handles returned by open-by-name belong to the opener.
     semaphore_handles.swap(k.semaphore_handles);
     mutex_handles.swap(k.mutex_handles);
+    lwconds.swap(k.lwconds);
+    lw_waiters.swap(k.lw_waiters);
     message_pipe_handles.swap(k.message_pipe_handles);
     event_flag_handles.swap(k.event_flag_handles);
     semaphore_creators.swap(k.semaphore_creators);
@@ -1625,7 +1635,8 @@ static bool scheduled_child_thread(const KernelObjects& k,int pid,int id){
     const auto& process=k.processes.at(pid);
     const auto& app=k.applications.at(launch->slot);
     if(!app||app->pid!=pid)return false;
-    return process.dialog_threads.contains(id)||k.module_starts.contains(id)||id==(app->main_started?process.main_thread:launch->preload_thread);
+    return process.dialog_threads.contains(id)||process.ordinary_threads.contains(id)||k.module_starts.contains(id)||
+           id==(app->main_started?process.main_thread:launch->preload_thread);
 }
 static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMemoryScope::Access access){
     auto& k=*m.kernel_objects;
@@ -2334,7 +2345,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
         auto entry=kernel_objects->system_modules.find(key);
         char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",r[0]);
         if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
-        if((entry->second.flags&2)&&!(request&0x40000000u))fault(r[15],im.nid,"internal system module requested through the public loader is not audited");
+        if(!internal&&((entry->second.flags&2)||(request&0x80000000u)))fault(r[15],im.nid,"internal system module requested through the public loader is not audited");
         KernelObjects::ModuleStart load;load.caller=current;load.system=true;load.system_id=key;
         if(with_argument){
             ptr(r[3],16);if(read(r[3],4))fault(r[15],im.nid,"system module start flags are not implemented");load.result_address=read(r[3]+4,4);if(load.result_address)ptr(load.result_address,4,true);
@@ -3185,7 +3196,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
 }
 
 // Service group 3/8: RTC, callbacks, threads, module open/load/start, kernel lwmutex/lwcond waits, timers, event flags, power and QA flags.
-static int create_dialog_thread(Machine&,uint32_t entry,uint32_t stack_size,int priority);
+static int create_user_thread(Machine&,uint32_t entry,uint32_t stack_size,int priority,bool dialog);
 bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(n=="_sceRtcGetCurrentTick"){
@@ -3256,7 +3267,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
                           read(option+12,4)==dialog_rw&&read(option+16,4)==dialog_rw;
         if(option_size>0x1c)result=0x8002000bu;
         else if(dialog&&process_budget!=ProcessBudget::full_game)fault(r[15],option,"no verified common dialog partition");
-        else if(!dialog&&kernel_objects->memory_process!=1)fault(r[15],option,"unverified process thread memory types");
+        else if(!dialog&&option&&kernel_objects->memory_process!=1)fault(r[15],option,"unverified process thread memory types");
         else if(option&&!dialog&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
         else if(affinity&~0xf0000u)result=0x80028025u;
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
@@ -3274,7 +3285,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             else if(!((stack+0xfffu)&~0xfffu))result=0x80028024u;
             else{
                 const auto aligned=(stack+0xfffu)&~0xfffu;
-                int id=dialog?create_dialog_thread(*this,r[1],aligned,int(priority)):create_thread(r[1],aligned,int(priority));
+                int id=(dialog||kernel_objects->memory_process!=1)?create_user_thread(*this,r[1],aligned,int(priority),dialog):
+                    create_thread(r[1],aligned,int(priority));
                 threads.at(id).state=Thread::dormant;
                 result=uint32_t(id);
             }
@@ -3285,12 +3297,15 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         if(!r[0])result=0x80028022u;
         else if(thread==threads.end()||!kernel_objects->thread_process.contains(int(r[0]))||
                 kernel_objects->thread_process.at(int(r[0]))!=int(process_id(*this,c)))result=0xc0028021u;
-        else if(kernel_objects->memory_process!=1&&!kernel_objects->processes.at(kernel_objects->memory_process).dialog_threads.contains(thread->first))
+        else if(kernel_objects->memory_process!=1&&
+                !kernel_objects->processes.at(kernel_objects->memory_process).dialog_threads.contains(thread->first)&&
+                !kernel_objects->processes.at(kernel_objects->memory_process).ordinary_threads.contains(thread->first))
             fault(r[15],r[0],"only ProcessMgr may release the process main thread");
         else if(thread->second.state!=Thread::dormant)fault(r[15],r[0],"starting a thread that is not dormant is not audited");
         else{
             // The argument block is copied to the top of the new thread's stack; r0/r1 carry its size and address.
             auto& cpu=thread->second.cpu;
+            if(r[1]>cpu.r[13]-thread->second.stack_base)fault(r[15],r[1],"thread arguments exceed user stack");
             if(r[1]){std::vector<uint8_t> arguments(ptr(r[2],r[1]),ptr(r[2],r[1])+r[1]);
                 cpu.r[13]=(cpu.r[13]-r[1])&~7u;std::memcpy(ptr(cpu.r[13],r[1],true),arguments.data(),r[1]);}
             cpu.r[0]=r[1];cpu.r[1]=r[1]?cpu.r[13]:0;thread->second.state=Thread::ready;
@@ -3311,7 +3326,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         else{
             if(flags)stop("module open flags are not implemented");
             if(option)stop("module open options are not implemented");
-            const std::string path=string(r[0]);
+            const auto path=module_path_key(string(r[0]));
             auto& paths=kernel_objects->module_paths;
             auto found=std::find_if(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;});
             // Only prepared originals load; a path without one is a filesystem load outside D33.
@@ -3355,7 +3370,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             else if(string(path_address).starts_with("host0:"))result=0x8002d01cu;
             else{
                 if(flags)stop("module load flag 0x10 is not audited");
-                const std::string path=string(path_address);
+                const auto path=module_path_key(string(path_address));
                 auto& paths=kernel_objects->module_paths;
                 auto found=std::find_if(paths.begin(),paths.end(),[&](const auto& entry){return entry.second.path==path;});
                 // Only prepared originals load; a path without one is a filesystem load outside D33.
@@ -3550,6 +3565,11 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             auto& flag=found->second;
             KernelObjects::EventWait request{current,r[1],r[2],output,timeout,timeout?microseconds+timeout_value:0};
             if(!consume_event(*this,flag,request)){
+                // Child waiters on private flags are completed by their own
+                // process. A timeout or a published flag could instead write
+                // through another process's selected mapping.
+                if(kernel_objects->memory_process!=1&&(timeout||((flag.attributes&0x80)&&output)))
+                    fault(r[15],timeout,"child event wait needs cross-process copy-out");
                 // Even the modern immediate path (0x8101041e) keeps the single-waiter ownership.
                 if(timeout&&!timeout_value)fault(r[15],im.nid,"zero event flag timeout is not audited");
                 flag.waiting.push_back(request);
@@ -3576,6 +3596,10 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
     else if(n=="sceKernelSetEventFlag"||n=="sceKernelClearEventFlag"||n=="sceKernelDeleteEventFlag"||n=="sceKernelGetEventFlagInfo"||n=="_sceKernelGetEventFlagInfo"){
         auto found=kernel_objects->event_flags.find(event_flag_uid(*this,r[0]));
         if(found==kernel_objects->event_flags.end())result=0xc00280e1u;
+        else if((n=="sceKernelSetEventFlag"||n=="sceKernelDeleteEventFlag")&&
+                std::any_of(found->second.waiting.begin(),found->second.waiting.end(),[&](const auto& wait){
+                    return (wait.output||wait.deadline)&&kernel_objects->thread_process.at(wait.thread)!=kernel_objects->memory_process;
+                }))fault(r[15],r[0],"event completion needs cross-process copy-out");
         else if(n=="sceKernelDeleteEventFlag"){
             if(found->first!=int(r[0])||found->second.opens)fault(r[15],im.nid,"deleting an opened event flag is not audited");
             for(auto& wait:found->second.waiting){
@@ -6223,10 +6247,26 @@ static bool active_child_thread(const Machine& m,const Cpu& cpu){
 static bool private_child_service(const Import& im){
     // Paf queries the console profile in its own module_start. VshBridge
     // still checks the calling SELF before returning capability bits.
+    if(im.library==0xf2ff276eu)return im.nid==0xb9c9c9cfu&&im.name=="sceIoSetThreadDefaultPriorityForSystem";
+    // D36 resolves descriptors against the caller's process node and
+    // keeps the loopback interface in the console's SceNetPs instance.
+    if(im.library==0x7b13bcf7u)return im.nid==0x5ab126a7u&&im.name=="_sceSblGcAuthMgrAdhocBB224Init";
+    if(im.library==0x2cbed2c6u)
+        return (im.nid==0xea0c1b71u&&im.name=="sceNetSyscallControl")||
+               (im.nid==0x81a120beu&&im.name=="sceNetSyscallSocket")||
+               (im.nid==0x310f0725u&&im.name=="sceNetSyscallIoctl")||
+               (im.nid==0x1ebc2e28u&&im.name=="sceNetSyscallClose")||
+               (im.nid==0x8c3fbc87u&&im.name=="sceNetSyscallIcmConnect")||
+               (im.nid==0x878274ceu&&im.name=="sceNetSyscallGetIfList");
     if(im.library==0x0b351269u)return im.nid==0x347c1bdbu&&im.name=="sceRegMgrSystemParamGetInt";
     if(im.library==0x35c5acd4u)return im.nid==0x9b38eaecu&&im.name=="vshKernelCheckModelCapability";
     if(im.library==0x3503487eu)return im.nid==0x247ee33bu&&im.name=="_sceRtcGetCurrentTick";
-    if(im.library==0x03fcf19du)return im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg";
+    if(im.library==0xeaed1616u)
+        return (im.nid==0xb4c5ef9eu&&im.name=="_sceKernelLoadModule")||
+               (im.nid==0x72cd301fu&&im.name=="_sceKernelStartModule");
+    if(im.library==0x03fcf19du)
+        return (im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg")||
+               (im.nid==0x79a0160au&&im.name=="sceSysmoduleLoadModule");
     if(im.library==0x2dd91812u)
         return (im.nid==0xe5aa625cu&&im.name=="sceKernelGetStdout")||
                (im.nid==0xc1727f59u&&im.name=="sceKernelGetStdin")||
@@ -6259,6 +6299,12 @@ static bool private_child_service(const Import& im){
     if(im.library==0x859a24b1u)
         return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
+               (im.nid==0x940b9ebeu&&im.name=="_sceKernelCreateLwCond")||
+               (im.nid==0x75fcf058u&&im.name=="_sceKernelDeleteLwCond")||
+               (im.nid==0xc37f6983u&&im.name=="_sceKernelSignalLwCond")||
+               (im.nid==0x18c65756u&&im.name=="_sceKernelWaitLwCond")||
+               (im.nid==0x9c572180u&&im.name=="_sceKernelLockLwMutex")||
+               (im.nid==0x2abc41dfu&&im.name=="_sceKernelUnlockLwMutex")||
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
                (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
                (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId")||
@@ -6266,6 +6312,11 @@ static bool private_child_service(const Import& im){
                (im.nid==0x2aac8bfdu&&im.name=="_sceKernelCreateMsgPipeWithLR")||
                (im.nid==0x0d76458eu&&im.name=="_sceKernelCreateSema")||
                (im.nid==0x38aa5e8eu&&im.name=="_sceKernelCreateEventFlag")||
+               (im.nid==0xfce2f728u&&im.name=="_sceKernelWaitEventFlag")||
+               (im.nid==0xdab1b1c8u&&im.name=="_sceKernelPollEventFlag")||
+               (im.nid==0xec94dff7u&&im.name=="sceKernelSetEventFlag")||
+               (im.nid==0x4cb87ca7u&&im.name=="sceKernelClearEventFlag")||
+               (im.nid==0x5840162cu&&im.name=="sceKernelDeleteEventFlag")||
                (im.nid==0x7fa945adu&&im.name=="_sceKernelLockMutex")||
                (im.nid==0x1a372ec8u&&im.name=="sceKernelUnlockMutex")||
                (im.nid==0x0e1cb9f6u&&im.name=="sceKernelOpenMsgPipe")||
@@ -6288,6 +6339,9 @@ bool Machine::service_call(Cpu& c){
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     if(kernel_objects->memory_process!=1){
         if(!private_child_service(im))fault(r[15],im.nid,("child process service not audited: "+n).c_str());
+        // The libnet bootstrap seed is a synchronous copy into the active
+        // image. Other controls can register callbacks or affect the stack.
+        if(n=="sceNetSyscallControl"&&r[1]!=0x14)fault(r[15],r[1],"child network control is not audited");
         // Plain USER_MAIN_RW comes from the active image's private block
         // table. A publication or a CDRAM reservation is a different path.
         if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&(r[1]!=0x0c20d060u||r[3]))
@@ -6301,6 +6355,9 @@ bool Machine::service_call(Cpu& c){
                (mutex->second.owner&&mutex->second.owner!=current)||mutex_head(*this,id))
                 fault(r[15],im.nid,"shared or contended preload mutex");
         }
+        // Expiry runs outside the selected image. An untimed condition
+        // releases and reacquires the lock entirely within its own process.
+        if(n=="_sceKernelWaitLwCond"&&r[1])fault(r[15],im.nid,"child timed condition wait is not audited");
         if(n=="sceKernelExitThread"&&std::any_of(kernel_objects->thread_end_waits.begin(),kernel_objects->thread_end_waits.end(),
            [&](const auto& wait){return wait.second.target==current;}))
             fault(r[15],im.nid,"preload worker has an unaudited thread-end waiter");
@@ -6362,10 +6419,10 @@ void Machine::dispatch(Cpu& c,unsigned budget){
 }}
 // Allocate in the selected image. The owner and runnable state are published
 // only after the complete stack and thread-local record exist.
-static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority,bool dialog=false){
+static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority,bool guard=false){
     if(m.threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
     Thread t{};t.id=id;t.priority=priority;t.stack_size=stack_size;
-    if(dialog){
+    if(guard){
         // 0x81006b28..6b60 reserves the stack plus one protected page.
         // Reserve a contiguous VA range before mapping its writable part.
         t.stack_base=allocate_main(m,stack_size+4096,0,true)+4096;
@@ -6378,15 +6435,16 @@ static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_siz
     m.write(t.cpu.tls+28,std::random_device{}(),4);
     return t;
 }
-static int create_dialog_thread(Machine& m,uint32_t entry,uint32_t stack_size,int priority){
+static int create_user_thread(Machine& m,uint32_t entry,uint32_t stack_size,int priority,bool dialog){
     auto& k=*m.kernel_objects;
-    auto& users=k.processes.at(k.memory_process).dialog_threads;
-    require_dialog_space(m,stack_size+8192u);
+    auto& process=k.processes.at(k.memory_process);
+    auto& users=dialog?process.dialog_threads:process.ordinary_threads;
+    if(dialog)require_dialog_space(m,stack_size+8192u);
     const auto pc=entry&~1u;
     if(std::none_of(m.modules.begin(),m.modules.end(),[pc](const Module& module){
         return pc>=module.code_base&&pc-module.code_base<module.code_size&&module.execute&&
                (module.state==ModuleState::started||module.state==ModuleState::starting);
-    }))throw Fault("dialog thread entry outside an active AOT module");
+    }))throw Fault("user thread entry outside an active AOT module");
     const int id=m.next_id++;
     auto t=thread_context(m,id,entry,stack_size,priority,true);
     t.state=Thread::dormant;
@@ -6420,7 +6478,9 @@ static bool begin_module_start(Machine& machine,Cpu& caller,size_t index,KernelO
         // start options. Keep the stack, TLS and copied args in this image.
         const auto& process=k.processes.at(k.memory_process);
         const auto pc=module.entry&~1u;
-        if(!request.system||!process.auth_id||((*process.auth_id>>32)&0xfff00000u)!=0x28000000u||
+        const bool loaded=module.state==ModuleState::loaded&&k.module_loader_process.contains(index)&&
+                          k.module_loader_process.at(index)==k.memory_process;
+        if((!request.system&&!loaded)||!process.auth_id||((*process.auth_id>>32)&0xfff00000u)!=0x28000000u||
            k.thread_process.at(request.caller)!=k.memory_process||!module.execute||
            pc<module.code_base||pc-module.code_base>=module.code_size||size>0x4000-16)
             machine.fault(caller.r[15],uint32_t(module.uid),"unsupported child system module start context");

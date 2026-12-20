@@ -22,6 +22,12 @@ struct KernelObjects {
     struct ModulePath {std::string path;bool demand=false;};
     // D4: an image owns the mappings and the AOT routes that refer to them.
     // Machine holds the selected image so native code needs no extra lookup.
+    struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
+    // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
+    struct LwWaiter {
+        uint32_t cond_uid,mutex_work,count;uint64_t sequence;
+        uint32_t timeout_address=0,remaining=0;uint64_t deadline=0;bool expired=false;
+    };
     struct AddressSpace {
         std::vector<Region> memory;
         std::array<size_t,4> recent_regions{};
@@ -29,6 +35,8 @@ struct KernelObjects {
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
         decltype(Machine::lwmutexes) lwmutexes;
+        std::map<uint32_t,LwCond> lwconds;
+        std::map<int,LwWaiter> lw_waiters;
         std::map<int,int> semaphore_handles;
         std::map<int,int> mutex_handles;
         std::map<int,int> message_pipe_handles;
@@ -96,6 +104,7 @@ struct KernelObjects {
         std::vector<size_t> preload_order;
         uint32_t dialog_lease_limit=0,dialog_leased=0; // ProcessMgr +0x464/+0x468
         std::map<int,uint32_t> dialog_blocks;
+        std::set<int> ordinary_threads; // ThreadMgr user stacks and TLS in ordinary process memory
         std::set<int> dialog_threads; // ThreadMgr user stacks and TLS in partition 0x10064
         AddressSpace address_space{};
     };
@@ -404,12 +413,6 @@ struct KernelObjects {
     // Demand modules are outside the process preload set and stay mapped, without a UID or
     // linked exports, until an original open names their path or a system load names their ID.
     std::map<std::size_t,ModulePath> module_paths;
-    struct LwCond {std::string name;uint32_t attributes,mutex_work,mutex_uid,uid;};
-    // Threads blocked on an lwcond (cond_uid set) or on an lwmutex handoff (cond_uid 0), with the saved lock count.
-    struct LwWaiter {
-        uint32_t cond_uid,mutex_work,count;uint64_t sequence;
-        uint32_t timeout_address=0,remaining=0;uint64_t deadline=0;bool expired=false;
-    };
     std::map<int,LwWaiter> lw_waiters;uint64_t lw_sequence=0;
     // Threads blocked on a semaphore; `granted` marks tokens a signal already handed over.
     // A timed wait keeps the user timeout address and its absolute deadline in system-time microseconds.

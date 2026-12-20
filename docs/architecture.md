@@ -952,7 +952,10 @@ A mapped dependency has no UID and is absent from the module list. Its exports a
 unreachable until an original request loads it. `_sceKernelOpenModule` follows
 ModuleMgr 3.74 0x81007fa8/0x81008470:
 - Flags outside 0x10 and 0x100000 return 0x8002000a before the path is read.
-- The exact path selects the prepared module, which receives its UID.
+- The exact path selects the prepared module, which receives its UID. On
+  vs0 and os0, accept one optional root separator after the device colon
+  (3.74 InitialSetup 0x8100001e). Registration rejects duplicate providers
+  across both spellings. Components and case remain unchanged.
 - module_start runs on its own thread with the caller's exact argument bytes, as in D8.
 - The caller waits. It gets the UID, and a non-null status gets module_start's return.
 

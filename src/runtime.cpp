@@ -115,6 +115,15 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
         }
     }
     kernel.registry_store=file;kernel.registry_product_code=product;
+    // SceBt 3.74 0x81014598, 0x810146da..0x8101478a: snapshot the three boot
+    // settings once. bt_config bit 0 overrides bt_enable, flight mode has its own bit.
+    const auto enabled=kernel.registry.find("/CONFIG/BT/bt_enable");
+    const auto flight=kernel.registry.find("/CONFIG/SYSTEM/flight_mode");
+    const auto config=kernel.registry.find("/CONFIG/BT/bt_config");
+    if(enabled!=kernel.registry.end()&&flight!=kernel.registry.end()&&config!=kernel.registry.end()){
+        const unsigned mode=(config->second&1u)?0x80u:enabled->second?0x09u:0u;
+        kernel.bt_boot_configuration=uint8_t(mode|(flight->second?2u:0u));
+    }
 }
 // Runtime form written by psvn.py after hash checks: "psvn-idstorage 1", then "<leaf> absent|<1024 hex>" lines.
 static void load_idstorage(Machine& machine,const std::string& file){
@@ -4562,7 +4571,11 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
         }
     }
-    else if(n=="sceRegMgrGetKeys"){
+    else if(n=="sceRegMgrGetKeys"||(n=="sceRegMgrGetKeysInfo"&&im.library==0xc436f916u)){
+        // GetKeysInfo 3.74 0x8100cc0c takes the same descriptor list, but snapshots only the
+        // names. The core at 0x810078c4 fills type and size (+8,+10) from registry metadata.
+        // Pointers and the last word are restored before the single copy-out at 0x8100cde6.
+        const bool info=n=="sceRegMgrGetKeysInfo";
         // RegMgr 3.74 SDK syscall 0x8100ce8c: system programs only; copy-in 0x8100c090 checks the
         // category, count 1..32 and each 16-byte entry in order; core 0x81004b58 then resolves every
         // entry. Values reach user memory only when all entries succeed (copy-out 0x8100bfd8).
@@ -4595,6 +4608,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 if(word(entry)!=0x10)result=0x800d001cu;
                 else if(!name)result=0x800d0004u;
                 else if(!terminated(name,26))result=0x800d0014u;
+                else if(info)continue;
                 else if(type>2)result=0x800d0004u;
                 else if(type){
                     if(size>pool.size()-used)result=0x800d000cu;
@@ -4609,6 +4623,17 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             for(uint32_t i=0;i<count&&!result;i++){
                 const uint32_t entry=16*i,type=word(entry+8)&0xffff,size=word(entry+8)>>16;
                 const auto path=string(category)+"/"+string(word(entry+4));
+                if(info){
+                    result=registry_access_error(*this,c,path,im.nid);
+                    if(!result){
+                        const auto& attributes=kernel_objects->registry_attributes.at(path);
+                        records[entry+8]=attributes.type;
+                        records[entry+9]=0;
+                        records[entry+10]=uint8_t(attributes.size);
+                        records[entry+11]=uint8_t(attributes.size>>8);
+                    }
+                    continue;
+                }
                 auto value=kernel_objects->registry.find(path);
                 const auto stored=kernel_objects->registry_strings.find(path);
                 if(value==kernel_objects->registry.end()&&stored==kernel_objects->registry_strings.end())
@@ -4623,7 +4648,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
             // 0x8100c064 writes the buffers in order. 0x8100c028 copies the entire list back last.
             if(!result){
-                for(uint32_t i=0;i<count;i++){
+                if(!info)for(uint32_t i=0;i<count;i++){
                     const uint32_t entry=16*i,size=word(entry+8)>>16;
                     if(word(entry+8)&0xffff)std::memcpy(ptr(word(entry+12),size,true),pool.data()+offsets[i],size);
                 }
@@ -5312,6 +5337,15 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
     if(im.library==0x859a24b1u&&im.nid==0x47f6de49u){poll();result=uint32_t(microseconds);}
     else if(n=="sceKernelGetProcessTimeWide"||n=="sceKernelGetSystemTimeWide"){poll();r[1]=uint32_t(microseconds>>32);result=uint32_t(microseconds);}
+    else if(im.library==0x9785db68u&&im.nid==0x9d619f35u){
+        // sceBtGetConfiguration 0x810010bc returns the low byte after initialization
+        // (0x81014692). No connection, radio traffic or configuration changes implied.
+        const auto& k=*kernel_objects;
+        if(k.model_info!=0x10100||k.wwan_present||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
+            fault(r[15],im.nid,"Bluetooth setup is only audited for retail Wi-Fi PCH-1000");
+        if(!k.bt_boot_configuration)fault(r[15],im.nid,"Bluetooth configuration requires the console boot settings");
+        result=*k.bt_boot_configuration;
+    }
     else if(im.library==0x9785db68u&&(im.nid==0xa23fb154u||im.nid==0x605ef71fu)){
         // SceBt 3.74 0x8100209c/0x810021b0 in guest thread context. These are thread
         // slots (stride 0x130), not a set of callback UIDs. No Bluetooth traffic yet.

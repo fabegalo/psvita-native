@@ -138,6 +138,7 @@ struct KernelObjects {
     struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
+    std::optional<uint8_t> bt_boot_configuration;
     // SceBt 3.74 allocates one listener per registering thread, with eight slots per console.
     struct BtListener {int process,thread,uid;uint32_t options,extra;};
     std::array<std::optional<BtListener>,8> bt_listeners{};

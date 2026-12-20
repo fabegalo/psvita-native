@@ -2620,6 +2620,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         try{load_registry_store(invalid,store(bad.c_str()),"");}catch(const Fault&){blocked=true;}
         check(blocked,"malformed registry store stops before a session");
     }
+    {
+        auto configuration=[](Machine& m){
+            m.imports.insert_or_assign(0x3000,Import{0x3000,0x9785db68u,0x9d619f35u,"sceBtGetConfiguration"});
+            Cpu c;c.r[15]=0x3000;c.r[0]=0xdeadbeef;m.service(c);return c.r[0];
+        };
+        Machine missing;
+        blocked=false;try{configuration(missing);}catch(const Fault&){blocked=true;}
+        check(blocked,"missing Bluetooth settings cannot become a disabled adapter");
+        for(unsigned i=0;i<8;i++){
+            Machine device;
+            auto data=header+"int /CONFIG/BT/bt_enable "+std::to_string(i&1u)+"\nint /CONFIG/SYSTEM/flight_mode "+
+                std::to_string((i>>1)&1u)+"\nint /CONFIG/BT/bt_config "+std::to_string(i>>2)+"\n";
+            load_registry_store(device,store(data.c_str()),"");
+            device.kernel_objects->registry.at("/CONFIG/BT/bt_enable")^=1;
+            check(configuration(device)==std::array<unsigned,8>{0,9,2,11,128,128,130,130}[i],
+                  "Bluetooth configuration reports the initialized console state independently of later registry writes");
+            device.kernel_objects->dip_switches[152/32]|=1u<<(152%32);
+            blocked=false;try{configuration(device);}catch(const Fault&){blocked=true;}
+            check(blocked,"the handheld snapshot does not stand in for the Dolce configuration path");
+        }
+    }
     load_registry_store(settings,store((header+"int /CONFIG/X/y 2271560481\nint /CONFIG/SYSTEM/initialize 0\n").c_str()),"");
     initialize_registry_parameter(settings,7,"/CONFIG/X/y");initialize_registry_parameter(settings,8,"/CONFIG/X/missing");
     settings.imports.emplace(0x3000,Import{0x3000,1,1,"sceRegMgrSystemParamGetInt"});
@@ -3797,6 +3818,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         // GetKeys/SetKeys string entries: {0x10, name, type 1, size, buffer}.
         auto entry=[&](unsigned i,uint32_t name,uint16_t type,uint16_t size,uint32_t buffer){
             strings.write(0x3100+16*i,0x10,4);strings.write(0x3104+16*i,name,4);strings.write(0x3108+16*i,type,2);strings.write(0x310a+16*i,size,2);strings.write(0x310c+16*i,buffer,4);};
+        strings.imports.emplace(0x3020,Import{0x3020,0xc436f916,0x58421dd1,"sceRegMgrGetKeysInfo"});
+        auto info=[&](uint32_t count){return call4(0x3020,0x1000,0x3100,count,0);};
+        entry(0,0x10c0,0xffff,0xffff,0xdeadbeef);entry(1,0x10e0,0,0,0);
+        check(info(0)==0x800d0004u&&info(33)==0x800d0004u&&info(2)==0x800d0015u&&strings.read(0x3108,4)==0xffffffff,
+              "GetKeysInfo validates count and permissions before publishing metadata");
+        entry(1,0x1040,1,0,0);strings.write(0x3110,15,4);
+        check(info(2)==0x800d001cu&&strings.read(0x3108,4)==0xffffffff,"a malformed later entry prevents any copy-out");
+        strings.write(0x3110,16,4);
+        check(!info(2)&&strings.read(0x3108,4)==0x100001&&strings.read(0x3118,4)==0x40000&&
+              strings.read(0x3104,4)==0x10c0&&strings.read(0x310c,4)==0xdeadbeef,"GetKeysInfo reports type and size without touching data buffers");
         put(0x2000,std::string(0x40,'y'));
         entry(0,0x10a0,1,8,0x2000);
         check(call4(0x300c,0x1060,0x3100,1,0)==0&&bytes(0x2000,9)==std::string("np\0yyyyyy",9),"GetKeys returns the stored length over the caller's own bytes");

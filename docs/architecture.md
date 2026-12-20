@@ -2246,9 +2246,10 @@ All its processes read the same bytes. A missing file option leaves the identity
 unspecified and stops a valid query. There is no generation, IdStorage fallback
 or writeback. Keep offline virtual test identities separate from real imports.
 
-The profile is retail, with all KBL DIP-switch and QA flags initially clear. It is a
-consumer unit, not an IDU (kiosk) unit: VshBridge 3.74 reads bit 7 of the Syscon
-hardware-info word, and only that bit is modeled. SblPostSsMgr 3.74 caches DIP
+The profile is retail, with all KBL DIP-switch and QA flags initially clear.
+VshBridge 3.74 reads Syscon hardware-info bits 1 (WWAN) and 7 (IDU kiosk).
+Both are clear on the retail [Wi-Fi PCH-1000](https://sonyinteractive.com/en/press-releases/2011/playstationvita-available-in-japan-on-december-17-2011/).
+The PCH-1100 cellular variant needs its own descriptor. SblPostSsMgr 3.74 caches DIP
 switch 98 as the PM current mode. The audited
 3.74 Dolce query retains the VSH capability check and reads SDK DIP 152 as its
 development override; an unknown product profile stops instead of inheriting the

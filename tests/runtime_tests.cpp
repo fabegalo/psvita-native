@@ -982,6 +982,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     blocked=false;try{invoke(4,uid,1);}catch(const Fault&){blocked=true;}check(blocked,"blocking semaphore wait cannot fabricate acquisition");
     check(invoke(5,uid)==0&&invoke(2,uid,1)==0xc0028101,"deleted semaphore reports the user-handle translation error");
     sema.imports.emplace(0x3080,Import{0x3080,1,1,"_sceKernelCreateSema"});sema.write(0x1100,3,4);
+    {
+        auto create=[&](uint32_t name,uint32_t attributes,uint32_t initial){
+            token.r[3]=0x1100;return invoke(8,name,attributes,initial);};
+        std::memset(sema.ptr(0x1fe0,32,true),'x',32);
+        const auto next=sema.next_id;
+        sema.write(0x1104,0x1150,4);sema.write(0x1150,5,4);
+        check(create(0,0,0)==0x80020006u&&create(0x1fe0,0x80,0)==0xc0024002u,
+              "null and unterminated published names fail before option validation");
+        check(create(0x1000,1,4)==0x8002000eu&&create(0x1000,0,4)==0x8002000fu&&
+            create(0x1000,0,1)==0x8002000bu&&sema.next_id==next,"semaphore errors respect attribute, count and option order");
+        sema.write(0x1150,4,4);
+        const auto private_id=create(0x1fe0,0x2000,2);
+        check(sema.semaphores.at(int(private_id)).count==2&&invoke(5,private_id)==0,
+              "a private semaphore reads at most 32 bytes at a mapping boundary");
+        sema.write(0x1104,0,4);
+    }
     token.r[15]=0x3080;token.r[0]=0x1000;token.r[1]=0x2080;token.r[2]=0;token.r[3]=0x1100;sema.service(token);auto shared_uid=token.r[0];
     check(sema.semaphores.at(int(shared_uid)).attributes==0x2080&&sema.semaphores.at(int(shared_uid)).count==0&&sema.semaphores.at(int(shared_uid)).maximum==3,"raw semaphore creation preserves actual count and priority/openable attributes");
     {
@@ -2697,7 +2713,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto idu=[&]{model_cpu.r[15]=0x3070;model_cpu.r[0]=0xdeadbeef;model_query.service(model_cpu);return model_cpu.r[0];};
     check(idu()==0,"retail consumer profile is not an IDU unit");
     model_query.kernel_objects->idu_mode=true;check(idu()==1,"IDU query reads the shared hardware-info bit");
+    model_query.imports.emplace(0x3074,Import{0x3074,0x35c5acd4,0xcec8b917,"vshSysconHasWWAN"});
+    auto wwan=[&]{model_cpu.r[15]=0x3074;model_query.service(model_cpu);return model_cpu.r[0];};
+    check(!wwan(),"the PCH-1000 Wi-Fi profile has no WWAN modem even in kiosk mode");
+    model_query.kernel_objects->wwan_present=true;
+    check(wwan()==1,"WWAN query reads the dedicated Syscon bit");
+    model_query.kernel_objects->wwan_present=false;
+    model_query.kernel_objects->model_info=0;
+    bool unsupported_wwan=false;try{wwan();}catch(const Fault&){unsupported_wwan=true;}
+    check(unsupported_wwan,"unknown profiles cannot inherit the Wi-Fi model");
+    model_query.kernel_objects->model_info=0x10100;
     model_query.kernel_objects->idu_mode=false;model_query.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(wwan()==0x80010058u,"WWAN query requires the system capability");
     check(idu()==0x80010058u,"IDU query requires a system program");
     model_query.imports.emplace(0x3080,Import{0x3080,0xc436f916,0x82a4464d,"sceRegMgrRegisterCallback"});
     auto register_callback=[&](uint32_t uid){model_cpu.r[15]=0x3080;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};

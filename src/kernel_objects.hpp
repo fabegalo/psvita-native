@@ -53,7 +53,8 @@ struct KernelObjects {
     std::optional<std::array<uint8_t,16>> open_psid;
     // SceError 3.74 console-wide history format at 0x81002034, present when flag bit 0 is set.
     std::optional<uint32_t> error_history_format;
-    // Syscon hardware-info bit 7: D6's retail consumer unit is not an IDU (kiosk) unit. Other bits are unmodeled.
+    // Syscon hardware-info bits 1 and 7. D6 starts with a retail Wi-Fi PCH-1000.
+    bool wwan_present=false;
     bool idu_mode=false;
     // D10 console registry: integer values by full key path, loaded from the persistent store.
     std::map<std::string,uint32_t> registry;

@@ -2380,12 +2380,23 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="sceKernelCreateSema"||n=="_sceKernelCreateSema"){
-        auto name=string(r[0]);uint32_t maximum=r[3],options;
+        // ThreadMgr 3.74 0x8102a648 copies the option size first. The name
+        // helper 0x8102c478 requires a terminator only for published names.
+        uint32_t maximum=r[3],options;
         if(n=="_sceKernelCreateSema"){ptr(r[3],16);maximum=read(r[3],4);options=read(r[3]+4,4);}else options=read(r[13],4);
-        if(name.empty()||name.size()>31||(r[1]&~0x2080u)||r[2]>maximum||!maximum||maximum>0x7fffffffu||options)fault(r[15],im.nid,"semaphore name/attributes/count/options unsupported");
-        if(r[1]&0x80)for(auto&[uid,existing]:semaphores)if((existing.attributes&0x80)&&existing.name==name)
-            fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
-        int uid=next_id++;semaphores.emplace(uid,Semaphore{name,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
+        const uint32_t option_size=options?read(options,4):0;
+        auto name=kernel_name(*this,r[0]);
+        if(name.null)result=0x80020006u;
+        else if((r[1]&0x80)&&!name.terminated)result=0xc0024002u;
+        // User checks at 0x810120e8 and 0x81011fdc, in firmware order.
+        else if(r[1]&~0x2080u)result=0x8002000eu;
+        else if(r[2]>maximum||!maximum||maximum>0x7fffffffu)result=0x8002000fu;
+        else if(option_size>4)result=0x8002000bu;
+        else{
+            if((r[1]&0x80)&&find_published(*this,name.text).first!=PublishedClass::none)
+                fault(r[15],im.nid,"duplicate published semaphore name requires namespace lifetime support");
+            int uid=next_id++;semaphores.emplace(uid,Semaphore{name.text,r[1],int(r[2]),int(r[2]),int(maximum)});result=uint32_t(uid);
+        }
     }
     else if(n=="sceKernelOpenMsgPipe"||n=="sceKernelOpenSema"||n=="sceKernelOpenEventFlag"||n=="sceKernelOpenMutex"){
         // ThreadMgr 3.74 sceKernelOpenMsgPipe 0x81016340 and sceKernelOpenSema 0x8102d468 over the SysMem
@@ -3315,6 +3326,12 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         auto error=is_system_program(*this,c,im.nid)?r[0]:0x80010058u;
         if((error>>16)==0x800du)error&=~0x8000u;
         result=error-0x800d2711u<=0x271au;
+    }
+    else if(im.library==0x35c5acd4u&&im.nid==0xcec8b917u){
+        // VshBridge 3.74 0x81000e00: system check, then bit 1 of ksceSysconGetHardwareInfo.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"WWAN profile for this model is not established");
+        else result=kernel_objects->wwan_present;
     }
     else if(im.library==0x35c5acd4u&&(im.nid==0x25b77e4fu||im.nid==0x64db80c8u)){
         // VshBridge 3.74 0x810007b0/0x810007f4 checks the system capability before PUID conversion.

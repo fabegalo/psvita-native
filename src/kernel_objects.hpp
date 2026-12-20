@@ -288,7 +288,12 @@ struct KernelObjects {
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
     std::map<std::string,NamedBlock> named_blocks;
-    struct BlockView {int source;uint32_t process;};
+    struct BlockView {
+        int source;
+        uint32_t process,base,size;
+        uint32_t owner,source_base;
+    };
+    bool view_reservations=false;
     std::map<int,BlockView> block_views;
     // D14 read-only internal partition map: SdStor partitions the maintainer declared absent.
     std::optional<std::set<std::string>> emmc_absent;

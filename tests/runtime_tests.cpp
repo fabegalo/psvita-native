@@ -178,6 +178,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             m.lwmutexes.emplace(0x1400,42);
             m.semaphores.emplace(43,Machine::Semaphore{"published",0x2080,1,1,1,1});
             k.semaphore_handles.emplace(44,43);
+            if(scenario==LaunchCase::services){
+                m.map(0x5000,4096,6);m.write(0x5000,0x1234,4);
+                m.blocks.emplace(45,std::pair{0x5000u,4096u});
+                k.named_blocks.emplace("published",KernelObjects::NamedBlock{45,1,0x30,{}});
+            }
             m.imports.emplace(0x3090,Import{0x3090,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
             c.r[15]=0x3091;c.r[0]=4;
             check(m.service(c)&&c.r[0]==0x80802012u,"stale activation fails without creating a process");
@@ -256,6 +261,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     cpu.r[0]=0x1500;cpu.r[15]=0x3224;
                     check(machine.service(cpu)&&handles.at(int(cpu.r[0]))==43,
                           "child opens the published semaphore by name");
+                    cpu.r[0]=0x1500;cpu.r[1]=0x30;cpu.r[15]=0x3228;
+                    check(machine.service(cpu)&&int(cpu.r[0])>0,"child obtains a writable view");
+                    cpu.r[1]=0x1510;cpu.r[15]=0x322c;
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.read(machine.read(0x1510,4),4)==0x1234,
+                          "view resolves the publisher even with a different private mapping at that address");
+                    cpu.r[15]=0x3230;
+                    check(machine.service(cpu)&&cpu.r[0]==1,"child queries its own full-game budget");
+                    cpu.r[15]=0x3234;
+                    check(machine.service(cpu)&&cpu.r[0]==uint32_t(machine.kernel_objects->path_launch->staged_pid)&&cpu.r[0]!=1,
+                          "child sees its own PID during preload");
                     cpu.r[15]=0x321c;
                     check(machine.service(cpu)&&!cpu.r[0],"motion readiness is read from the shared device");
                     cpu.r[0]=200;cpu.r[14]=0x3203;cpu.r[15]=0x3220;cpu.instructions++;
@@ -272,6 +287,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x320c,Import{0x320c,0xb07b6a3f,0xbf371a98,"_sceKernelBacktrace"});
                     g.imports.emplace(0x3210,Import{0x3210,0x2dd91812,0x2be3e066,"sceKernelGetProcessParam"});
                     g.imports.emplace(0x321c,Import{0x321c,0x1f766ac7,0xe8a3e48e,"sceMotionDevIsReady"});
+                    g.map(0x5000,4096,6);
+                    g.imports.emplace(0x3228,Import{0x3228,0x37fe725a,0x8eb8dfbb,"sceKernelOpenMemBlock"});
+                    g.imports.emplace(0x3234,Import{0x3234,0x859a24b1,0x9dcb4b7a,"sceKernelGetProcessId"});
+                    g.imports.emplace(0x3230,Import{0x3230,0x2dd91812,0xce0f02f0,"sceKernelIsGameBudget"});
+                    g.imports.emplace(0x322c,Import{0x322c,0x37fe725a,0xb8ef5818,"sceKernelGetMemBlockBase"});
                     g.imports.emplace(0x3224,Import{0x3224,0x859a24b1,0xcbe235c7,"sceKernelOpenSema"});
                     g.imports.emplace(0x3220,Import{0x3220,0x859a24b1,0x4b675d05,"sceKernelDelayThread"});
                     g.imports.emplace(0x3218,Import{0x3218,0x859a24b1,0x4bb3154a,"__sceKernelCreateLwMutex"});
@@ -372,6 +392,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[0]==k.display_owner[1],
                       "activation retains the shell overlay on each head");
                 m.current=1;
+                if(scenario==LaunchCase::services){
+                    auto& shell=m.threads.at(1).cpu;
+                    auto& worker=m.threads.at(id).cpu;
+                    m.load_exclusive(shell,0x5000,4);
+                    m.current=id;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        const auto alias=m.read(0x1510,4);
+                        m.write(0x5000,0x55,4);m.write(alias+32,0x66,4);
+                        check(shell.exclusive&&m.read(alias,4)==0x1234,"private VA and adjacent granule preserve owner reservation");
+                        m.write(alias+28,0x77,4);
+                        check(!shell.exclusive,"alias write invalidates the owner reservation");
+                        m.load_exclusive(worker,alias,4);
+                    }
+                    m.current=1;
+                    check(m.read(0x501c,4)==0x77&&m.read(0x5020,4)==0x66&&m.read(0x5000,4)==0x1234,
+                          "published bytes are shared without exposing private memory");
+                    m.write(0x5000,0x89,4);
+                    m.current=id;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        const auto alias=m.read(0x1510,4);
+                        check(m.store_exclusive(worker,alias,4,0)==1&&m.read(alias,4)==0x89&&m.read(0x5000,4)==0x55,
+                              "owner write invalidates the view reservation and survives a process switch");
+                        m.load_exclusive(worker,alias,4);
+                        check(!m.store_exclusive(worker,alias,4,0xab),"uncontended exclusive write through a writable view");
+                    }
+                    m.current=1;check(m.read(0x5000,4)==0xab,"owner sees the committed store");
+                }
                 m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0x3f7b9bb5,"SceAppMgr"});
                 c.r[15]=0x3081;c.r[0]=0x1500;
                 check(m.service(c)&&!c.r[0]&&m.read(0x1500,4)==0xffffffffu&&m.read(0x150c,4)==0xffffffffu,

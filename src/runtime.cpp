@@ -1624,6 +1624,45 @@ void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data
     for(auto& r:memory)if(uint64_t(base)<uint64_t(r.base)+r.size&&uint64_t(r.base)<uint64_t(base)+size)throw Fault("overlapping memory mapping");
     Region r{base,size,flags,std::vector<uint8_t>(size)};if(count)std::memcpy(r.data.data(),data,count);memory.push_back(std::move(r));
 }
+// AddressSpace::exchange parks the Shell in the active child's slot.
+// Named blocks stay owned by the publisher across switches. Locate the
+// actual region by process and UID, never by matching another image's VA.
+static Region& published_region(Machine& m,uint32_t owner,int source){
+    auto& k=*m.kernel_objects;
+    auto* memory=&m.memory;
+    auto* blocks=&m.blocks;
+    if(int(owner)!=k.memory_process){
+        auto& space=k.processes.at(owner==1?k.memory_process:int(owner)).address_space;
+        memory=&space.memory;blocks=&space.blocks;
+    }
+    auto block=blocks->find(source);
+    if(block==blocks->end()||k.block_views.contains(source))throw Fault("missing named memory backing");
+    auto [base,size]=block->second;
+    for(auto& region:*memory)if(region.base==base&&region.size==size&&region.data.size()==size)return region;
+    throw Fault("invalid named memory backing");
+}
+// ARM ARM DDI0406C A3.4: the global monitor matches physical storage.
+// Within this runtime a publisher and offset uniquely identify the bytes.
+// The 32-byte reservation granule never straddles a page-aligned view.
+static void invalidate_reservations(Machine& m,uint32_t owner,uint32_t address,uint32_t bytes){
+    auto& k=*m.kernel_objects;
+    bool held=false;
+    for(auto& [id,t]:m.threads)if(t.cpu.exclusive){
+        if(id!=m.current){
+            auto thread=k.thread_process.find(id);
+            uint32_t process=thread==k.thread_process.end()?1u:uint32_t(thread->second);
+            uint32_t granule=t.cpu.exclusive_address&~31u;
+            for(const auto& [uid,v]:k.block_views)if(v.process==process&&granule-v.base<v.size){
+                process=v.owner;granule=v.source_base+(granule-v.base);break;
+            }
+            if(process==owner&&uint64_t(address)<uint64_t(granule)+32&&uint64_t(granule)<uint64_t(address)+bytes)
+                t.cpu.exclusive=false;
+        }
+        held|=t.cpu.exclusive;
+    }
+    m.exclusive_outstanding=held;
+    k.view_reservations=held&&!k.block_views.empty();
+}
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     const auto contains=[&](const Region& r){return a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size;};
     Region* hit=nullptr;
@@ -1642,20 +1681,19 @@ uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     if(!write&&timer_base&&r.base==timer_base){auto h=static_cast<Host*>(host);auto ticks=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count());std::memcpy(r.data.data(),&ticks,8);}
     if(write&&!(r.flags&2))fault(pc,a,"write to protected memory; executable changes require offline AOT invalidation");
     if(r.data.empty()){
-        for(auto& [uid,view]:kernel_objects->block_views)if(blocks.at(uid).first==r.base){
-            if(kernel_objects->thread_process.at(current)!=int(view.process))fault(pc,a,"memory block view belongs to another process");
-            return ptr(blocks.at(view.source).first+(a-r.base),n,write);
+        for(const auto& [uid,v]:kernel_objects->block_views)if(auto entry=blocks.find(uid);entry!=blocks.end()&&entry->second.first==r.base){
+            if(kernel_objects->thread_process.at(current)!=int(v.process))fault(pc,a,"memory block view belongs to another process");
+            auto& source=published_region(*this,v.owner,v.source);
+            if(source.base!=v.source_base||source.size!=v.size||r.size!=v.size||r.base!=v.base||
+               !(source.flags&(write?2u:4u)))fault(pc,a,"invalid shared memory access");
+            if(write&&n&&(exclusive_outstanding||kernel_objects->view_reservations))
+                invalidate_reservations(*this,v.owner,v.source_base+(a-v.base),n);
+            return source.data.data()+(a-v.base);
         }
         fault(pc,a,"memory block view lost its backing");
     }
-    if(write&&n&&exclusive_outstanding){
-        bool held=false;
-        for(auto&[id,t]:threads){
-            if(id!=current&&t.cpu.exclusive&&uint64_t(a)<uint64_t(t.cpu.exclusive_address&~31u)+32&&uint64_t(t.cpu.exclusive_address&~31u)<uint64_t(a)+n)t.cpu.exclusive=false;
-            held|=t.cpu.exclusive;
-        }
-        exclusive_outstanding=held;
-    }
+    if(write&&n&&(exclusive_outstanding||kernel_objects->view_reservations))
+        invalidate_reservations(*this,uint32_t(kernel_objects->memory_process),a,n);
     if(!write&&!(r.flags&4))throw Fault("memory is not readable");return r.data.data()+a-r.base;}
     fault(pc_of(),a,"unmapped guest memory");
 }
@@ -1664,6 +1702,7 @@ void Machine::write(uint32_t a,uint32_t v,unsigned n){auto p=ptr(a,n,true);for(u
 uint64_t Machine::load_exclusive(Cpu& cpu,uint32_t address,unsigned bytes){
     if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes||(timer_base&&address>=timer_base&&address<timer_base+4096))fault(cpu.r[15],address,"unsupported exclusive load size/alignment/device");
     uint64_t value=read(address,bytes==8?4:bytes);if(bytes==8)value|=uint64_t(read(address+4,4))<<32;
+    if(!kernel_objects->block_views.empty())kernel_objects->view_reservations=true;
     cpu.exclusive=true;exclusive_outstanding=true;cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
 }
 uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint64_t value){
@@ -1887,14 +1926,15 @@ static uint32_t open_named_block(Machine& m,Cpu& cpu){
     }
     // 0x81009c0c..9c92 enforces the share mask and strips write for 0x10.
     if(r[1]&~block.access)return 0x80024b0cu;
-    if(r[1]!=0x10)m.fault(r[15],r[1],"writable shared memory views require alias-aware exclusive stores");
-    if(!m.blocks.contains(block.source)||k.block_views.contains(block.source))m.fault(r[15],block.source,"missing named memory backing");
-    auto [base,size]=m.blocks.at(block.source);
-    m.ptr(base,size);
-    auto view=allocate_main(m,size,4,true);
+    const auto& source=published_region(m,block.owner,block.source);
+    const uint32_t base=source.base,size=source.size,flags=r[1]==0x30?6u:4u;
+    if((source.flags&flags)!=flags)m.fault(r[15],base,"invalid shared memory permissions");
+    auto view=allocate_main(m,size,flags,true);
     int uid=m.next_id++;
     m.blocks.emplace(uid,std::pair{view,size});
-    k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner});
+    k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner,view,size,block.owner,base});
+    // An owner may already hold a reservation when the first alias opens.
+    k.view_reservations=true;
     return uid;
 }
 // ---- D39: FIOS overlays, PFS redirect drives and AppMgr work-directory mounts ----
@@ -5925,15 +5965,20 @@ static bool private_preload_service(const Import& im){
     if(im.library==0x2dd91812u)
         return (im.nid==0x56c2e8ffu&&im.name=="_sceKernelRegisterLibkernelAddresses")||
                (im.nid==0x2f73d72fu&&im.name=="_sceKernelGetTimer5Reg")||
-               (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam");
+               (im.nid==0x2be3e066u&&im.name=="sceKernelGetProcessParam")||
+               (im.nid==0xce0f02f0u&&im.name=="sceKernelIsGameBudget");
     // DriverUser reads the shared motion state. Its lwmutex work areas
     // and UID lookup belong to the selected address space.
+    if(im.library==0x37fe725au)
+        return (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
+               (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
         return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
-               (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema");
+               (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
+               (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId");
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }

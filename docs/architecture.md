@@ -761,10 +761,12 @@ Selective Sysmem HLE keeps the original producers and consumers on the existing
 Machine block table. Sysmem 3.74 at 0x81009ab8 validates open modes before name
 lookup. Absent names return 0x8002450a. Private allocation labels do not publish
 shared data. The supported USER_MAIN_RW option (64 bytes, attributes 0x4020)
-publishes a name, access mask and capability requirements. Read-only opens
-acquire process-owned UIDs mapping the same bytes. Close uses the FreeMemBlock
-path as at 0x81009d94. Writable views, conflicting registrations and owner
-teardown with outstanding views still stop explicitly.
+publishes a name, access mask and capability requirements. Read-only (0x10)
+and read/write (0x30) opens map the publisher's bytes through process-local
+UIDs. The CPU exclusive monitor resolves aliases to the same 32-byte granule
+in the publisher's block, keeping unrelated private mappings distinct.
+Close uses the FreeMemBlock path as at 0x81009d94. Conflicting registrations
+and owner teardown with outstanding views still stop explicitly.
 
 A 0x14-byte option on a main-memory type (Sysmem core 0x81008274) is accepted
 with any combination of PHYCONT 0x200000 and alignment flag 0x4. Other attributes stop.

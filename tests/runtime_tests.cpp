@@ -1959,16 +1959,37 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!app_call(bgm,0x1500)&&ipc.read(0x1500,4)==~0u&&ipc.read(0x1504,4)==0xffff&&ipc.read(0x1508,4)==0xffff&&
               ipc.read(0x150c,4)==~0u&&ipc.read(0x1510,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
               "sole shell reports no BGM owner and preserves the byte past the state");
+        auto audio_in=[&](uint32_t arg){
+            ipc.imports.insert_or_assign(0x3800,Import{0x3800,0xf8dc61a3,0x1dfe7698,"SceAudioIn"});
+            endpoint.r[15]=0x3800;endpoint.r[0]=arg;ipc.service(endpoint);return endpoint.r[0];
+        };
+        check(audio_in(1)==1&&audio_in(1)==1&&audio_in(2)==0,"AudioIn reports the updated flags on each command");
+        apps.audio_in_flags=0x100;
+        check(audio_in(1)==0x101&&audio_in(7)==7&&apps.audio_in_flags==0x101&&audio_in(2)==0x100,
+              "AudioIn preserves other flags and passes unknown commands through");
+        apps.audio_in_flags=0;
         constexpr uint32_t app_mgr_state=0x55c60d20;
         std::memset(ipc.ptr(0x1500,0x81,true),0xaa,0x81);
         check(app_call(app_mgr_state,0)==0x80802016&&ipc.read(0x1500,4)==0xaaaaaaaa,"AppMgr state rejects null before privilege");
         check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1500,4)==0&&ipc.read(0x1504,4)==0&&ipc.read(0x1508,4)==~0u&&
               ipc.read(0x150c,4)==0&&ipc.read(0x1510,4)==1&&ipc.read(0x1514,4)==0&&ipc.read(0x157c,4)==0&&ipc.read(0x1580,1)==0xaa,
               "sole-shell AppMgr state: module-init block with shared orientation and audio routing 0");
+        constexpr uint32_t chat=0x3e1fab92;
+        (*capability)[0]=0x10;
+        check(!app_call(chat,7)&&apps.prioritize_system_chat==7,"non-game permission stores the raw chat priority");
+        (*capability)[0]=0x20;
+        check(app_call(chat,0)==0x8080201fu&&apps.prioritize_system_chat==7,"chat priority denial preserves state");
+        (*capability)[0]=0x40;
+        check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1500,4)==7&&!app_call(chat,0)&&
+              !app_call(app_mgr_state,0x1500)&&ipc.read(0x1500,4)==0&&apps.audio_adopt_mode==1,
+              "system chat changes appear in AppMgr state and preserve sole-shell audio");
         apps.recommended_orientation=2;
         check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1510,4)==2,"AppMgr state reads the shared recommended orientation");
         apps.recommended_orientation=1;
         apps.running_applications[1]=KernelObjects::RunningApplication{0x1003,2,"other",0};blocked=false;
+        try{app_call(chat,1);}catch(const Fault&){blocked=true;}
+        check(blocked&&!apps.prioritize_system_chat,"a second application stops before changing chat priority");
+        blocked=false;
         try{app_call(app_mgr_state,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("audio routing")!=std::string::npos;}
         check(blocked,"AppMgr state with another application stops on unaudited routing");
         blocked=false;try{app_call(bgm,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("BGM ownership")!=std::string::npos;}

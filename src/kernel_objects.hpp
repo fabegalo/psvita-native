@@ -189,6 +189,8 @@ struct KernelObjects {
         int pid=thread_process.at(thread);
         return item->second.owner==pid||item->second.opens.contains(pid);
     }
+    uint32_t audio_in_flags=0;
+    uint32_t prioritize_system_chat=0;
     uint32_t audio_adopt_mode=0;
     // Foreground snapshot from AppMgr 3.74 0x81005bbc, initialized before shell declaration.
     std::array<int32_t,7> foreground{{-1,-1,-1,-1,0,-1,0}};

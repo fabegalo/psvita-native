@@ -754,10 +754,13 @@ static uint32_t vfs_directory(Machine& m,Cpu& c,uint32_t nid,bool read,int fd,ui
         return 1;
     }
 }
-bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
+static uint8_t program_capabilities(Machine& machine,Cpu& cpu,uint32_t nid){
     const auto& capability=machine.kernel_objects->processes.at(int(process_id(machine,cpu))).capability;
     if(!capability)machine.fault(cpu.r[15],nid,"process has no prepared original SELF capabilities");
-    return ((*capability)[0]&0x40)!=0;
+    return (*capability)[0];
+}
+bool is_system_program(Machine& machine,Cpu& cpu,uint32_t nid){
+    return (program_capabilities(machine,cpu,nid)&0x40)!=0;
 }
 static bool registered_shell(const KernelObjects& k,int pid){
     return k.processes.at(pid).auth_id==0x2800000000000001ull&&k.shell_pid==pid&&
@@ -4126,6 +4129,21 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             std::memcpy(ptr(r[0],sizeof(state),true),state.data(),sizeof(state));
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0x3e1fab92u){
+        // sceAppMgrEnablePrioritizingSystemChat 3.74 0x81007e80 checks
+        // AC Manager bits 1 (system) or 3 (non-game), numbered MSB first.
+        if(!(program_capabilities(*this,c,im.nid)&0x50))result=0x8080201fu;
+        else{
+            auto& k=*kernel_objects;
+            // 0x81005ef8 recomputes the foreground. An established sole
+            // shell keeps the same audio and display owners in both modes.
+            if(has_other_applications(k)||!k.shell_pid||!k.running_applications[0]||
+               k.running_applications[0]->pid!=*k.shell_pid||
+               k.foreground!=std::array<int32_t,7>{*k.shell_pid,-1,-1,-1,0,-1,0})
+                fault(r[15],im.nid,"AppMgr chat priority foreground transition is not audited");
+            k.prioritize_system_chat=r[0];
+        }
+    }
     else if(im.library==0x8af17416u&&im.nid==0x55c60d20u){
         // AppMgr 3.74 0x8103585c/0x81008cdc: null fails first; otherwise the
         // zeroed 0x80-byte temporary is copied out even on a permission denial.
@@ -4140,8 +4158,8 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 if(has_other_applications(k))
                     fault(r[15],im.nid,"AppMgr audio routing state with other applications is not audited");
                 // Module init 0x81008992: block 0x8107dee4 is zeroed, +8 is -1 and
-                // orientation +0x10 starts at 1. Prioritized chat (+0) and both
-                // impose states (+4, +0x14) change only through setters not implemented here.
+                // orientation +0x10 starts at 1. Both impose states (+4, +0x14) start clear.
+                state[0]=k.prioritize_system_chat;
                 state[2]=0xffffffffu;state[4]=k.recommended_orientation;
             }
             std::memcpy(ptr(r[0],sizeof(state),true),state.data(),sizeof(state));
@@ -5326,6 +5344,14 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         else{
         if(kernel_objects->ctrl_remapping_enabled)fault(r[15],im.nid,"enabled controller remapping is not implemented");poll();auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);
         write(a+8,n=="sceCtrlPeekBufferPositive"?buttons:(buttons&~0x300u)|((buttons&0x300u)<<2),4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}}
+    else if(im.library==0xf8dc61a3u&&im.nid==0x1dfe7698u){
+        // AudioIn 3.74 0x81004684: commands 1 and 2 return the updated
+        // flags at 0x8100e058 (atomic OR/AND). Other arguments pass through.
+        auto& flags=kernel_objects->audio_in_flags;
+        if(r[0]==1)flags|=1u;
+        else if(r[0]==2)flags&=~1u;
+        result=r[0]==1||r[0]==2?flags:r[0];
+    }
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
 #ifdef _WIN32
         auto h=static_cast<Host*>(host);if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");

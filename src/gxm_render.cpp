@@ -221,7 +221,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // position, fog and other formats stop.
     struct Input {uint32_t offset,components,pa;bool half;};
     struct Query {uint32_t offset,unit,pa;bool half;Texture texture;};
-    std::vector<Input> iterated;std::vector<Query> queries;
+    std::vector<Input> iterated;std::vector<Query> queries;bool iterator_bit25_clear=false;
     const uint32_t inputs=m.read(fp.varyings+12,2);
     if(m.read(fp.varyings+8,1))stop("GXP fragment output start other than PA0 is not implemented");
     auto texcoord=[&](uint32_t n){
@@ -243,7 +243,11 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         const uint32_t id=attribute&0x4000f000u,query=attribute&0x40fu;
         if(id!=0xf000){
             // A PA iterator: one vertex output, F32 or F16 pairs.
-            if((attribute&0x0e000000u)!=0x0e000000u)stop("GXP fragment iterator descriptor has unaudited bits");
+            // Bits 26-27 are set on every iterator. Bit 25 is clear on some F16 iterators; its
+            // hardware meaning is unaudited, and it is accepted only where iteration cannot
+            // depend on it (all vertices share one w; samples are pixel centres).
+            if((attribute&0x0c000000u)!=0x0c000000u)stop("GXP fragment iterator descriptor has unaudited bits");
+            if(!(attribute&0x02000000u))iterator_bit25_clear=true;
             const uint32_t type=attribute&0x30100000u,components=((attribute>>22)&3)+1;
             unsigned slot;
             if(id==0xa000||id==0xb000)slot=id==0xa000?0:1;
@@ -359,6 +363,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     };
     // Samplers are immutable for this draw. Keep shading lazy for
     // clipped draws and blend the packed result per destination.
+    if(iterator_bit25_clear)for(const auto& v:vertices)
+        if(std::bit_cast<uint64_t>(v.inverse_w)!=std::bit_cast<uint64_t>(vertices.front().inverse_w))
+            stop("GXP fragment iterator bit 25 clear with varying vertex w is not implemented");
     const bool constant_color=constant_inputs();
     std::optional<uint32_t> uniform_color;
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){

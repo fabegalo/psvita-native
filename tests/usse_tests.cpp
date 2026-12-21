@@ -159,6 +159,20 @@ int main() {
         };
         check_packed_draw(perspective,counted(gxm.shaders[10]),0x400080ffu);
         check(calls==1,"constant iterator with different positive vertex w");
+        {
+            // Iterator attribute bit 25 clear: accepted while every vertex has one w.
+            static std::vector<uint8_t> clear_gxp;
+            auto cleared=gxm.shaders[10];
+            clear_gxp.assign(cleared.gxp.begin(),cleared.gxp.end());
+            uint32_t varyings,first;std::memcpy(&varyings,clear_gxp.data()+0x2c,4);varyings+=0x2c;
+            std::memcpy(&first,clear_gxp.data()+varyings+16,4);
+            auto& high=clear_gxp.at(varyings+16+first+3);
+            check(high&2,"fixture iterator has attribute bit 25");
+            high&=~2;
+            cleared.gxp=clear_gxp;
+            check_packed_draw(gxm.shaders[9],cleared,0x400080ffu);
+            check(stopped([&]{check_packed_draw(perspective,cleared,0x400080ffu);}),"iterator bit 25 clear with different vertex w");
+        }
         auto special=gxm.shaders[9];
         special.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
             vertex_program(pa,sa,out);

@@ -1,6 +1,7 @@
 """Exercise offline cross-module discovery with project-owned ARM bytes."""
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -50,6 +51,22 @@ with tempfile.TemporaryDirectory() as directory:
         try:psvn.discover_entries(modules,{},[invalid],folder,Path(sys.argv[1]))
         except psvn.ContentError:pass
         else:raise AssertionError('invalid explicit address/mode was accepted')
+
+    # MOV PC alone is not proof of an unrolled divide. A broken index,
+    # stride, shift, conditional subtract or truncated table must not
+    # create an implicit entry. Use the owned execution fixture.
+    fixture=folder/'divide.bin'
+    subprocess.run([sys.executable,str(Path(__file__).with_name('make_fixture.py')),str(fixture)],check=True)
+    template=fixture.read_bytes()[0x6d0:]
+    for omit in ('','entry','index','stride','shift','subtract','truncated'):
+        data=bytearray(template)
+        if omit=='truncated':del data[-4:]
+        if omit in ('index','stride','shift','subtract'):
+            data[{'index':14,'stride':21,'shift':32+9*16+2,'subtract':32+31*16+12}[omit]]^=1
+        part=image(0x1000,0x101b if omit=='entry' else 0x1001,data)
+        psvn.discover_entries([part],{},[],folder,Path(sys.argv[1]))
+        sites={int(l.split()[1]) for l in (folder/'discovery_0.txt').read_text().splitlines() if l.startswith('code ')}
+        assert all(((0x1021+16*i) in sites)==(not omit) for i in range(32)),omit
 
     # D32: forward value tracking proves vtable publication. A relocated
     # MOVW/MOVT pair or literal names a table header; the value derived from it
@@ -286,6 +303,38 @@ with tempfile.TemporaryDirectory() as directory:
         psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
+    # The cmap format zero is a real record. Format 14 extends the
+    # character lookup callbacks with five variation-selector operations.
+    for omit in ('','unreached','order','size','format','methods','relocation','info','mode','end','anchor'):
+        data=bytearray(288)
+        data[:10]=movw(0,0,0x1020)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:32]=bytes.fromhex('7047')*8
+        edges=[(0x1001,0x1020,'code'),(0x1005,0x1020,'code')]
+        for i,fmt in enumerate((0,4,14)):
+            at=64+i*52
+            if omit=='anchor' and i==2:break
+            if i==1:fmt={'order':0,'format':7}.get(omit,fmt)
+            struct.pack_into('<I',data,at,20 if omit=='size' and i==1 else 40)
+            struct.pack_into('<I',data,at+40,fmt)
+            pointers={32+i*4:0x1000+at,at+4:0x1011,at+12:0x1013,at+16:0x1015,at+44:0x1017,at+48:0x1019}
+            if fmt==14:
+                for k in range(20,40,4):pointers[at+k]=0x101b
+                if omit=='methods':del pointers[at+32]
+            if i==1 and omit=='info':del pointers[at+48]
+            if i==1 and omit=='mode':pointers[at+44]=0x1016
+            for off,value in pointers.items():
+                struct.pack_into('<I',data,off,value)
+                if not (omit=='relocation' and i==1 and off==at+12):edges.append((0x1000+off,value,'data'))
+        if omit=='end':data[44]=1
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x101b,0x1020)):
+            at=224+i*8
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101f if omit=='unreached' else 0x1001,data,edges)
+        code=mod[1]['segments'][0];code.update(program_header=0,flags=0x9d00005)
+        mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[224,288])
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+        assert (found&{0x1013,0x1015,0x1017,0x1019,0x101b})==({0x1013,0x1015,0x1017,0x1019,0x101b} if not omit else set()),(omit,found)
     # A default module list contains a hinter, service and renderer.
     # The hinter has three optional methods before load_glyph. The
     # service methods stop before the next separately referenced object.

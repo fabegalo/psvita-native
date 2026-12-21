@@ -199,12 +199,21 @@ separate artifact variant. Discovery follows direct branches, supported PC-relat
 tables/literals, reached relocation references and exact original function bindings
 across modules until entry sets converge. Reached pointer runs prepare initializer
 arrays and version-prefixed callback tables, including pointers across modules.
+The Thumb software divide path jumps into an unrolled shift sequence. The
+scanner checks the reached CLZ and index calculation, aligned ADR, register
+use and every descending CMP/ADC/IT/SUB step. It emits the original guest
+operations for all 32 shift positions.
+
 The [FreeType module ABI](https://freetype.org/freetype2/docs/reference/ft2-module_management.html)
 also identifies auxiliary and hinter records in a terminated module list
 with a verified driver or renderer. The [2.4.12 hinter interface](https://github.com/freetype/freetype/blob/VER-2-4-12/src/autofit/afmodule.c#L222-L244)
 has three optional callbacks followed by the glyph loader. Dense service
 interfaces end at a separate object, a data pointer or an unrelocated null.
-Each callback needs both an exact Thumb index entry and a unique relocation.
+A [TrueType cmap class](https://github.com/freetype/freetype/blob/VER-2-4-12/src/sfnt/ttcmap.c)
+extends the base character-map methods with its format, validator and info
+callback. Require a bounded, ordered list of known formats including the
+variation-selector methods for format 14. Each callback needs both an exact
+Thumb index entry and a unique relocation.
 
 A reached code relocation can also name a bounded array of tagged 32-byte
 records in initialized RW data or sorted 20-byte dispatch records in read-only

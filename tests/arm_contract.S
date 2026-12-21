@@ -619,3 +619,26 @@ vext_thumb:
 .balign 4
 .arm
     inverted_fields
+.thumb
+    // Unsigned division with 0 < r5 <= r7. The quotient goes in r4.
+    clz r6, r7
+    clz r4, r5
+    sub.w r6, r4, r6
+    rsb.w r6, r6, #31
+    adr r4, steps
+    add.w r6, r4, r6, lsl #4
+    mov.w r4, #0
+    mov pc, r6
+    nop
+    nop
+steps:
+    .set shift, 31
+    .rept 32
+    cmp.w r7, r5, lsl #shift
+    nop
+    adc.w r4, r4, r4
+    it hs
+    subhs.w r7, r7, r5, lsl #shift
+    .set shift, shift - 1
+    .endr
+    bx lr

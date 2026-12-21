@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include <array>
+#include <bit>
 #include <iostream>
 #include <fstream>
 #include <iterator>
@@ -561,6 +562,17 @@ int main(){try{
            (fields.cpsr&~0x20u)!=0xa0000000||fields.fpscr!=0x08000000)
             throw Fault("VMVN.I32 halfword fill, high immediate bit or flags");
     }
+    auto divide=[&](uint32_t dividend,uint32_t divisor){
+        Cpu c;c.r[15]=0x16d1;c.r[14]=0x3001;c.r[7]=dividend;c.r[5]=divisor;
+        reachable_code(reached,c,8);
+        const unsigned index=31u-std::countl_zero(divisor)+std::countl_zero(dividend);
+        if(c.r[15]!=0x16f1+16*index)throw Fault("Thumb divide entered the wrong shift");
+        for(unsigned i=0;i<161&&c.r[15]!=0x3001;i++)reachable_code(reached,c,1);
+        if(c.r[15]!=0x3001||c.r[4]!=dividend/divisor||c.r[7]!=dividend%divisor)
+            throw Fault("Thumb divide quotient or remainder");
+    };
+    for(unsigned bit=0;bit<32;bit++)divide(1u<<bit,1);
+    divide(0x7fffffff,20);divide(0xffffffff,37);
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

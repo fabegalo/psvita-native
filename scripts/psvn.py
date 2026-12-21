@@ -798,12 +798,32 @@ def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
                     if not extra or len(extra)<3:return
                     functions+=extra
             if functions:pending[address]=functions
-    if layout and code['flags']&7==5 and code_targets and result:
+    def cmap_list(table):
+        # FT_CMap_ClassRec and the TrueType extension. The consumer
+        # compares +40 with a cmap format and calls validate through +44.
+        # Format 14 alone supplies all five variation-selector methods.
+        end=base+len(data);previous=-1;pending={}
+        for slot in range(table,min(end-3,table+10*4),4):
+            address=struct.unpack_from('<I',data,slot-base)[0]
+            if not address:
+                if slot not in refs and len(pending)>=3:return pending
+                return
+            if single(slot)!=address or address&3 or not layout[0]<=address<=end-52:return
+            words=struct.unpack_from('<13I',data,address-base)
+            size,fmt=words[0],words[10]
+            if size<24 or size&3 or address in refs or address+40 in refs:return
+            if fmt<=previous or fmt not in (0,2,4,6,8,10,12,13,14):return
+            if not all(words[i] for i in (1,3,4,11,12)):return
+            if any(bool(method)!=(fmt==14) for method in words[5:10]):return
+            functions=indexed_callbacks(address,words,(*range(1,10),11,12))
+            if not functions:return
+            pending[address]=functions;previous=fmt
+    if layout and code['flags']&7==5 and code_targets:
         boundaries=set(code_targets)
         boundaries.update(pc for values in refs.values() for pc in values if layout[0]<=pc<base+len(data))
         for table in code_targets:
             if table&3 or not layout[0]<=table<=base+len(data)-16 or table not in refs or table+4 not in refs:continue
-            found=module_list(table)
+            found=module_list(table) or cmap_list(table)
             if found:result.update(found)
     # Optional callbacks can be null. Restrict traversal to the record:
     # stop before the next descriptor, its inline name or any non-pointer

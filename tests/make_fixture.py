@@ -60,6 +60,15 @@ data=bytes.fromhex(
     '64f98d0360eff24660efe22660efa16660efb11664efb5da62efa3ea62efb3fa6defbffa62f94f83704700bf830364f4'
     'f24660f2e22660f2a16660f2b11660f2b5da64f2a3ea62f2b3fa62f2bffa6df24f8362f41eff2fe168eff016'
     'c7ef7f6cc2ff35fd704700bf7f6cc7f235fdc2f31eff2fe1')
+# Thumb division fixture, independently assembled in arm_contract.S.
+import struct
+assert len(data)==0x6d0
+data+=struct.pack('<16H',0xfab7,0xf687,0xfab5,0xf485,0xeba4,0x0606,0xf1c6,0x061f,
+                  0xa403,0xeb04,0x1606,0xf04f,0x0400,0x46b7,0xbf00,0xbf00)
+for shift in reversed(range(32)):
+    operand=(shift>>2)<<12|(shift&3)<<6|5
+    data+=struct.pack('<8H',0xebb7,0xf00|operand,0xbf00,0xeb44,0x0404,0xbf28,0xeba7,0x700|operand)
+data+=struct.pack('<H',0x4770)
 if len(sys.argv)>2:
     data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

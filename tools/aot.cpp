@@ -68,6 +68,46 @@ struct Evidence {
         return it!=functions.begin()&&((pc&1)||!((--it)->second&3));
     }
 };
+// A Thumb software divide can jump directly into a descending sequence
+// of shifted compares. Prove the index calculation and every 16-byte
+// step before exposing any target. Arithmetic still runs as guest code.
+static std::optional<uint32_t> thumb_divide_table(const std::vector<uint8_t>& bytes,uint32_t base,
+                                                  uint32_t pc,const Reachability& reached,const Evidence& evidence){
+    const auto offset=pc-base;
+    if(offset<26||uint64_t(offset)+2>bytes.size())return {};
+    auto half=[&](size_t pos){return unsigned(bytes[pos])|(unsigned(bytes[pos+1])<<8);};
+    const auto start=offset-26;
+    for(auto delta:{0,4,8,12,16,18,22})if(!reached.decoded(start+delta+1))return {};
+    // CLZ index,dividend / CLZ accumulator,divisor / SUB / RSB #31
+    // ADR accumulator,table / ADD index,accumulator,index,LSL #4
+    // MOV.W accumulator,#0 / MOV PC,index
+    const auto index=(half(offset)>>3)&15,acc=(half(start+16)>>8)&7;
+    const auto dividend=half(start)&15,divisor=half(start+4)&15;
+    if(index>12||dividend>12||divisor>12||index==acc||index==dividend||index==divisor||
+       acc==divisor||acc==dividend||dividend==divisor)return {};
+    if(half(start)!=(0xfab0|dividend)||half(start+2)!=(0xf080|index<<8|dividend)||
+       half(start+4)!=(0xfab0|divisor)||half(start+6)!=(0xf080|acc<<8|divisor)||
+       half(start+8)!=(0xeba0|acc)||half(start+10)!=(index<<8|index)||
+       half(start+12)!=(0xf1c0|index)||half(start+14)!=(index<<8|31)||
+       (half(start+16)&0xf800)!=0xa000||half(start+18)!=(0xeb00|acc)||
+       half(start+20)!=(0x1000|index<<8|index)||half(start+22)!=0xf04f||half(start+24)!=(acc<<8))return {};
+    const auto table=uint64_t((pc-6)&~3u)+4*(half(start+16)&255);
+    const auto end=table+32*16;
+    if(table<uint64_t(pc)+2||end>uint64_t(base)+bytes.size()||end>UINT32_MAX||
+       (evidence.text_end&&end>*evidence.text_end))return {};
+    auto data=evidence.data.lower_bound(uint32_t(table));
+    if(data!=evidence.data.end()&&data->first<end)return {};
+    for(unsigned row=0;row<32;row++){
+        const size_t at=size_t(table-base)+16*row;
+        const auto shift=31-row,operand=(shift>>2)<<12|(shift&3)<<6|divisor;
+        // CMP.W / NOP / ADC.W / IT HS / SUBHS.W. Each pair of
+        // CMP and SUB must operate on the same shifted divisor.
+        if(half(at)!=(0xebb0|dividend)||half(at+2)!=(0xf00|operand)||half(at+4)!=0xbf00||
+           half(at+6)!=(0xeb40|acc)||half(at+8)!=(acc<<8|acc)||half(at+10)!=0xbf28||
+           half(at+12)!=(0xeba0|dividend)||half(at+14)!=(dividend<<8|operand))return {};
+    }
+    return uint32_t(table);
+}
 enum class Origin{seed,flow,pointer};
 static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external,const Evidence& evidence) {
     std::ifstream seeds(entries);if(!seeds)throw std::runtime_error("AOT entry manifest missing");
@@ -126,6 +166,9 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
                 uint64_t target=uint64_t(instruction.addr)+4+offset*2;push(uint32_t(target)|1u,0);limit=std::min(limit,target);
             }
         }
+        if(mode==ARM_T32&&!conditional&&instruction.width==2&&(instruction.raw&0xff87)==0x4687)
+            if(auto table=thumb_divide_table(bytes,base,instruction.addr,reached,evidence))
+                for(unsigned row=0;row<32;row++)push((*table+16*row)|1u,0);
         uint32_t literal=0;bool load_literal=false,load_pc=false;
         if(mode==ARM_A32&&(instruction.raw&0x0f7f0000)==0x051f0000){literal=instruction.addr+8;literal=instruction.raw&(1u<<23)?literal+(instruction.raw&4095):literal-(instruction.raw&4095);load_literal=true;load_pc=(instruction.raw>>12&15)==15;}
         if(mode==ARM_T32&&instruction.width==4&&(instruction.raw>>16&0xff7f)==0xf85f){literal=(instruction.addr+4)&~3u;literal=instruction.raw&(1u<<23)?literal+(instruction.raw&4095):literal-(instruction.raw&4095);load_literal=true;load_pc=(instruction.raw>>12&15)==15;}

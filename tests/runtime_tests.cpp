@@ -406,6 +406,16 @@ static void check_gxm_switch(Machine& m,int pid){
               !client(child,0x364c,0x895df2e9,"sceGxmSetVertexStream",ctx,1,0x43500)&&m.read(ctx+644,4)==0x43500&&
               !client(child,0x3650,0x29c34df5,"sceGxmSetFragmentTexture",ctx,0,0x43360)&&m.read(ctx+168,4)==0x46000,
               "child draw requires programs and binds its own stream and color texture");
+        // SceGxm 3.74 0x81004330: separate vertex slots at +0x2c0; P8 is excluded by the format table.
+        m.write(0x435c0,0x80000000u,4);m.write(0x435c4,0x15000000u,4);m.write(0x435c8,0x47000,4);m.write(0x435cc,0,4);
+        check(client(child,0x3668,0x9eb4380f,"sceGxmSetVertexTexture",ctx,0,0)==0x805b0004u&&
+              client(child,0x3668,0x9eb4380f,"sceGxmSetVertexTexture",ctx,16,0x43360)==0x805b0003u&&
+              client(child,0x3668,0x9eb4380f,"sceGxmSetVertexTexture",ctx,2,0x435c0)==0x805b0009u&&
+              !m.read(ctx+0x2c0+32+8,4)&&
+              !client(child,0x3668,0x9eb4380f,"sceGxmSetVertexTexture",ctx,2,0x43360)&&
+              m.read(ctx+0x2c0+32+8,4)==0x46000&&m.read(ctx+168,4)==0x46000&&
+              m.read(ctx+0x2c0+32,4)==(m.read(0x43360,4)&~0x60000000u),
+              "child vertex texture uses its own slot and rejects paletted formats");
         m.write(0x43580,0x43200,4);m.write(0x43264,8,4);
         check(!client(child,0x3654,0x31ff8abd,"sceGxmSetVertexProgram",ctx,0x43580)&&
               !client(child,0x3658,0x97118913,"sceGxmReserveVertexDefaultUniformBuffer",ctx,0x43588)&&

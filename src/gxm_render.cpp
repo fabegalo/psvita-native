@@ -178,6 +178,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
     const auto vp=program(m,c,vobject),fp=program(m,c,fobject);
     const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
+    // GXP +0x1c/+0x20 hold four texture-use bits per unit for either stage (the same words
+    // SceGxm 0x81004330 tests). Vertex shading runs while the fragment units are bound.
+    if(m.read(vp.address+0x1c,4)|m.read(vp.address+0x20,4))stop("GXM vertex program texture reads are not implemented");
     // Vertex outputs: position in o0-o3, then COLOR0 and COLOR1 (four F32 each), then
     // TEXCOORD0-9 by three vo2 bits each (xy, z, w). The layout must reproduce the program's
     // own output count; fog, point size, clip and half-packed outputs stop.
@@ -518,6 +521,20 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(!c.r[2])return 0x805b0004;
         if(c.r[1]>15)return 0x805b0003;
         for(unsigned i=0;i<4;i++)m.write(ctx+160+16*c.r[1]+4*i,m.read(c.r[2]+4*i,4)&(i?~0u:~0x60000000u),4);
+        return 0;
+    }
+    if(name=="sceGxmSetVertexTexture"){
+        // SceGxm 3.74 0x81004330 checks the context and texture (0x805b0004), then the index
+        // (0x805b0003). The base format (0x8101a84c) indexes the 0x8102200c table: halfword +8
+        // bits 2-4 (0x8100bf74/0x8100c018) exclude YUV420/YUV422 and P4/P8 with 0x805b0009.
+        // The other bases carry none of those bits. The four words then fill slot
+        // ctx+0x2c0+16*index like the fragment setter, with the same dirty bits at +4.
+        if(!c.r[2])return 0x805b0004;
+        if(c.r[1]>15)return 0x805b0003;
+        const uint32_t base=(m.read(c.r[2],4)&0x80000000u)|(m.read(c.r[2]+4,4)&0x1f000000u);
+        for(uint32_t excluded:{0x90000000u,0x91000000u,0x92000000u,0x94000000u,0x95000000u})
+            if(base==excluded)return 0x805b0009;
+        for(unsigned i=0;i<4;i++)m.write(ctx+0x2c0+16*c.r[1]+4*i,m.read(c.r[2]+4*i,4)&(i?~0u:~0x60000000u),4);
         return 0;
     }
     if(name=="sceGxmReserveVertexDefaultUniformBuffer"||name=="sceGxmReserveFragmentDefaultUniformBuffer"){

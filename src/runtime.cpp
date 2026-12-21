@@ -6548,6 +6548,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0xad2f48d9u&&im.name=="sceGxmSetFragmentProgram")||
                (im.nid==0x895df2e9u&&im.name=="sceGxmSetVertexStream")||
                (im.nid==0x29c34df5u&&im.name=="sceGxmSetFragmentTexture")||
+               (im.nid==0x9eb4380fu&&im.name=="sceGxmSetVertexTexture")||
                (im.nid==0x97118913u&&im.name=="sceGxmReserveVertexDefaultUniformBuffer")||
                (im.nid==0x7b1fabb6u&&im.name=="sceGxmReserveFragmentDefaultUniformBuffer")||
                (im.nid==0x70c86868u&&im.name=="sceGxmSetRegionClip")||

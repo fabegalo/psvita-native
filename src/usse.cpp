@@ -82,14 +82,18 @@ uint32_t usse_dot_f32(unsigned n,uint32_t a0,uint32_t b0,uint32_t a1,uint32_t b1
     return result;
 }
 // VCOMP RCP and RSQ, evaluated in double and rounded to F32. shortcut: the SGX complex unit's
-// precision is not hardware-verified; zero, negative RSQ inputs and special values stop.
+// precision is not hardware-verified. The 3.74 shader compiler lowers sqrt(x) to RCP(RSQ(x))
+// (Paf vertex GUID 83f2bf8f), which yields sqrt(+0)=+0 only if RSQ(+0) is +infinity and
+// RCP(+infinity) is +0; those two cases follow. Other zero, negative and special inputs stop.
 uint32_t usse_rcp_f32(uint32_t bits) {
+    if(bits==0x7f800000u)return 0;
     if(unverified_f32(bits)||!(bits&0x7fffffffu))throw Fault("USSE RCP of zero, denormal, infinite or NaN values is unverified");
     const uint32_t result=std::bit_cast<uint32_t>(float(1.0/double(std::bit_cast<float>(bits))));
     if(unverified_f32(result))throw Fault("USSE RCP overflow or denormal result is unverified");
     return result;
 }
 uint32_t usse_rsq_f32(uint32_t bits) {
+    if(!bits)return 0x7f800000u;
     if(unverified_f32(bits)||!(bits&0x7fffffffu)||bits>>31)
         throw Fault("USSE RSQ of zero, negative, denormal, infinite or NaN values is unverified");
     return std::bit_cast<uint32_t>(float(1.0/std::sqrt(double(std::bit_cast<float>(bits)))));

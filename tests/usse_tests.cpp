@@ -413,8 +413,12 @@ int main() {
         }
         check(psvn::usse_rsq_f32(u(4.f))==u(0.5f)&&psvn::usse_rcp_f32(u(-0.5f))==u(-2.f),"VCOMP RSQ and RCP");
         check(psvn::usse_dot_f32(3,u(1.f),u(1.f),u(0x1p-24f),u(1.f),u(0x1p-48f),u(1.f),0,0)==u(1.f+0x1p-23f),"VDP rounds the exact sum once");
-        check(stopped([&]{psvn::usse_rsq_f32(u(-1.f));})&&stopped([]{psvn::usse_rsq_f32(0);})&&
-              stopped([]{psvn::usse_rcp_f32(0x80000000u);}),"VCOMP zero and negative RSQ inputs stop");
+        // sqrt(+0) lowered as RCP(RSQ(+0)) is +0.
+        check(psvn::usse_rsq_f32(0)==0x7f800000u&&psvn::usse_rcp_f32(psvn::usse_rsq_f32(0))==0,"RCP(RSQ(+0)) is +0");
+        check(stopped([&]{psvn::usse_rsq_f32(u(-1.f));})&&stopped([]{psvn::usse_rsq_f32(0x80000000u);})&&
+              stopped([]{psvn::usse_rsq_f32(0x7f800000u);})&&stopped([]{psvn::usse_rcp_f32(0xff800000u);})&&
+              stopped([]{psvn::usse_rcp_f32(0x80000000u);})&&stopped([]{psvn::usse_rcp_f32(0);}),
+              "other VCOMP zero, negative and infinite inputs stop");
         // Vertex SMP of unit 0 at (1, 0.5): texel 1 (green, a=0x80) becomes COLOR0.
         check_packed_draw(gxm.shaders[19],gxm.shaders[6],0x8000ff00u,0,0,[](psvn::Machine& m){
             p8_texture(m,0,1);

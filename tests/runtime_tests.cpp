@@ -2547,6 +2547,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(kernel.read(0x13b0,4)>0&&kernel.lwmutexes.contains(0x13a0),"a name longer than 31 characters is truncated, not refused");
         kernel.write(0x1380,0,1);lw.r[15]=0x3040;lw.r[0]=0x13c0;lw.r[1]=0x1380;kernel.service(lw);check(kernel.lwmutexes.contains(0x13c0),"an empty name is accepted");
         lw.r[15]=0x3040;lw.r[0]=0x13e0;lw.r[1]=0;kernel.service(lw);check(lw.r[0]==0x80020006u&&!kernel.lwmutexes.contains(0x13e0),"a NULL name is 0x80020006");
+        // 0x8102af58 copies the option's size word; 0x81022384 accepts sizes up to 4 and checks it before the name.
+        kernel.write(0x1304,0x1320,4);kernel.write(0x1320,5,4);lw.r[15]=0x3040;lw.r[0]=0x13e0;lw.r[1]=0;kernel.service(lw);
+        check(lw.r[0]==0x8002000bu&&!kernel.lwmutexes.contains(0x13e0),"an option size above 4 is 0x8002000b before the name check");
+        kernel.write(0x1320,4,4);lw.r[15]=0x3040;lw.r[0]=0x13e0;lw.r[1]=0x1380;kernel.service(lw);
+        check(kernel.lwmutexes.contains(0x13e0),"an option of up to 4 bytes is accepted and ignored");
+        kernel.write(0x1304,0,4);kernel.lwmutexes.erase(0x13e0);
         kernel.lwmutexes.erase(0x13a0);kernel.lwmutexes.erase(0x13c0);
     }
     kernel.write(0x1288,1,4);kernel.imports.emplace(0x3050,Import{0x3050,1,6,"sceKernelUnlockLwMutex"});call.r[15]=0x3050;call.r[0]=0x1280;call.r[1]=1;kernel.service(call);

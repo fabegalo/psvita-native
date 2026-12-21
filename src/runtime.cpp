@@ -2908,11 +2908,14 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceKernelCreateLwMutex"||n=="__sceKernelCreateLwMutex"){
         uint32_t count=n=="sceKernelCreateLwMutex"?r[3]:read(r[3],4),option=n=="sceKernelCreateLwMutex"?read(r[13],4):read(r[3]+4,4);
-        if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||option||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count/options unsupported");
+        if(r[0]%8||(r[2]&~0x2002u)||count>0x7fffffffu||(!(r[2]&2)&&count>1)||lwmutexes.contains(r[0]))fault(r[15],im.nid,"lwmutex alignment/attributes/count unsupported");
+        // ThreadMgr 3.74 0x8102af58 copies only the option's size word; core 0x81022384 rejects a size above 4
+        // with 0x8002000b, before the count and name checks, and reads nothing else from it.
         // ThreadMgr 3.74 core 0x81022330: a NULL name is 0x80020006 (0x810227a0) after the work-area, attribute, option and
         // count checks; the name is copied with a 0x20-byte strncpy from user (0x81022528) into obj+0x40 and obj+0x5f is
         // cleared, so a longer or empty name is kept, truncated to 31 characters.
-        if(!r[1])result=0x80020006u;
+        if(option&&read(option,4)>4)result=0x8002000bu;
+        else if(!r[1])result=0x80020006u;
         else{
         for(uint32_t i=0;i<0x20&&read(r[1]+i,1);i++){}
         int uid=next_id++;std::memset(ptr(r[0],32,true),0,32);write(r[0],count?uint32_t(current):0,4);write(r[0]+8,count,4);write(r[0]+12,r[2],4);write(r[0]+16,uint32_t(uid),4);lwmutexes[r[0]]=uid;

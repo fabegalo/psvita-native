@@ -757,9 +757,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     }
                     check(plugin.state==ModuleState::started&&plugin.instructions==1&&!machine.read(0x1d60,4),
                           "the caller resumes after the plugin returned to its own LibKernel");
+                    auto loaded=[&](uint32_t id){cpu.r[0]=id;cpu.r[15]=0x3440;check(machine.service(cpu),"system module query");return cpu.r[0];};
+                    check(loaded(4)==0x805a1001u&&loaded(0x56)==0xc05a1000u&&loaded(0xffff)==0xc05a1000u,
+                          "an unloaded public ID is 0x805a1001 and IDs above 0x55 are 0xc05a1000");
+                    bool unknown=false;try{loaded(5);}catch(const Fault&){unknown=true;}
+                    check(unknown,"an ID without a prepared provider stops");
                     cpu.r[0]=4;cpu.r[15]=0x3458;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.modules.at(4).references==3&&plugin.references==2&&
                           k.system_modules.at(4).references==1,"a public module list retains shared dependencies in order");
+                    check(!loaded(4)&&!loaded(0x10004),"a loaded public ID is 0, from the low 16 bits");
                     cpu.r[0]=4;cpu.r[15]=0x3458;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.modules.at(4).references==3&&plugin.references==2&&
                           k.system_modules.at(4).references==2,"a second load retains only the public ID");
@@ -1078,6 +1084,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x348c,Import{0x348c,0x7b13bcf7,0x5ab126a7,"_sceSblGcAuthMgrAdhocBB224Init"});
                     g.imports.emplace(0x3460,Import{0x3460,0x2cbed2c6,0xea0c1b71,"sceNetSyscallControl"});
                     g.imports.emplace(0x3458,Import{0x3458,0x03fcf19d,0x79a0160a,"sceSysmoduleLoadModule"});
+                    g.imports.emplace(0x3440,Import{0x3440,0x03fcf19d,0x53099b7a,"sceSysmoduleIsLoaded"});
                     const uint32_t shared[]={4,5,4};register_system_module(g,4,1,shared,3);
                     const uint32_t list[]={4};register_system_module(g,0x80000008,0x42,list,1);
                     g.imports.emplace(0x3414,Import{0x3414,0x0b351269,0x347c1bdb,"sceRegMgrSystemParamGetInt"});

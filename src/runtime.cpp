@@ -2437,6 +2437,18 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
             entry->second.references++;if(load.result_address)write(load.result_address,0,4);
         }else{load.remaining=entry->second.modules;continue_system_load(*this,c,std::move(load));}
     }
+    else if(n=="sceSysmoduleIsLoaded"){
+        // SceSysmodule 3.74 0x81000bec keeps the low 16 bits, so the request is public. 0x81000a2c: an ID
+        // above 0x55 is 0xc05a1000. Prepared IDs carry no flag in 0x3c; with flag 1 alone, the process-local
+        // entry answers 0 once its list has loaded and 0x805a1001 otherwise. Flag 2 consults AcMgr.
+        const uint32_t id=r[0]&0xffffu;
+        auto entry=kernel_objects->system_modules.find(id);
+        char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",id);
+        if(id>0x55)result=0xc05a1000u;
+        else if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
+        else if(entry->second.flags!=1)fault(r[15],im.nid,"AcMgr-dependent system module query is not audited");
+        else result=entry->second.references?0:0x805a1001u;
+    }
     else if(n.starts_with("sceGxm"))result=gxm.service(*this,c,im);
     else if(n=="_sceKernelRegisterLibkernelAddresses"){
         if(read(r[0],4)!=28)fault(r[15],im.nid,"unsupported LibKernel registration size");
@@ -6654,7 +6666,8 @@ static bool private_child_service(const Import& im){
     if(im.library==0x03fcf19du)
         return (im.nid==0x2399bf45u&&im.name=="sceSysmoduleLoadModuleInternal")||
                (im.nid==0xc3c26339u&&im.name=="sceSysmoduleLoadModuleInternalWithArg")||
-               (im.nid==0x79a0160au&&im.name=="sceSysmoduleLoadModule");
+               (im.nid==0x79a0160au&&im.name=="sceSysmoduleLoadModule")||
+               (im.nid==0x53099b7au&&im.name=="sceSysmoduleIsLoaded");
     if(im.library==0x2dd91812u)
         return (im.nid==0xe5aa625cu&&im.name=="sceKernelGetStdout")||
                (im.nid==0xc1727f59u&&im.name=="sceKernelGetStdin")||

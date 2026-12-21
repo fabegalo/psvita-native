@@ -1727,6 +1727,16 @@ def shader_inventory(modules,linked):
         yield data,record,names[record['module']]
 
 
+def native_object_options(identity,sources):
+    # A split module has a small dispatcher and separate translation units
+    # for the instruction bodies. Optimize the per-instruction dispatcher
+    # without applying expensive optimization passes to the large bodies.
+    common={k:identity[k] for k in ('compiler_sha256','headers_sha256','flags','target')}
+    dispatch=dict(common,flags=['/O2' if flag=='/Od' else flag for flag in common['flags']])
+    names=set(sources)
+    return {name:dispatch if name+'_part0' in names else common for name in names}
+
+
 def prepare(args,elf,info):
     modules,bindings=bundle(elf,info,firmware_closure(info,args.module) if args.firmware_closure else args.module)
     parameters,inhibit,systems=image_lifecycle(modules)
@@ -1872,23 +1882,25 @@ def prepare(args,elf,info):
     text='\n'.join(lines)+'\n'
     if not load.is_file() or load.read_text(encoding='utf-8')!=text:
         load.write_text(text,encoding='utf-8')
-    object_identity={k:identity[k] for k in ['compiler_sha256','headers_sha256','flags','target']}
     sources.append('load')
+    options=native_object_options(identity,sources)
     cache=LOCAL/'native-objects';aot_cache.bounded(ROOT,cache)
-    def compile_object(source,target):
+    def compile_object(source,target,flags):
         headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
         if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
-        subprocess.run([compiler,'/nologo',*identity['flags'],'/I'+str(ROOT/'include'),'/c',str(source),'/Fo'+str(target)],check=True)
+        subprocess.run([compiler,'/nologo',*flags,'/I'+str(ROOT/'include'),'/c',str(source),'/Fo'+str(target)],check=True)
         headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
         if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during compilation')
     def compile_source(source):
         src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
-        return aot_cache.compile_cached(src,obj,cache,object_identity,compile_object)
+        config=options[source]
+        return aot_cache.compile_cached(src,obj,cache,config,
+                                        lambda unit,target:compile_object(unit,target,config['flags']))
     with ThreadPoolExecutor(max_workers=3) as workers:
         objects=list(workers.map(compile_source,sources))
     headers=hashlib.sha256(b''.join(p.read_bytes() for p in sorted((ROOT/'include').rglob('*.hpp')))).hexdigest()
     if headers!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
-    (folder/'objects.json').write_text(json.dumps(dict(identity=object_identity,objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
+    (folder/'objects.json').write_text(json.dumps(dict(identity=options['load'],objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
     print(f'Verified native object reuse: {sum(item["cache_hit"] for item in objects)}/{len(objects)}',flush=True)
     # A linked image can exceed the Windows command-line limit even with
     # ordinary checkout paths. Keep the verified object order in the file.

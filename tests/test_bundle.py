@@ -14,6 +14,20 @@ from make_shader_fixture import EMIT, NOP, PHASE, dependent, fixture, modifiers,
 
 
 class PreparedArtifactChecks(unittest.TestCase):
+    def test_only_split_dispatchers_change_native_cache_identity(self):
+        common=dict(compiler_sha256='a',headers_sha256='b',flags=['/MD','/Od','/fp:strict'],target='windows-x64')
+        standalone='native_81000000'
+        linked='linked/'+standalone
+        pieces=[standalone+'_part0',standalone+'_part1']
+        options=psvn.native_object_options(dict(common,module='x'),[standalone,linked,*pieces,'load','gxp'])
+        self.assertEqual(options[standalone],dict(common,flags=['/MD','/O2','/fp:strict']))
+        for unit in [linked,*pieces,'load','gxp']:
+            self.assertEqual(options[unit],common)
+        options=psvn.native_object_options(common,[linked,linked+'_part0',standalone])
+        self.assertIn('/O2',options[linked]['flags'])
+        self.assertEqual(options[standalone],common)
+        self.assertEqual(common['flags'],['/MD','/Od','/fp:strict'])
+
     def test_streams_all_bytes_and_rejects_changed_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             artifact=Path(directory)/'image.exe'

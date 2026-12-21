@@ -573,6 +573,21 @@ int main(){try{
     };
     for(unsigned bit=0;bit<32;bit++)divide(1u<<bit,1);
     divide(0x7fffffff,20);divide(0xffffffff,37);
+    Cpu compare;compare.r[15]=0x18f5;compare.fpscr=0x10;
+    compare.v[36]=0xbf800000;compare.v[37]=0x80000000;
+    compare.v[38]=0xaabbccdd;compare.v[39]=0x12345678;
+    reachable_code(reached,compare,1);
+    if(compare.v[44]||compare.v[45]!=~0u||compare.fpscr!=0x10)throw Fault("Thumb VCGE.F32 zero and negative zero");
+    reachable_code(reached,compare,1);
+    if(compare.v[44]!=0xaabbccdd||compare.v[45])throw Fault("VBIC consumes comparison masks in place");
+    compare.r[15]=0x1900;compare.v[44]=0x7fc00001;compare.v[45]=0x80000001;
+    compare.v[46]=0x7f800000;compare.v[47]=0xff800000;
+    reachable_code(reached,compare,1);
+    if(compare.v[44]||compare.v[45]!=~0u||compare.v[46]!=~0u||compare.v[47]||compare.fpscr!=0x91)
+        throw Fault("ARM VCGE.F32 zero in place with NaN, flushed input and infinities");
+    compare.r[15]=0x1909;stopped=false;
+    try{reachable_code(reached,compare,1);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("invalid odd VCGE.F32 destination executed");
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

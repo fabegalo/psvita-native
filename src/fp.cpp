@@ -125,9 +125,9 @@ void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
             auto y=neon_arithmetic(*this,11,v.at(vm),v.at(vm+1));
             v.at(vd)=x;v.at(vd+1)=y;
         }else if((op>=16&&op<=18)||op==21||op==24||(op>=27&&op<=29)){
-            // VCEQ.F32 #0 uses the same quiet comparison with no Vm lane.
+            // VCEQ.F32 and VCGE.F32 take either a register or an immediate zero.
             // VACGE/VACGT (27/28) compare FPAbs of both flushed operands; VCGE is 29.
-            const bool has_rhs=op==16||op>=27||(op==21&&vm!=~0u);
+            const bool has_rhs=op==16||op==27||op==28||((op==21||op==29)&&vm!=~0u);
             auto a=neon_unpack(*this,v.at(vn)),b=has_rhs?neon_unpack(*this,v.at(vm)):0u;
             if(op==27||op==28){a&=0x7fffffffu;b&=0x7fffffffu;}
             if((a&0x7fffffffu)>0x7f800000u||(b&0x7fffffffu)>0x7f800000u){

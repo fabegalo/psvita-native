@@ -642,3 +642,13 @@ steps:
     .set shift, shift - 1
     .endr
     bx lr
+.balign 4
+    vcge.f32 d22, d18, #0
+    vbic d22, d19, d22
+    bx lr
+.balign 4
+.arm
+    vcge.f32 q11, q11, #0
+    bx lr
+.thumb
+    .inst.w 0xfff914e2 // invalid odd Q destination

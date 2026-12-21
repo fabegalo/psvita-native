@@ -578,13 +578,14 @@ static std::string emit(const arm_insn& i) {
         bool float_equal_zero=unary==(thumb?0xffb90500u:0xf3b90500u);
         bool absolute=unary==(thumb?0xffb90700u:0xf3b90700u);
         bool greater_zero=unary==(thumb?0xffb90400u:0xf3b90400u);
+        bool ge_zero=unary==(thumb?0xffb90480u:0xf3b90480u);
         bool signed_less_zero=unary==(thumb?0xffb90200u:0xf3b90200u);
-        if(negative||absolute||le||lt||greater_zero||equal_zero||float_equal_zero||signed_less_zero){
+        if(negative||absolute||le||lt||greater_zero||ge_zero||equal_zero||float_equal_zero||signed_less_zero){
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid unary NEON quad group");
             auto operation=equal_zero?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]?0u:0xffffffffu;":
                 signed_less_zero?"c.v["+lit(2*d)+"+j]=0u-(c.v["+lit(2*m)+"+j]>>31);":
                 (negative||absolute)?"c.v["+lit(2*d)+"+j]=c.v["+lit(2*m)+"+j]"+(negative?"^0x80000000u;":"&0x7fffffffu;"):
-                "c.fp_binary("+lit(float_equal_zero?21:greater_zero?24:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,~0u);";
+                "c.fp_binary("+lit(float_equal_zero?21:greater_zero?24:ge_zero?29:le?17:18)+",false,"+lit(2*d)+"+j,"+lit(2*m)+"+j,~0u);";
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)"+operation+"}";
         }
         // VCVT.F16.F32 Dd,Qm, A1/T1. The reverse conversion uses bit 8.

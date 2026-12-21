@@ -69,6 +69,7 @@ for shift in reversed(range(32)):
     operand=(shift>>2)<<12|(shift&3)<<6|5
     data+=struct.pack('<8H',0xebb7,0xf00|operand,0xbf00,0xeb44,0x0404,0xbf28,0xeba7,0x700|operand)
 data+=struct.pack('<H',0x4770)
+data+=bytes.fromhex('00bff9ffa26453efb661704700bfe664f9f31eff2fe1f9ffe214')
 if len(sys.argv)>2:
     data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

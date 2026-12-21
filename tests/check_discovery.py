@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as directory:
     # create an implicit entry. Use the owned execution fixture.
     fixture=folder/'divide.bin'
     subprocess.run([sys.executable,str(Path(__file__).with_name('make_fixture.py')),str(fixture)],check=True)
-    template=fixture.read_bytes()[0x6d0:]
+    template=fixture.read_bytes()[0x6d0:0x8f2]  # prologue, 32 steps and BX LR only
     for omit in ('','entry','index','stride','shift','subtract','truncated'):
         data=bytearray(template)
         if omit=='truncated':del data[-4:]

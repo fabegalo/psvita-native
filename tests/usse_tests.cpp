@@ -176,7 +176,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==21,"shader registration");
+        check(gxm.shaders.size()==22,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -511,6 +511,12 @@ int main() {
                 check(out[2]==psvn::usse_rsq_f32(u(x+3.f))&&out[3]==u(x*x+8.f),"VDUAL issues both operations");
                 check(out[4]==u(x*x+2*x+3.f)&&out[5]==u(10.f)&&out[6]==u(x+3.f)&&out[7]==u(4.f),"vec4 VDUAL VMAD with VMOV");
             }
+        }
+        {
+            // V32FRC is src1 - floor(src2): negative values take the floor, not truncation.
+            std::array<uint32_t,4> pa{u(2.75f),u(-1.25f),0,0},out{};
+            gxm.shaders[21].execute(pa,{},out);
+            check(out[0]==u(0.75f)&&out[1]==u(0.75f),"V32FRC subtracts the floor");
         }
         check(psvn::usse_fmad_f32(u(2.f),u(3.f),u(-6.f))==0,"exact cancellation gives +0");
         check(stopped([&]{psvn::usse_fmad_f32(u(3e38f),u(2.f),0);}),"F32 multiply-add overflow stops");

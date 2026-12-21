@@ -189,6 +189,11 @@ def controlled():
                   buffer=(14, 0, 12))
 
 
+def fraction():
+    """o0-1 = PA0-1 - floor(PA0-1) with V32FRC."""
+    return fixture(0x190000, 4, 0, 4, [PHASE, vnmad(True, (1, 0), (2, 0), (2, 0), 3, op=2), EMIT])
+
+
 def vertex_texture():
     """Position as in the COLOR0 example; COLOR0 = vertex SMP of unit 0 at SA0/1 (LOD SA0)."""
     smp = 0xe000c600c0000000 | (1 << 50) | (1 << 34) | (3 << 28) | (2 << 7)
@@ -327,6 +332,7 @@ if __name__ == '__main__':
     programs.append(updated())
     programs.append(vertex_texture())
     programs.append(controlled())
+    programs.append(fraction())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

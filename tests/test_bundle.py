@@ -329,7 +329,7 @@ class BundleChecks(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'special source bank'):
             lower(vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, swizzle1=2, b=1))
         nmad = {
-            'V16FRC is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=2),
+            'V16DSX is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=3),
             'V32DP is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=7),
             'predicate 3': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, p=3),
             'V16MUL syncstart': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, y=1),

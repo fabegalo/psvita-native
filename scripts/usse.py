@@ -390,16 +390,18 @@ class Lowering:
 
     def vnmad(self, word):
         """V32NMAD/V16NMAD: one two-source vector operation per written lane.
-        MUL, ADD, MIN and MAX. F16 lanes of internal registers hold F32 values; the
+        MUL, ADD, FRC, MIN and MAX. F16 lanes of internal registers hold F32 values; the
         other F16 operands are halves. F16 forms evaluate in double and round once to
-        the destination format."""
+        the destination format. FRC is src1 - floor(src2), as the reversed SGX
+        encoding describes it (inferred, not hardware-verified); floor is exact, so
+        only the subtraction rounds."""
         f32 = bool(word >> 59 & 1)
         operation = bits(word, 14, 12)
         name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
         unpredicated(bits(word, 58, 56))
         if word >> 52 & 1:
             raise ShaderError(f'{name} syncstart is not implemented')
-        if operation not in (0, 1, 5, 6):
+        if operation not in (0, 1, 2, 5, 6):
             raise ShaderError(f'{name} is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
@@ -426,6 +428,8 @@ class Lowering:
                     # shortcut: SGX signed-zero tie behaviour is not hardware-verified.
                     op = 'min' if operation == 5 else 'max'
                     result = f'std::{op}({x},{y})'
+                elif operation == 2:
+                    result = f'{x}-std::floor({y})'
                 else:
                     result = f'{x}+{y}' if operation else f'{x}*{y}'
                 values.append(f'psvn::usse_move_f32(std::bit_cast<uint32_t>({result}))')
@@ -439,7 +443,8 @@ class Lowering:
         for lane in lanes:
             x = value(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)
             y = value(src2, swizzle2, lane, absolute2, 0)
-            result = {0: f'{x}*{y}', 1: f'{x}+{y}', 5: f'std::min({x},{y})', 6: f'std::max({x},{y})'}[operation]
+            result = {0: f'{x}*{y}', 1: f'{x}+{y}', 2: f'{x}-std::floor({y})', 5: f'std::min({x},{y})',
+                      6: f'std::max({x},{y})'}[operation]
             values.append(f'{rounding}({result})')
         if dest[0] == 'internal':
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
@@ -1230,6 +1235,6 @@ def generate(data):
             source.insert(2, f'namespace psvn {{{declaration}}}')
     if any('std::min(' in line or 'std::max(' in line for line in operations):
         source.insert(1, '#include <algorithm>')
-    if any('std::fma(' in line for line in operations):
+    if any('std::fma(' in line or 'std::floor(' in line for line in operations):
         source.insert(1, '#include <cmath>')
     return symbol, '\n'.join(source) + '\n'

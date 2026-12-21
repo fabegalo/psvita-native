@@ -563,7 +563,7 @@ class Lowering:
         wide = vec4 and bool(word >> 54 & 1)
         first = DUAL_OPERATIONS[(int(not vec4 and word >> 54 & 1) << 3) | bits(word, 46, 44)]
         second = DUAL_OPERATIONS[(word >> 43 & 1) << 3 | bits(word, 20, 18)]
-        if first not in DUAL_INFO or second not in DUAL_INFO or second == 'VMAD':
+        if first not in DUAL_INFO or second not in DUAL_INFO:
             raise ShaderError(f'VDUAL {first}/{second} is not implemented')
         config, unified_first = bits(word, 17, 16), bool(word >> 42 & 1)
         count1, count2 = DUAL_INFO[first][0], DUAL_INFO[second][0]
@@ -639,6 +639,9 @@ class Lowering:
                         computed[lane] = result(f'{f32(a)}+{f32(lane_value(1, lane))}')
                     elif operation in ('VMUL', 'FMUL'):
                         computed[lane] = result(f'{f32(a)}*{f32(lane_value(1, lane))}')
+                    elif operation in ('VMAD', 'FMAD'):
+                        # Fused like the standalone VMAD/FMAD lowering (usse_fmad_f32).
+                        computed[lane] = f'psvn::usse_fmad_f32({a},{lane_value(1, lane)},{lane_value(2, lane)})'
                 if not vector_load:
                     computed = {lane: computed[0] for lane in lanes}
             for lane in lanes:
@@ -772,16 +775,19 @@ class Lowering:
 # operation's index 0 is VMAD, the second's is undefined. Info: (sources, vector load, vector store).
 DUAL_OPERATIONS = ('VMAD', 'VDP', 'VSSQ', 'VMUL', 'VADD', 'VMOV', 'FRSQ', 'FRCP',
                    'FMAD', 'FADD', 'FMUL', 'FSUBFLR', 'FEXP', 'FLOG', None, None)
-DUAL_INFO = {'VDP': (2, True, False), 'VSSQ': (1, True, False), 'VMUL': (2, True, True), 'VADD': (2, True, True),
+DUAL_INFO = {'VMAD': (3, True, True), 'FMAD': (3, False, False), 'VDP': (2, True, False), 'VSSQ': (1, True, False), 'VMUL': (2, True, True), 'VADD': (2, True, True),
              'VMOV': (1, True, True), 'FRSQ': (1, False, False), 'FRCP': (1, False, False),
              'FADD': (2, False, False), 'FMUL': (2, False, False)}
 # Source slots: 'U' unified store, 0-2 internal-register operands GPI0-GPI2.
 DUAL_FIRST_LAYOUTS = {(1, 0): ('U',), (1, 1): (0,), (1, 2): (1,), (1, 3): (2,),
-                      (2, 0): ('U', 1), (2, 1): (0, 'U'), (2, 2): (0, 1)}
+                      (2, 0): ('U', 1), (2, 1): (0, 'U'), (2, 2): (0, 1),
+                      (3, 0): ('U', 1, 2), (3, 1): (0, 'U', 2), (3, 2): (0, 1, 'U'), (3, 3): (0, 1, 2)}
 DUAL_SECOND_LAYOUTS = {(1, 1, 0): (0,), (1, 1, 1): ('U',), (1, 1, 2): ('U',), (1, 1, 3): ('U',),
                        (1, 2, 0): (0, 1), (1, 2, 1): ('U', 1), (1, 2, 2): (0, 'U'), (1, 2, 3): (1, 'U'),
                        (2, 1, 0): (0,), (2, 1, 1): (1,), (2, 1, 2): ('U',),
-                       (2, 2, 0): (0, 2), (2, 2, 1): (1, 2), (2, 2, 2): (2, 'U')}
+                       (1, 3, 0): (0, 1, 2), (1, 3, 1): ('U', 1, 2), (1, 3, 2): (0, 'U', 2), (1, 3, 3): (0, 'U', 1),
+                       (2, 2, 0): (0, 2), (2, 2, 1): (1, 2), (2, 2, 2): (2, 'U'),
+                       (3, 1, 0): (0,), (3, 1, 1): (1,), (3, 1, 2): (2,), (3, 1, 3): ('U',)}
 
 
 def unpredicated(predicate):

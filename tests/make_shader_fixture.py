@@ -169,7 +169,9 @@ def controlled():
     """Default uniforms SA0-3 with buffer words 4-5 past them (base register SA4).
     r0-1 = buffer[4-5]; i0 = PA0-3 + SA0-3; if PA0 > ROM 12 (1/2): o0-1 = r0-1 * SA0-1,
     else o0-1 = r0-1 + SA0-1. Then VDUAL: o2 = RSQ(i0.x) with i1.xyz = PA0-2, and
-    i2.xyz = i0 + i1 with o3 = PA0-2 . PA0-2."""
+    i2.xyz = i0 + i1 with o3 = PA0-2 . PA0-2. Vec4 VDUAL: o4-5 = PA0-1 * i1.xy + i2.xy
+    with i3.xyz = i0.xyz, then o6-7 = i3.xy with i0.xyz = PA0-2 (vector stores number
+    64-bit pairs)."""
     temp, pa, sa, out = 0, 2, 3, 1
     load = encode(VLDST, o=1, s=1, r=1, b=1, a=1, k=1, h=1, q=2, u=2, w=4)
     wait = 0xf920000000000000
@@ -179,9 +181,11 @@ def controlled():
     other = vnmad(True, (out, 0), (temp, 0), (sa, 0), 3, op=1)
     rsq = encode(VDUAL, k=1, u=4, a=6, r=1, m=out, f=pa, e=1, b=2, o=5, h=1, y=7)
     ssq = encode(VDUAL, k=1, u=4, a=4, i=4, w=4, m=out, f=pa, e=2, b=3, o=2, h=2, v=1, y=7)
+    mad = encode(VDUAL, c=1, k=1, u=4, r=1, i=4, w=4, m=out, f=pa, e=3, b=2, o=5, j=1, v=1, y=7)
+    move = encode(VDUAL, c=1, k=1, u=4, a=5, r=1, i=4, m=out, f=pa, b=3, o=5, h=1, x=3, y=7)
     words = [PHASE, load, wait, internal, test, 0xfd00004000000003, then, 0xf800004000000002, other,
-             rsq, ssq, EMIT]
-    return tables(fixture(0x190000, 4, 5, 4, words), 6, containers=[(14, 0, 0, 4), (19, 0, 4, 1)],
+             rsq, ssq, mad, move, EMIT]
+    return tables(fixture(0x190000, 4, 5, 8, words), 6, containers=[(14, 0, 0, 4), (19, 0, 4, 1)],
                   buffer=(14, 0, 12))
 
 

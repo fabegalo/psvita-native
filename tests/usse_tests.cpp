@@ -504,11 +504,12 @@ int main() {
             // Default uniform buffer words past the SA copy, VTST/BR if-else and VDUAL pairs.
             const std::array<uint32_t,6> sa{u(3.f),u(2.f),0,0,u(5.f),u(7.f)};
             for(const float x:{1.f,0.25f}){
-                std::array<uint32_t,4> pa{u(x),u(2.f),u(2.f),0},out{};
+                std::array<uint32_t,4> pa{u(x),u(2.f),u(2.f),0};std::array<uint32_t,8> out{};
                 gxm.shaders[20].execute(pa,sa,out);
                 const bool taken=x>0.5f;
                 check(out[0]==u(taken?15.f:8.f)&&out[1]==u(taken?14.f:9.f),"predicated branch selects one block");
                 check(out[2]==psvn::usse_rsq_f32(u(x+3.f))&&out[3]==u(x*x+8.f),"VDUAL issues both operations");
+                check(out[4]==u(x*x+2*x+3.f)&&out[5]==u(10.f)&&out[6]==u(x+3.f)&&out[7]==u(4.f),"vec4 VDUAL VMAD with VMOV");
             }
         }
         check(psvn::usse_fmad_f32(u(2.f),u(3.f),u(-6.f))==0,"exact cancellation gives +0");

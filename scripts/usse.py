@@ -771,10 +771,15 @@ def primary_program(data):
     flags = u32(0x14)
     fragment = bool(flags & 1)
     # Flags 2, 12, 16, 19 and 20 appear in audited programs without an effect
-    # on primary execution. Every other flag stops.
-    if flags & ~ALLOWED_FLAGS:
+    # on primary execution. Vertex per-instance mode (bit 1): SceGxm 3.74
+    # 0x81013e98 reads it with the secondary program end (+0x4c), so it places
+    # the SA update program per instance. A non-instanced draw has one instance
+    # (instanced streams stop), and the update program already runs before each
+    # primary on its own SA copy. Every other flag stops.
+    allowed = ALLOWED_FLAGS | (0 if fragment else 0x2)
+    if flags & ~allowed:
         raise ShaderError('unsupported GXP program flags: ' + ', '.join(
-            FLAG_NAMES.get(bit, f'bit {bit}') for bit in range(32) if (flags & ~ALLOWED_FLAGS) >> bit & 1))
+            FLAG_NAMES.get(bit, f'bit {bit}') for bit in range(32) if (flags & ~allowed) >> bit & 1))
     if u32(0x18) not in (0, 0x10000000) or any(u32(p) for p in (0x50, 0x54, 0x58)):
         raise ShaderError('unsupported buffer or scratch state')
     # Texture units, four bits each: 1 non-dependent (fetched by the input iterator), 2 dependent.

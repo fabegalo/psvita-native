@@ -69,3 +69,12 @@ class EndFlag(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProgramFlags(unittest.TestCase):
+    def test_per_instance_mode_is_accepted_for_vertex_programs_only(self):
+        phase, emit = 0xfa44070000000000, 0xfb275000a0200000
+        xy, zw = 0x08a5118590040001, 0x0883118190568001
+        usse.generate(fx.fixture(0x190006, 4, 0, 4, [phase, xy, zw, emit]))
+        with self.assertRaisesRegex(usse.ShaderError, 'per-instance mode'):
+            usse.generate(fx.fixture(0x181003, 4, 0, 0, [phase, 0x40800d7ea0198002]))

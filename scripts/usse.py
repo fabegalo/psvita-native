@@ -553,7 +553,7 @@ class Lowering:
         destination and one an internal register; both read before either writes.
         Decoding (operation tables, source layouts, write masks) follows the reversed
         SGX encoding, checked against Paf's data flow (FRSQ into i2.x feeding RCP).
-        Only swizzles 0-4 (lane broadcasts and identity) are accepted."""
+        Swizzles follow DUAL_SWIZZLES; undefined vec3 extended rows stop."""
         if bits(word, 57, 56) or word >> 53 & 1:
             raise ShaderError('VDUAL predicates and F16 operations are not implemented')
         # Bit 59 selects the vec4 form, where bit 54 adds the W lane (it extends the
@@ -573,9 +573,10 @@ class Lowering:
             raise ShaderError('VDUAL source layout is undefined')
 
         def swizzle(index, extended):
-            if extended or index > 4:
-                raise ShaderError('VDUAL swizzle is not implemented')
-            return ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W))[index]
+            table = DUAL_SWIZZLES[vec4, bool(extended)]
+            if index >= len(table):
+                raise ShaderError('VDUAL vec3 extended swizzle is undefined')
+            return table[index]
 
         def source(slot, operation):
             vector = DUAL_INFO[operation][1]
@@ -610,6 +611,8 @@ class Lowering:
 
             def lane_value(k, lane):
                 register, swizzled, negate = sources[k]
+                if swizzled[lane] is None:
+                    raise ShaderError('VDUAL vec3 swizzle has no W lane')
                 return self.channel(register, swizzled, lane, negate=negate)
 
             def f32(expression):
@@ -778,6 +781,21 @@ DUAL_OPERATIONS = ('VMAD', 'VDP', 'VSSQ', 'VMUL', 'VADD', 'VMOV', 'FRSQ', 'FRCP'
 DUAL_INFO = {'VMAD': (3, True, True), 'FMAD': (3, False, False), 'VDP': (2, True, False), 'VSSQ': (1, True, False), 'VMUL': (2, True, True), 'VADD': (2, True, True),
              'VMOV': (1, True, True), 'FRSQ': (1, False, False), 'FRCP': (1, False, False),
              'FADD': (2, False, False), 'FMUL': (2, False, False)}
+# VDUAL source swizzles by (vec4 form, extension bit). The vec4 standard table shares its
+# first twelve rows with VMAD's and ends in constant broadcasts; the vec3 rows name three
+# lanes (None: lane W is never read there). Decoded from the reversed SGX encoding;
+# inferred, not hardware-verified beyond Paf's data flow.
+_C = {c: (c, c, c, c) for c in '0h12'}
+DUAL_SWIZZLES = {
+    (True, False): VEC4_SWIZZLES[0][:12] + (_C['0'], _C['h'], _C['1'], _C['2']),
+    (True, True): VEC4_SWIZZLES[1][:11] + ((Z, W, Z, W), (Y, Z, X, Z), (X, X, Y, Y), (X, Z, W, W), (X, Y, Z, '1')),
+    (False, False): tuple(s + (None,) for s in (
+        (X, X, X), (Y, Y, Y), (Z, Z, Z), (W, W, W), (X, Y, Z), (Y, Z, W), (X, X, Y), (X, Y, X), (Y, Y, X), (Y, Y, Z),
+        (Z, X, Y), (X, Z, Y), ('0',) * 3, ('h',) * 3, ('1',) * 3, ('2',) * 3)),
+    (False, True): tuple(s + (None,) for s in (
+        (X, Y, Y), (Y, X, Y), (X, X, Z), (Y, X, X), (X, Y, '0'), (X, '1', '0'), (X, Z, Y), (Y, Z, X), (Z, Y, X),
+        (Z, Z, Y), (X, Y, '1'))),
+}
 # Source slots: 'U' unified store, 0-2 internal-register operands GPI0-GPI2.
 DUAL_FIRST_LAYOUTS = {(1, 0): ('U',), (1, 1): (0,), (1, 2): (1,), (1, 3): (2,),
                       (2, 0): ('U', 1), (2, 1): (0, 'U'), (2, 2): (0, 1),

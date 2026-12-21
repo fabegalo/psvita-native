@@ -106,12 +106,16 @@ class ControlFlow(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'undefined predicate p1'):
             usse.generate(self.program([0xfe00004000000002, skipped, read]))
 
-    def test_vdual_stops_on_unverified_swizzles(self):
+    def test_vdual_swizzles_follow_the_decoded_tables(self):
         rsq = fx.encode(fx.VDUAL, k=1, u=4, a=6, r=1, m=1, f=2, e=1, b=2, o=5, h=1, y=7)
         internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
         usse.generate(self.program([internal, rsq]))
-        with self.assertRaisesRegex(usse.ShaderError, 'VDUAL swizzle'):
-            usse.generate(self.program([internal, rsq | 5 << 48]))
+        # Vec3 row 14 broadcasts the constant one into the unified-source VMOV (i1.xyz);
+        # extended rows past 10 are undefined.
+        _, source = usse.generate(self.program([internal, rsq & ~(15 << 48) | 14 << 48]))
+        self.assertIn('const uint32_t v1=0x3f800000u;', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'extended swizzle is undefined'):
+            usse.generate(self.program([internal, rsq & ~(15 << 48) | 11 << 48 | 1 << 15]))
 
 
 class ComplexUnit(unittest.TestCase):

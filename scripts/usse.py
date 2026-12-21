@@ -372,21 +372,39 @@ class Lowering:
         self.used_samplers.add(unit)
         self.pending(bits(word, 33, 32), dest, words)
 
-    def move_f32(self, word):
-        """Unconditional, single F32 move. NOSCHED does not alter register data."""
-        # No predicate, synchronization, repeat, condition or extra sources.
-        fields = (1 << 49) | (1 << 43) | (15 << 35) | (15 << 30) | (15 << 24) | (63 << 18) | (63 << 6)
-        if word & ~fields != 0x3880050000000000:
+    def move(self, word, last):
+        """Unconditional, single F32 or F16 VMOV (reversed SGX field layout: move type
+        bits 47-46, data type 42-40, swizzle 38-35, mask 27-24). NOSCHED does not alter
+        register data, and the one instance executed here is valid, so skip-invalid
+        (bit 55) does not change it. The end flag (bit 50) is accepted on the last
+        instruction only. F16 copies unified-store halves verbatim; a unified F16
+        destination takes mask bit 0 for X/Y and bit 2 for Z/W, like F16 VMAD2."""
+        # No predicate, synchronization, condition, repeat or src0/src2 operands.
+        fields = ((1 << 55) | (1 << 51) | (1 << 50) | (1 << 49) | (1 << 43) | (1 << 40) | (15 << 35) | (15 << 30)
+                  | (15 << 24) | (63 << 18) | (63 << 6))
+        if word & ~fields != 0x3800040000000000:
             raise ShaderError('instruction form is not implemented')
-        dest = operand(DEST_BANKS, 0, bits(word, 33, 32), bits(word, 23, 18), True)
+        if word >> 50 & 1 and not last:
+            raise ShaderError('VMOV end flag before the last instruction is not implemented')
+        f32 = bool(word >> 40 & 1)
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 23, 18), True)
         source = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
         swizzle = VEC4_SWIZZLES[0][bits(word, 38, 35)]
         mask = bits(word, 27, 24)
-        if not mask or (dest[0] != 'internal' and mask & 12):
-            raise ShaderError('invalid VMOV.F32 write mask')
-        lanes = [lane for lane in range(4) if mask >> lane & 1]
-        values = [self.channel(source, swizzle, lane) for lane in lanes]
-        self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+        if f32:
+            if not mask or (dest[0] != 'internal' and mask & 12):
+                raise ShaderError('invalid VMOV.F32 write mask')
+            lanes = [lane for lane in range(4) if mask >> lane & 1]
+            values = [self.channel(source, swizzle, lane) for lane in lanes]
+            self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+            return
+        if 'internal' in (dest[0], source[0]):
+            raise ShaderError('VMOV.F16 with internal registers is not implemented')
+        if not mask or mask & 0b1010:
+            raise ShaderError('VMOV.F16 write mask bits 1 and 3 are not implemented')
+        lanes = [lane for lane in range(4) if mask >> (lane & 2) & 1]
+        values = [self.half(source, swizzle, lane) for lane in lanes]
+        self.block(values, self.half_writes(dest, lanes))
 
     def vnmad(self, word):
         """V32NMAD/V16NMAD: one two-source vector operation per written lane.
@@ -1188,7 +1206,7 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
         if fixtures:
             operations = fragment_move(word, primary, secondary) if fragment else vertex_move(word, primary, secondary, outputs)
         if operations is None:
-            return lowering.move_f32(word)
+            return lowering.move(word, index == count - 1)
     elif top == 0b00001 and not fragment and fixtures:
         operations = vertex_mul(word, primary, outputs)
     if operations is None and top in (0b00001, 0b00010):

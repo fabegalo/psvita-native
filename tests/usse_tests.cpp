@@ -190,6 +190,10 @@ int main() {
         check(gxm.shaders.size()==23,"shader registration");
         check(gxm.shaders[22].undefined_lanes==8&&gxm.shaders[4].undefined_lanes==0,"undefined fragment result lanes are registered");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
+        // Its RGB is zero; the undefined alpha keeps each covered pixel's alpha byte.
+        check_packed_draw(gxm.shaders[0],gxm.shaders[22],0xab000000u,0,0,[](psvn::Machine& m){
+            for(uint32_t y=0;y<8;y++)for(uint32_t x=0;x<16;x++)m.write(0x7000+4*(y*20+x),0xabcdef12u,4);});
+        check(stopped([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[22],0,0x0f,0);}),"blending an undefined alpha stops");
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
         static decltype(psvn::Gxm::ShaderPrimary::execute) primary_program;

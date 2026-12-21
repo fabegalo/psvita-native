@@ -328,15 +328,18 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const uint32_t blend_copy=m.read(fobject+104,4),blend=blend_copy?m.read(blend_copy,4):0;
     if(blend_copy&&(blend&0xff)!=15)stop("GXM partial color write masks are not implemented");
     if(blend_copy&&pixel_bytes!=4)stop("GXM blending into F16 color surfaces is not implemented");
-    // The program leaves these result lanes undefined (see usse.py primary_program).
-    // Only a color mask that discards them, with no blend factor reading them, would
-    // keep them unobserved; partial masks are not implemented.
-    if(const uint32_t undefined=fp.code->undefined_lanes){
+    // The program leaves these result lanes undefined (see usse.py primary_program): the
+    // hardware result is leftover temporary data, so any stored value is a possible one.
+    // shortcut (inferred, not hardware-verified): an undefined alpha alone, unblended,
+    // keeps the surface's alpha; undefined color lanes or blending stop.
+    const uint32_t undefined=fp.code->undefined_lanes;
+    if(undefined&&(undefined!=8||blend_copy)){
         char detail[128];
         std::snprintf(detail,sizeof detail,"GXM fragment program leaves result lanes 0x%x undefined (blend info 0x%08x)",
                       undefined,blend_copy?blend:0u);
         stop(detail);
     }
+    const bool keep_alpha=undefined==8;
     for(unsigned shift:{16u,20u,24u,28u})if(blend_copy&&((blend>>shift)&15)>9)stop("GXM saturating blend factors are not implemented");
     // Attributes: F32 components land in PA[regIndex...]; registers the program reads beyond
     // componentCount need patcher fill code that is not implemented.
@@ -401,7 +404,13 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // F16 lanes R, G, B and A land in the half each swizzle names (ABGR is the identity).
     static constexpr std::array<std::array<uint8_t,4>,4> half_positions{{{0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0}}};
     const auto& positions=half_positions[context.swizzle];
-    auto store=[&](uint8_t* at,uint64_t pixel){std::memcpy(at,&pixel,pixel_bytes);};
+    auto store=[&](uint8_t* at,uint64_t pixel){
+        if(!keep_alpha){std::memcpy(at,&pixel,pixel_bytes);return;}
+        const auto* bytes=reinterpret_cast<const uint8_t*>(&pixel);
+        // A8B8G8R8 keeps byte 3; F16 keeps the half its swizzle assigns to alpha.
+        if(pixel_bytes==4)std::memcpy(at,bytes,3);
+        else for(unsigned k=0;k<4;k++)if(k!=positions[3])std::memcpy(at+2*k,bytes+2*k,2);
+    };
     const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
     const auto height=std::min(context.height,gxm.render_targets.at(context.target).height);
     // Region clip (+0x1e8/+0x1ec, inclusive 32-pixel tiles): OUTSIDE keeps the tiles inside.
@@ -481,7 +490,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 }
             }
             execute(fp,"fragment",fpa,fsa,{});
-            if(pixel_bytes==4)return uint64_t(usse_pack_u8n_f16(fpa[0],fpa[1]));
+            // An undefined alpha is never converted: its half may hold any bits.
+            if(pixel_bytes==4)return uint64_t(usse_pack_u8n_f16(fpa[0],keep_alpha?fpa[1]&0xffffu:fpa[1]));
             uint64_t pixel=0;
             for(unsigned k=0;k<4;k++)pixel|=uint64_t((fpa[k/2]>>(16*(k&1)))&0xffffu)<<(16*positions[k]);
             return pixel;

@@ -78,6 +78,24 @@ def vnmad(f32, dest, src1, src2, mask, op=0, swizzle1=IDENTITY, swizzle2=4, **fi
                   w=swizzle2, **fields)
 
 
+def dependent():
+    """Scale iterated F32.xy by SA0/1, then overwrite the coordinates with SMP RGBA."""
+    smp = (28 << 59) | (1 << 48) | (2 << 46) | (1 << 42) | (1 << 39) | (1 << 34) | (14 << 28) | (1 << 7)
+    scale = vnmad(True, (2, 0), (2, 0), (3, 0), 3)
+    data = bytearray(fixture(0x181001, 2, 6, 0, [PHASE, scale, smp, 0xf920000000000000]))
+    struct.pack_into('<I', data, 0x1c, 0x20)
+    struct.pack_into('<I', data, 0x64, 2)
+    struct.pack_into('<II', data, 0x9c + 12, 1, 4)
+    struct.pack_into('<4I', data, 0x9c + 20, 0x0e40000f, 0, 0x10, 0)
+    struct.pack_into('<II', data, 0x80, 4, len(data) - 0x84)
+    for i in range(4):
+        data += struct.pack('<HH', 4 + i, i)
+    struct.pack_into('<II', data, 0x90, 2, len(data) - 0x94)
+    data += struct.pack('<8H', 14, 0, 0, 2, 19, 0, 2, 4)
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data)
+
+
 def textured():
     """A non-dependent TEXCOORD0.xy query of unit 0 stored as F16x4 in PA0-PA1, then
     PA = SA (F16x4 color) * PA with V16NMAD."""
@@ -202,6 +220,7 @@ if __name__ == '__main__':
                     vnmad(True, (0, 60), (2, 0), (3, 0), 15, op=6),
                     vnmad(True, (1, 0), (0, 60), (3, 0), 3, op=5, o=1),
                     vnmad(True, (1, 1), (0, 60), (3, 1), 3, op=5, o=1, swizzle1=2 | 3 << 3), EMIT]))
+    programs.append(dependent())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

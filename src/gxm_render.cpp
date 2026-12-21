@@ -90,6 +90,7 @@ std::array<double,4> sample(const Texture& t,double u,double v){
     };
     auto texel=[&](int64_t x,int64_t y){return t.texels[size_t(wrap(y,t.height,t.v_mode))*t.width+wrap(x,t.width,t.u_mode)];};
     const double x=u*t.width,y=v*t.height;
+    if(!(std::abs(x)<0x1p62&&std::abs(y)<0x1p62))throw Fault("GXM texture coordinate outside the supported range");
     std::array<double,4> out{};
     if(!t.linear){
         const auto& p=texel(int64_t(std::floor(x)),int64_t(std::floor(y)));
@@ -103,6 +104,18 @@ std::array<double,4> sample(const Texture& t,double u,double v){
         out[k]=((p00[k]*(1-ax)+p10[k]*ax)*(1-ay)+(p01[k]*(1-ax)+p11[k]*ax)*ay)/255.0;
     return out;
 }
+// Compiled primaries take register files only. Bind decoded samplers to this
+// draw on the rendering thread, restoring the previous draw even on a Fault.
+struct DrawSamplers {
+    std::array<std::optional<Texture>,16> units;
+    static inline thread_local const DrawSamplers* active=nullptr;
+    const DrawSamplers* previous=active;
+    DrawSamplers(){active=this;}
+    DrawSamplers(const DrawSamplers&)=delete;
+    DrawSamplers& operator=(const DrawSamplers&)=delete;
+    ~DrawSamplers(){active=previous;}
+};
+
 uint32_t blend_u8(uint32_t info,uint32_t source,uint32_t destination){
     auto lane=[](uint32_t v,unsigned i){return double((v>>(8*i))&0xff)/255.0;};
     uint32_t result=0;
@@ -184,6 +197,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         return 2+written[route];
     };
     const uint64_t units=m.read(fp.address+0x1c,4)|uint64_t(m.read(fp.address+0x20,4))<<32;
+    DrawSamplers samplers;
+    for(unsigned unit=0;unit<16;unit++)
+        if((units>>(4*unit))&2)samplers.units[unit]=texture(m,c,ctx+160+16*unit);
     for(uint32_t i=0,pa=0;i<inputs;i++){
         // Descriptor: attribute word, sampler resource, register sizes (bits 4-5 iterator,
         // 6-7 texture query) and the query's component format.
@@ -301,7 +317,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         }
         return true;
     };
-    // Only PA and draw uniforms feed the primary. Keep shading lazy for
+    // Samplers are immutable for this draw. Keep shading lazy for
     // clipped draws and blend the packed result per destination.
     const bool constant_color=constant_inputs();
     std::optional<uint32_t> uniform_color;
@@ -420,6 +436,16 @@ void display_step(Machine& m,Cpu& c){
     gxm.display_busy=true;
     c.r[0]=gxm.display_queue.front().slot;c.r[14]=Machine::host_thread_address;c.r[15]=gxm.parameters[2];
 }
+}
+
+std::array<uint32_t,2> usse_sample_2d(unsigned unit,uint32_t u,uint32_t v){
+    const auto* draw=DrawSamplers::active;
+    if(!draw||unit>=draw->units.size()||!draw->units[unit])throw Fault("USSE SMP without a bound texture");
+    const auto rgba=sample(*draw->units[unit],std::bit_cast<float>(usse_move_f32(u)),std::bit_cast<float>(usse_move_f32(v)));
+    std::array<uint32_t,2> result{};
+    for(unsigned k=0;k<4;k++)
+        result[k/2]|=uint32_t(usse_pack_f16(std::bit_cast<uint32_t>(float(rgba[k]))))<<(16*(k&1));
+    return result;
 }
 
 void gxm_display_step(Machine& m,Cpu& c){display_step(m,c);}

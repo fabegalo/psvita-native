@@ -93,7 +93,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==16,"shader registration");
+        check(gxm.shaders.size()==17,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -159,6 +159,25 @@ int main() {
                   out[2]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[0]))))&&
                   out[3]==u(std::fma(std::fabs(f(pa[2])),-f(sa[7]),std::fabs(f(sa[2])))),"VMAD2 swizzles, modifiers and fused rounding");
         }
+        // Unit 1, sampled with (1,0.5) * (0.25,1) -> red instead of green.
+        auto dependent=[](psvn::Machine& m){
+            p8_texture(m,0,1);
+            for(unsigned i=0;i<16;i+=4){
+                m.write(0x1000+176+i,m.read(0x1000+160+i,4),4);
+                m.write(0x1000+160+i,0,4);
+            }
+            m.write(0x6000,0x3e800000,4);m.write(0x6004,0x3f800000,4);
+        };
+        check_packed_draw(gxm.shaders[9],gxm.shaders[16],0xff0000ffu,0,0,dependent);
+        auto unbound=[&]{
+            std::array<uint32_t,2> pa{},sa{};
+            gxm.run_shader_primary(gxm.shaders[16].gxp,pa,sa,{});
+        };
+        check(stopped(unbound),"SMP sampler must not outlive its draw");
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[16],0,0,0,[](psvn::Machine& m){
+            p8_texture(m,0,1);
+        });}),"dependent sampler cannot use another unit");
+        check(stopped(unbound),"faulting draw cannot leak a sampler");
         // TEXCOORD0 = (1, 0.5): POINT on a 2x1 texture clamps to texel 1 (green, a=0.5);
         // LINEAR on 2x2 averages column 1 (green a=0.5 and white): (0.5, 1, 0.5, 0.751).
         // Each texel F16 lane is then multiplied by the color uniform (1, 1, 1, 0.5).

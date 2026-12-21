@@ -113,6 +113,9 @@ class Lowering:
         self.temps = 0
         self.internal = False
         self.secondary_read = False
+        self.samplers = {}
+        self.used_samplers = set()
+        self.waiting = False
         self.lines = []
 
     def read(self, register, offset):
@@ -254,6 +257,25 @@ class Lowering:
             else:
                 writes.append(f'{register}=({register}&0xffffu)|(v{high}<<16)')
         return writes
+
+    def smp(self, word):
+        """One unpredicated SMP2D on DRC0, implicit LOD, F32.xy -> F16.rgba."""
+        # SA sampler and PA or temporary coordinates in pairs, destination in words.
+        fields = (1 << 39) | (1 << 34) | (127 << 21) | (127 << 14) | (127 << 7)
+        if word & ~fields != 0xe0018400e0000000:
+            raise ShaderError('unverified SMP controls or format')
+        unit = self.samplers.get(2 * bits(word, 13, 7))
+        if unit is None:
+            raise ShaderError('SMP source does not name a dependent sampler')
+        source = ('pa' if word >> 34 & 1 else 'temp', 2 * bits(word, 20, 14))
+        dest = ('pa' if word >> 39 & 1 else 'temp', bits(word, 27, 21))
+        if source[1] >= 128 or dest[1] >= 127:
+            raise ShaderError('SMP register pair out of range')
+        u, v = self.read(source, 0), self.read(source, 1)
+        self.lines += ['    {', f'        const auto rgba=psvn::usse_sample_2d({unit},{u},{v});',
+                       f'        {self.target(dest, 0)}=rgba[0];', f'        {self.target(dest, 1)}=rgba[1];', '    }']
+        self.used_samplers.add(unit)
+        self.waiting = True
 
     def move_f32(self, word):
         """Unconditional, single F32 move. NOSCHED does not alter register data."""
@@ -502,6 +524,37 @@ FLAG_NAMES = {1: 'per-instance mode', 3: 'discard', 4: 'depth replace', 5: 'spri
               17: 'index input', 18: 'instance input'}
 
 
+def dependent_samplers(data, units, secondary):
+    """Resolve SA addresses statically. Container 19 follows the default uniforms."""
+    def u32(field):
+        return struct.unpack_from('<I', data, field)[0]
+
+    def table(field, fmt):
+        start, count, stride = field + u32(field), u32(field - 4), struct.calcsize(fmt)
+        if start < (0x98 if data[5] == 4 else 0x9c) or start % 4 or start + count * stride > len(data):
+            raise ShaderError('invalid dependent sampler table range')
+        return [struct.unpack_from(fmt, data, start + i * stride) for i in range(count)]
+
+    expected = {i for i in range(16) if units >> (4 * i) & 2}
+    uniforms = u32(0x64)
+    if (not u32(0x14) & 1 or u32(0x70) or u32(0x78) or u32(0x88)
+            or u32(0x80) != 4 * len(expected) or secondary != uniforms + u32(0x80)):
+        raise ShaderError('unsupported SA layout for dependent texture reads')
+    containers = ([(14, 0, 0, uniforms)] if uniforms else []) + [(19, 0, uniforms, u32(0x80))]
+    if table(0x94, '<4H') != containers:
+        raise ShaderError('unsupported dependent sampler container layout')
+    mapping = table(0x84, '<HH')
+    result = {}
+    for index in range(0, len(mapping), 4):
+        resource, offset = mapping[index]
+        if (resource % 4 or resource // 4 not in expected or offset != index or
+                mapping[index:index + 4] != [(resource + j, offset + j) for j in range(4)]):
+            raise ShaderError('invalid dependent sampler mapping')
+        result[uniforms + offset] = resource // 4
+        expected.remove(resource // 4)
+    return result
+
+
 def primary_program(data):
     validate_image(data)
 
@@ -519,9 +572,12 @@ def primary_program(data):
         raise ShaderError('unsupported buffer or scratch state')
     # Texture units, four bits each: 1 non-dependent (fetched by the input iterator), 2 dependent.
     units = u32(0x1c) | u32(0x20) << 32
-    if any(units >> (4 * unit) & 0xe for unit in range(16)):
-        raise ShaderError('dependent texture reads are not implemented')
-    if bool(units) != bool(flags & 0x800) or (units and not flags & 1):
+    if units & 0xcccccccccccccccc:
+        raise ShaderError('unknown GXP texture unit flags')
+    dependent = units & 0x2222222222222222
+    if bool(dependent) != bool(u32(0x80)):
+        raise ShaderError('dependent texture reads disagree with sampler table')
+    if bool(units & 0x1111111111111111) != bool(flags & 0x800) or (units and not flags & 1):
         raise ShaderError('non-dependent texture units disagree with program flag bit 11')
     if u32(0x44) or struct.unpack_from('<H', data, 0x3a)[0] != 1:
         raise ShaderError('secondary or multiple USSE phases require offline preparation')
@@ -535,7 +591,11 @@ def primary_program(data):
     if start % 4:
         raise ShaderError('unaligned primary USSE code')
 
+    samplers = dependent_samplers(data, units, secondary) if dependent else {}
+    if samplers:
+        secondary = u32(0x64)  # arithmetic sees uniforms only, never texture control words
     lowering = Lowering(primary, secondary, outputs)
+    lowering.samplers = samplers
     for index in range(count):
         word = struct.unpack_from('<Q', data, start + index * 8)[0]
         try:
@@ -543,6 +603,8 @@ def primary_program(data):
         except ShaderError as exc:
             raise ShaderError(f'{opcode_name(word)} {word:#018x} at primary[{index}] '
                               f'(GXP+{start + 8 * index:#x}): {exc}') from None
+    if lowering.waiting or lowering.used_samplers != set(samplers.values()):
+        raise ShaderError('incomplete dependent texture reads')
     lines = (['    uint32_t fi[16]{};'] if lowering.internal else []) + \
         ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else []) + lowering.lines
     # Some programs reserve SA space without a default buffer and never read it.
@@ -551,6 +613,15 @@ def primary_program(data):
 
 
 def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
+    if lowering.waiting:
+        # The host fetch completes synchronously. Require an immediate WDF on DRC0
+        # before exposing its result to any other instruction.
+        if word != 0xf920000000000000:
+            raise ShaderError('expected WDF for dependent sample')
+        lowering.waiting = False
+        return
+    if word >> 59 == 0b11100 and lowering.samplers:
+        return lowering.smp(word)
     if index == 0 and phase(word):
         return
     if phase(word) or word >> 52 == 0xfa4:
@@ -603,6 +674,8 @@ def generate(data):
               *operations, '}', f'void {symbol}(psvn::Gxm& gxm){{',
               '    static constexpr uint8_t image[]={' + ','.join(map(str, data)) + '};',
               '    gxm.shaders.push_back({image,' + ','.join(map(str, registers)) + f',{symbol}_primary}});', '}']
+    if any('psvn::usse_sample_2d(' in line for line in operations):
+        source.insert(2, 'namespace psvn {std::array<uint32_t,2> usse_sample_2d(unsigned,uint32_t,uint32_t);}')
     if any('std::min(' in line or 'std::max(' in line for line in operations):
         source.insert(1, '#include <algorithm>')
     return symbol, '\n'.join(source) + '\n'

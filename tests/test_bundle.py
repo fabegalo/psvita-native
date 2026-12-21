@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
 import usse
-from make_shader_fixture import EMIT, NOP, PHASE, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
+from make_shader_fixture import EMIT, NOP, PHASE, dependent, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
 
 
 class PreparedArtifactChecks(unittest.TestCase):
@@ -333,6 +333,19 @@ class BundleChecks(unittest.TestCase):
         struct.pack_into('<I', units, 0x1c, 2)
         with self.assertRaisesRegex(usse.ShaderError, 'dependent texture reads'):
             usse.primary_program(bytes(units))
+
+    def test_dependent_sample(self):
+        registers, lines = usse.primary_program(dependent())
+        self.assertEqual(registers, (2, 2, 0))
+        self.assertTrue(any('usse_sample_2d(1,pa[0],pa[1])' in line for line in lines))
+        for offset, mask, reason in ((0x84, 0x1000, 'table range'), (0xe0, 1, 'sampler mapping'),
+                                     (0xe6, 2, 'sampler mapping'), (0xfc, 2, 'container layout'),
+                                     (0xd0, 128, 'SMP source'), (0xd4, 1 << 8, 'SMP controls'),
+                                     (0xd4, 1 << 3, 'SMP controls'), (0xd8, 1, 'expected WDF')):
+            bad = bytearray(dependent())
+            struct.pack_into('<I', bad, offset, struct.unpack_from('<I', bad, offset)[0] ^ mask)
+            with self.subTest(offset=offset, mask=mask), self.assertRaisesRegex(usse.ShaderError, reason):
+                usse.primary_program(bytes(bad))
 
     def test_gxp_discovery_scans_segments_and_keeps_stop_reasons(self):
         good = fixture(0x190000, 4, 16, 4, transform())

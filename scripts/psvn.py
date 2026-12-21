@@ -609,14 +609,42 @@ def range_callbacks(image,segment,refs,layout,address):
     return ()
 
 
+def cff_callbacks(image,segment,refs,layout,address):
+    # The 32-bit CFF dictionary reader post-increments a 28-byte record
+    # pointer: its relocated base points one row past the first operator.
+    base=segment['address'];end=base+segment['filesz'];start=address-28
+    if start<layout[0] or start+28>end:return ()
+    if struct.unpack_from('<II',image,segment['offset']+start-base)!=(4,0x1000):return ()
+    callbacks=[];codes=set()
+    for row in range(start,min(end-27,start+129*28),28):
+        words=struct.unpack_from('<7I',image,segment['offset']+row-base)
+        kind,code,offset,size,method,limit,count=words
+        if any(row+i in refs for i in (0,4,8,12,20,24)):return ()
+        if not kind:
+            if any(words) or row+16 in refs or len(callbacks)<2:return ()
+            return tuple(callbacks)
+        if code&~0x1ff not in (0x1000,0x2000) or code in codes:return ()
+        codes.add(code)
+        if kind==7:
+            if offset or size or limit or count or not indexed_functions(row,words,(4,),refs,layout):return ()
+            callbacks.append(method)
+        elif method or row+16 in refs or kind>6 or size!=(1 if kind==5 else 4):return ()
+        elif kind==6:
+            if not 0<limit<=255:return ()
+        elif limit or count:return ()
+    return ()
+
+
 def callback_rows(image,metadata,refs,layout,address):
     """Recognize a reached, initialized array of callback records."""
     if not layout or address&3:return ()
     for segment in metadata['segments']:
         base=segment['address']
         if not base<=address<base+segment['filesz']:continue
-        if segment['flags']==5 and address>=layout[0] and address+8 in refs and address+12 in refs:
-            return range_callbacks(image,segment,refs,layout,address)
+        if segment['flags']&7==5 and address>=layout[0]:
+            if address+8 in refs and address+12 in refs:
+                return range_callbacks(image,segment,refs,layout,address)
+            return cff_callbacks(image,segment,refs,layout,address)
         if segment['flags']!=6 or not any(address+n in refs for n in (16,20,24,28)):return ()
         # The dispatch loop advances by 32 bytes and stops on the first zero
         # tag. A tag alone ends the array, even when later fields are nonzero.
@@ -753,6 +781,38 @@ def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
     # FT_Module_Class pointers. Recognize auxiliary classes only alongside
     # a validated driver or renderer. The normal reachability walk still
     # has to reach a class before any of its methods become AOT entries.
+    def psaux(interface):
+        # PSAux's legacy 32-bit ABI embeds one callback between its
+        # method groups and a pointer to four Type 1 character maps.
+        end=base+len(data)
+        def record(slot,n):
+            target=single(slot)
+            if target is None or target&3 or not layout[0]<=target<=end-4*n:return None
+            if struct.unpack_from('<I',data,slot-base)[0]!=target:return None
+            return target,struct.unpack_from(f'<{n}I',data,target-base)
+        if interface+28>end:return None
+        fields=struct.unpack_from('<7I',data,interface-base)
+        direct=indexed_callbacks(interface,fields,(4,))
+        if not direct:return None
+        callbacks=list(direct)
+        for offset,n in ((0,4),(4,13),(8,8),(12,3),(24,3)):
+            table=record(interface+offset,n)
+            if not table:return None
+            address,methods=table
+            group=indexed_callbacks(address,methods,range(n))
+            if not group or len(group)!=n:return None
+            callbacks.extend(group)
+        maps=record(interface+20,4)
+        if not maps:return None
+        for i in range(4):
+            item=record(maps[0]+4*i,10)
+            if not item:return None
+            address,words=item
+            if address in refs or words[0]<24 or words[0]&3 or any(words[5:]):return None
+            group=indexed_callbacks(address,words,range(1,10))
+            if not group or len(group)!=4:return None
+            callbacks.extend(group)
+        return tuple(callbacks)
     def module_list(table):
         end=base+len(data);pending={};anchor=False
         for slot in range(table,min(end-3,table+65*4),4):
@@ -797,6 +857,9 @@ def descriptor_callbacks(image,code,refs,layout=None,code_targets=()):
                     extra=indexed_callbacks(interface,methods,range(len(methods)))
                     if not extra or len(extra)<3:return
                     functions+=extra
+                elif all(interface+i in refs for i in (0,4,8,12)):
+                    extra=psaux(interface)
+                    if extra:functions+=extra
             if functions:pending[address]=functions
     def cmap_list(table):
         # FT_CMap_ClassRec and the TrueType extension. The consumer

@@ -213,7 +213,12 @@ A [TrueType cmap class](https://github.com/freetype/freetype/blob/VER-2-4-12/src
 extends the base character-map methods with its format, validator and info
 callback. Require a bounded, ordered list of known formats including the
 variation-selector methods for format 14. Each callback needs both an exact
-Thumb index entry and a unique relocation.
+Thumb index entry and a unique relocation. The 32-bit
+[PostScript interface](https://github.com/freetype/freetype/blob/master/src/psaux/psauxmod.c)
+exposes method groups and four Type 1 maps. Validate each nested vector
+before adding its callbacks. The 3.74 [CFF dictionary reader](https://github.com/freetype/freetype/blob/master/src/cff/cffparse.c)
+reads a 28-byte field at base minus 28, checks the operator and calls
+through offset 16 for callback fields. Stop at the complete zero record.
 
 A reached code relocation can also name a bounded array of tagged 32-byte
 records in initialized RW data or sorted 20-byte dispatch records in read-only

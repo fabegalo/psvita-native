@@ -339,8 +339,8 @@ with tempfile.TemporaryDirectory() as directory:
     # The hinter has three optional methods before load_glyph. The
     # service methods stop before the next separately referenced object.
     for omit in ('','unreached','index','flags','class','size','name','version','anchor','relocation','double',
-                 'interface','label','mode','method','null','end'):
-        data=bytearray(512)
+                 'interface','label','mode','method','null','end','ps','ps-member','ps-reloc','ps-map','ps-variation','ps-mode'):
+        data=bytearray(848 if omit.startswith('ps') else 512)
         data[:10]=movw(0,0,0x1020)+movw(1,0,0)+bytes.fromhex('7047')
         data[16:32]=bytes.fromhex('7047')*8
         targets={0x1020,0x114c}
@@ -355,6 +355,19 @@ with tempfile.TemporaryDirectory() as directory:
                          200:0x101b,216:0x1100,272:0x101b,300:0x1015,304:0x1019,
                          320:0x1017,324:0x1017,328:0x1017,332:0x1019})
         for at in (196,256):struct.pack_into('<I',data,at,0x74657374)
+        if omit.startswith('ps'):
+            pointers[132]=0x1200
+            pointers.update({512:0x1220,516:0x1230,520:0x1264,524:0x1284,528:0x1015,532:0x12a0,536:0x1290})
+            for at in range(544,668,4):pointers[at]=0x1011
+            for i in range(4):
+                at=688+40*i
+                pointers[672+4*i]=0x1000+at
+                data[at]=24
+                for k in range(4,20,4):pointers[at+k]=0x1015
+            if omit=='ps-member':del pointers[608]
+            if omit=='ps-map':pointers[684]=0x1344
+            if omit=='ps-variation':pointers[708]=0x1011
+            if omit=='ps-mode':pointers[528]=0x1010
         if omit=='class':data[64]=8
         if omit=='size':data[68]=2
         if omit=='name':data[416]=0
@@ -368,7 +381,7 @@ with tempfile.TemporaryDirectory() as directory:
         if omit=='end':data[44]=1
         for offset,value in pointers.items():
             struct.pack_into('<I',data,offset,value)
-            if (omit,offset) not in (('relocation',88),('method',324)):
+            if (omit,offset) not in (('relocation',88),('method',324),('ps-reloc',516)):
                 edges.append((0x1000+offset,value,'data'))
         for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x101b,0x1020)):
             at=448+i*8
@@ -385,7 +398,36 @@ with tempfile.TemporaryDirectory() as directory:
             for a,v,k in edges:
                 if k=='data':refs.setdefault(a,set()).add(v)
             records=psvn.descriptor_callbacks(data,code,refs,psvn.executable_text(data,mod[1],code),targets)
-            assert 0x1040 not in records and 0x1070 not in records,(omit,records)
+            if omit.startswith('ps'):
+                assert len(records[0x1070])==(49 if omit=='ps' else 1),(omit,records)
+            else:assert 0x1040 not in records and 0x1070 not in records,(omit,records)
+    # The CFF reader's pointer is already one record ahead. Only a
+    # callback field carries a function pointer, and a full zero row ends it.
+    for omit in ('','unreached','first','code','width','delta','count','reloc','end','truncated','mode','sibling'):
+        data=bytearray(236)
+        data[:10]=movw(0,0,0x105c)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:24]=bytes.fromhex('7047704770477047')
+        edges=[(0x1001,0x105c,'code'),(0x1005,0x105c,'code')]
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1020)):
+            at=32+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        struct.pack_into('<7I',data,64,4,0x1001 if omit=='first' else 0x1000,0,4,0,0,0)
+        struct.pack_into('<7I',data,92,6,0x2006,4,2 if omit=='width' else 4,0,0 if omit=='delta' else 10,1)
+        for at,code,method in ((120,0x1005,0x1011),(148,0x1107,0x1013)):
+            if at==148:
+                if omit=='code':code=0x1005
+                if omit=='mode':method=0x1012
+                if omit=='sibling':code=0x4001
+            struct.pack_into('<7I',data,at,7,code,0,0,method,0,int(omit=='count'))
+            if omit!='reloc' or at!=148:edges.append((0x1010+at,method,'data'))
+        if omit=='end':data[200]=1
+        if omit=='truncated':del data[203:]
+        mod=image(0x1000,0x1017 if omit=='unreached' else 0x1001,data,edges)
+        mod[1]['segments'][0].update(program_header=0,flags=0x9d00005)
+        mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[32,64])
+        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+        assert found==({0x1011,0x1013} if not omit else set()),(omit,found)
     # An initialized RW array is reached through a relocated MOVW/MOVT.
     # No callback after the terminal tag belongs to the array.
     for omit in ('','index','entry','flags','tag','scalar','relocation','double','mode','label','empty','pair','end','short'):

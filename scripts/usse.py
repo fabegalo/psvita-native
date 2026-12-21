@@ -223,9 +223,8 @@ class Lowering:
         self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
 
     def vmad2(self, word):
-        """VMAD2: dest = src0 * src1 + src2 per written F32 lane, single rounding."""
-        if word >> 58 & 1:
-            raise ShaderError('F16 VMAD2 is not implemented')
+        """VMAD2: dest = src0 * src1 + src2 per written F32 or F16 lane, single rounding."""
+        f16 = bool(word >> 58 & 1)
         unpredicated(bits(word, 57, 56))
         if word >> 52 & 1:
             raise ShaderError('VMAD2 syncstart is not implemented')
@@ -241,15 +240,50 @@ class Lowering:
         mask = bits(word, 42, 39)
         if not mask:
             raise ShaderError('VMAD2 with an empty write mask is not implemented')
-        if dest[0] != 'internal' and mask & 0b1100:
-            raise ShaderError('F32 VMAD2 writes to Z/W of a unified-store destination are not implemented')
         # src1 and src2 modifiers: bit 0 negates, bit 1 takes the absolute value.
         mod1, mod2 = bits(word, 38, 37), bits(word, 36, 35)
+        if f16:
+            return self.vmad2_f16(word, dest, (src0, src1, src2), swizzles, mask, mod1, mod2)
+        if dest[0] != 'internal' and mask & 0b1100:
+            raise ShaderError('F32 VMAD2 writes to Z/W of a unified-store destination are not implemented')
         lanes = [lane for lane in range(4) if mask >> lane & 1]
         values = [f'psvn::usse_fmad_f32({self.channel(src0, swizzles[0], lane, word >> 50 & 1)},'
                   f'{self.channel(src1, swizzles[1], lane, mod1 >> 1, mod1 & 1)},'
                   f'{self.channel(src2, swizzles[2], lane, mod2 >> 1, mod2 & 1)})' for lane in lanes]
         self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+
+    def f16_value(self, register, swizzle, lane, absolute, negate):
+        """Lane `lane` of an F16 operand as a double: an F32 lane of an internal
+        register, or else a half of a unified-store pair.
+        shortcut: internal lanes in F16 operations follow the Vita3K model
+        (usse_utilities.cpp), not hardware verification."""
+        if register[0] == 'internal':
+            value = self.channel(register, swizzle, lane, absolute, negate)
+            return f'double(std::bit_cast<float>(psvn::usse_move_f32({value})))'
+        return f'psvn::usse_f16(uint16_t({self.half(register, swizzle, lane, absolute, negate)}))'
+
+    def vmad2_f16(self, word, dest, sources, swizzles, mask, mod1, mod2):
+        """F16 VMAD2 evaluated in double and rounded once to the destination format.
+        A unified-store destination takes mask bit 0 for X/Y and bit 2 for Z/W
+        (Vita3K decode_write_mask); bits 1 and 3 stop."""
+        if dest[0] == 'internal':
+            lanes = [lane for lane in range(4) if mask >> lane & 1]
+            rounding = 'psvn::usse_round_f32'
+        else:
+            if mask & 0b1010:
+                raise ShaderError('F16 VMAD2 write mask bits 1 and 3 are not implemented')
+            lanes = [lane for lane in range(4) if mask >> (lane & 2) & 1]
+            rounding = 'psvn::usse_round_f16'
+        modifiers = ((word >> 50 & 1, 0), (mod1 >> 1, mod1 & 1), (mod2 >> 1, mod2 & 1))
+        values = []
+        for lane in lanes:
+            x, y, z = (self.f16_value(register, swizzle, lane, *modifier)
+                       for register, swizzle, modifier in zip(sources, swizzles, modifiers))
+            values.append(f'{rounding}(std::fma({x},{y},{z}))')
+        if dest[0] == 'internal':
+            self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+        else:
+            self.block(values, self.half_writes(dest, lanes))
 
     def half(self, register, swizzle, lane, absolute=False, negate=False):
         """F16 lane `lane` of a unified-store register pair: lanes 0-3 are the low and
@@ -284,9 +318,10 @@ class Lowering:
         return writes
 
     def smp(self, word):
-        """One unpredicated SMP2D on DRC0, implicit LOD, F32.xy -> F16.rgba."""
+        """One unpredicated SMP2D on DRC0, implicit LOD, F32.xy -> F16.rgba (fconv 2)
+        or F32.rgba (fconv 3)."""
         # SA sampler and PA or temporary coordinates in pairs, destination in words.
-        fields = (1 << 39) | (1 << 34) | (127 << 21) | (127 << 14) | (127 << 7)
+        fields = (1 << 46) | (1 << 39) | (1 << 34) | (1 << 32) | (127 << 21) | (127 << 14) | (127 << 7)
         if word & ~fields != 0xe0018400e0000000:
             raise ShaderError('unverified SMP controls or format')
         unit = self.samplers.get(2 * bits(word, 13, 7))
@@ -294,13 +329,16 @@ class Lowering:
             raise ShaderError('SMP source does not name a dependent sampler')
         source = ('pa' if word >> 34 & 1 else 'temp', 2 * bits(word, 20, 14))
         dest = ('pa' if word >> 39 & 1 else 'temp', bits(word, 27, 21))
-        if source[1] >= 128 or dest[1] >= 127:
+        words = 4 if word >> 46 & 1 else 2
+        if source[1] >= 128 or dest[1] > 128 - words:
             raise ShaderError('SMP register pair out of range')
         u, v = self.read(source, 0), self.read(source, 1)
-        self.lines += ['    {', f'        const auto rgba=psvn::usse_sample_2d({unit},{u},{v});',
-                       f'        {self.target(dest, 0)}=rgba[0];', f'        {self.target(dest, 1)}=rgba[1];', '    }']
+        function = 'psvn::usse_sample_2d_f32' if words == 4 else 'psvn::usse_sample_2d'
+        self.lines += ['    {', f'        const auto rgba={function}({unit},{u},{v});',
+                       *(f'        {self.target(dest, k)}=rgba[{k}];' for k in range(words)), '    }']
         self.used_samplers.add(unit)
-        self.waiting = True
+        # The data-ready counter (DRC0 or DRC1) the following WDF must name.
+        self.waiting = 0xf920000000000000 | bits(word, 33, 32) << 32
 
     def move_f32(self, word):
         """Unconditional, single F32 move. NOSCHED does not alter register data."""
@@ -320,14 +358,16 @@ class Lowering:
 
     def vnmad(self, word):
         """V32NMAD/V16NMAD: one two-source vector operation per written lane.
-        MUL, ADD, MIN and MAX for F32, MUL for F16; an F16 product is exact in F32 and rounds once to F16."""
+        MUL, ADD, MIN and MAX. F16 lanes of internal registers hold F32 values; the
+        other F16 operands are halves. F16 forms evaluate in double and round once to
+        the destination format."""
         f32 = bool(word >> 59 & 1)
         operation = bits(word, 14, 12)
         name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
         unpredicated(bits(word, 58, 56))
         if word >> 52 & 1:
             raise ShaderError(f'{name} syncstart is not implemented')
-        if operation and not (f32 and operation in (1, 5, 6)):
+        if operation not in (0, 1, 5, 6):
             raise ShaderError(f'{name} is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
@@ -359,15 +399,20 @@ class Lowering:
                 values.append(f'psvn::usse_move_f32(std::bit_cast<uint32_t>({result}))')
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
             return
-        if 'internal' in (dest[0], src1[0], src2[0]):
-            raise ShaderError(f'{name} internal-register operands are not implemented')
         # One mask bit per F16 lane, as VPCK; unwritten halves are preserved.
+        value = self.f16_value
         lanes = [lane for lane in range(4) if mask >> lane & 1]
-        values = [f'psvn::usse_pack_f16(std::bit_cast<uint32_t>('
-                  f'std::bit_cast<float>(psvn::usse_unpack_f16({self.half(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)}))*'
-                  f'std::bit_cast<float>(psvn::usse_unpack_f16({self.half(src2, swizzle2, lane, absolute2)}))))'
-                  for lane in lanes]
-        self.block(values, self.half_writes(dest, lanes))
+        rounding = 'psvn::usse_round_f32' if dest[0] == 'internal' else 'psvn::usse_round_f16'
+        values = []
+        for lane in lanes:
+            x = value(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)
+            y = value(src2, swizzle2, lane, absolute2, 0)
+            result = {0: f'{x}*{y}', 1: f'{x}+{y}', 5: f'std::min({x},{y})', 6: f'std::max({x},{y})'}[operation]
+            values.append(f'{rounding}({result})')
+        if dest[0] == 'internal':
+            self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
+        else:
+            self.block(values, self.half_writes(dest, lanes))
 
     def vdp(self, word):
         """VDP3/VDP4: the dot product of src1 and gpi0, stored in every written F32 lane."""
@@ -462,7 +507,7 @@ class Lowering:
         self.lines += ['    {', f'        const auto rgba=psvn::usse_sample_2d_f32({unit},{u},{v});',
                        *(f'        {self.target(dest, k)}=rgba[{k}];' for k in range(4)), '    }']
         self.used_samplers.add(unit)
-        self.waiting = True
+        self.waiting = 0xf920000000000000
 
     def vpck(self, word):
         """VPCK between F16 and F32: dest lane i <- converted source selector i."""
@@ -811,13 +856,15 @@ def primary_program(data):
 def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     if lowering.waiting:
         # The host fetch completes synchronously. Require an immediate WDF on DRC0
-        # before exposing its result to any other instruction.
-        if word != 0xf920000000000000:
+        # before exposing its result to any other instruction. Bit 43 is NOSCHED, a
+        # scheduling hint at the same position as in the DEPTHF special form.
+        if word & ~(1 << 43) != lowering.waiting:
             raise ShaderError('expected WDF for dependent sample')
         lowering.waiting = False
         return
     if word >> 59 == 0b11100 and lowering.samplers:
-        return lowering.smp_f32(word) if bits(word, 47, 46) == 3 else lowering.smp(word)
+        # LOD mode (bits 41-40): 2 replaces the LOD, as in the vertex form.
+        return lowering.smp_f32(word) if bits(word, 41, 40) == 2 else lowering.smp(word)
     if index == 0 and phase(word):
         return
     if phase(word) or word >> 52 == 0xfa4:
@@ -884,9 +931,12 @@ def generate(data):
             ('usse_sample_2d_f32', 'std::array<uint32_t,4> usse_sample_2d_f32(unsigned,uint32_t,uint32_t);'),
             ('usse_dot_f32', 'uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,'
                              'uint32_t,uint32_t,uint32_t,uint32_t);'),
-            ('usse_rcp_f32', 'uint32_t usse_rcp_f32(uint32_t);'), ('usse_rsq_f32', 'uint32_t usse_rsq_f32(uint32_t);')):
+            ('usse_rcp_f32', 'uint32_t usse_rcp_f32(uint32_t);'), ('usse_rsq_f32', 'uint32_t usse_rsq_f32(uint32_t);'),
+            ('usse_round_f16', 'uint16_t usse_round_f16(double);'), ('usse_round_f32', 'uint32_t usse_round_f32(double);')):
         if any(f'psvn::{name}(' in line for line in operations):
             source.insert(2, f'namespace psvn {{{declaration}}}')
     if any('std::min(' in line or 'std::max(' in line for line in operations):
         source.insert(1, '#include <algorithm>')
+    if any('std::fma(' in line for line in operations):
+        source.insert(1, '#include <cmath>')
     return symbol, '\n'.join(source) + '\n'

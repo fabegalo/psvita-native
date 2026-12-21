@@ -94,6 +94,27 @@ uint32_t usse_rsq_f32(uint32_t bits) {
         throw Fault("USSE RSQ of zero, negative, denormal, infinite or NaN values is unverified");
     return std::bit_cast<uint32_t>(float(1.0/std::sqrt(double(std::bit_cast<float>(bits)))));
 }
+// F16 NMAD results: one round-to-nearest-even of a double to F16, including F16
+// denormals. shortcut: SGX F16 ALU rounding is not hardware-verified; overflow stops.
+uint16_t usse_round_f16(double value) {
+    if(!std::isfinite(value))throw Fault("USSE F16 operation on infinite or NaN values is unverified");
+    const uint16_t sign=std::signbit(value)?0x8000u:0;
+    const double magnitude=std::fabs(value);
+    if(magnitude<0x1p-14)return uint16_t(sign|uint16_t(std::nearbyint(std::ldexp(magnitude,24))));
+    int exponent;
+    std::frexp(magnitude,&exponent);
+    double significand=std::nearbyint(std::ldexp(magnitude,11-exponent));
+    if(significand==2048){significand=1024;exponent++;}
+    if(exponent+14>=31)throw Fault("USSE F16 operation overflow handling is unverified");
+    return uint16_t(sign|uint32_t(exponent+14)<<10|(uint32_t(significand)-1024));
+}
+// F16 NMAD results stored to F32 internal lanes. shortcut: as usse_round_f16.
+uint32_t usse_round_f32(double value) {
+    if(!std::isfinite(value))throw Fault("USSE F16 operation on infinite or NaN values is unverified");
+    const uint32_t result=std::bit_cast<uint32_t>(float(value));
+    if(unverified_f32(result))throw Fault("USSE F16 operation overflow or denormal F32 result is unverified");
+    return result;
+}
 // VPCK F32 to F32 keeps the value. shortcut: denormal, infinite and NaN handling is unverified.
 uint32_t usse_move_f32(uint32_t bits) {
     if(unverified_f32(bits))throw Fault("USSE VPCK F32 move of denormal, infinite or NaN values is unverified");

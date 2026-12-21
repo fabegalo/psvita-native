@@ -11,6 +11,7 @@ namespace psvn {
 uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 uint32_t usse_rcp_f32(uint32_t);
 uint32_t usse_rsq_f32(uint32_t);
+uint16_t usse_round_f16(double);
 }
 
 // Replay a two-triangle quad through the software draw path with a padded color surface.
@@ -112,7 +113,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==19,"shader registration");
+        check(gxm.shaders.size()==20,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -199,6 +200,13 @@ int main() {
             gxm.run_shader_primary(gxm.shaders[16].gxp,pa,sa,{});
         };
         check(stopped(unbound),"SMP sampler must not outlive its draw");
+        // F32 SMP on DRC1, NOSCHED WDF, then F16 VMAD2 and V16ADD from internal lanes.
+        check_packed_draw(gxm.shaders[9],gxm.shaders[17],0xff0000ffu,0,0,dependent);
+        check(psvn::usse_round_f16(1+0x1p-11)==0x3c00u&&psvn::usse_round_f16(1+3*0x1p-11)==0x3c02u&&
+              psvn::usse_round_f16(-0x1p-24)==0x8001u&&psvn::usse_round_f16(0x1p-25)==0&&
+              psvn::usse_round_f16(65504.0)==0x7bffu&&psvn::usse_round_f16(0x1p-14*(1-0x1p-12))==0x0400u,
+              "F16 results round once to nearest even, including denormals");
+        check(stopped([]{psvn::usse_round_f16(65520.0);}),"F16 overflow stops");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[16],0,0,0,[](psvn::Machine& m){
             p8_texture(m,0,1);
         });}),"dependent sampler cannot use another unit");
@@ -318,22 +326,22 @@ int main() {
             // The SA update program writes a private copy: SA2 = RSQ(4), SA1 = RCP(0.5), SA3 negated.
             std::array<uint32_t,4> pa{u(1.f),u(3.f),u(5.f),0},sa{u(1.5f),u(7.f),u(9.f),u(0.75f)},out{};
             const auto uniforms=sa;
-            gxm.run_shader_primary(gxm.shaders.at(17).gxp,pa,sa,out);
+            gxm.run_shader_primary(gxm.shaders.at(18).gxp,pa,sa,out);
             check(out[0]==u(10.f)&&out[1]==u(-0.75f)&&sa==uniforms,"SA update program, literals, VDP3 and VBW");
             check(out[2]==u(2.f)&&out[3]==u(6.5f),"VMAD3 standard and extended swizzles");
             pa[2]=0x7f800000u;
-            check(stopped([&]{gxm.run_shader_primary(gxm.shaders.at(17).gxp,pa,sa,out);}),"VDP infinite operand stops");
+            check(stopped([&]{gxm.run_shader_primary(gxm.shaders.at(18).gxp,pa,sa,out);}),"VDP infinite operand stops");
         }
         check(psvn::usse_rsq_f32(u(4.f))==u(0.5f)&&psvn::usse_rcp_f32(u(-0.5f))==u(-2.f),"VCOMP RSQ and RCP");
         check(psvn::usse_dot_f32(3,u(1.f),u(1.f),u(0x1p-24f),u(1.f),u(0x1p-48f),u(1.f),0,0)==u(1.f+0x1p-23f),"VDP rounds the exact sum once");
         check(stopped([&]{psvn::usse_rsq_f32(u(-1.f));})&&stopped([]{psvn::usse_rsq_f32(0);})&&
               stopped([]{psvn::usse_rcp_f32(0x80000000u);}),"VCOMP zero and negative RSQ inputs stop");
         // Vertex SMP of unit 0 at (1, 0.5): texel 1 (green, a=0x80) becomes COLOR0.
-        check_packed_draw(gxm.shaders[18],gxm.shaders[6],0x8000ff00u,0,0,[](psvn::Machine& m){
+        check_packed_draw(gxm.shaders[19],gxm.shaders[6],0x8000ff00u,0,0,[](psvn::Machine& m){
             p8_texture(m,0,1);
             for(unsigned i=0;i<16;i+=4){m.write(0x1000+0x2c0+i,m.read(0x1000+160+i,4),4);m.write(0x1000+160+i,0,4);}
         });
-        check(stopped([&]{check_packed_draw(gxm.shaders[18],gxm.shaders[6],0,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});}),
+        check(stopped([&]{check_packed_draw(gxm.shaders[19],gxm.shaders[6],0,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});}),
               "vertex SMP does not read fragment units");
         check(psvn::usse_fmad_f32(u(2.f),u(3.f),u(-6.f))==0,"exact cancellation gives +0");
         check(stopped([&]{psvn::usse_fmad_f32(u(3e38f),u(2.f),0);}),"F32 multiply-add overflow stops");

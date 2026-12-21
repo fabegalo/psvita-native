@@ -313,8 +313,7 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('        pa[2]=(pa[2]&0xffffu)|(v0<<16);', lines)
         self.assertIn('        pa[3]=(pa[3]&0xffff0000u)|v1;', lines)
         lines = lower(vnmad(True, (1, 0), (2, 0), (3, 1), 0b0011, swizzle1=1 | 0 << 3, m=1))
-        self.assertIn('        const uint32_t v1=psvn::usse_move_f32(std::bit_cast<uint32_t>(std::bit_cast<float>('
-                      'psvn::usse_move_f32((pa[0]^0x80000000u)))*std::bit_cast<float>(psvn::usse_move_f32(sa[3]))));', lines)
+        self.assertIn('        const uint32_t v1=psvn::usse_mul_f32((pa[0]^0x80000000u),sa[3]);', lines)
         move = 0x38800d0000000000 | (1 << 35) | (3 << 30) | (1 << 24) | (60 << 18)
         self.assertIn('        fi[0]=v0;', lower(move))
         for unsupported in (move | 2 << 46, move | 1 << 52, move | 1 << 56):

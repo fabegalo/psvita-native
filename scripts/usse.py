@@ -500,8 +500,12 @@ class Lowering:
                     result = f'std::{op}({x},{y})'
                 elif operation == 2:
                     result = f'{x}-std::floor({y})'
+                elif operation == 0:
+                    # usse_mul_f32 admits the infinite factor of the pow lowering.
+                    values.append(f'psvn::usse_mul_f32({left},{right})')
+                    continue
                 else:
-                    result = f'{x}+{y}' if operation else f'{x}*{y}'
+                    result = f'{x}+{y}'
                 values.append(f'psvn::usse_move_f32(std::bit_cast<uint32_t>({result}))')
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
             return
@@ -799,7 +803,7 @@ class Lowering:
                     elif operation in ('VADD', 'FADD'):
                         computed[lane] = result(f'{f32(a)}+{f32(lane_value(1, lane))}')
                     elif operation in ('VMUL', 'FMUL'):
-                        computed[lane] = result(f'{f32(a)}*{f32(lane_value(1, lane))}')
+                        computed[lane] = f'psvn::usse_mul_f32({a},{lane_value(1, lane)})'
                     elif operation in ('VMAD', 'FMAD'):
                         # Fused like the standalone VMAD/FMAD lowering (usse_fmad_f32).
                         computed[lane] = f'psvn::usse_fmad_f32({a},{lane_value(1, lane)},{lane_value(2, lane)})'
@@ -1419,6 +1423,7 @@ def generate(data):
             ('usse_dot_f32', 'uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,'
                              'uint32_t,uint32_t,uint32_t,uint32_t);'),
             ('usse_rcp_f32', 'uint32_t usse_rcp_f32(uint32_t);'), ('usse_rsq_f32', 'uint32_t usse_rsq_f32(uint32_t);'),
+            ('usse_mul_f32', 'uint32_t usse_mul_f32(uint32_t,uint32_t);'),
             ('usse_log_f32', 'uint32_t usse_log_f32(uint32_t);'), ('usse_exp_f32', 'uint32_t usse_exp_f32(uint32_t);'),
             ('usse_round_f16', 'uint16_t usse_round_f16(double);'), ('usse_round_f32', 'uint32_t usse_round_f32(double);')):
         if any(f'psvn::{name}(' in line for line in operations):

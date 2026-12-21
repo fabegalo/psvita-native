@@ -99,14 +99,19 @@ uint32_t usse_rsq_f32(uint32_t bits) {
     return std::bit_cast<uint32_t>(float(1.0/std::sqrt(double(std::bit_cast<float>(bits)))));
 }
 // VCOMP LOG and EXP are base 2, evaluated in double and rounded to F32. shortcut: the SGX
-// complex unit's precision is not hardware-verified. LOG of zero, negative and special values,
-// and EXP of special values, overflow or denormal results stop.
+// complex unit's precision is not hardware-verified. The 3.74 shader compiler lowers
+// pow(x,y) to EXP(y*LOG(x)) (Paf fragment GUID 647453e7, x clamped to [0,1]), which yields
+// pow(+0,y>0)=+0 only if LOG(0) is -infinity and EXP(-infinity) is +0; those cases follow
+// IEEE (inferred, not hardware-verified). LOG of negative and other special values, and EXP
+// of other special values, overflow or denormal results stop.
 uint32_t usse_log_f32(uint32_t bits) {
-    if(unverified_f32(bits)||!(bits&0x7fffffffu)||bits>>31)
-        throw Fault("USSE LOG of zero, negative, denormal, infinite or NaN values is unverified");
+    if(!(bits&0x7fffffffu))return 0xff800000u;
+    if(unverified_f32(bits)||bits>>31)
+        throw Fault("USSE LOG of negative, denormal, infinite or NaN values is unverified");
     return std::bit_cast<uint32_t>(float(std::log2(double(std::bit_cast<float>(bits)))));
 }
 uint32_t usse_exp_f32(uint32_t bits) {
+    if(bits==0xff800000u)return 0;
     if(unverified_f32(bits))throw Fault("USSE EXP of denormal, infinite or NaN values is unverified");
     const uint32_t result=std::bit_cast<uint32_t>(float(std::exp2(double(std::bit_cast<float>(bits)))));
     if(unverified_f32(result))throw Fault("USSE EXP overflow or denormal result is unverified");
@@ -131,6 +136,24 @@ uint32_t usse_round_f32(double value) {
     if(!std::isfinite(value))throw Fault("USSE F16 operation on infinite or NaN values is unverified");
     const uint32_t result=std::bit_cast<uint32_t>(float(value));
     if(unverified_f32(result))throw Fault("USSE F16 operation overflow or denormal F32 result is unverified");
+    return result;
+}
+// F32 multiply with one rounding to nearest even. shortcut: SGX rounding is not
+// hardware-verified. For the pow lowering (see usse_log_f32), an infinity times a finite
+// non-zero normal value is the signed infinity, as in IEEE (inferred, not hardware-verified).
+// Other infinite, denormal and NaN operands, overflow and denormal results stop.
+uint32_t usse_mul_f32(uint32_t a,uint32_t b) {
+    const bool infinite_a=(a&0x7fffffffu)==0x7f800000u,infinite_b=(b&0x7fffffffu)==0x7f800000u;
+    if(infinite_a!=infinite_b) {
+        const uint32_t other=infinite_a?b:a;
+        if(unverified_f32(other)||!(other&0x7fffffffu))
+            throw Fault("USSE F32 multiply of an infinity by zero or a special value is unverified");
+        return ((a^b)&0x80000000u)|0x7f800000u;
+    }
+    if(unverified_f32(a)||unverified_f32(b))
+        throw Fault("USSE F32 multiply of denormal, infinite or NaN values is unverified");
+    const uint32_t result=std::bit_cast<uint32_t>(std::bit_cast<float>(a)*std::bit_cast<float>(b));
+    if(unverified_f32(result))throw Fault("USSE F32 multiply overflow or denormal result is unverified");
     return result;
 }
 // VPCK F32 to F32 keeps the value. shortcut: denormal, infinite and NaN handling is unverified.

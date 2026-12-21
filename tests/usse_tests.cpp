@@ -14,6 +14,7 @@ uint32_t usse_rcp_f32(uint32_t);
 uint32_t usse_rsq_f32(uint32_t);
 uint32_t usse_log_f32(uint32_t);
 uint32_t usse_exp_f32(uint32_t);
+uint32_t usse_mul_f32(uint32_t,uint32_t);
 uint16_t usse_round_f16(double);
 }
 
@@ -502,9 +503,17 @@ int main() {
         // sqrt(+0) lowered as RCP(RSQ(+0)) is +0.
         check(psvn::usse_exp_f32(u(-2.f))==u(0.25f)&&psvn::usse_log_f32(u(8.f))==u(3.f)&&psvn::usse_exp_f32(0)==u(1.f),
               "VCOMP EXP and LOG are base 2");
-        check(stopped([&]{psvn::usse_log_f32(0);})&&stopped([&]{psvn::usse_log_f32(u(-1.f));})&&
+        check(stopped([&]{psvn::usse_log_f32(u(-1.f));})&&stopped([]{psvn::usse_exp_f32(0x7f800000u);})&&
               stopped([&]{psvn::usse_exp_f32(u(200.f));})&&stopped([&]{psvn::usse_exp_f32(u(-140.f));}),
-              "LOG of non-positive values and EXP overflow or denormal results stop");
+              "LOG of negative values and EXP overflow or denormal results stop");
+        // pow(+0,y) lowered as EXP(y*LOG(+0)) is +0 for y>0; y=0 (NaN in IEEE) stops.
+        check(psvn::usse_log_f32(0)==0xff800000u&&psvn::usse_log_f32(0x80000000u)==0xff800000u&&
+              psvn::usse_exp_f32(psvn::usse_mul_f32(psvn::usse_log_f32(0),u(8.f)))==0&&
+              psvn::usse_mul_f32(0xff800000u,u(-0.5f))==0x7f800000u&&psvn::usse_mul_f32(u(1.5f),u(-2.f))==u(-3.f),
+              "EXP(y*LOG(+0)) is +0");
+        check(stopped([&]{psvn::usse_mul_f32(0xff800000u,0);})&&stopped([]{psvn::usse_mul_f32(0xff800000u,0x7f800000u);})&&
+              stopped([&]{psvn::usse_mul_f32(u(0x1p100f),u(0x1p100f));})&&stopped([&]{psvn::usse_mul_f32(1,u(1.f));}),
+              "F32 multiply of an infinity by zero, of two infinities, overflow and denormals stop");
         check(psvn::usse_rsq_f32(0)==0x7f800000u&&psvn::usse_rcp_f32(psvn::usse_rsq_f32(0))==0,"RCP(RSQ(+0)) is +0");
         check(stopped([&]{psvn::usse_rsq_f32(u(-1.f));})&&stopped([]{psvn::usse_rsq_f32(0x80000000u);})&&
               stopped([]{psvn::usse_rsq_f32(0x7f800000u);})&&stopped([]{psvn::usse_rcp_f32(0xff800000u);})&&

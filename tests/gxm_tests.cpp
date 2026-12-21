@@ -231,6 +231,13 @@ int main(){try{
     check(m.read(0x1304,4)==0x10000&&m.read(0x1308,4)==0x10000&&m.read(0x130c,4)==15&&m.read(0x1318,4)==0xf01f,"PBE data, pitch and inclusive clip");
     check(m.read(0x1320,4)==0x03e00090&&m.read(0x1324,4)==0x6c01f00f&&m.read(0x1328,4)==0x10000&&m.read(0x132c,4)==0x80000000,"background texture uses aligned linear layout");
     check(call("sceGxmColorSurfaceInit",{0x1300,0,0,0,0,32,16,64,0x10000})==0&&m.read(0x1324,4)==0xcc01f00f,"background texture preserves explicit stride");
+    // F16F16F16F16 RGBA (libgxm table entry 32): only the 64-bit output register size, the
+    // format bits in word 1 and an F16F16F16F16 RGBA background texture with byte stride.
+    check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,0,32,16,32,0x10000})==0x805b0009,"F16 surface needs 64-bit output");
+    check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,1,32,16,32,0x10000})==0&&m.read(0x1304,4)==0x01210000&&
+          m.read(0x1324,4)==0x7b01f00f&&m.read(0x132c,4)==0xa0000000,"F16 surface format and background texture");
+    check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,1,32,16,40,0x10000})==0&&m.read(0x1320,4)==0x00120e90&&
+          m.read(0x1324,4)==0xdb01f00f,"F16 background texture stride counts eight bytes per pixel");
     m.write(0x1314,0x5a000000u,4);
     check(call("sceGxmColorSurfaceSetClip",{0x1300,0x1003,0x2004,0xfff,0x1abc})==0x1314&&m.read(0x1314,4)==0x5a004003u&&
           m.read(0x1318,4)==0x00abcfffu,"clip keeps the tile byte and masks each bound to 12 bits");

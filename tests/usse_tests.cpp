@@ -111,6 +111,56 @@ static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last,uint32_t fo
     m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
 }
 
+// The rgba_texture contract in F16F16F16F16 ABGR: texels (1,0) and (1,1) hold
+// (1/16, 1/8, 1/4, 1/2), which the UCHAR4 output converts to 0x80402010.
+static void half_texture(psvn::Machine& m){
+    using namespace psvn;
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x6800;c.r[2]=0x1b000000;c.r[3]=2;c.r[13]=0x5900;
+    m.write(c.r[13],2,4);m.write(c.r[13]+4,1,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitLinear"}))throw Fault("initialize F16 texture");
+    for(uint32_t at:{0x6808u,0x6848u}){m.write(at,0x30002c00,4);m.write(at+4,0x38003400,4);}
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+
+// The packed-draw fixture into an 8-byte F16F16F16F16 surface with `swizzle`: every
+// covered pixel holds `pixel` and the padding stays zero.
+static void check_half_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,
+                            uint32_t format,uint32_t swizzle,uint64_t pixel){
+    using namespace psvn;
+    Machine m;Cpu c;m.map(0x1000,0x8000,6);m.map(0x9000,0x2000,6);
+    auto& g=m.gxm;
+    g.initialized=true;g.shaders={vertex,fragment};g.mappings[0x1000]={0x8000,3};g.mappings[0x9000]={0x2000,3};
+    constexpr uint32_t ctx=0x1000,vp=0x2000,fp=0x2100,width=16,height=8,stride=20;
+    g.contexts[ctx]={{},1,0x9000,stride,width,height,8,swizzle};
+    g.render_targets[1]={width,height,1,0,0};
+    auto put=[&](uint32_t at,uint32_t value){m.write(at,value,4);};
+    auto program=[&](uint32_t object,uint32_t address,const auto& shader){
+        put(object,address);
+        std::copy(shader.gxp.begin(),shader.gxp.end(),m.ptr(address,shader.gxp.size(),true));
+    };
+    program(vp,0x3000,vertex);program(fp,0x4000,fragment);
+    m.write(ctx+984,1,1);put(ctx+548,vp);put(ctx+68,fp);put(fp+100,format);
+    put(vp+88,0x2200);put(vp+92,1);put(vp+96,0x2210);
+    put(0x2204,0x0209);put(0x2210,8);put(ctx+640,0x5000);
+    put(ctx+636,0x6100);
+    put(0x6100,0x3f800000);put(0x6104,0x3f000000);put(0x6108,0);put(0x610c,0x3e800000);
+    put(ctx+156,0x6000);
+    put(0x6008,0x38003c00);put(0x600c,0x3c000000);
+    for(unsigned i=0;i<4;i++){
+        put(ctx+496+4*i,std::bit_cast<uint32_t>(i<2?8.f:4.f));
+        put(0x5000+8*i,std::bit_cast<uint32_t>(i&1?1.f:-1.f));
+        put(0x5004+8*i,std::bit_cast<uint32_t>(i&2?1.f:-1.f));
+        m.write(0x5100+2*i,i,2);
+    }
+    c.r[0]=ctx;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;put(c.r[13],4);
+    if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
+        throw Fault("F16 draw coverage");
+    for(unsigned i=0;i<height*stride;i++){
+        const uint64_t value=m.read(0x9000+8*i,4)|uint64_t(m.read(0x9004+8*i,4))<<32;
+        if(value!=(i%stride<width?pixel:0))throw Fault("F16 draw color or padding");
+    }
+}
+
 // A 2x2 U8 texture: byte 0x80 at texel (1,1), the texel uv=(1,0.5) samples.
 static void u8_texture(psvn::Machine& m,uint32_t format){
     using namespace psvn;
@@ -284,6 +334,11 @@ int main() {
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff204080u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c006000);});
         // U8 rows align to eight bytes: 1RRR is opaque luminance, R111 white with alpha.
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff808080u,0,0,[](psvn::Machine& m){u8_texture(m,0x00005000);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,half_texture);
+        // The constant fragment output (1, 1/2, 0, 1) stored as F16 in each surface swizzle.
+        check_half_draw(gxm.shaders[0],gxm.shaders[4],5,0,0x3c00000038003c00ull);
+        check_half_draw(gxm.shaders[0],gxm.shaders[4],0,2,0x3c00380000003c00ull);
+        check(stopped([&]{check_half_draw(gxm.shaders[0],gxm.shaders[4],1,0,0);}),"UCHAR4 output into an F16 surface stops");
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80ffffffu,0,0,[](psvn::Machine& m){u8_texture(m,0x00007000);});
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){u8_texture(m,0);});}),
               "U8 swizzle R stops");

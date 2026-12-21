@@ -27,8 +27,10 @@ struct Gxm {
     enum class MemoryKind {data,vertex_usse,fragment_usse};
     struct Range {uint32_t base,size;};
     struct Mapping {uint32_t size,attributes;MemoryKind kind=MemoryKind::data;uint32_t offset=0;};
-    // A scene's color surface: A8B8G8R8 linear words at data, stride in pixels.
-    struct Context {std::array<Range,5> buffers;uint32_t target=0;uint32_t color=0,stride=0,width=0,height=0;};
+    // A scene's color surface: linear pixels at data, stride in pixels. A8B8G8R8 uses 4
+    // bytes; F16F16F16F16 uses 8 with `swizzle` (SceGxmColorSwizzle4Mode) ordering halves.
+    struct Context {std::array<Range,5> buffers;uint32_t target=0;uint32_t color=0,stride=0,width=0,height=0;
+        uint32_t pixel_bytes=4,swizzle=0;};
     struct RenderTarget {uint32_t width,height,scenes,driver_size;int driver_block;};
     bool initialized=false;
     std::array<uint32_t,5> parameters{};

@@ -1,6 +1,7 @@
 #include <psvn/runtime.hpp>
 #include "kernel_objects.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace psvn {
@@ -340,18 +341,27 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name=="sceGxmColorSurfaceInit") {
         if(!c.r[0])return 0x805b0004;
         m.ptr(c.r[13],20);
-        if(c.r[1]||c.r[2])stop("GXM color surface needs unimplemented format/layout");
-        // libgxm 3.74 0x81018c64: for linear A8B8G8R8, the first format
-        // table entry supports both output widths and MSAA downscale.
-        const uint32_t scale=c.r[3],output=argument(4);
+        // libgxm 3.74 0x81018b30: the format table at 0x81021acc (index: format bits 23-24
+        // and 28-31) gives, per output register size, word 1's output bits or an error,
+        // the bits per pixel and the texture base format; bits 20-21 pick the swizzle.
+        // Linear U8U8U8U8 ABGR and F16F16F16F16 are implemented.
+        const uint32_t format=c.r[1],scale=c.r[3],output=argument(4);
+        const bool half=(format&~0x00300000u)==0x01000000u;
+        if(c.r[2]||(format&&!half)){
+            char detail[96];
+            std::snprintf(detail,sizeof detail,"GXM color surface format 0x%08x or type 0x%08x is not implemented",format,c.r[2]);
+            stop(detail);
+        }
         if(scale>1||output>1)return 0x805b0003;
+        if(half&&!output)return 0x805b0009;
+        const uint32_t pixel_bytes=half?8:4,texture_format=half?0x1b000000u|((format>>8)&0x3000u):0x0c000000u;
         auto width=argument(5),height=argument(6),stride=argument(7),data=argument(8);
         if(!width||width>4096||!height||height>4096)return 0x805b0003;
         if(stride&1)return 0x805b0005;
-        if(width>stride||stride>32768||(data&3))return 0x805b0003;
-        auto texture=linear_texture(data,width,height,1,stride==align_up(width,8)?0:stride*4);
+        if(width>stride||stride*pixel_bytes>131072||(data&3))return 0x805b0003;
+        auto texture=linear_texture(data,width,height,1,stride==align_up(width,8)?0:stride*pixel_bytes,texture_format);
         uint32_t tile_x=std::bit_width((width+15)/16)-1,tile_y=std::bit_width((height+15)/16)-1;
-        std::array<uint32_t,8> pbe={4u|scale,0x10000u|(output<<25),data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
+        std::array<uint32_t,8> pbe={4u|scale,0x10000u|(half?format:output<<25),data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
             (width-1)|((height-1)<<12),output};
         m.ptr(c.r[0],48,true);
         for(unsigned i=0;i<pbe.size();i++)m.write(c.r[0]+i*4,pbe[i],4);

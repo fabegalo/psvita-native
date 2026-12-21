@@ -51,7 +51,8 @@ struct Vertex {double x,y,z,inverse_w;std::vector<float> varyings;};
 // mip count, 21-26 LOD bias, 27-28 gamma, 31 format bit; word 1: bits 0-11/12-23 height-1
 // and width-1 (non-swizzled types), 24-28 base format, 29-31 type; word 2: data address;
 // word 3: palette address >> 6, bits 28-30 swizzle, 31 normalize.
-struct Texture {uint32_t width,height,u_mode,v_mode;bool linear;std::vector<std::array<uint8_t,4>> texels;};
+struct Texture {uint32_t width,height,u_mode,v_mode;bool linear;std::vector<std::array<uint8_t,4>> texels;
+    std::vector<std::array<uint16_t,4>> halves;};
 Texture texture(Machine& m,Cpu& c,uint32_t slot){
     const uint32_t w0=m.read(slot,4),w1=m.read(slot+4,4),w2=m.read(slot+8,4),w3=m.read(slot+12,4);
     char words[96];
@@ -69,12 +70,13 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
     Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
-    const bool indexed=format==0x95000000u,single=(format&~0x7000u)==0;
-    if(!indexed&&!single&&(format&~0x7000u)!=0x0c000000u)stop("GXM texture formats other than P8_ABGR, U8 and U8U8U8U8 are not implemented");
+    const bool indexed=format==0x95000000u,single=(format&~0x7000u)==0,half=(format&~0x7000u)==0x1b000000u;
+    if(!indexed&&!single&&!half&&(format&~0x7000u)!=0x0c000000u)
+        stop("GXM texture formats other than P8_ABGR, U8, U8U8U8U8 and F16F16F16F16 are not implemented");
     // Swizzle names list the A, B, G and R results (ABGR is the identity). U8U8U8U8: ABGR,
     // ARGB, RGBA, BGRA, then 1BGR, 1RGB, RGB1 and BGR1. U8: R, 000R, 111R, RRRR, 0RRR, 1RRR,
-    // R000, R111. Each row gives the little-endian byte holding R, G, B and A; 4 is the
-    // constant one and 5 the constant zero.
+    // R000, R111. Each row gives the little-endian byte (F16F16F16F16: half) holding R, G,
+    // B and A; 4 is the constant one and 5 the constant zero.
     static constexpr std::array<std::array<uint8_t,4>,8> swizzles{{
         {0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0},{0,1,2,4},{2,1,0,4},{3,2,1,4},{1,2,3,4}}};
     static constexpr std::array<std::array<uint8_t,4>,8> single_swizzles{{
@@ -85,7 +87,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     // LINEAR rows align to eight texels. LINEAR_STRIDED reuses min/mip,
     // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
     const uint32_t stride_bits=((w0>>9)&7)|((w0>>14)&0x1ff8)|((w0&6)<<12);
-    const uint32_t bytes=indexed||single?1:4,row_bytes=t.width*bytes;
+    const uint32_t bytes=indexed||single?1:half?8:4,row_bytes=t.width*bytes;
     const uint32_t stride=strided?(stride_bits+1)*4:((t.width+7)&~7u)*bytes;
     if(stride<row_bytes||uint64_t(w2)+uint64_t(t.height-1)*stride+row_bytes>0x100000000ull)
         stop("GXM texture stride or address range is invalid");
@@ -97,6 +99,19 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
             const uint32_t v=m.read(palette+4*i,4);
             colors[i]={uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
         }
+    }
+    if(half){
+        t.halves.resize(size_t(t.width)*t.height);
+        for(uint32_t y=0;y<t.height;y++){
+            const uint8_t* row=m.ptr(w2+y*stride,row_bytes);
+            auto* dst=t.halves.data()+size_t(y)*t.width;
+            for(uint32_t x=0;x<t.width;x++)for(unsigned k=0;k<4;k++){
+                uint16_t value=order[k]==4?0x3c00u:0;
+                if(order[k]<4)std::memcpy(&value,row+8*x+2*order[k],2);
+                dst[x][k]=value;
+            }
+        }
+        return t;
     }
     t.texels.resize(size_t(t.width)*t.height);
     for(uint32_t y=0;y<t.height;y++){
@@ -111,25 +126,33 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
 // Normalized (u,v) with texel centres at half-integers (GL convention); bilinear weights
 // and the result are evaluated in double. The hardware filter's fixed-point weight
 // precision is not reproduced; the value is then rounded to the query's F16 or F32 store.
+// F16 texels are exact in double and filtered the same way (shortcut: not hardware-verified).
 std::array<double,4> sample(const Texture& t,double u,double v){
     auto wrap=[](int64_t i,uint32_t size,uint32_t mode){
         if(mode==2)return uint32_t(std::clamp<int64_t>(i,0,int64_t(size)-1));
         const int64_t r=i%int64_t(size);return uint32_t(r<0?r+size:r);
     };
-    auto texel=[&](int64_t x,int64_t y){return t.texels[size_t(wrap(y,t.height,t.v_mode))*t.width+wrap(x,t.width,t.u_mode)];};
+    // Unscaled U8 bytes or exact F16 values; U8 is divided by 255 after filtering.
+    auto texel=[&](int64_t x,int64_t y){
+        const size_t i=size_t(wrap(y,t.height,t.v_mode))*t.width+wrap(x,t.width,t.u_mode);
+        std::array<double,4> p;
+        for(unsigned k=0;k<4;k++)p[k]=t.halves.empty()?double(t.texels[i][k]):usse_f16(t.halves[i][k]);
+        return p;
+    };
+    const double scale=t.halves.empty()?255.0:1.0;
     const double x=u*t.width,y=v*t.height;
     if(!(std::abs(x)<0x1p62&&std::abs(y)<0x1p62))throw Fault("GXM texture coordinate outside the supported range");
     std::array<double,4> out{};
     if(!t.linear){
-        const auto& p=texel(int64_t(std::floor(x)),int64_t(std::floor(y)));
-        for(unsigned k=0;k<4;k++)out[k]=p[k]/255.0;
+        const auto p=texel(int64_t(std::floor(x)),int64_t(std::floor(y)));
+        for(unsigned k=0;k<4;k++)out[k]=p[k]/scale;
         return out;
     }
     const double fx=x-0.5,fy=y-0.5,x0=std::floor(fx),y0=std::floor(fy),ax=fx-x0,ay=fy-y0;
-    const auto &p00=texel(int64_t(x0),int64_t(y0)),&p10=texel(int64_t(x0)+1,int64_t(y0));
-    const auto &p01=texel(int64_t(x0),int64_t(y0)+1),&p11=texel(int64_t(x0)+1,int64_t(y0)+1);
+    const auto p00=texel(int64_t(x0),int64_t(y0)),p10=texel(int64_t(x0)+1,int64_t(y0));
+    const auto p01=texel(int64_t(x0),int64_t(y0)+1),p11=texel(int64_t(x0)+1,int64_t(y0)+1);
     for(unsigned k=0;k<4;k++)
-        out[k]=((p00[k]*(1-ax)+p10[k]*ax)*(1-ay)+(p01[k]*(1-ax)+p11[k]*ax)*ay)/255.0;
+        out[k]=((p00[k]*(1-ax)+p10[k]*ax)*(1-ay)+(p01[k]*(1-ax)+p11[k]*ax)*ay)/scale;
     return out;
 }
 // Compiled primaries take register files only. Bind decoded samplers to this
@@ -292,12 +315,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             queries.push_back({source[slot].first,resource,pa,half,texture(m,c,ctx+160+16*resource)});pa+=registers;
         }else if(attribute&0xb10u||resource||component||size&0xc0)stop("GXP fragment descriptor without a texture query has query state");
     }
-    const uint32_t format=m.read(fobject+100,4);
-    if(format!=1||m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4)stop("GXM fragment output conversion other than F16x4 to UCHAR4 is not implemented");
+    // Output register format (+100): UCHAR4 (1) converts the program's F16x4 output for an
+    // A8B8G8R8 surface; an F16F16F16F16 surface stores it unchanged, declared (0) or HALF4 (5).
+    const uint32_t format=m.read(fobject+100,4),pixel_bytes=context.pixel_bytes;
+    if(m.read(fp.varyings+10,1)!=1||m.read(fp.varyings+11,1)!=4||(pixel_bytes==4?format!=1:format!=0&&format!=5))
+        stop("GXM fragment output conversions other than F16x4 to UCHAR4 or HALF4 are not implemented");
     // Blend info copied by the patcher (+104). With UCHAR4 output, SceGxm emits one
     // sum-of-products operation; it is evaluated here per SceGxmBlendInfo.
     const uint32_t blend_copy=m.read(fobject+104,4),blend=blend_copy?m.read(blend_copy,4):0;
     if(blend_copy&&(blend&0xff)!=15)stop("GXM partial color write masks are not implemented");
+    if(blend_copy&&pixel_bytes!=4)stop("GXM blending into F16 color surfaces is not implemented");
     for(unsigned shift:{16u,20u,24u,28u})if(blend_copy&&((blend>>shift)&15)>9)stop("GXM saturating blend factors are not implemented");
     // Attributes: F32 components land in PA[regIndex...]; registers the program reads beyond
     // componentCount need patcher fill code that is not implemented.
@@ -358,7 +385,11 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         for(uint32_t i=0;i<count;i++)vertices.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
     }
     std::vector<uint32_t> fpa(fp.code->primary);
-    uint8_t* const surface=m.ptr(context.color,context.stride*4*(context.height-1)+context.width*4,true);
+    uint8_t* const surface=m.ptr(context.color,pixel_bytes*(context.stride*(context.height-1)+context.width),true);
+    // F16 lanes R, G, B and A land in the half each swizzle names (ABGR is the identity).
+    static constexpr std::array<std::array<uint8_t,4>,4> half_positions{{{0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0}}};
+    const auto& positions=half_positions[context.swizzle];
+    auto store=[&](uint8_t* at,uint64_t pixel){std::memcpy(at,&pixel,pixel_bytes);};
     const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
     const auto height=std::min(context.height,gxm.render_targets.at(context.target).height);
     // Region clip (+0x1e8/+0x1ec, inclusive 32-pixel tiles): OUTSIDE keeps the tiles inside.
@@ -389,7 +420,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // Samplers are immutable for this draw. Keep shading lazy for
     // clipped draws and blend the packed result per destination.
     const bool constant_color=constant_inputs();
-    std::optional<uint32_t> uniform_color;
+    std::optional<uint64_t> uniform_color;
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
         // shortcut: 8 subpixel bits and a top-left fill rule; SGX rasterization rules are not hardware-verified.
         auto fixed=[](double v){return int64_t(std::llround(v*256.0));};
@@ -438,7 +469,10 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 }
             }
             execute(fp,"fragment",fpa,fsa,{});
-            return usse_pack_u8n_f16(fpa[0],fpa[1]);
+            if(pixel_bytes==4)return uint64_t(usse_pack_u8n_f16(fpa[0],fpa[1]));
+            uint64_t pixel=0;
+            for(unsigned k=0;k<4;k++)pixel|=uint64_t((fpa[k/2]>>(16*(k&1)))&0xffffu)<<(16*positions[k]);
+            return pixel;
         };
         // For a uniform source with no blending, a covered row is one interval.
         // Each fixed-point edge changes by a constant per pixel. Intersect the
@@ -467,9 +501,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                     uniform_color=shade(w0+offset*d0,w1+offset*d1,w2+offset*d2);
                 }
                 const auto pixels=size_t(last-first+1);
-                const uint32_t rgba=*uniform_color;
-                auto* row=surface+4*(size_t(y)*context.stride+size_t(first));
-                for(size_t i=0;i<pixels;i++)std::memcpy(row+4*i,&rgba,4);
+                const uint64_t rgba=*uniform_color;
+                auto* row=surface+pixel_bytes*(size_t(y)*context.stride+size_t(first));
+                for(size_t i=0;i<pixels;i++)store(row+pixel_bytes*i,rgba);
                 gxm.fragments+=pixels;
             }
             return;
@@ -478,16 +512,17 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
             const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
             if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
-            uint32_t rgba;
+            uint64_t rgba;
             if(constant_color){
                 if(!uniform_color)uniform_color=shade(w0,w1,w2);
                 rgba=*uniform_color;
             }else rgba=shade(w0,w1,w2);
+            uint8_t* const at=surface+pixel_bytes*(size_t(y)*context.stride+size_t(x));
             if(blend_copy){
-                uint32_t destination;std::memcpy(&destination,surface+4*(size_t(y)*context.stride+size_t(x)),4);
-                rgba=blend_u8(blend,rgba,destination);
+                uint32_t destination;std::memcpy(&destination,at,4);
+                rgba=blend_u8(blend,uint32_t(rgba),destination);
             }
-            std::memcpy(surface+4*(size_t(y)*context.stride+size_t(x)),&rgba,4);
+            store(at,rgba);
             gxm.fragments++;
         }
     };
@@ -639,13 +674,19 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
             return block();
         (void)depth;
         m.ptr(color,48);
-        if(m.read(color,4)!=4||m.read(color+4,4)!=0x10000)stop("GXM color surface format/layout is not implemented");
+        // Word 1 (see sceGxmColorSurfaceInit): 0x10000 with the format's bits 31-28, 24-23
+        // and 21-20; A8B8G8R8 linear has none, F16F16F16F16 linear has 0x01000000.
+        const uint32_t layout=m.read(color+4,4);
+        if(m.read(color,4)!=4||(layout!=0x10000u&&(layout&~0x00300000u)!=0x01010000u))
+            stop("GXM color surface format/layout is not implemented");
+        context.pixel_bytes=layout==0x10000u?4:8;context.swizzle=(layout>>20)&3;
         // Words 5/6 hold the inclusive clip; drawing is bounded by its maximum.
         if(m.read(color+20,4)&0xffffffu)stop("GXM color surface clip origin is not implemented");
         const uint32_t size=m.read(color+24,4);
         context.color=m.read(color+8,4);context.stride=(m.read(color+12,4)+1)*2;
         context.width=(size&0xfff)+1;context.height=((size>>12)&0xfff)+1;
-        if(!gxm.mapped(context.color,context.stride*4*(context.height-1)+context.width*4,2))stop("GXM color surface is not GPU-writable mapped memory");
+        if(!gxm.mapped(context.color,context.pixel_bytes*(context.stride*(context.height-1)+context.width),2))
+            stop("GXM color surface is not GPU-writable mapped memory");
         context.target=target;
         // SceGxm 3.74 0x81004abc: without a valid region, +0x4b0/+0x4b4 hold the render
         // target's inclusive maximum; 0x8100ad50 then sets a full region clip and a

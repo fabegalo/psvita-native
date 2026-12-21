@@ -214,6 +214,15 @@ int main() {
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,fan,nullptr,false,0x10000000);
         check(stopped([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,fan);}),
               "fan indices are not a strip");
+        // Both strip triangles of the quad are clockwise on the surface (y down): CULL_CCW
+        // keeps them, CULL_CW removes them and the undefined mode 3 stops.
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){m.write(0x1000+532,2,4);});
+        auto fault_text=[](auto probe){try{probe();}catch(const psvn::Fault& fault){return std::string(fault.what());}return std::string();};
+        check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,
+                                               [](psvn::Machine& m){m.write(0x1000+532,1,4);});})=="packed draw coverage"&&
+              fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,
+                                               [](psvn::Machine& m){m.write(0x1000+532,3,4);});}).find("cull mode")!=std::string::npos,
+              "clockwise culling removes the quad and cull mode 3 stops");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

@@ -208,7 +208,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // SceGxmPrimitiveType: TRIANGLES 0, TRIANGLE_STRIP 0x0c000000, TRIANGLE_FAN 0x10000000.
     if(primitive!=0&&primitive!=0x0c000000&&primitive!=0x10000000)stop("GXM primitive type is not implemented");
     if(index_format!=0&&index_format!=0x01000000)stop("GXM index format is invalid");
-    if(m.read(ctx+532,4)&0x10003)stop("GXM culling or disabled viewport is not implemented");
+    // sceGxmSetCullMode stores SceGxmCullMode (NONE 0, CW 1, CCW 2) in bits 0-1 of +532.
+    // shortcut (inferred from the Vita3K renderer, not hardware-verified): winding is
+    // judged on the surface (y down) in submitted order, strips alternating as below,
+    // and CW culls clockwise triangles there.
+    const uint32_t cull_flags=m.read(ctx+532,4)&0x10003,cull=cull_flags&3;
+    if(cull_flags&0x10000||cull==3){
+        char detail[96];
+        std::snprintf(detail,sizeof detail,"GXM disabled viewport or cull mode (flags 0x%x) is not implemented",cull_flags);
+        stop(detail);
+    }
     if(m.read(ctx+452,4)&0x38000)stop("GXM front polygon modes other than fill are not implemented");
     const uint32_t depth=m.read(ctx+452,4)&0x1c00000;
     // As in SceGxm 3.74 0x810070b8, a zero or ALWAYS function needs no depth read.
@@ -447,7 +456,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         auto fixed=[](double v){return int64_t(std::llround(v*256.0));};
         const int64_t ax=fixed(a.x),ay=fixed(a.y),bx=fixed(b.x),by=fixed(b.y),dx=fixed(d.x),dy=fixed(d.y);
         int64_t area=(bx-ax)*(dy-ay)-(by-ay)*(dx-ax);
-        if(!area)return;
+        // A positive area is clockwise on the surface.
+        if(!area||(cull==1&&area>0)||(cull==2&&area<0))return;
         const bool flip=area<0;
         auto edge=[&](int64_t x0,int64_t y0,int64_t x1,int64_t y1,int64_t px,int64_t py){
             int64_t e=(x1-x0)*(py-y0)-(y1-y0)*(px-x0);
@@ -549,7 +559,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         }
     };
     if(primitive==0)for(uint32_t i=0;i+2<count;i+=3)rasterize(vertices[i],vertices[i+1],vertices[i+2]);
-    // A fan shares its first vertex. Without culling the winding does not change coverage.
+    // A fan shares its first vertex; odd strip triangles swap their first two vertices,
+    // so every triangle keeps the winding the cull mode judges.
     else if(primitive==0x10000000)for(uint32_t i=0;i+2<count;i++)rasterize(vertices[0],vertices[i+1],vertices[i+2]);
     else for(uint32_t i=0;i+2<count;i++)i%2?rasterize(vertices[i+1],vertices[i],vertices[i+2]):rasterize(vertices[i],vertices[i+1],vertices[i+2]);
     m.memory_barrier();gxm.draws++;

@@ -2043,8 +2043,11 @@ The maintainer approved this boundary:
   hash sets. This is identity metadata, not signature or entitlement
   verification.
 - At run time the encrypted PFS mount is a read-only pass-through to the
-  bound plaintext. AppMgr's license step, and every other branch of
-  0x8101b4c0, follow the firmware as audited.
+  bound plaintext. AppMgr reads the license file and derives its name
+  with NpDrm (0x8101984c); those steps, and every other branch of
+  0x8101b4c0, follow the firmware as audited. The license's signature
+  and key, which PfsMgr checks inside the mount, are not verified: the
+  bound tree stands in for that result.
 - The runtime never holds keys, a license decrypter or a PFS cipher.
   Without a bound tree, the mount still stops.
 

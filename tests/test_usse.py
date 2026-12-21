@@ -184,6 +184,39 @@ class HalfComplexResults(unittest.TestCase):
             usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, rsq | 1 << 50, fx.EMIT]))
 
 
+class HalfDual(unittest.TestCase):
+    LOAD = [fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3),
+            fx.vnmad(True, (0, 60), (2, 0), (2, 0), 1, op=1), fx.vnmad(True, (0, 62), (2, 0), (2, 0), 1, op=1)]
+    # InitialSetup: VMUL r0.xyzw * i0.xxxx into i0 (unified, vec4 without bit 54) with
+    # FRSQ i2.x into i2.x.
+    WORD = 0x28a434002f980880
+
+    def generate(self, *words):
+        return usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, *self.LOAD, *words, fx.EMIT]))[1]
+
+    def test_f16_vdual_reads_halves_and_writes_four_internal_lanes(self):
+        source = self.generate(self.WORD)
+        self.assertIn('v3=psvn::usse_round_f32(psvn::usse_f16(uint16_t(((r[1]>>16)&0xffffu)))*'
+                      'double(std::bit_cast<float>(psvn::usse_move_f32(fi[0]))));', source)
+        self.assertIn('v4=psvn::usse_round_f32(double(std::bit_cast<float>(psvn::usse_rsq_f32(', source)
+        self.assertIn('fi[3]=v3;', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'VDUAL predicates'):
+            self.generate(self.WORD | 1 << 56)
+
+    def test_vec4_w_lane_is_dead_when_its_inputs_are_undefined(self):
+        f32 = self.WORD & ~(1 << 53)
+        r2 = fx.vnmad(True, (0, 1), (2, 0), (2, 0), 1)
+        source = self.generate(r2, f32)
+        self.assertIn('fi[2]=v2;', source)
+        self.assertNotIn('fi[3]=', source)
+        read_w = fx.vnmad(True, (1, 0), (0, 60), (0, 60), 1, swizzle1=0o3333)
+        with self.assertRaisesRegex(usse.ShaderError, 'reads undefined internal register i0.w'):
+            self.generate(r2, f32, read_w)
+        # Lanes other than W still stop on an undefined input.
+        with self.assertRaisesRegex(usse.ShaderError, r'undefined temporary register r2'):
+            self.generate(f32)
+
+
 class DotProducts(unittest.TestCase):
     def test_vnmad_dp_sums_four_lanes_once(self):
         load = fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3)

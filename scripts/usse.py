@@ -632,12 +632,23 @@ class Lowering:
         destination and one an internal register; both read before either writes.
         Decoding (operation tables, source layouts, write masks) follows the reversed
         SGX encoding, checked against Paf's data flow (FRSQ into i2.x feeding RCP).
-        Swizzles follow DUAL_SWIZZLES; undefined vec3 extended rows stop."""
-        if bits(word, 57, 56) or word >> 53 & 1:
-            raise ShaderError('VDUAL predicates and F16 operations are not implemented')
-        # Bit 59 selects the vec4 form, where bit 54 adds the W lane (it extends the
-        # first operation in the vec3 form). Paf's VSSQ/VADD at vec4 without W reads
-        # and writes only XYZ: the W lane of its internal source is never defined.
+        Swizzles follow DUAL_SWIZZLES; undefined vec3 extended rows stop.
+        F16 (bit 53) types every operand F16, as the reference translator decodes it
+        (inferred, not hardware-verified): unified operands are halves, internal lanes
+        hold F32 values (see f16_value), a unified destination takes four halves for a
+        vector store and two otherwise. F16 operations evaluate in double and round
+        once to the destination format; complex-unit functions take the exact F32 value."""
+        if bits(word, 57, 56):
+            raise ShaderError('VDUAL predicates are not implemented')
+        half = bool(word >> 53 & 1)
+        # Bit 59 selects the vec4 form, where bit 54 adds the W lane to dot products and
+        # to the fixed internal write mask (it extends the first operation in the vec3
+        # form). Paf's VSSQ at vec4 without W must read XYZ only: its source W lane holds
+        # a defined, unrelated value. A unified destination naming an internal register
+        # takes all four lanes in the vec4 form, as the reference translator decodes it:
+        # InitialSetup's F16 VMUL into i0 is followed by a read of i0.w. Without bit 54
+        # that W lane is dead where its inputs are undefined (Paf's VADD into i0), so
+        # it is left undefined (inferred, not hardware-verified).
         vec4 = bool(word >> 59 & 1)
         wide = vec4 and bool(word >> 54 & 1)
         first = DUAL_OPERATIONS[(int(not vec4 and word >> 54 & 1) << 3) | bits(word, 46, 44)]
@@ -673,14 +684,19 @@ class Lowering:
 
         fixed = bits(word, 9, 7) | int(wide) << 3
         internal = ('internal', bits(word, 29, 28))
-        values, writes = [], []
-        for operation, layout, unified in ((first, layout1, unified_first), (second, layout2, not unified_first)):
+        values, writes, dead = [], [], []
+        operations = ((first, layout1, unified_first), (second, layout2, not unified_first))
+        if half:
+            # The unified operation's values come first: half_writes names them v0 onwards.
+            operations = sorted(operations, key=lambda entry: not entry[2])
+        for operation, layout, unified in operations:
             count, vector_load, vector_store = DUAL_INFO[operation]
             if unified:
                 dest = operand(DEST_BANKS, 0, bits(word, 33, 32), bits(word, 27, 21), vector_store,
                                8 if vector_store else 7)
                 # A unified destination naming an internal register writes its vector lanes.
-                mask = (0b1111 if wide else 0b0111) if dest[0] == 'internal' else 0b0011 if vector_store else 0b0001
+                mask = ((0b1111 if vec4 else 0b0111) if dest[0] == 'internal' else
+                        (0b1111 if vector_store else 0b0011) if half else 0b0011 if vector_store else 0b0001)
             else:
                 dest, mask = internal, fixed
             if not mask:
@@ -692,7 +708,50 @@ class Lowering:
                 register, swizzled, negate = sources[k]
                 if swizzled[lane] is None:
                     raise ShaderError('VDUAL vec3 swizzle has no W lane')
+                if half:
+                    return self.f16_value(register, swizzled, lane, False, negate)
                 return self.channel(register, swizzled, lane, negate=negate)
+
+            if unified and dest[0] == 'internal' and vec4 and not wide and vector_load:
+                try:
+                    for k in range(len(sources)):
+                        lane_value(k, 3)
+                except ShaderError as error:
+                    if 'reads undefined' not in str(error):
+                        raise
+                    lanes.remove(3)
+                    dead.append((dest[0], dest[1], 3))
+
+            if half:
+                rounding = 'psvn::usse_round_f32' if dest[0] == 'internal' else 'psvn::usse_round_f16'
+                if operation in ('VDP', 'VSSQ'):
+                    other = 0 if operation == 'VSSQ' else 1
+                    dot = '+'.join(f'{lane_value(0, lane)}*{lane_value(other, lane)}' for lane in range(4 if wide else 3))
+                    computed = {lane: dot for lane in lanes}
+                else:
+                    computed = {}
+                    for lane in lanes if vector_load else [0]:
+                        a = lane_value(0, lane)
+                        if operation in ('FRSQ', 'FRCP', 'FEXP', 'FLOG'):
+                            function = f'psvn::usse_{operation[1:].lower()}_f32'
+                            computed[lane] = f'double(std::bit_cast<float>({function}(std::bit_cast<uint32_t>(float({a})))))'
+                        elif operation == 'VMOV':
+                            computed[lane] = a
+                        elif operation in ('VADD', 'FADD'):
+                            computed[lane] = f'{a}+{lane_value(1, lane)}'
+                        elif operation in ('VMUL', 'FMUL'):
+                            computed[lane] = f'{a}*{lane_value(1, lane)}'
+                        else:
+                            computed[lane] = f'{a}*{lane_value(1, lane)}+{lane_value(2, lane)}'
+                    if not vector_load:
+                        computed = {lane: computed[0] for lane in lanes}
+                first_value = len(values)
+                values += [f'{rounding}({computed[lane]})' for lane in lanes]
+                if dest[0] == 'internal':
+                    writes += [f'{self.target(dest, lane)}=v{first_value + i}' for i, lane in enumerate(lanes)]
+                else:
+                    writes += self.half_writes(dest, lanes)
+                continue
 
             def f32(expression):
                 return f'std::bit_cast<float>(psvn::usse_move_f32({expression}))'
@@ -731,8 +790,9 @@ class Lowering:
                     computed = {lane: computed[0] for lane in lanes}
             for lane in lanes:
                 values.append(computed[lane])
-                writes.append((dest, lane, len(values) - 1))
-        self.block(values, [f'{self.target(dest, lane)}=v{index}' for dest, lane, index in writes])
+                writes.append(f'{self.target(dest, lane)}=v{len(values) - 1}')
+        self.block(values, writes)
+        self.defined -= set(dead)
 
     def vtst(self, word):
         """VTST of an F32 subtraction into a predicate register, without a register

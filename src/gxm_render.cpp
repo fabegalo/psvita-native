@@ -185,7 +185,10 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     if(vertex_units&0x1111111111111111ull)stop("GXM vertex programs with non-dependent texture reads are not implemented");
     // Vertex outputs: position in o0-o3, then COLOR0 and COLOR1 (four F32 each), then
     // TEXCOORD0-9 by three vo2 bits each (xy, z, w). The layout must reproduce the program's
-    // own output count; fog, point size, clip and half-packed outputs stop.
+    // own output count; fog, point size and clip outputs stop. SceGxm 3.74 0x8100a4f8 loads
+    // varyings +0x10, +0x14 and +0x18 into one vertex-output state block (+0x20c, +0x21c,
+    // +0x220). Programs with a +0x18 bit still write that TEXCOORD as F32 in the F32 layout;
+    // its value is kept at F16 precision (round to nearest even) for iteration.
     const uint32_t outputs=m.read(vp.varyings+19,1),vo1=m.read(vp.varyings+16,4)&0xffffffu;
     const uint32_t vo2=m.read(vp.varyings+20,4),packed=m.read(vp.varyings+24,4);
     if(outputs<4||outputs>vp.code->output)stop("GXP vertex output count is inconsistent");
@@ -193,17 +196,20 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     if(vo1&~0x1c00u)stop("GXP vertex fog, point size, clip or unknown outputs are not implemented");
     if(vo2>>30)stop("GXP vertex output descriptor has unknown TEXCOORD bits");
     std::array<std::pair<uint32_t,uint32_t>,12> source{};  // {offset in varyings, components}: COLOR0, COLOR1, TEXCOORD0-9
-    uint32_t at=4;std::vector<unsigned> written;
+    uint32_t at=4;std::vector<unsigned> written;std::vector<bool> half_output(outputs);
+    if(packed>>10)stop("GXP vertex output descriptor has unknown half TEXCOORD bits");
     for(unsigned i=0;i<2;i++)if(vo1&(0x800u>>i)){source[i]={at-4,4};at+=4;}
     for(unsigned i=0;i<10;i++){
         const uint32_t info=(vo2>>(3*i))&7;
         if(!info)continue;
         if(info!=1&&info!=3&&info!=7)stop("GXP vertex TEXCOORD component selections other than xy, xyz and xyzw are not implemented");
-        if((packed>>i)&1)stop("GXP half-packed vertex TEXCOORD outputs are not implemented");
-        source[2+i]={at-4,info==1?2u:info==3?3u:4u};at+=source[2+i].second;
+        source[2+i]={at-4,info==1?2u:info==3?3u:4u};
+        if((packed>>i)&1)for(uint32_t k=0;k<source[2+i].second&&at+k<outputs;k++)half_output[at+k]=true;
+        at+=source[2+i].second;
         written.push_back(i);
     }
     if(at!=outputs)stop("GXP vertex output layout does not match its output count");
+    for(unsigned i=0;i<10;i++)if((packed>>i)&1&&!((vo2>>(3*i))&7))stop("GXP half TEXCOORD bit names an output the program does not write");
     // Fragment inputs: each descriptor iterates one vertex output into consecutive PA
     // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
     // position, fog and other formats stop.
@@ -305,7 +311,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         v.x=x_offset+x_scale*std::bit_cast<float>(out[0])*v.inverse_w;
         v.y=y_offset+y_scale*std::bit_cast<float>(out[1])*v.inverse_w;
         v.z=z_offset+z_scale*std::bit_cast<float>(out[2])*v.inverse_w;
-        for(uint32_t k=4;k<outputs;k++)v.varyings.push_back(std::bit_cast<float>(out[k]));
+        for(uint32_t k=4;k<outputs;k++)
+            v.varyings.push_back(std::bit_cast<float>(half_output[k]?usse_unpack_f16(usse_pack_f16(out[k])):out[k]));
         return v;
     };
     std::vector<Vertex> vertices;

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 void register_test_programs(psvn::Gxm&);
 // Generated shaders declare these privately; the public header stays unchanged.
@@ -227,6 +228,27 @@ int main() {
         // Each texel F16 lane is then multiplied by the color uniform (1, 1, 1, 0.5).
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[12]),0x4000ff00u,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});
         check(calls==16*8,"texture queries are shaded per covered sample");
+        {
+            // A varyings +0x18 bit keeps TEXCOORD0.x = 0.5-2^-14 at F16 precision (0.5), so
+            // POINT samples texel 1 (green); at F32 it stays in texel 0.
+            static std::vector<uint8_t> half_gxp;
+            auto half=gxm.shaders[9];
+            half_gxp.assign(half.gxp.begin(),half.gxp.end());
+            uint32_t varyings;std::memcpy(&varyings,half_gxp.data()+0x2c,4);varyings+=0x2c;
+            half_gxp.at(varyings+24)|=1;
+            half.gxp=half_gxp;
+            half.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+                vertex_program(pa,sa,out);
+                out[4]=std::bit_cast<uint32_t>(0.5f-0x1p-14f);
+            };
+            auto full=gxm.shaders[9];full.execute=half.execute;
+            auto texture=[](psvn::Machine& m){p8_texture(m,0,1);};
+            check_packed_draw(half,gxm.shaders[12],0x4000ff00u,0,0,texture);
+            check(stopped([&]{check_packed_draw(full,gxm.shaders[12],0x4000ff00u,0,0,texture);}),"F32 TEXCOORD keeps texel 0");
+            half_gxp.at(varyings+24)|=2;
+            check(stopped([&]{check_packed_draw(half,gxm.shaders[12],0x4000ff00u,0,0,texture);}),
+                  "half TEXCOORD bit for an output the program does not write");
+        }
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x6080ff80u,0,0,[](psvn::Machine& m){p8_texture(m,1,2);});
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,2u<<29|0x15u<<24|0x1001u,4);});}),
               "non-LINEAR texture types stop");

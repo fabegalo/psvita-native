@@ -78,11 +78,13 @@ def vnmad(f32, dest, src1, src2, mask, op=0, swizzle1=IDENTITY, swizzle2=4, **fi
                   w=swizzle2, **fields)
 
 
-def dependent(f32=False):
+def dependent(f32=False, literals=()):
     """Scale iterated F32.xy by SA0/1, then overwrite the coordinates with SMP RGBA.
     The F32 form samples on DRC1 into r0-r3, moves them to i0 and rounds them to
-    F16 by VMAD2 (i0 * ROM 1.0 + ROM 0) and V16ADD (i0 + ROM 0)."""
-    smp = (28 << 59) | (1 << 48) | (2 << 46) | (1 << 42) | (1 << 39) | (1 << 34) | (14 << 28) | (1 << 7)
+    F16 by VMAD2 (i0 * ROM 1.0 + ROM 0) and V16ADD (i0 + ROM 0). `literals` (an even
+    count of words) come first in container 19, moving the sampler state past them."""
+    shift = len(literals)
+    smp = (28 << 59) | (1 << 48) | (2 << 46) | (1 << 42) | (1 << 39) | (1 << 34) | (14 << 28) | (1 + shift // 2) << 7
     scale = vnmad(True, (2, 0), (2, 0), (3, 0), 3)
     words = [PHASE, scale, smp, 0xf920000000000000]
     if f32:
@@ -92,16 +94,19 @@ def dependent(f32=False):
         words = [PHASE, scale, smp, 0xf920000000000000 | 1 << 43 | 1 << 32, move,
                  vmad2((2, 0), internal, (1, 15), (1, 0), 0b0101, swizzles=(4, 1, 0), d=1, b=1, a=1),
                  vnmad(False, (2, 0), internal, (1, 0), 0b1111, op=1, a=1)]
-    data = bytearray(fixture(0x181001, 2, 6, 0, words))
+    data = bytearray(fixture(0x181001, 2, 6 + shift, 0, words))
     struct.pack_into('<I', data, 0x1c, 0x20)
     struct.pack_into('<I', data, 0x64, 2)
     struct.pack_into('<II', data, 0x9c + 12, 1, 4)
     struct.pack_into('<4I', data, 0x9c + 20, 0x0e40000f, 0, 0x10, 0)
     struct.pack_into('<II', data, 0x80, 4, len(data) - 0x84)
     for i in range(4):
-        data += struct.pack('<HH', 4 + i, i)
+        data += struct.pack('<HH', 4 + i, shift + i)
+    if literals:
+        struct.pack_into('<II', data, 0x70, len(literals), len(data) - 0x74)
+        data += b''.join(struct.pack('<II', offset, value) for offset, value in literals)
     struct.pack_into('<II', data, 0x90, 2, len(data) - 0x94)
-    data += struct.pack('<8H', 14, 0, 0, 2, 19, 0, 2, 4)
+    data += struct.pack('<8H', 14, 0, 0, 2, 19, 0, 2, 4 + shift)
     struct.pack_into('<I', data, 8, len(data))
     return bytes(data)
 

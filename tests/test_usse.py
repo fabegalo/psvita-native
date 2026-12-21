@@ -158,6 +158,16 @@ class ControlFlow(unittest.TestCase):
             usse.generate(self.program([internal, rsq & ~(15 << 48) | 11 << 48 | 1 << 15]))
 
 
+class DependentSamplers(unittest.TestCase):
+    def test_sampler_state_follows_the_table_offsets(self):
+        # Two literal words at container 19 offsets 0-1 move the sampler state to SA4-7.
+        _, source = usse.generate(fx.dependent(literals=[(0, 0x3f800000), (1, 0x40000000)]))
+        self.assertIn('sx[2]=0x3f800000u;', source)
+        self.assertIn('psvn::usse_sample_2d(1,pa[0],pa[1])', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'invalid dependent sampler mapping'):
+            usse.generate(fx.dependent(literals=[(0, 0), (2, 0)]))
+
+
 class ComplexUnit(unittest.TestCase):
     def test_log_and_exp_take_source_modifiers(self):
         log = fx.vcomp(2, (1, 0), (2, 0), 1) | 2 << 37

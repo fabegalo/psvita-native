@@ -1035,8 +1035,11 @@ def literal_words(data, secondary):
     return words
 
 
-def dependent_samplers(data, units, secondary, literals=0):
-    """Resolve SA addresses statically. Container 19 follows the default uniforms."""
+def dependent_samplers(data, units, secondary, literals=()):
+    """Resolve SA addresses statically. Container 19 follows the default uniforms in SA
+    (or their SA part when a uniform buffer holds the rest); each dependent sampler's four
+    driver-written state words sit at the container offsets the sampler table gives,
+    apart from literals (SA indices `literals`) and other samplers."""
     def u32(field):
         return struct.unpack_from('<I', data, field)[0]
 
@@ -1047,23 +1050,27 @@ def dependent_samplers(data, units, secondary, literals=0):
         return [struct.unpack_from(fmt, data, start + i * stride) for i in range(count)]
 
     expected = {i for i in range(16) if units >> (4 * i) & 2}
-    uniforms = u32(0x64)
-    # Literals, if any, follow the sampler state in the same data container. Words
-    # past it exist only once the SA update program writes them.
-    if (u32(0x78) or u32(0x88) or u32(0x80) != 4 * len(expected)
-            or secondary < uniforms + u32(0x80) + literals):
+    if u32(0x88) or u32(0x80) != 4 * len(expected):
         raise ShaderError('unsupported SA layout for dependent texture reads')
-    expected_containers = ([(14, 0, 0, uniforms)] if uniforms else []) + [(19, 0, uniforms, u32(0x80) + literals)]
-    if containers(data) != expected_containers:
+    table_ = containers(data)
+    default = [entry for entry in table_ if entry[0] == 14]
+    resources = [entry for entry in table_ if entry[0] == 19]
+    visible = default[0][3] if default else 0
+    if (len(resources) != 1 or len(default) + len(resources) != len(table_) or
+            default and default[0][1:3] != (0, 0) or resources[0][1:3] != (0, visible)
+            or visible + resources[0][3] > secondary):
         raise ShaderError('unsupported dependent sampler container layout')
+    size = resources[0][3]
     mapping = table(0x84, '<HH')
-    result = {}
+    result, taken = {}, set(literals)
     for index in range(0, len(mapping), 4):
         resource, offset = mapping[index]
-        if (resource % 4 or resource // 4 not in expected or offset != index or
+        words = set(range(visible + offset, visible + offset + 4))
+        if (resource % 4 or resource // 4 not in expected or offset + 4 > size or words & taken or
                 mapping[index:index + 4] != [(resource + j, offset + j) for j in range(4)]):
             raise ShaderError('invalid dependent sampler mapping')
-        result[uniforms + offset] = resource // 4
+        taken |= words
+        result[visible + offset] = resource // 4
         expected.remove(resource // 4)
     return result
 
@@ -1138,14 +1145,16 @@ def primary_program(data):
     literals = literal_words(data, secondary)
     if any(index < block for index in literals):
         raise ShaderError('GXP literal overlaps the default uniforms')
-    samplers = dependent_samplers(data, units, secondary, len(literals)) if dependent else {}
+    samplers = dependent_samplers(data, units, secondary, literals) if dependent else {}
+    if buffer and any(start <= buffer[0] < start + 4 for start in samplers):
+        raise ShaderError('the uniform buffer base register overlaps sampler state')
     private = bool(updates or literals or buffer)
     if samplers and not private:
         secondary = uniforms  # arithmetic sees uniforms only, never texture control words
     lowering = Lowering(primary, secondary, outputs)
     lowering.samplers = samplers
     if samplers:
-        lowering.sa_reserved = set(range(uniforms, uniforms + u32(0x80)))
+        lowering.sa_reserved = {start + k for start in samplers for k in range(4)}
     if buffer:
         lowering.buffer = buffer
         lowering.sa_reserved.add(buffer[0])

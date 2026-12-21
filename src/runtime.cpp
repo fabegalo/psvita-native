@@ -1536,8 +1536,17 @@ void FrontPointer::update(KernelObjects& k,uint64_t now,bool press,int x,int y,i
 struct Host {
 #ifdef _WIN32
     FrontPointer pointer;
-    HWND window=nullptr;HWAVEOUT wave=nullptr;WAVEHDR header{};std::vector<int16_t> samples;
-    unsigned rate=0,channels=0,frames=0;int volume[2]={32768,32768};
+    HWND window=nullptr;
+    struct AudioPort {
+        HWAVEOUT wave=nullptr;
+        WAVEHDR header{};
+        std::vector<int16_t> samples;
+        unsigned rate=0,channels=0,frames=0;
+        int volume[2]={32768,32768};
+    };
+    // Each process can open its own port 0. WinMM retains the addresses
+    // of the header and PCM while queued, so live ports must never move.
+    std::map<int,AudioPort> audio;
     // Host streams are shared, Vita descriptors are process-local.
     struct Tty {std::map<int,FILE*> files;std::array<int,3> standard_files{};};
     std::map<int,Tty> tty;
@@ -1570,7 +1579,7 @@ static LRESULT CALLBACK wndproc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     }
     if(msg==WM_CLOSE){DestroyWindow(w);return 0;}return DefWindowProcW(w,msg,wp,lp);
 }
-static void wait_audio(Machine& m,Host& h){
+static void wait_audio(Machine& m,Host::AudioPort& h){
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2000+(h.rate?uint64_t(h.frames)*1000/h.rate:0));
     while(!(h.header.dwFlags&WHDR_DONE)&&h.header.dwBufferLength){
         if(std::chrono::steady_clock::now()>deadline)throw Fault("host audio playback stalled");
@@ -1589,7 +1598,11 @@ KernelObjects::KernelObjects(StartupContext context):startup_context(context){
 Machine::Machine(StartupContext startup):kernel_objects(std::make_unique<KernelObjects>(startup)){host=new Host;}
 Machine::~Machine(){auto h=static_cast<Host*>(host);
 #ifdef _WIN32
-    if(h->wave){waveOutReset(h->wave);waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header));waveOutClose(h->wave);}
+    for(auto& [pid,port]:h->audio)if(port.wave){
+        waveOutReset(port.wave);
+        if(port.header.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(port.wave,&port.header,sizeof(port.header));
+        waveOutClose(port.wave);
+    }
     if(h->window&&IsWindow(h->window))DestroyWindow(h->window);
 #endif
     delete h;
@@ -2570,9 +2583,11 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(r[3]&&!plain_option){
             // Sysmem 3.74 0x810085da copies the access mask and eight capability words.
             // 0x8100aca4 selects sharing. The 3.74 type table maps USER_MAIN_RW
-            // to 0x0cb0d060 at 0x810292cc and CDRAM to 0x09c08060 at 0x8102921c.
+            // to 0x0cb0d060 at 0x810292cc and USER_MAIN_NC_RW to 0x0db08060
+            // at 0x8102929c with identical permissions and granularity.
+            // CDRAM maps to 0x09c08060 at 0x8102921c.
             auto opt=r[3];
-            if((!cdram&&r[1]!=0x0c20d060u)||read(opt,4)!=64||!r[0])fault(r[15],opt,"unsupported memory block options");
+            if(read(opt,4)!=64||!r[0])fault(r[15],opt,"unsupported memory block options");
             ptr(opt,64);
             if(read(opt+4,4)!=0x4020||read(opt+60,4))fault(r[15],read(opt+4,4),"unsupported memory block attributes");
             shared.owner=process_id(*this,c);
@@ -6247,11 +6262,18 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
 #ifdef _WIN32
-        auto h=static_cast<Host*>(host);if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");
+        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
+        if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");
         if(n=="sceAudioOutSetConfig"&&(!h->wave||r[0]))fault(r[15],im.nid,"unknown audio port");
         auto frames=r[1]==~0u?h->frames:r[1],rate=r[2]==~0u?h->rate:r[2],channels=r[3]==~0u?h->channels:r[3]+1;
         if(frames<64||frames>65472||frames%64||channels<1||channels>2||rate<8000||rate>48000)fault(r[15],im.nid,"unsupported audio configuration");
-        if(h->wave){wait_audio(*this,*h);waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header));waveOutClose(h->wave);h->wave=nullptr;}
+        if(h->wave){
+            wait_audio(*this,*h);
+            if((h->header.dwFlags&WHDR_PREPARED)&&waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header))!=MMSYSERR_NOERROR)
+                fault(r[15],im.nid,"host audio buffer is still in use");
+            if(waveOutClose(h->wave)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio device still busy");
+            h->wave=nullptr;
+        }
         WAVEFORMATEX fmt{};fmt.wFormatTag=WAVE_FORMAT_PCM;fmt.nChannels=2;fmt.nSamplesPerSec=rate;fmt.wBitsPerSample=16;fmt.nBlockAlign=4;fmt.nAvgBytesPerSec=rate*4;
         if(waveOutOpen(&h->wave,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio playback device unavailable");
         h->frames=frames;h->rate=rate;h->channels=channels;h->header={};h->samples.resize(frames*2);result=0;
@@ -6261,7 +6283,8 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceAudioOutSetVolume"){
 #ifdef _WIN32
-        auto h=static_cast<Host*>(host);if(!h->wave||r[0]||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
+        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
+        if(!h->wave||r[0]||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
         for(int j=0;j<2;j++)if(r[1]&(1u<<j)){auto v=read(r[2]+j*4,4);if(v>32768)fault(r[15],im.nid,"volume outside supported range");h->volume[j]=int(v);}
         // Guest port gain is applied to its PCM; never change the host device volume.
 #else
@@ -6270,10 +6293,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceAudioOutOutput"||n=="sceAudioOutReleasePort"){
 #ifdef _WIN32
-        auto h=static_cast<Host*>(host);if(!h->wave||r[0])fault(r[15],im.nid,"unknown audio port");
+        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
+        if(!h->wave||r[0])fault(r[15],im.nid,"unknown audio port");
         wait_audio(*this,*h);
-        if(h->header.dwBufferLength)waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header));
-        if(n=="sceAudioOutReleasePort"){waveOutClose(h->wave);h->wave=nullptr;}
+        if((h->header.dwFlags&WHDR_PREPARED)&&waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header))!=MMSYSERR_NOERROR)
+            fault(r[15],im.nid,"host audio buffer is still in use");
+        h->header={};
+        if(n=="sceAudioOutReleasePort"){
+            if(waveOutClose(h->wave)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio device still busy");
+            static_cast<Host*>(host)->audio.erase(int(process_id(*this,c)));
+        }
         else if(r[1]){auto count=h->frames*h->channels;auto input=ptr(r[1],count*2);
             for(unsigned frame=0;frame<h->frames;frame++)for(unsigned channel=0;channel<2;channel++){auto at=(frame*h->channels+(h->channels==1?0:channel))*2;int16_t sample=std::bit_cast<int16_t>(uint16_t(uint16_t(input[at])|(uint16_t(input[at+1])<<8)));nonzero_pcm+=sample!=0;h->samples[frame*2+channel]=int16_t((int32_t(sample)*h->volume[channel])>>15);}
             h->header={};h->header.lpData=reinterpret_cast<char*>(h->samples.data());h->header.dwBufferLength=h->frames*4;
@@ -6359,6 +6388,30 @@ static bool private_child_service(const Import& im){
                (im.nid==0xfa695fd7u&&im.name=="sceGxmTextureSetMagFilter")||
                (im.nid==0xb65ee6f7u&&im.name=="sceGxmTextureSetLodBias")||
                (im.nid==0xdd6aabfau&&im.name=="sceGxmTextureSetPalette")||
+               // Scene state, uniform rings and draws resolve against the active process GXM.
+               (im.nid==0x8734ff4eu&&im.name=="sceGxmBeginScene")||
+               (im.nid==0xfe300e2fu&&im.name=="sceGxmEndScene")||
+               (im.nid==0xbc059afcu&&im.name=="sceGxmDraw")||
+               (im.nid==0x0733d8aeu&&im.name=="sceGxmFinish")||
+               (im.nid==0x31ff8abdu&&im.name=="sceGxmSetVertexProgram")||
+               (im.nid==0xad2f48d9u&&im.name=="sceGxmSetFragmentProgram")||
+               (im.nid==0x895df2e9u&&im.name=="sceGxmSetVertexStream")||
+               (im.nid==0x29c34df5u&&im.name=="sceGxmSetFragmentTexture")||
+               (im.nid==0x97118913u&&im.name=="sceGxmReserveVertexDefaultUniformBuffer")||
+               (im.nid==0x7b1fabb6u&&im.name=="sceGxmReserveFragmentDefaultUniformBuffer")||
+               (im.nid==0x70c86868u&&im.name=="sceGxmSetRegionClip")||
+               (im.nid==0x3eb3380bu&&im.name=="sceGxmSetViewport")||
+               (im.nid==0x814f61ebu&&im.name=="sceGxmSetViewportEnable")||
+               (im.nid==0xe1ca72aeu&&im.name=="sceGxmSetCullMode")||
+               (im.nid==0x14bd831fu&&im.name=="sceGxmSetFrontDepthFunc")||
+               (im.nid==0xb042a4d2u&&im.name=="sceGxmSetBackDepthFunc")||
+               (im.nid==0xc18b706bu&&im.name=="sceGxmSetBackDepthWriteEnable")||
+               (im.nid==0xf32cbf34u&&im.name=="sceGxmSetFrontDepthWriteEnable")||
+               (im.nid==0x8dcb0edbu&&im.name=="sceGxmSetBackPointLineWidth")||
+               (im.nid==0x06752183u&&im.name=="sceGxmSetFrontPointLineWidth")||
+               (im.nid==0xf66ec6feu&&im.name=="sceGxmSetBackPolygonMode")||
+               (im.nid==0xfd93209du&&im.name=="sceGxmSetFrontPolygonMode")||
+               (im.nid==0xb32917f0u&&im.name=="sceGxmSetYuvProfile")||
                (im.nid==0xec5c26b5u&&im.name=="sceGxmDisplayQueueAddEntry")||
                (im.nid==0xb98c5b0du&&im.name=="sceGxmDisplayQueueFinish")||
                (im.nid==0xc61e34fcu&&im.name=="sceGxmMapMemory")||
@@ -6420,6 +6473,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x832b4a65u&&im.name=="sceKernelGetSubbudgetInfo")||
                (im.nid==0xb9d5ebdeu&&im.name=="sceKernelAllocMemBlock")||
                (im.nid==0xa91e15eeu&&im.name=="sceKernelFreeMemBlock")||
+               (im.nid==0xb680e3a0u&&im.name=="sceKernelCloseMemBlock")||
                (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
     if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
@@ -6434,6 +6488,16 @@ static bool private_child_service(const Import& im){
                (im.nid==0x10e23253u&&im.name=="_sceAppMgrSetShellScreenOrientation")||
                (im.nid==0x75876896u&&im.name=="sceAppMgrSetRecommendedScreenOrientationActivated")||
                (im.nid==0xef34ca42u&&im.name=="_sceAppMgrAppParamGetString");
+    if(im.library==0x438bb957u)
+        return (im.nid==0x5bc341e4u&&im.name=="sceAudioOutOpenPort")||
+               (im.nid==0x64167f11u&&im.name=="sceAudioOutSetVolume")||
+               (im.nid==0x02db3f5fu&&im.name=="sceAudioOutOutput")||
+               (im.nid==0x69e2e6b5u&&im.name=="sceAudioOutReleasePort");
+    // Per-caller power preferences and owner-checked notifications.
+    if(im.library==0x1082da7fu)
+        return (im.nid==0x04b7766eu&&im.name=="scePowerRegisterCallback")||
+               (im.nid==0xdfa8baf8u&&im.name=="scePowerUnregisterCallback")||
+               (im.nid==0x1b04a1d6u&&im.name=="scePowerGetGpuClockFrequency");
     // Device subscriptions translate the requesting thread or callback
     // back to the registering PID. Only its thread can dispatch a hint.
     if(im.library==0xe23fad62u)
@@ -6512,11 +6576,10 @@ bool Machine::service_call(Cpu& c){
         // The libnet bootstrap seed is a synchronous copy into the active
         // image. Other controls can register callbacks or affect the stack.
         if(n=="sceNetSyscallControl"&&r[1]!=0x14)fault(r[15],r[1],"child network control is not audited");
-        // PAF allocates private USER_MAIN_NC_RW texture memory. Both main
-        // types map the same backing to CPU and software GPU. Private CDRAM
-        // is charged to the console budget, publication needs separate review.
-        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&
-           (r[3]||(r[1]!=0x0c20d060u&&r[1]!=0x0c208060u&&r[1]!=0x09408060u)))
+        // The active image owns the backing. D20 validates the private
+        // or published main-memory option before allocating a block.
+        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&r[1]!=0x0c20d060u&&
+           r[1]!=0x0c208060u&&(r[1]!=0x09408060u||r[3]))
             fault(r[15],im.nid,"unverified child memory partition or options");
         if(n=="_sceKernelLockMutex"||n=="sceKernelUnlockMutex"){
             // ShellSvc serializes private objects. A contended lock can

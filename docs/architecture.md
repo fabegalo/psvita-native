@@ -800,7 +800,7 @@ Directory operations and writable mounts remain outside this decision.
 Selective Sysmem HLE keeps the original producers and consumers on the existing
 Machine block table. Sysmem 3.74 at 0x81009ab8 validates open modes before name
 lookup. Absent names return 0x8002450a. Private allocation labels do not publish
-shared data. The supported USER_MAIN_RW option (64 bytes, attributes 0x4020)
+shared data. The USER_MAIN_RW or USER_MAIN_NC_RW option (64 bytes, attributes 0x4020)
 publishes a name, access mask and capability requirements. Read-only (0x10)
 and read/write (0x30) opens map the publisher's bytes through process-local
 UIDs. The CPU exclusive monitor resolves aliases to the same 32-byte granule

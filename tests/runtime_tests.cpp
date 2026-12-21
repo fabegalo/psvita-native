@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <iterator>
@@ -27,18 +28,102 @@ static void check_client_callbacks(Machine& m,Cpu& child){
     const int id=int(invoke(0x363c,0x859a24b1,0xb19cf7e9,"sceKernelCreateCallback",0x18f4));
     check(k.callbacks.contains(id)&&k.callbacks.at(id).thread==m.current,"callback belongs to the child thread");
     const auto subscribe=[&](){
-        return invoke(0x3640,0xe23fad62,0x743a066f,"sceHidKeyboardRegisterEnumHintCallback",uint32_t(id));
+        return invoke(0x3680,0xe23fad62,0x743a066f,"sceHidKeyboardRegisterEnumHintCallback",uint32_t(id));
     };
     check(!subscribe()&&!subscribe()&&k.callbacks.at(id).notify_count==1,"a single keyboard hint reaches the client");
     child.r[14]=0x3121;
-    invoke(0x3644,0x859a24b1,0xe53e41f6,"sceKernelCheckCallback",0);
+    invoke(0x3684,0x859a24b1,0xe53e41f6,"sceKernelCheckCallback",0);
     check(child.r[15]==0x3001&&child.r[14]==Machine::guest_return_address&&child.r[1]==1&&child.r[3]==53,
           "only the owning thread receives its callback arguments");
     const auto previous=m.running;m.running=true;
     child.r[15]=child.r[14];child.r[0]=0;m.dispatch(child,1);m.running=previous;
     check(child.r[15]==0x3121&&child.r[0]==1&&!k.callbacks.at(id).notify_count,"child returns from its hint");
-    check(!invoke(0x3648,0xe23fad62,0x8068d61e,"sceHidKeyboardUnregisterEnumHintCallback",uint32_t(id))&&
+    check(!invoke(0x3688,0xe23fad62,0x8068d61e,"sceHidKeyboardUnregisterEnumHintCallback",uint32_t(id))&&
           !k.callbacks.at(id).keyboard_enum_hint,"child releases its hint");
+}
+#ifdef _WIN32
+static void check_audio_ports(Machine& m,int pid){
+    const auto main=m.kernel_objects->processes.at(pid).main_thread;
+    auto call=[&](uint32_t stub,uint32_t nid,const char* name,uint32_t b=0,uint32_t c=0,uint32_t d=0){
+        m.imports.emplace(stub,Import{stub,0x438bb957,nid,name});
+        auto& cpu=m.threads.at(m.current).cpu;
+        cpu.r[15]=stub;cpu.r[0]=0;cpu.r[1]=b;cpu.r[2]=c;cpu.r[3]=d;
+        check(m.service(cpu)&&!cpu.r[0],"audio service on process port zero");
+    };
+    auto open=[&](unsigned frames){call(0x3690,0x5bc341e4,"sceAudioOutOpenPort",frames,48000,1);};
+    auto close=[&](){call(0x3694,0x69e2e6b5,"sceAudioOutReleasePort");};
+    auto output=[&](){
+        // Send only silence. The two ports use different block sizes.
+        m.map(0x50000,4096,6);
+        call(0x3698,0x02db3f5f,"sceAudioOutOutput",0x50000);
+    };
+    const auto frames=m.pcm_frames;
+    // A build host may have no audio endpoint. Only a device run opens it.
+#ifdef _MSC_VER
+    char enabled[2]{};size_t required=0;
+    const bool device=!getenv_s(&required,enabled,sizeof(enabled),"PSVN_TEST_AUDIO_DEVICE")&&enabled[0]=='1';
+#else
+    const auto enabled=std::getenv("PSVN_TEST_AUDIO_DEVICE");
+    const bool device=enabled&&!std::strcmp(enabled,"1");
+#endif
+    if(device){open(1024);output();}
+    m.current=main;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        bool denied=false;try{close();}catch(const Fault&){denied=true;}
+        check(denied,"child cannot release Shell's audio port");
+        if(device){
+            open(512);
+            m.write(0x18f0,8192,4);
+            call(0x369c,0x64167f11,"sceAudioOutSetVolume",1,0x18f0);
+            output();close();
+        }
+    }
+    m.current=1;
+    if(device){
+        call(0x3698,0x02db3f5f,"sceAudioOutOutput",0x50000);close();
+        check(m.pcm_frames==frames+2560,"Shell queue persists after child output and release");
+    }
+}
+#endif
+static void check_child_publication(Machine& m,int pid){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(pid);
+    auto& child=m.threads.at(process.main_thread).cpu;
+    auto& shell=m.threads.at(1).cpu;
+    constexpr char name[]="client-share";
+    int owner=0;uint32_t base=0;
+    m.current=process.main_thread;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        std::memcpy(m.ptr(0x1900,sizeof name,true),name,sizeof name);
+        std::memset(m.ptr(0x1940,64,true),0,64);
+        m.write(0x1940,64,4);m.write(0x1944,0x4020,4);m.write(0x1954,0x30,4);
+        child.r[15]=0x3294;child.r[0]=0x1900;child.r[1]=0x0c208060;child.r[2]=4096;child.r[3]=0x1940;
+        check(m.service(child)&&k.named_blocks.at(name).owner==uint32_t(pid),"child publishes uncached memory");
+        owner=int(child.r[0]);base=m.blocks.at(owner).first;
+        m.write(base,33,4);
+    }
+    m.current=1;
+    check(!m.blocks.contains(owner),"Shell cannot use the raw owner UID");
+    std::memcpy(m.ptr(0x1900,sizeof name,true),name,sizeof name);
+    m.imports.emplace(0x36a0,Import{0x36a0,0x37fe725a,0x8eb8dfbb,"sceKernelOpenMemBlock"});
+    m.imports.emplace(0x36a4,Import{0x36a4,0x37fe725a,0xb680e3a0,"sceKernelCloseMemBlock"});
+    shell.r[15]=0x36a0;shell.r[0]=0x1900;shell.r[1]=0x30;
+    check(m.service(shell)&&m.blocks.contains(int(shell.r[0])),"Shell opens the child's memory by name");
+    const auto view=m.blocks.at(int(shell.r[0])).first;
+    check(m.read(view,4)==33,"child data is available while parked");m.write(view,42,4);
+    shell.r[15]=0x36a4;
+    check(m.service(shell)&&!shell.r[0]&&k.named_blocks.contains(name),"closing the alias retains its owner");
+    m.current=process.main_thread;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        check(m.read(base,4)==42,"a client sees writes by the consuming Shell");
+        m.imports.emplace(0x36a4,Import{0x36a4,0x37fe725a,0xb680e3a0,"sceKernelCloseMemBlock"});
+        child.r[15]=0x36a4;child.r[0]=uint32_t(owner);
+        check(m.service(child)&&!child.r[0]&&!k.named_blocks.contains(name),"client retires its publication");
+    }
+    m.current=1;
 }
 static void check_gxm_switch(Machine& m,int pid){
     auto& k=*m.kernel_objects;
@@ -155,15 +240,42 @@ static void check_gxm_switch(Machine& m,int pid){
               "GXP metadata lookup checks the semantic index in the selected image");
 
         child.r[13]=0x43300;child.r[3]=0;
-        const uint32_t color[]={0,64,64,64,0x30000};
+        m.map(0x46000,0x4000,6);
+        check(!client(child,0x3600,0xc61e34fc,"sceGxmMapMemory",0x46000,0x4000,3),"map a private color surface");
+        const uint32_t color[]={0,64,64,64,0x46000};
         for(unsigned i=0;i<std::size(color);i++)m.write(child.r[13]+i*4,color[i],4);
         check(!client(child,0x361c,0xed0f6e25,"sceGxmColorSurfaceInit",0x43340)&&
-              m.read(0x43348,4)==0x30000&&m.read(0x43358,4)==(63|(63<<12)),
+              m.read(0x43348,4)==0x46000&&m.read(0x43358,4)==(63|(63<<12)),
               "child surface uses its own stride and color data");
         child.r[13]=sp;
         m.write(0x43404,64|(64<<16),4);m.write(0x43408,1,4);m.write(0x43410,0xffffffff,4);
         check(!client(child,0x3620,0x207af96b,"sceGxmCreateRenderTarget",0x43400,0x43414)&&
               m.gxm.render_targets.contains(m.read(0x43414,4)),"render target is registered in the client");
+
+        // A scene in the client must use its own mappings, bindings and uniform rings.
+        constexpr uint32_t ctx=0x44000;
+        child.r[13]=0x43300;child.r[3]=0;
+        m.write(0x43300,0,4);m.write(0x43304,0,4);m.write(0x43308,0x43340,4);m.write(0x4330c,0,4);
+        check(client(child,0x3640,0xfe300e2f,"sceGxmEndScene",ctx)==0x805b0006u&&
+              !client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0,m.read(0x43414,4))&&
+              client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0,m.read(0x43414,4))==0x805b0007u&&m.gxm.scenes==1,
+              "child scene begin and nesting checks");
+        child.r[3]=0x43540;
+        check(client(child,0x3648,0xbc059afc,"sceGxmDraw",ctx)==0x805b0008u&&
+              !client(child,0x364c,0x895df2e9,"sceGxmSetVertexStream",ctx,1,0x43500)&&m.read(ctx+644,4)==0x43500&&
+              !client(child,0x3650,0x29c34df5,"sceGxmSetFragmentTexture",ctx,0,0x43360)&&m.read(ctx+168,4)==0x46000,
+              "child draw requires programs and binds its own stream and color texture");
+        m.write(0x43580,0x43200,4);m.write(0x43264,8,4);
+        check(!client(child,0x3654,0x31ff8abd,"sceGxmSetVertexProgram",ctx,0x43580)&&
+              !client(child,0x3658,0x97118913,"sceGxmReserveVertexDefaultUniformBuffer",ctx,0x43588)&&
+              m.read(0x43588,4)==0x31000&&m.read(ctx+636,4)==0x31000&&
+              !client(child,0x365c,0xad2f48d9,"sceGxmSetFragmentProgram",ctx,0x43580)&&
+              !client(child,0x3660,0x7b1fabb6,"sceGxmReserveFragmentDefaultUniformBuffer",ctx,0x4358c)&&
+              m.read(0x4358c,4)==0x39000&&m.read(ctx+156,4)==0x39000,
+              "client reservations use separate vertex and fragment rings");
+        check(!client(child,0x3640,0xfe300e2f,"sceGxmEndScene",ctx)&&!client(child,0x3664,0x0733d8ae,"sceGxmFinish",ctx)&&
+              !m.gxm.contexts.at(ctx).target,"client closes its own scene");
+        child.r[13]=sp;child.r[3]=0;
 
         // Force a switch while the shader patcher's allocator is running.
         for(auto offset:{4,8,12,16,28,32,48,52})m.write(0x43100+offset,0x3001,4);
@@ -1132,6 +1244,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                               "blocking child receive consumes the complete vector without sleeping");
                     }
                     m.current=1;
+#ifdef _WIN32
+                    check_audio_ports(m,pid);
+#endif
+                    check_child_publication(m,pid);
                     check_gxm_switch(m,pid);
                     const int ordinary=*process.ordinary_threads.begin();
                     const int prior=m.threads.at(ordinary).priority;

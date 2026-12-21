@@ -69,19 +69,23 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
     Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
-    const bool indexed=format==0x95000000u;
-    if(!indexed&&(format&~0x7000u)!=0x0c000000u)stop("GXM texture formats other than P8_ABGR and U8U8U8U8 are not implemented");
-    // U8U8U8U8 swizzles name components from bit 31 down: ABGR, ARGB, RGBA, BGRA, then
-    // 1BGR, 1RGB, RGB1 and BGR1 with alpha one. Each row gives the little-endian byte
-    // holding R, G, B and A; 4 is the constant one.
+    const bool indexed=format==0x95000000u,single=(format&~0x7000u)==0;
+    if(!indexed&&!single&&(format&~0x7000u)!=0x0c000000u)stop("GXM texture formats other than P8_ABGR, U8 and U8U8U8U8 are not implemented");
+    // Swizzle names list the A, B, G and R results (ABGR is the identity). U8U8U8U8: ABGR,
+    // ARGB, RGBA, BGRA, then 1BGR, 1RGB, RGB1 and BGR1. U8: R, 000R, 111R, RRRR, 0RRR, 1RRR,
+    // R000, R111. Each row gives the little-endian byte holding R, G, B and A; 4 is the
+    // constant one and 5 the constant zero.
     static constexpr std::array<std::array<uint8_t,4>,8> swizzles{{
         {0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0},{0,1,2,4},{2,1,0,4},{3,2,1,4},{1,2,3,4}}};
-    const auto& order=swizzles[(format>>12)&7];
+    static constexpr std::array<std::array<uint8_t,4>,8> single_swizzles{{
+        {0,5,5,4},{0,5,5,5},{0,4,4,4},{0,0,0,0},{0,0,0,5},{0,0,0,4},{5,5,5,0},{4,4,4,0}}};
+    if(single&&!(format&0x7000u))stop("GXM U8 texture swizzle R is not implemented");
+    const auto& order=(single?single_swizzles:swizzles)[(format>>12)&7];
     if(!(w3>>31))stop("GXM unnormalized textures are not implemented");
     // LINEAR rows align to eight texels. LINEAR_STRIDED reuses min/mip,
     // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
     const uint32_t stride_bits=((w0>>9)&7)|((w0>>14)&0x1ff8)|((w0&6)<<12);
-    const uint32_t bytes=indexed?1:4,row_bytes=t.width*bytes;
+    const uint32_t bytes=indexed||single?1:4,row_bytes=t.width*bytes;
     const uint32_t stride=strided?(stride_bits+1)*4:((t.width+7)&~7u)*bytes;
     if(stride<row_bytes||uint64_t(w2)+uint64_t(t.height-1)*stride+row_bytes>0x100000000ull)
         stop("GXM texture stride or address range is invalid");
@@ -99,7 +103,8 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
         const uint8_t* row=m.ptr(w2+y*stride,row_bytes);
         auto* dst=t.texels.data()+size_t(y)*t.width;
         if(indexed)for(uint32_t x=0;x<t.width;x++)dst[x]=colors[row[x]];
-        else for(uint32_t x=0;x<t.width;x++)for(unsigned k=0;k<4;k++)dst[x][k]=order[k]<4?row[4*x+order[k]]:uint8_t(255);
+        else for(uint32_t x=0;x<t.width;x++)for(unsigned k=0;k<4;k++)
+            dst[x][k]=order[k]<4?row[bytes*x+order[k]]:order[k]==4?uint8_t(255):uint8_t(0);
     }
     return t;
 }

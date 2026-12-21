@@ -109,6 +109,16 @@ static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last,uint32_t fo
     m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
 }
 
+// A 2x2 U8 texture: byte 0x80 at texel (1,1), the texel uv=(1,0.5) samples.
+static void u8_texture(psvn::Machine& m,uint32_t format){
+    using namespace psvn;
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x6800;c.r[2]=format;c.r[3]=2;c.r[13]=0x5900;
+    m.write(c.r[13],2,4);m.write(c.r[13]+4,1,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitLinear"}))throw Fault("initialize U8 texture");
+    m.write(0x6800+9,0x80,1);
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+
 int main() {
     try {
         psvn::Gxm gxm;
@@ -258,6 +268,11 @@ int main() {
         // Texel word 0x80402010 as ARGB is R=0x40 G=0x20 B=0x10 A=0x80; as RGB1, R=0x80 G=0x40 B=0x20 A=1.
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80102040u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c001000);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff204080u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c006000);});
+        // U8 rows align to eight bytes: 1RRR is opaque luminance, R111 white with alpha.
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff808080u,0,0,[](psvn::Machine& m){u8_texture(m,0x00005000);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80ffffffu,0,0,[](psvn::Machine& m){u8_texture(m,0x00007000);});
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){u8_texture(m,0);});}),
+              "U8 swizzle R stops");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,false,2);});}),
               "multiple mip levels need LOD selection");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,true,4);});}),

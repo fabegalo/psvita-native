@@ -124,10 +124,12 @@ class Lowering:
         self.secondary_read = False
         self.samplers = {}
         self.used_samplers = set()
-        self.waiting = False
+        # Data-ready counter -> SMP destination registers not readable before its WDF.
+        self.waiting = {}
         self.lines = []
         # A secondary (SA update) program addresses the SA file through the PA
         # bank. Words from `sa_written` up exist only once that program wrote them.
+        self.last = False
         self.updating = False
         self.sa_name = 'sa'
         self.sa_written = secondary
@@ -145,17 +147,18 @@ class Lowering:
                 raise ShaderError(f'reads undefined internal register i{number}.{"xyzw"[offset]}')
             return f'fi[{4 * number + offset}]'
         bank, index = self.bank(bank), number + offset
+        self.check_pending(bank, index)
         if bank == 'temp':
             if (bank, index) not in self.defined:
                 raise ShaderError(f'reads undefined temporary register r{index}')
             return f'r[{index}]'
-        if bank == 'sa' and (index in self.sa_reserved or
-                             index >= self.sa_written and (bank, index) not in self.defined):
-            raise ShaderError(f'reads sa[{index}] before the secondary program writes it')
         if bank not in self.limits:
             raise ShaderError(f'{bank} source bank is not implemented')
         if index >= self.limits[bank]:
             raise ShaderError(f'{bank}[{index}] exceeds the declared register file')
+        if bank == 'sa' and (index in self.sa_reserved or
+                             index >= self.sa_written and (bank, index) not in self.defined):
+            raise ShaderError(f'reads sa[{index}] before the secondary program writes it')
         if bank == 'out' and (bank, index) not in self.defined:
             raise ShaderError(f'reads unwritten output register o{index}')
         self.secondary_read |= bank == 'sa'
@@ -168,6 +171,7 @@ class Lowering:
             self.defined.add((bank, number, offset))
             return f'fi[{4 * number + offset}]'
         bank, index = self.bank(bank), number + offset
+        self.check_pending(bank, index)
         if bank == 'temp':
             self.defined.add((bank, index))
             self.temps = max(self.temps, index + 1)
@@ -318,27 +322,46 @@ class Lowering:
         return writes
 
     def smp(self, word):
-        """One unpredicated SMP2D on DRC0, implicit LOD, F32.xy -> F16.rgba (fconv 2)
-        or F32.rgba (fconv 3)."""
-        # SA sampler and PA or temporary coordinates in pairs, destination in words.
-        fields = (1 << 46) | (1 << 39) | (1 << 34) | (1 << 32) | (127 << 21) | (127 << 14) | (127 << 7)
-        if word & ~fields != 0xe0018400e0000000:
+        """One unpredicated SMP2D with a dependent sampler: F32 or F16 coordinates,
+        implicit (LOD mode 0) or replaced (2) LOD, F16.rgba (fconv 2) or F32.rgba (3)."""
+        # Fixed: opcode, no predicate, syncstart, minpack, mask count, gather or info
+        # modes, 2D, SA sampler. Skipinv and NOSCHED do not alter data.
+        fields = ((3 << 54) | (1 << 50) | (1 << 48) | (1 << 46) | (3 << 40) | (1 << 39) | (3 << 35) |
+                  (1 << 34) | (3 << 32) | (3 << 28) | (127 << 21) | (127 << 14) | (127 << 7) | 127)
+        if word & ~fields != 0xe000840000000000 | 3 << 30 or bits(word, 41, 40) not in (0, 2) \
+                or bits(word, 36, 35) > 1 or bits(word, 33, 32) > 1:
             raise ShaderError('unverified SMP controls or format')
+        if self.updating:
+            raise ShaderError('texture reads in the secondary program are not implemented')
         unit = self.samplers.get(2 * bits(word, 13, 7))
         if unit is None:
             raise ShaderError('SMP source does not name a dependent sampler')
-        source = ('pa' if word >> 34 & 1 else 'temp', 2 * bits(word, 20, 14))
+        source = operand((('temp', 'pa'), ('out', 'sa')), word >> 50 & 1, word >> 34 & 1, bits(word, 20, 14), True, 8)
         dest = ('pa' if word >> 39 & 1 else 'temp', bits(word, 27, 21))
         words = 4 if word >> 46 & 1 else 2
-        if source[1] >= 128 or dest[1] > 128 - words:
-            raise ShaderError('SMP register pair out of range')
-        u, v = self.read(source, 0), self.read(source, 1)
+        if 'internal' in (source[0], dest[0]) or dest[1] > 128 - words:
+            raise ShaderError('SMP internal-register operands or destination range are not implemented')
+        if bits(word, 41, 40) == 2:
+            lod = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), True, 8)
+            if lod[0] == 'internal':
+                raise ShaderError('SMP internal-register operands are not implemented')
+            # The runtime samples only single-level textures with one shared filter, where
+            # the replaced LOD selects nothing. It is still a defined operand.
+            self.read(lod, 0)
+        elif not word >> 48 & 1 or bits(word, 29, 28) != 2 or bits(word, 6, 0):
+            raise ShaderError('SMP implicit LOD with a source operand is not implemented')
+        if bits(word, 36, 35):
+            # F16 coordinates: the low and high halves of one register.
+            coordinates = self.read(source, 0)
+            u = f'psvn::usse_unpack_f16({coordinates}&0xffffu)'
+            v = f'psvn::usse_unpack_f16({coordinates}>>16)'
+        else:
+            u, v = self.read(source, 0), self.read(source, 1)
         function = 'psvn::usse_sample_2d_f32' if words == 4 else 'psvn::usse_sample_2d'
         self.lines += ['    {', f'        const auto rgba={function}({unit},{u},{v});',
                        *(f'        {self.target(dest, k)}=rgba[{k}];' for k in range(words)), '    }']
         self.used_samplers.add(unit)
-        # The data-ready counter (DRC0 or DRC1) the following WDF must name.
-        self.waiting = 0xf920000000000000 | bits(word, 33, 32) << 32
+        self.pending(bits(word, 33, 32), dest, words)
 
     def move_f32(self, word):
         """Unconditional, single F32 move. NOSCHED does not alter register data."""
@@ -484,36 +507,22 @@ class Lowering:
             raise ShaderError('VBW operation 3 with op2 set is not implemented')
         self.block([f'{self.read(src1, 0)}{symbol}({right})'], [f'{self.target(dest, 0)}=v0'])
 
-    def smp_f32(self, word):
-        """Vertex SMP2D on DRC0 with a replaced LOD, F32.xy -> F32.rgba."""
-        fields = ((1 << 55) | (1 << 50) | (1 << 48) | (1 << 39) | (1 << 34) | (3 << 28) |
-                  (127 << 21) | (127 << 14) | (127 << 7) | 127)
-        if word & ~fields != 0xe000c600c0000000:
-            raise ShaderError('unverified SMP controls or format')
-        if self.updating:
-            raise ShaderError('texture reads in the secondary program are not implemented')
-        unit = self.samplers.get(2 * bits(word, 13, 7))
-        if unit is None:
-            raise ShaderError('SMP source does not name a dependent sampler')
-        source = operand((('temp', 'pa'), ('out', 'sa')), word >> 50 & 1, word >> 34 & 1, bits(word, 20, 14), True, 8)
-        lod = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), True, 8)
-        dest = ('pa' if word >> 39 & 1 else 'temp', bits(word, 27, 21))
-        if 'internal' in (source[0], lod[0], dest[0]):
-            raise ShaderError('SMP internal-register operands are not implemented')
-        # The runtime samples only single-level textures with one shared filter, where
-        # the replaced LOD selects nothing. It is still a defined operand.
-        self.read(lod, 0)
-        u, v = self.read(source, 0), self.read(source, 1)
-        self.lines += ['    {', f'        const auto rgba=psvn::usse_sample_2d_f32({unit},{u},{v});',
-                       *(f'        {self.target(dest, k)}=rgba[{k}];' for k in range(4)), '    }']
-        self.used_samplers.add(unit)
-        self.waiting = 0xf920000000000000
+    def pending(self, drc, dest, words):
+        """The host fetch completes at the SMP. Its destination stays unusable until
+        a WDF on the same data-ready counter, which waits for every sample counted there."""
+        bank = self.bank(dest[0])
+        self.waiting.setdefault(drc, set()).update((bank, dest[1] + k) for k in range(words))
+
+    def check_pending(self, bank, index):
+        if any((bank, index) in registers for registers in self.waiting.values()):
+            raise ShaderError(f'{bank}[{index}] is used before the WDF of its sample')
 
     def vpck(self, word):
         """VPCK between F16 and F32: dest lane i <- converted source selector i."""
         unpredicated(bits(word, 58, 56))
         for bit, label in ((53, 'unknown bit 53'), (52, 'syncstart'), (50, 'end flag'), (18, 'scale')):
-            if word >> bit & 1:
+            # The end flag on a program's last instruction ends it where it ends anyway.
+            if word >> bit & 1 and not (bit == 50 and self.last):
                 raise ShaderError(f'VPCK {label} is not implemented')
         if bits(word, 47, 44):
             raise ShaderError(f'VPCK repeat count {bits(word, 47, 44) + 1} is not implemented')
@@ -733,9 +742,10 @@ def dependent_samplers(data, units, secondary, literals=0):
 
     expected = {i for i in range(16) if units >> (4 * i) & 2}
     uniforms = u32(0x64)
-    # Literals, if any, follow the sampler state in the same data container.
+    # Literals, if any, follow the sampler state in the same data container. Words
+    # past it exist only once the SA update program writes them.
     if (u32(0x78) or u32(0x88) or u32(0x80) != 4 * len(expected)
-            or secondary != uniforms + u32(0x80) + literals):
+            or secondary < uniforms + u32(0x80) + literals):
         raise ShaderError('unsupported SA layout for dependent texture reads')
     expected_containers = ([(14, 0, 0, uniforms)] if uniforms else []) + [(19, 0, uniforms, u32(0x80) + literals)]
     if containers(data) != expected_containers:
@@ -854,17 +864,16 @@ def primary_program(data):
 
 
 def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
-    if lowering.waiting:
-        # The host fetch completes synchronously. Require an immediate WDF on DRC0
-        # before exposing its result to any other instruction. Bit 43 is NOSCHED, a
-        # scheduling hint at the same position as in the DEPTHF special form.
-        if word & ~(1 << 43) != lowering.waiting:
-            raise ShaderError('expected WDF for dependent sample')
-        lowering.waiting = False
+    lowering.last = index == count - 1
+    # WDF on DRC0 or DRC1 (bits 33-32). Bit 43 is NOSCHED, a scheduling hint at the
+    # same position as in the DEPTHF special form.
+    if word & ~(1 << 43 | 3 << 32) == 0xf920000000000000:
+        if bits(word, 33, 32) not in lowering.waiting:
+            raise ShaderError('WDF without a pending sample on its data-ready counter')
+        del lowering.waiting[bits(word, 33, 32)]
         return
     if word >> 59 == 0b11100 and lowering.samplers:
-        # LOD mode (bits 41-40): 2 replaces the LOD, as in the vertex form.
-        return lowering.smp_f32(word) if bits(word, 41, 40) == 2 else lowering.smp(word)
+        return lowering.smp(word)
     if index == 0 and phase(word):
         return
     if phase(word) or word >> 52 == 0xfa4:
@@ -885,7 +894,7 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     if 0b01010 <= top <= 0b01110:
         return lowering.vbw(word)
     # The exact-encoding fixtures name the SA file directly.
-    fixtures = not lowering.updating and lowering.sa_name == 'sa'
+    fixtures = not lowering.updating and lowering.sa_name == 'sa' and not lowering.waiting
     operations = None
     if top == 0b00111:
         if fixtures:

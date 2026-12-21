@@ -1,0 +1,71 @@
+"""Offline USSE lowering contracts that stop before any C++ is generated."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_shader_fixture as fx
+import usse
+
+PHASE = fx.PHASE
+WDF = 0xf920000000000000
+
+
+def sample(dest, drc=0, f16_coordinates=False):
+    """SMP2D of unit 0 (SA2-5) at PA0/1, implicit LOD, F16.rgba into temporaries."""
+    return ((28 << 59) | (1 << 48) | (2 << 46) | (1 << 42) | (int(f16_coordinates) << 35) | (1 << 34) |
+            (drc << 32) | (14 << 28) | (dest << 21) | (1 << 7))
+
+
+def fragment(words):
+    data = fx.fixture(0x181001, 2, 6, 0, words)
+    return fx.tables(data, 2, units=2, containers=[(14, 0, 0, 2), (19, 0, 2, 4)])
+
+
+class SampleWaits(unittest.TestCase):
+    def test_samples_share_a_counter_and_independent_work_may_interleave(self):
+        scale = fx.vnmad(True, (2, 0), (2, 0), (3, 0), 3)
+        product = fx.vnmad(False, (2, 0), (0, 0), (0, 1), 0b1111)
+        _, source = usse.generate(fragment([PHASE, scale, sample(0), sample(2), scale, WDF, product]))
+        self.assertEqual(source.count('psvn::usse_sample_2d(0,'), 2)
+
+    def test_sample_destination_is_unusable_before_its_wait(self):
+        early = fx.vnmad(False, (2, 0), (0, 0), (0, 0), 0b1111)
+        with self.assertRaisesRegex(usse.ShaderError, r'temp\[0\] is used before the WDF'):
+            usse.generate(fragment([PHASE, sample(0), early, WDF]))
+        with self.assertRaisesRegex(usse.ShaderError, 'WDF without a pending sample'):
+            usse.generate(fragment([PHASE, sample(0, drc=1), WDF]))
+        with self.assertRaisesRegex(usse.ShaderError, 'incomplete dependent texture reads'):
+            usse.generate(fragment([PHASE, sample(0)]))
+
+    def test_f16_coordinates_are_the_halves_of_one_register(self):
+        _, source = usse.generate(fragment([PHASE, sample(0, f16_coordinates=True), WDF]))
+        self.assertIn('psvn::usse_sample_2d(0,psvn::usse_unpack_f16(pa[0]&0xffffu),'
+                      'psvn::usse_unpack_f16(pa[0]>>16))', source)
+
+
+class UpdatePrograms(unittest.TestCase):
+    def program(self, updates, primary):
+        data = fx.fixture(0x190000, 4, 8, 4, [PHASE, *primary, fx.EMIT])
+        return fx.tables(data, 4, updates, [(0, 4.0), (1, 0.5)], containers=[(14, 0, 0, 4), (19, 0, 4, 2)])
+
+    def test_words_past_the_containers_exist_once_written(self):
+        pa, sa, out = 2, 3, 1
+        copy = fx.vbw(2, (out, 1), (sa, 6), 0, op2=1)
+        with self.assertRaisesRegex(usse.ShaderError, r'reads sa\[6\] before the secondary program writes it'):
+            usse.generate(self.program([fx.vbw(3, (pa, 3), (pa, 3), 1, rotate=31)], [copy]))
+        _, source = usse.generate(self.program([fx.vbw(3, (pa, 6), (pa, 3), 1, rotate=31)], [copy]))
+        self.assertIn('sx[6]=v0;', source)
+        self.assertIn('out[1]=v0;', source)
+
+
+class EndFlag(unittest.TestCase):
+    def test_end_flag_only_on_the_last_instruction(self):
+        move = 0x40840d7ef0198002  # VPCK F16 move with the end flag
+        usse.generate(fx.fixture(0x180001, 2, 4, 0, [PHASE, move]))
+        with self.assertRaisesRegex(usse.ShaderError, 'VPCK end flag'):
+            usse.generate(fx.fixture(0x180001, 2, 4, 0, [PHASE, move, move]))
+
+
+if __name__ == '__main__':
+    unittest.main()

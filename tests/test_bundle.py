@@ -255,16 +255,17 @@ class BundleChecks(unittest.TestCase):
             'undefined internal register i0.x': [vmad((out, 0), (sa, 0), 0b0011)],
             'predicate 1': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, p=1)],
             'repeat count 2': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, t=1)],
-            'three-component VMAD': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, o=0)],
+            'VMAD3 writes to W': [load, vmad((temp, 61), (sa, 0), 0b1000, gpi1=0, o=0)],
+            'undefined VMAD3 swizzle': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, o=0, swizzle0=11, z=1)],
             'Z/W of a unified-store': [load, vmad((out, 0), (sa, 0), 0b0111, gpi1=0)],
             r'sa\[8\] exceeds': [load, vmad((out, 0), (sa, 4), 0b0011, gpi1=0)],
-            'special source bank': [load, vmad((out, 0), (1, 0), 0b0011, gpi1=0, r=1)],
+            'special source bank': [load, vmad((out, 0), (1, 2), 0b0011, gpi1=0, r=1)],
             'unwritten output register o2': [vpck(6, 6, (out, 0), (out, 1), (out, 1), 0b0001, (0, 0, 0, 0))],
             'one repeated source': [vpck(6, 6, (temp, 124), (pa, 0), (pa, 0), 0b0111, (0, 1, 2, 0))],
             'F16 internal-register': [vpck(6, 5, (temp, 124), (pa, 0), (pa, 1), 0b0011, (0, 1, 0, 0))],
             'U8 to F32': [vpck(0, 6, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0))],
             'VPCK scale': [vpck(6, 5, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0), h=1)],
-            'VDP 0x18': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0) & ~(1 << 53)],
+            'VDP clip plane': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0) & ~(1 << 53) | 1 << 54],
             'leading single phase': [PHASE],
         }
         for reason, words in stops.items():
@@ -286,7 +287,7 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('        const uint32_t v0=psvn::usse_fmad_f32(pa[0],sa[2],sa[0]);', lines)
         self.assertIn('        const uint32_t v1=psvn::usse_fmad_f32((pa[2]&0x7fffffffu),(sa[7]^0x80000000u),(sa[2]&0x7fffffffu));', lines)
         three = {
-            'F16 VMAD2': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, d=1),
+            'F16 VMAD2 write mask bits 1 and 3': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, d=1),
             'predicate 2': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, p=2),
             'VMAD2 syncstart': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0011, y=1),
             'Z/W of a unified-store': vmad2((out, 0), (1, 0), (sa, 1), (sa, 0), 0b0100),
@@ -300,15 +301,15 @@ class BundleChecks(unittest.TestCase):
         # V16NMAD MUL: one F16 product per written lane, rounded once; mask bits are lanes.
         registers, lines = usse.primary_program(textured())
         self.assertEqual(registers, (2, 2, 0))
-        self.assertIn('        const uint32_t v0=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
-                      'psvn::usse_unpack_f16((sa[0]&0xffffu)))*std::bit_cast<float>(psvn::usse_unpack_f16((pa[0]&0xffffu)))));', lines)
+        self.assertIn('        const uint32_t v0=psvn::usse_round_f16(psvn::usse_f16(uint16_t((sa[0]&0xffffu)))*'
+                      'psvn::usse_f16(uint16_t((pa[0]&0xffffu))));', lines)
         self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
         lines = lower(vnmad(False, (2, 1), (3, 0), (2, 0), 0b0110, swizzle1=5 | 7 << 3 | 1 << 6 | 3 << 9, swizzle2=0, m=2, o=1))
         # Lane 1 = |1/2| * |pa0.x|, lane 2 = |sa0.y| * |pa0.x|; halves outside the mask are kept.
-        self.assertIn('        const uint32_t v0=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
-                      'psvn::usse_unpack_f16((0x3800u&0x7fffu)))*std::bit_cast<float>(psvn::usse_unpack_f16(((pa[0]&0xffffu)&0x7fffu)))));', lines)
-        self.assertIn('        const uint32_t v1=psvn::usse_pack_f16(std::bit_cast<uint32_t>(std::bit_cast<float>('
-                      'psvn::usse_unpack_f16((((sa[0]>>16)&0xffffu)&0x7fffu)))*std::bit_cast<float>(psvn::usse_unpack_f16(((pa[0]&0xffffu)&0x7fffu)))));', lines)
+        self.assertIn('        const uint32_t v0=psvn::usse_round_f16(psvn::usse_f16(uint16_t((0x3800u&0x7fffu)))*'
+                      'psvn::usse_f16(uint16_t(((pa[0]&0xffffu)&0x7fffu))));', lines)
+        self.assertIn('        const uint32_t v1=psvn::usse_round_f16(psvn::usse_f16(uint16_t((((sa[0]>>16)&0xffffu)&0x7fffu)))*'
+                      'psvn::usse_f16(uint16_t(((pa[0]&0xffffu)&0x7fffu))));', lines)
         self.assertIn('        pa[2]=(pa[2]&0xffffu)|(v0<<16);', lines)
         self.assertIn('        pa[3]=(pa[3]&0xffff0000u)|v1;', lines)
         lines = lower(vnmad(True, (1, 0), (2, 0), (3, 1), 0b0011, swizzle1=1 | 0 << 3, m=1))
@@ -328,17 +329,19 @@ class BundleChecks(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'special source bank'):
             lower(vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, swizzle1=2, b=1))
         nmad = {
-            'V16ADD is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=1),
+            'V16FRC is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=2),
             'V32DP is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=7),
             'predicate 3': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, p=3),
             'V16MUL syncstart': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, y=1),
             'empty write mask': vnmad(False, (2, 0), (3, 0), (2, 0), 0),
             'V32MUL writes to Z/W': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0100),
-            'internal-register operands': vnmad(False, (0, 60), (3, 0), (2, 0), 0b1111),
         }
         for reason, word in nmad.items():
             with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
                 lower(word)
+        # F16 lanes of internal registers hold F32 values and round once to F32.
+        self.assertIn('        fi[3]=v3;', lower(vnmad(False, (0, 60), (3, 0), (2, 0), 0b1111, op=6)))
+        self.assertIn('psvn::usse_round_f32(std::max(', '\n'.join(lower(vnmad(False, (0, 60), (3, 0), (2, 0), 0b1111, op=6))))
         # Program flag bit 11 accompanies non-dependent texture units only.
         units = bytearray(textured())
         struct.pack_into('<I', units, 0x1c, 0)
@@ -355,7 +358,7 @@ class BundleChecks(unittest.TestCase):
         for offset, mask, reason in ((0x84, 0x1000, 'table range'), (0xe0, 1, 'sampler mapping'),
                                      (0xe6, 2, 'sampler mapping'), (0xfc, 2, 'container layout'),
                                      (0xd0, 128, 'SMP source'), (0xd4, 1 << 8, 'SMP controls'),
-                                     (0xd4, 1 << 3, 'SMP controls'), (0xd8, 1, 'expected WDF')):
+                                     (0xd4, 1 << 5, 'SMP controls'), (0xdc, 1, 'WDF without a pending sample')):
             bad = bytearray(dependent())
             struct.pack_into('<I', bad, offset, struct.unpack_from('<I', bad, offset)[0] ^ mask)
             with self.subTest(offset=offset, mask=mask), self.assertRaisesRegex(usse.ShaderError, reason):

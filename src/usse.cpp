@@ -98,6 +98,20 @@ uint32_t usse_rsq_f32(uint32_t bits) {
         throw Fault("USSE RSQ of zero, negative, denormal, infinite or NaN values is unverified");
     return std::bit_cast<uint32_t>(float(1.0/std::sqrt(double(std::bit_cast<float>(bits)))));
 }
+// VCOMP LOG and EXP are base 2, evaluated in double and rounded to F32. shortcut: the SGX
+// complex unit's precision is not hardware-verified. LOG of zero, negative and special values,
+// and EXP of special values, overflow or denormal results stop.
+uint32_t usse_log_f32(uint32_t bits) {
+    if(unverified_f32(bits)||!(bits&0x7fffffffu)||bits>>31)
+        throw Fault("USSE LOG of zero, negative, denormal, infinite or NaN values is unverified");
+    return std::bit_cast<uint32_t>(float(std::log2(double(std::bit_cast<float>(bits)))));
+}
+uint32_t usse_exp_f32(uint32_t bits) {
+    if(unverified_f32(bits))throw Fault("USSE EXP of denormal, infinite or NaN values is unverified");
+    const uint32_t result=std::bit_cast<uint32_t>(float(std::exp2(double(std::bit_cast<float>(bits)))));
+    if(unverified_f32(result))throw Fault("USSE EXP overflow or denormal result is unverified");
+    return result;
+}
 // F16 NMAD results: one round-to-nearest-even of a double to F16, including F16
 // denormals. shortcut: SGX F16 ALU rounding is not hardware-verified; overflow stops.
 uint16_t usse_round_f16(double value) {

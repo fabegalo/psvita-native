@@ -112,3 +112,14 @@ class ControlFlow(unittest.TestCase):
         usse.generate(self.program([internal, rsq]))
         with self.assertRaisesRegex(usse.ShaderError, 'VDUAL swizzle'):
             usse.generate(self.program([internal, rsq | 5 << 48]))
+
+
+class ComplexUnit(unittest.TestCase):
+    def test_log_and_exp_take_source_modifiers(self):
+        log = fx.vcomp(2, (1, 0), (2, 0), 1) | 2 << 37
+        exp = fx.vcomp(3, (1, 0), (2, 1), 2) | 3 << 37
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log, exp, fx.EMIT]))
+        self.assertIn('psvn::usse_log_f32((pa[0]&0x7fffffffu))', source)
+        self.assertIn('psvn::usse_exp_f32(((pa[2]&0x7fffffffu)^0x80000000u))', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'non-F32 sources'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log | 1 << 39, fx.EMIT]))

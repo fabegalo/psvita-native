@@ -471,23 +471,25 @@ class Lowering:
         self.block([value], [f'{self.target(dest, lane)}=v0' for lane in written])
 
     def vcomp(self, word):
-        """VCOMP RCP/RSQ: one F32 source lane, the result stored in every written lane."""
+        """VCOMP RCP/RSQ/LOG/EXP (base 2): one F32 source lane with an optional negate
+        (modifier 1) and absolute value (2), the result stored in every written lane."""
         unpredicated(bits(word, 58, 56))
         if bits(word, 54, 52) or word >> 50 & 1 or bits(word, 47, 44) or word >> 48 & 1:
             raise ShaderError('VCOMP F16/C10 results, syncstart, end flag and repeats are not implemented')
         if word >> 34 & 1 or bits(word, 29, 28) or bits(word, 20, 14) or bits(word, 6, 4):
             raise ShaderError('VCOMP reserved bits must be clear')
         operation, source_type, modifier = bits(word, 42, 41), bits(word, 40, 39), bits(word, 38, 37)
-        if operation > 1 or source_type or modifier:
-            raise ShaderError('VCOMP LOG/EXP, non-F32 sources and source modifiers are not implemented')
+        if source_type:
+            raise ShaderError('VCOMP non-F32 sources are not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), True, 8)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), True, 8)
         mask = bits(word, 3, 0)
         if not mask or (dest[0] != 'internal' and mask & 0b1100):
             raise ShaderError('VCOMP write mask is not implemented')
-        function = ('psvn::usse_rcp_f32', 'psvn::usse_rsq_f32')[operation]
+        function = ('psvn::usse_rcp_f32', 'psvn::usse_rsq_f32', 'psvn::usse_log_f32', 'psvn::usse_exp_f32')[operation]
         written = [lane for lane in range(4) if mask >> lane & 1]
-        self.block([f'{function}({self.read(src1, bits(word, 36, 35))})'],
+        value = modify(self.read(src1, bits(word, 36, 35)), modifier >> 1, modifier & 1)
+        self.block([f'{function}({value})'],
                    [f'{self.target(dest, lane)}=v0' for lane in written])
 
     def vbw(self, word):
@@ -1198,6 +1200,7 @@ def generate(data):
             ('usse_dot_f32', 'uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,'
                              'uint32_t,uint32_t,uint32_t,uint32_t);'),
             ('usse_rcp_f32', 'uint32_t usse_rcp_f32(uint32_t);'), ('usse_rsq_f32', 'uint32_t usse_rsq_f32(uint32_t);'),
+            ('usse_log_f32', 'uint32_t usse_log_f32(uint32_t);'), ('usse_exp_f32', 'uint32_t usse_exp_f32(uint32_t);'),
             ('usse_round_f16', 'uint16_t usse_round_f16(double);'), ('usse_round_f32', 'uint32_t usse_round_f32(double);')):
         if any(f'psvn::{name}(' in line for line in operations):
             source.insert(2, f'namespace psvn {{{declaration}}}')

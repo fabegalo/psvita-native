@@ -12,6 +12,8 @@ namespace psvn {
 uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 uint32_t usse_rcp_f32(uint32_t);
 uint32_t usse_rsq_f32(uint32_t);
+uint32_t usse_log_f32(uint32_t);
+uint32_t usse_exp_f32(uint32_t);
 uint16_t usse_round_f16(double);
 }
 
@@ -426,6 +428,11 @@ int main() {
         check(psvn::usse_rsq_f32(u(4.f))==u(0.5f)&&psvn::usse_rcp_f32(u(-0.5f))==u(-2.f),"VCOMP RSQ and RCP");
         check(psvn::usse_dot_f32(3,u(1.f),u(1.f),u(0x1p-24f),u(1.f),u(0x1p-48f),u(1.f),0,0)==u(1.f+0x1p-23f),"VDP rounds the exact sum once");
         // sqrt(+0) lowered as RCP(RSQ(+0)) is +0.
+        check(psvn::usse_exp_f32(u(-2.f))==u(0.25f)&&psvn::usse_log_f32(u(8.f))==u(3.f)&&psvn::usse_exp_f32(0)==u(1.f),
+              "VCOMP EXP and LOG are base 2");
+        check(stopped([&]{psvn::usse_log_f32(0);})&&stopped([&]{psvn::usse_log_f32(u(-1.f));})&&
+              stopped([&]{psvn::usse_exp_f32(u(200.f));})&&stopped([&]{psvn::usse_exp_f32(u(-140.f));}),
+              "LOG of non-positive values and EXP overflow or denormal results stop");
         check(psvn::usse_rsq_f32(0)==0x7f800000u&&psvn::usse_rcp_f32(psvn::usse_rsq_f32(0))==0,"RCP(RSQ(+0)) is +0");
         check(stopped([&]{psvn::usse_rsq_f32(u(-1.f));})&&stopped([]{psvn::usse_rsq_f32(0x80000000u);})&&
               stopped([]{psvn::usse_rsq_f32(0x7f800000u);})&&stopped([]{psvn::usse_rcp_f32(0xff800000u);})&&

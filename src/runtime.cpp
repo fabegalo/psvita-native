@@ -1553,9 +1553,10 @@ struct Host {
         unsigned rate=0,channels=0,frames=0;
         int volume[2]={32768,32768};
     };
-    // Each process can open its own port 0. WinMM retains the addresses
-    // of the header and PCM while queued, so live ports must never move.
-    std::map<int,AudioPort> audio;
+    // Ports by {process, port ID}: SceAudio 3.74 keeps them in process-local
+    // storage (0x81000646). WinMM retains the addresses of the header and PCM
+    // while queued, so live ports must never move.
+    std::map<std::pair<int,uint32_t>,AudioPort> audio;
     // Host streams are shared, Vita descriptors are process-local.
     struct Tty {std::map<int,FILE*> files;std::array<int,3> standard_files{};};
     std::map<int,Tty> tty;
@@ -1607,7 +1608,7 @@ KernelObjects::KernelObjects(StartupContext context):startup_context(context){
 Machine::Machine(StartupContext startup):kernel_objects(std::make_unique<KernelObjects>(startup)){host=new Host;}
 Machine::~Machine(){auto h=static_cast<Host*>(host);
 #ifdef _WIN32
-    for(auto& [pid,port]:h->audio)if(port.wave){
+    for(auto& [key,port]:h->audio)if(port.wave){
         waveOutReset(port.wave);
         if(port.header.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(port.wave,&port.header,sizeof(port.header));
         waveOutClose(port.wave);
@@ -6409,10 +6410,46 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutSetConfig"){
 #ifdef _WIN32
-        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
-        if(n=="sceAudioOutOpenPort"&&(h->wave||r[0]>2))fault(r[15],im.nid,"audio port limit/type unsupported");
-        if(n=="sceAudioOutSetConfig"&&(!h->wave||r[0]))fault(r[15],im.nid,"unknown audio port");
-        auto frames=r[1]==~0u?h->frames:r[1],rate=r[2]==~0u?h->rate:r[2],channels=r[3]==~0u?h->channels:r[3]+1;
+        auto& ports=static_cast<Host*>(host)->audio;
+        const int pid=int(process_id(*this,c));
+        Host::AudioPort* h=nullptr;
+        uint32_t port=r[0];
+        if(n=="sceAudioOutOpenPort"){
+            // SceAudio 3.74 0x81000fb0: r0 type, r1 frames, r2 rate, r3 mode.
+            // MAIN (0) takes the highest free of eight slots, ID = slot (0x810010ea..11a8,
+            // 0x810012ce..1332); BGM (1) and VOICE (2) own one port each, ID = (index + 1) << 8
+            // with indices 0 and 1 (0x810006a0, 0x81000692, 0x8100123e..1244).
+            static constexpr uint32_t rates[]{48000,44100,32000,24000,22050,16000,12000,11025,8000};
+            const uint32_t mode=r[3]&0xffu;
+            auto busy=[&](uint32_t id){return ports.contains({pid,id});};
+            port=0;
+            if((r[1]&0x3fu)||r[1]-1u>0xffbfu)result=0x80260006u;
+            else if(r[0]>3)result=0xc026000au;
+            else if(r[0]==3)fault(r[15],r[0],"audio port type 3 depends on AcMgr and is not audited");
+            else if(r[0]==0&&r[2]!=48000)result=0x80260008u;
+            else if(r[0]==0){
+                for(uint32_t slot=8;slot--&&!port;)if(!busy(slot))port=slot|0x80000000u;
+                if(!port)result=0x80260005u;
+                else if(mode>1){result=0x80260007u;port=0;}
+            }
+            else if(std::find(std::begin(rates),std::end(rates),r[2])==std::end(rates)){
+                if(r[2]==44184)fault(r[15],r[2],"AcMgr-dependent audio rate is not audited");
+                result=0x80260008u;
+            }
+            else if(mode>1)result=0x80260007u;
+            else if(busy(r[0]<<8))result=0x80260005u;
+            else port=(r[0]<<8)|0x80000000u;
+            if(!port)return true;
+            port&=0x7fffffffu;
+            h=&ports[{pid,port}];
+        }
+        else{
+            const auto found=ports.find({pid,port});
+            if(found==ports.end()||!found->second.wave)fault(r[15],im.nid,"unknown audio port");
+            h=&found->second;
+        }
+        const bool open=n=="sceAudioOutOpenPort";
+        auto frames=r[1]==~0u?h->frames:r[1],rate=r[2]==~0u?h->rate:r[2],channels=open?(r[3]&0xffu)+1:r[3]==~0u?h->channels:r[3]+1;
         if(frames<64||frames>65472||frames%64||channels<1||channels>2||rate<8000||rate>48000)fault(r[15],im.nid,"unsupported audio configuration");
         if(h->wave){
             wait_audio(*this,*h);
@@ -6423,15 +6460,17 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         }
         WAVEFORMATEX fmt{};fmt.wFormatTag=WAVE_FORMAT_PCM;fmt.nChannels=2;fmt.nSamplesPerSec=rate;fmt.wBitsPerSample=16;fmt.nBlockAlign=4;fmt.nAvgBytesPerSec=rate*4;
         if(waveOutOpen(&h->wave,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio playback device unavailable");
-        h->frames=frames;h->rate=rate;h->channels=channels;h->header={};h->samples.resize(frames*2);result=0;
+        h->frames=frames;h->rate=rate;h->channels=channels;h->header={};h->samples.resize(frames*2);
+        result=open?port:0;
 #else
         fault(r[15],im.nid,"host audio adapter unavailable");
 #endif
     }
     else if(n=="sceAudioOutSetVolume"){
 #ifdef _WIN32
-        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
-        if(!h->wave||r[0]||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
+        const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
+        if(found==static_cast<Host*>(host)->audio.end()||!found->second.wave||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
+        auto h=&found->second;
         for(int j=0;j<2;j++)if(r[1]&(1u<<j)){auto v=read(r[2]+j*4,4);if(v>32768)fault(r[15],im.nid,"volume outside supported range");h->volume[j]=int(v);}
         // Guest port gain is applied to its PCM; never change the host device volume.
 #else
@@ -6440,15 +6479,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceAudioOutOutput"||n=="sceAudioOutReleasePort"){
 #ifdef _WIN32
-        auto h=&static_cast<Host*>(host)->audio[int(process_id(*this,c))];
-        if(!h->wave||r[0])fault(r[15],im.nid,"unknown audio port");
+        const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
+        if(found==static_cast<Host*>(host)->audio.end()||!found->second.wave)fault(r[15],im.nid,"unknown audio port");
+        auto h=&found->second;
         wait_audio(*this,*h);
         if((h->header.dwFlags&WHDR_PREPARED)&&waveOutUnprepareHeader(h->wave,&h->header,sizeof(h->header))!=MMSYSERR_NOERROR)
             fault(r[15],im.nid,"host audio buffer is still in use");
         h->header={};
         if(n=="sceAudioOutReleasePort"){
             if(waveOutClose(h->wave)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio device still busy");
-            static_cast<Host*>(host)->audio.erase(int(process_id(*this,c)));
+            static_cast<Host*>(host)->audio.erase(found);
         }
         else if(r[1]){auto count=h->frames*h->channels;auto input=ptr(r[1],count*2);
             for(unsigned frame=0;frame<h->frames;frame++)for(unsigned channel=0;channel<2;channel++){auto at=(frame*h->channels+(h->channels==1?0:channel))*2;int16_t sample=std::bit_cast<int16_t>(uint16_t(uint16_t(input[at])|(uint16_t(input[at+1])<<8)));nonzero_pcm+=sample!=0;h->samples[frame*2+channel]=int16_t((int32_t(sample)*h->volume[channel])>>15);}

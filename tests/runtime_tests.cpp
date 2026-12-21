@@ -54,19 +54,26 @@ static void check_client_callbacks(Machine& m,Cpu& child){
 #ifdef _WIN32
 static void check_audio_ports(Machine& m,int pid){
     const auto main=m.kernel_objects->processes.at(pid).main_thread;
-    auto call=[&](uint32_t stub,uint32_t nid,const char* name,uint32_t b=0,uint32_t c=0,uint32_t d=0){
+    auto call=[&](uint32_t stub,uint32_t nid,const char* name,uint32_t a=0,uint32_t b=0,uint32_t c=0,uint32_t d=0){
         m.imports.emplace(stub,Import{stub,0x438bb957,nid,name});
         auto& cpu=m.threads.at(m.current).cpu;
-        cpu.r[15]=stub;cpu.r[0]=0;cpu.r[1]=b;cpu.r[2]=c;cpu.r[3]=d;
-        check(m.service(cpu)&&!cpu.r[0],"audio service on process port zero");
+        cpu.r[15]=stub;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=c;cpu.r[3]=d;
+        check(m.service(cpu),"audio service");return cpu.r[0];
     };
-    auto open=[&](unsigned frames){call(0x3690,0x5bc341e4,"sceAudioOutOpenPort",frames,48000,1);};
-    auto close=[&](){call(0x3694,0x69e2e6b5,"sceAudioOutReleasePort");};
-    auto output=[&](){
-        // Send only silence. The two ports use different block sizes.
-        m.map(0x50000,4096,6);
-        call(0x3698,0x02db3f5f,"sceAudioOutOutput",0x50000);
+    auto open=[&](uint32_t type,uint32_t frames,uint32_t rate,uint32_t mode){return call(0x3690,0x5bc341e4,"sceAudioOutOpenPort",type,frames,rate,mode);};
+    auto close=[&](uint32_t port){check(!call(0x3694,0x69e2e6b5,"sceAudioOutReleasePort",port),"audio port release");};
+    auto output=[&](uint32_t port){
+        // Send only silence from the mapped page. The ports use different block sizes.
+        check(!call(0x3698,0x02db3f5f,"sceAudioOutOutput",port,0x50000),"audio output");
     };
+    // SceAudio 3.74 0x81000fb0 rejects arguments before opening a host device.
+    check(open(0,1000,48000,1)==0x80260006u&&open(0,0,48000,1)==0x80260006u&&open(0,0x10000,48000,1)==0x80260006u,
+          "frames must be a nonzero multiple of 64 below 0x10000");
+    check(open(4,1024,48000,1)==0xc026000au&&open(0,1024,44100,1)==0x80260008u&&
+          open(1,1024,47000,1)==0x80260008u&&open(0,1024,48000,2)==0x80260007u&&open(2,1024,48000,0x102)==0x80260007u,
+          "type, rate and mode are checked");
+    for(uint32_t type:{1u,3u}){bool stopped=false;try{open(type,1024,type==1?44184:48000,1);}catch(const Fault&){stopped=true;}
+        check(stopped,"AcMgr-dependent rates and port types stop");}
     const auto frames=m.pcm_frames;
     // A build host may have no audio endpoint. Only a device run opens it.
 #ifdef _MSC_VER
@@ -76,23 +83,31 @@ static void check_audio_ports(Machine& m,int pid){
     const auto enabled=std::getenv("PSVN_TEST_AUDIO_DEVICE");
     const bool device=enabled&&!std::strcmp(enabled,"1");
 #endif
-    if(device){open(1024);output();}
+    if(device){
+        m.map(0x50000,4096,6);
+        check(open(0,1024,48000,1)==7,"the first MAIN port takes the highest slot");
+        output(7);
+    }
     m.current=main;
     {
         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
-        bool denied=false;try{close();}catch(const Fault&){denied=true;}
+        bool denied=false;try{close(7);}catch(const Fault&){denied=true;}
         check(denied,"child cannot release Shell's audio port");
         if(device){
-            open(512);
+            m.map(0x50000,4096,6);
+            check(open(0,512,48000,1)==7&&open(1,512,44100,1)==0x100&&open(2,256,16000,0)==0x200&&open(0,512,48000,0)==6&&
+                  open(1,512,48000,1)==0x80260005u,"each process has eight MAIN ports and one BGM and VOICE port");
             m.write(0x18f0,8192,4);
-            call(0x369c,0x64167f11,"sceAudioOutSetVolume",1,0x18f0);
-            output();close();
+            check(!call(0x369c,0x64167f11,"sceAudioOutSetVolume",7,1,0x18f0),"audio volume");
+            output(7);output(0x100);output(0x200);
+            for(uint32_t port:{7u,0x100u,0x200u,6u})close(port);
+            check(open(0,512,48000,1)==7,"a released slot is reused");close(7);
         }
     }
     m.current=1;
     if(device){
-        call(0x3698,0x02db3f5f,"sceAudioOutOutput",0x50000);close();
-        check(m.pcm_frames==frames+2560,"Shell queue persists after child output and release");
+        output(7);close(7);
+        check(m.pcm_frames==frames+1024*2+512+512+256,"Shell queue persists after child output and release");
     }
 }
 #endif

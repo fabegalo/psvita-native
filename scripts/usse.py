@@ -143,14 +143,21 @@ class Lowering:
         self.labels = {}
         self.reachable = True
         self.predicates = False
+        # Unified-store halves (bank, index, half) whose F16 lane result read an undefined
+        # internal lane. That lane is not stored. Reading such a half, or ending the program
+        # with one, stops, so the skipped value can never be observed.
+        self.poisoned = set()
 
     def bank(self, bank):
         return 'sa' if self.updating and bank == 'pa' else bank
 
-    def read(self, register, offset):
+    def read(self, register, offset, halves=(0, 1)):
         """Expression for the 32-bit register `offset` words into a register
-        operand, or lane `offset` of an internal register."""
+        operand, or lane `offset` of an internal register. `halves` names the
+        16-bit halves the caller uses."""
         bank, number = register
+        if any((self.bank(bank), number + offset, half) in self.poisoned for half in halves):
+            raise ShaderError(f'reads {self.bank(bank)}[{number + offset}], computed from an undefined internal lane')
         if bank == 'internal':
             if (bank, number, offset) not in self.defined:
                 raise ShaderError(f'reads undefined internal register i{number}.{"xyzw"[offset]}')
@@ -181,6 +188,7 @@ class Lowering:
             return f'fi[{4 * number + offset}]'
         bank, index = self.bank(bank), number + offset
         self.check_pending(bank, index)
+        self.poisoned -= {(bank, index, 0), (bank, index, 1)}
         if bank == 'temp':
             self.defined.add((bank, index))
             self.temps = max(self.temps, index + 1)
@@ -288,15 +296,24 @@ class Lowering:
             lanes = [lane for lane in range(4) if mask >> (lane & 2) & 1]
             rounding = 'psvn::usse_round_f16'
         modifiers = ((word >> 50 & 1, 0), (mod1 >> 1, mod1 & 1), (mod2 >> 1, mod2 & 1))
-        values = []
+        values, poisoned = [], []
         for lane in lanes:
-            x, y, z = (self.f16_value(register, swizzle, lane, *modifier)
-                       for register, swizzle, modifier in zip(sources, swizzles, modifiers))
+            try:
+                x, y, z = [self.f16_value(register, swizzle, lane, *modifier)
+                           for register, swizzle, modifier in zip(sources, swizzles, modifiers)]
+            except ShaderError as error:
+                # A unified F16 lane that reads an undefined internal lane is dead if a
+                # later write covers its half before any read (Paf overwrites W with VPCK).
+                if dest[0] == 'internal' or 'undefined internal register' not in str(error):
+                    raise
+                poisoned.append(lane)
+                continue
             values.append(f'{rounding}(std::fma({x},{y},{z}))')
         if dest[0] == 'internal':
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
         else:
-            self.block(values, self.half_writes(dest, lanes))
+            written = [lane for lane in lanes if lane not in poisoned]
+            self.block(values, self.half_writes(dest, written, poisoned))
 
     def half(self, register, swizzle, lane, absolute=False, negate=False):
         """F16 lane `lane` of a unified-store register pair: lanes 0-3 are the low and
@@ -308,7 +325,7 @@ class Lowering:
             word = ROM_WORDS[register[1]][selected >> 1]
             expression = f'0x{word >> (16 * (selected & 1)) & 0xffff:04x}u'
         else:
-            value = self.read(register, selected >> 1)
+            value = self.read(register, selected >> 1, (selected & 1,))
             expression = f'(({value}>>16)&0xffffu)' if selected & 1 else f'({value}&0xffffu)'
         if absolute:
             expression = f'({expression}&0x7fffu)'
@@ -316,12 +333,21 @@ class Lowering:
             expression = f'({expression}^0x8000u)'
         return expression
 
-    def half_writes(self, dest, lanes):
-        """Merge F16 lane values v<i> into their registers, keeping unwritten halves."""
+    def half_writes(self, dest, lanes, poisoned=()):
+        """Merge F16 lane values v<i> into their registers, keeping unwritten halves.
+        `poisoned` lanes are left unwritten and marked (see `poisoned`)."""
         writes = []
-        for word_index in sorted({lane >> 1 for lane in lanes}):
+        bank = self.bank(dest[0])
+        for word_index in sorted({lane >> 1 for lane in (*lanes, *poisoned)}):
+            dead = {(bank, dest[1] + word_index, lane & 1) for lane in poisoned if lane >> 1 == word_index}
+            if not any(lane >> 1 == word_index for lane in lanes):
+                self.poisoned |= dead
+                continue
             low, high = (lanes.index(2 * word_index + k) if 2 * word_index + k in lanes else None for k in (0, 1))
+            kept = {(bank, dest[1] + word_index, half) for half in (0, 1)
+                    if 2 * word_index + half not in lanes} & self.poisoned
             register = self.target(dest, word_index)
+            self.poisoned |= kept | dead
             if low is not None and high is not None:
                 writes.append(f'{register}=v{low}|(v{high}<<16)')
             elif low is not None:
@@ -733,6 +759,8 @@ class Lowering:
 
     def merge(self, index):
         """At a branch target, only registers defined on every incoming path stay defined."""
+        if self.poisoned and self.labels:
+            raise ShaderError('control flow with a half computed from an undefined internal lane')
         if index in self.labels:
             if self.waiting:
                 raise ShaderError('branch target with a pending data-ready counter')
@@ -1147,6 +1175,8 @@ def primary_program(data):
                               f'(GXP+{start + 8 * index:#x}): {exc}') from None
     if lowering.waiting or lowering.used_samplers != set(samplers.values()):
         raise ShaderError('incomplete dependent texture reads')
+    if lowering.poisoned:
+        raise ShaderError('the program ends with a half computed from an undefined internal lane')
     lines = (['    bool p[4]{};'] if lowering.predicates else []) + \
         (['    uint32_t fi[16]{};'] if lowering.internal else []) + \
         ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else [])
@@ -1202,8 +1232,8 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
         return lowering.vpck(word)
     if 0b01010 <= top <= 0b01110:
         return lowering.vbw(word, index == count - 1)
-    # The exact-encoding fixtures name the SA file directly.
-    fixtures = not lowering.updating and lowering.sa_name == 'sa' and not lowering.waiting
+    # The exact-encoding fixtures name the SA file directly and bypass definition tracking.
+    fixtures = not lowering.updating and lowering.sa_name == 'sa' and not lowering.waiting and not lowering.poisoned
     operations = None
     if top == 0b00111:
         if fixtures:

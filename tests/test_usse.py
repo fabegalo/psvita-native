@@ -66,6 +66,23 @@ class EndFlag(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'VPCK end flag'):
             usse.generate(fx.fixture(0x180001, 2, 4, 0, [PHASE, move, move]))
 
+    def test_dead_f16_lanes_from_undefined_internal_lanes(self):
+        # i0.xyz only; F16 PA0-1 = PA * SA + i0 leaves lane W unstored and poisoned.
+        internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 0b0111, op=1)
+        mad = fx.vmad2((2, 0), (1, 0), (3, 0), (0, 60), 0b0101, d=1)
+        cover = 0x3800040000000000 | 1 << 55 | 4 << 35 | 2 << 32 | 3 << 30 | 4 << 24
+        read = fx.vmad2((2, 0), (1, 0), (2, 0), (3, 0), 0b0101, d=1)
+
+        def program(words):
+            return usse.generate(fx.fixture(0x180001, 4, 4, 0, [PHASE, *words]))[1]
+
+        source = program([internal, mad, cover])
+        self.assertIn('pa[1]=(pa[1]&0xffff0000u)|v2', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'ends with a half computed from an undefined'):
+            program([internal, mad])
+        with self.assertRaisesRegex(usse.ShaderError, r'reads pa\[1\], computed from an undefined'):
+            program([internal, mad, read])
+
     def test_vbw_end_flag_only_on_the_last_instruction(self):
         move = fx.vbw(2, (1, 0), (2, 0), 0, op2=1) | 1 << 50
         usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, move]))

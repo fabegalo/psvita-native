@@ -38,6 +38,15 @@ class SampleWaits(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'incomplete dependent texture reads'):
             usse.generate(fragment([PHASE, sample(0)]))
 
+    def test_replaced_lod_may_be_an_internal_lane(self):
+        # InitialSetup: LOD mode 2 with the LOD in i0.x (temporary 124 of the doubled space).
+        replaced = sample(0) & ~(1 << 48 | 3 << 28) | 2 << 40 | 124
+        internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 1, op=1)
+        _, source = usse.generate(fragment([PHASE, internal, replaced, WDF]))
+        self.assertIn('psvn::usse_sample_2d(0,pa[0],pa[1])', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'reads undefined internal register i0.x'):
+            usse.generate(fragment([PHASE, replaced, WDF]))
+
     def test_f16_coordinates_are_the_halves_of_one_register(self):
         _, source = usse.generate(fragment([PHASE, sample(0, f16_coordinates=True), WDF]))
         self.assertIn('psvn::usse_sample_2d(0,psvn::usse_unpack_f16(pa[0]&0xffffu),'

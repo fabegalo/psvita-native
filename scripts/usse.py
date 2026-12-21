@@ -380,10 +380,9 @@ class Lowering:
             raise ShaderError('SMP internal-register operands or destination range are not implemented')
         if bits(word, 41, 40) == 2:
             lod = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), True, 8)
-            if lod[0] == 'internal':
-                raise ShaderError('SMP internal-register operands are not implemented')
             # The runtime samples only single-level textures with one shared filter, where
-            # the replaced LOD selects nothing. It is still a defined operand.
+            # the replaced LOD selects nothing. It is still a defined operand: a register
+            # word or, as in InitialSetup, lane X of an internal register.
             self.read(lod, 0)
         elif not word >> 48 & 1 or bits(word, 29, 28) != 2 or bits(word, 6, 0):
             raise ShaderError('SMP implicit LOD with a source operand is not implemented')

@@ -66,6 +66,12 @@ class EndFlag(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'VPCK end flag'):
             usse.generate(fx.fixture(0x180001, 2, 4, 0, [PHASE, move, move]))
 
+    def test_vbw_end_flag_only_on_the_last_instruction(self):
+        move = fx.vbw(2, (1, 0), (2, 0), 0, op2=1) | 1 << 50
+        usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, move]))
+        with self.assertRaisesRegex(usse.ShaderError, 'VBW end flag before the last'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, move, move]))
+
     def test_f16_vmov_copies_halves_and_ends_last(self):
         # VMOV.F16 PA0 <- SA0.xxxx, mask bit 0 (X/Y), with the end flag.
         move = 0x3800040000000000 | 1 << 55 | 1 << 50 | 2 << 32 | 3 << 30 | 1 << 24

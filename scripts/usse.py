@@ -515,14 +515,17 @@ class Lowering:
         self.block([f'{function}({value})'],
                    [f'{self.target(dest, lane)}=v0' for lane in written])
 
-    def vbw(self, word):
-        """VBW AND, OR and XOR on full 32-bit registers, with an optional immediate."""
+    def vbw(self, word, last=False):
+        """VBW AND, OR and XOR on full 32-bit registers, with an optional immediate.
+        The end flag (bit 50) is accepted on the last instruction only."""
         operation = bits(word, 61, 59)
         unpredicated(bits(word, 58, 56))
         if operation not in (2, 3) or word >> 34 & 1:
             raise ShaderError('VBW shifts, rotates and 16-bit forms are not implemented')
-        if bits(word, 53, 52) or word >> 50 & 1 or bits(word, 47, 44):
-            raise ShaderError('VBW repeats, syncstart and end flag are not implemented')
+        if bits(word, 53, 52) or bits(word, 47, 44):
+            raise ShaderError('VBW repeats and syncstart are not implemented')
+        if word >> 50 & 1 and not last:
+            raise ShaderError('VBW end flag before the last instruction is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), False)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False)
         src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), False)
@@ -1198,7 +1201,7 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     if top == 0b01000:
         return lowering.vpck(word)
     if 0b01010 <= top <= 0b01110:
-        return lowering.vbw(word)
+        return lowering.vbw(word, index == count - 1)
     # The exact-encoding fixtures name the SA file directly.
     fixtures = not lowering.updating and lowering.sa_name == 'sa' and not lowering.waiting
     operations = None

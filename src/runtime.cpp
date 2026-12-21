@@ -1153,6 +1153,14 @@ static Thread* sema_waiter(Machine& m,int sema){
     }
     return selected;
 }
+static uint8_t* process_destination(Machine&,int,uint32_t,uint32_t);
+static void write_callback_timeout(Machine& m,int thread,uint32_t address,uint64_t deadline){
+    // The notifying process may have unrelated storage at this virtual address.
+    const int pid=m.kernel_objects->thread_process.at(thread);
+    const uint32_t remaining=uint32_t(deadline>m.microseconds?deadline-m.microseconds:0);
+    auto* out=process_destination(m,pid,address,4);
+    for(unsigned i=0;i<4;i++)out[i]=uint8_t(remaining>>(8*i));
+}
 // ksceKernelNotifyCallback 3.74: notifyId 0xffffffff, count+1, argument replaced; an owner blocked
 // in a CB wait wakes (0x800280a2) and re-enters the wait, which runs the callback first.
 void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argument,uint32_t source,uint32_t count){
@@ -1160,7 +1168,7 @@ void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argum
     auto waiter=m.kernel_objects->sema_waiters.find(callback.thread);
     if(waiter!=m.kernel_objects->sema_waiters.end()&&waiter->second.callbacks&&!waiter->second.granted&&!waiter->second.expired){
         // The timer cancel 0x8101afb8 writes the remaining time; the re-entered wait keeps that deadline.
-        if(waiter->second.deadline)m.write(waiter->second.timeout_address,uint32_t(waiter->second.deadline>m.microseconds?waiter->second.deadline-m.microseconds:0),4);
+        if(waiter->second.deadline)write_callback_timeout(m,callback.thread,waiter->second.timeout_address,waiter->second.deadline);
         m.kernel_objects->sema_waiters.erase(waiter);auto& thread=m.threads.at(callback.thread);thread.wake=0;thread.state=Thread::ready;
     }
     auto receiver=m.kernel_objects->pipe_receivers.find(callback.thread);
@@ -1168,7 +1176,7 @@ void notify_callback(Machine& m,KernelObjects::Callback& callback,uint32_t argum
         // 0x800280a2 takes the receiver off the queue; one already partly served would need the dequeue hook 0x81013c30.
         auto& w=receiver->second;
         if(w.remaining!=w.total)throw Fault("callback wake of a partly served pipe receiver is not modelled");
-        if(w.timeout_address)m.write(w.timeout_address,uint32_t(w.deadline>m.microseconds?w.deadline-m.microseconds:0),4);
+        if(w.timeout_address)write_callback_timeout(m,callback.thread,w.timeout_address,w.deadline);
         w.callback_woken=true;auto& thread=m.threads.at(callback.thread);thread.wake=0;thread.state=Thread::ready;
     }
 }
@@ -1798,21 +1806,21 @@ static uint8_t* view_address(Machine& m,int process,const decltype(Machine::bloc
     }
     m.fault(pc,a,"memory block view lost its backing");
 }
-// A blocked vector receive keeps addresses in the receiving process.
+// A blocked operation keeps output addresses in the waiting process.
 // Never exchange the active AOT image in the middle of a sender's syscall.
-static uint8_t* pipe_destination(Machine& m,int pid,uint32_t address,uint32_t size){
+static uint8_t* process_destination(Machine& m,int pid,uint32_t address,uint32_t size){
     auto& k=*m.kernel_objects;
     if(pid==k.memory_process)return m.ptr(address,size,true);
     auto& space=k.processes.at(pid==1?k.memory_process:pid).address_space;
     const auto pc=m.threads.at(m.current).cpu.r[15];
     for(auto& r:space.memory){
         if(address<r.base||uint64_t(address)+size>uint64_t(r.base)+r.size)continue;
-        if(!(r.flags&2))m.fault(pc,address,"message pipe destination not writable");
+        if(!(r.flags&2))m.fault(pc,address,"process destination not writable");
         if(r.data.empty())return view_address(m,pid,space.blocks,r,address,size,true,pc);
         if(space.exclusive_outstanding||k.view_reservations)invalidate_reservations(m,uint32_t(pid),address,size);
         return r.data.data()+(address-r.base);
     }
-    m.fault(pc,address,"unmapped message pipe destination");
+    m.fault(pc,address,"unmapped process destination");
 }
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     const auto contains=[&](const Region& r){return a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size;};
@@ -2750,11 +2758,20 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         else if(v.owner!=current||r[1]>uint32_t(v.count))fault(r[15],im.nid,"mutex ownership mismatch");
         else{v.count-=int(r[1]);if(!v.count){v.owner=0;hand_off_mutex(*this,uid);}}
     }
-    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){auto found=mutexes.find(int(r[0]));if(found==mutexes.end()||found->second.process!=process_id(*this,c)||found->second.count||found->second.opens)fault(r[15],im.nid,"unknown or owned mutex deletion unsupported");
-        // The mutex destroy hook (0x8100dbd2) wakes the waiters of every bound cond with 0x800281A2 and unbinds them.
-        if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
-            fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
-        mutexes.erase(found);}
+    else if(n=="sceKernelDeleteMutex"||n=="_sceKernelDeleteMutex"){
+        // ThreadMgr 3.74 0x8102d6f8 -> 0x8102c350 checks the process-local
+        // class and PUID before releasing it. A missing ID fails at 0x8102c3d4.
+        auto found=mutexes.find(int(r[0]));
+        if(kernel_objects->mutex_handles.contains(int(r[0])))fault(r[15],im.nid,"mutex deletion through an opened handle depends on SDK version");
+        if(found==mutexes.end()||found->second.process!=process_id(*this,c))result=0xc0028141u;
+        else{
+            if(found->second.count||found->second.opens)fault(r[15],im.nid,"owned or shared mutex deletion unsupported");
+            // The mutex destroy hook (0x8100dbd2) wakes the waiters of every bound cond with 0x800281A2 and unbinds them.
+            if(std::any_of(kernel_objects->conds.begin(),kernel_objects->conds.end(),[&](auto& cond){return cond.second.mutex==found->first;}))
+                fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
+            mutexes.erase(found);
+        }
+    }
     else if(n=="sceSblUsGetSpkgInfo"){
         // UpdateMgr 3.74 0x81000b94 checks ACMgr capability bit 1 before the
         // destination. Type 0x17 (system data) has no extra status at 0x8100831e.
@@ -3124,7 +3141,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
                 if(w.process==kernel_objects->memory_process){
                     for(uint32_t i=0;i<run;i++)write(base+w.offset+i,next(),1);
                 }else{
-                    auto out=pipe_destination(*this,w.process,base+w.offset,run);
+                    auto out=process_destination(*this,w.process,base+w.offset,run);
                     for(uint32_t i=0;i<run;i++)out[i]=next();
                 }
                 w.offset+=run;left-=run;
@@ -3132,7 +3149,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             w.remaining-=count;
             if(w.result_address){
                 const auto amount=w.total-w.remaining;
-                std::memcpy(pipe_destination(*this,w.process,w.result_address,4),&amount,4);
+                std::memcpy(process_destination(*this,w.process,w.result_address,4),&amount,4);
             }
         };
         auto waiting=receivers.find(current);
@@ -3318,6 +3335,16 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         else if(!r[2]||!executable)result=0x80020006u;
         else{auto name=string(r[0]);name.resize(std::min<std::size_t>(name.size(),31));
             int uid=next_id++;kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{name,r[2],r[3],current});result=uint32_t(uid);}
+    }
+    else if(im.library==0x859a24b1u&&im.nid==0xd469676bu&&n=="sceKernelDeleteCallback"){
+        // ThreadMgr 3.74 0x8102c678 translates the caller's PUID. The core
+        // 0x8100c700 invalidates the callback even when it is running.
+        // run_callback keeps its own continuation until the guest returns.
+        auto& k=*kernel_objects;
+        auto cb=k.callbacks.find(int(r[0]));
+        if(cb==k.callbacks.end()||!k.thread_process.contains(cb->second.thread)||
+           k.thread_process.at(cb->second.thread)!=int(process_id(*this,c)))result=0xc00280a1u;
+        else k.callbacks.erase(cb);
     }
     else if(n=="sceKernelCheckCallback")check_callbacks(*this,c,-1,0);
     else if(n=="sceKernelCreateThreadForUser"){
@@ -5487,6 +5514,18 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             else{const auto size=std::min<std::size_t>(path.size()+1,0x20);std::memcpy(ptr(r[1],uint32_t(size),true),path.c_str(),size);}
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0x63fac2a9u&&n=="sceAppMgrGetProcessIdByAppIdForShell"){
+        // AppMgr 3.74 0x81032444 -> 0x81010474 checks Shell identity
+        // before resolving the full ID or negative selector via 0x81002ff8.
+        const auto& k=*kernel_objects;
+        if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
+        else if(auto slot=application_slot(*this,c,r[0])){
+            const auto pid=k.applications[*slot]->pid;
+            if(pid==-1)fault(r[15],im.nid,"AppMgr lookup of an unassigned PID requires the Sysmem syscall marker");
+            result=uint32_t(pid);
+        }
+        else result=0x80802012u;
+    }
     else if(im.library==0x8af17416u&&im.nid==0xda66ae0eu&&n=="_sceAppMgrGetRunningAppIdListForShell"){
         // AppMgr 3.74 0x81035fa0 copies the descriptor independently of the
         // count. 0x81011a50 tests process startup, not the foreground nibble.
@@ -6430,6 +6469,15 @@ static bool active_child_thread(const Machine& m,const Cpu& cpu){
 // child mapping before resuming. Module completion writes the status in
 // the requesting process before leaving the worker's mapping.
 static bool private_child_service(const Import& im){
+    // RegMgr reads the common console store. Its wrappers check the calling
+    // image's system capability and copy out only through the active mapping.
+    if(im.library==0xc436f916u)
+        return (im.nid==0x16ddf3dcu&&im.name=="sceRegMgrGetKeyInt")||
+               (im.nid==0xe188382fu&&im.name=="sceRegMgrGetKeyStr")||
+               (im.nid==0x5b161504u&&im.name=="sceRegMgrGetKeys")||
+               (im.nid==0x282027b7u&&im.name=="sceRegMgrIsBlueScreen");
+    if(im.library==0x23a10d9bu)
+        return im.nid==0xbec3f77au&&im.name=="sceRegMgrSrvGetRegion";
     // GXM's client mappings and callback thread follow the selected image.
     // VSH initialization and access to a published fence retain the original
     // per-caller permission and ownership checks.
@@ -6591,6 +6639,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
+               (im.nid==0xf42e27adu&&im.name=="_sceAppMgrSendNotificationRequest")||
                (im.nid==0x3eeec172u&&im.name=="_sceAppMgrReceiveEventNum")||
                (im.nid==0xa90546f4u&&im.name=="_sceAppMgrReceiveEvent")||
                (im.nid==0x37e94672u&&im.name=="_sceAppMgrGetRecommendedScreenOrientation")||
@@ -6634,6 +6683,7 @@ static bool private_child_service(const Import& im){
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
         return (im.nid==0xb19cf7e9u&&im.name=="sceKernelCreateCallback")||
+               (im.nid==0xd469676bu&&im.name=="sceKernelDeleteCallback")||
                (im.nid==0xe53e41f6u&&im.name=="sceKernelCheckCallback")||
                (im.nid==0xbd0139f2u&&im.name=="sceKernelChangeThreadPriority")||
                (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
@@ -6662,6 +6712,9 @@ static bool private_child_service(const Import& im){
                (im.nid==0x1a372ec8u&&im.name=="sceKernelUnlockMutex")||
                (im.nid==0x0e1cb9f6u&&im.name=="sceKernelOpenMsgPipe")||
                (im.nid==0xe6b761d1u&&im.name=="sceKernelSignalSema")||
+               (im.nid==0xcb78710du&&im.name=="sceKernelDeleteMutex")||
+               (im.nid==0xdb32948au&&im.name=="sceKernelDeleteSema")||
+               (im.nid==0xe78bccf7u&&im.name=="sceKernelDeleteMsgPipe")||
                (im.nid==0xa2d81f9eu&&im.name=="sceKernelCloseSema")||
                (im.nid==0x1305a065u&&im.name=="sceKernelCloseMsgPipe")||
                (im.nid==0xc0faf6a3u&&im.name=="sceKernelCreateThreadForUser")||

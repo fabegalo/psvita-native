@@ -40,6 +40,16 @@ static void check_client_callbacks(Machine& m,Cpu& child){
     check(child.r[15]==0x3121&&child.r[0]==1&&!k.callbacks.at(id).notify_count,"child returns from its hint");
     check(!invoke(0x3688,0xe23fad62,0x8068d61e,"sceHidKeyboardUnregisterEnumHintCallback",uint32_t(id))&&
           !k.callbacks.at(id).keyboard_enum_hint,"child releases its hint");
+    const auto release=[&](int uid){
+        return invoke(0x36e4,0x859a24b1,0xd469676b,"sceKernelDeleteCallback",uint32_t(uid));
+    };
+    const int foreign=m.next_id++;
+    k.callbacks.emplace(foreign,KernelObjects::Callback{"other",0x3001,0,1});
+    check(release(foreign)==0xc00280a1u&&k.callbacks.contains(foreign),"child cannot delete Shell callback");
+    k.callbacks.erase(foreign);
+    check(!subscribe()&&k.callbacks.at(id).notify_count==1&&!release(id)&&!k.callbacks.contains(id)&&
+          release(id)==0xc00280a1u,"callback deletion discards pending notifications and invalidates the UID");
+    check(!invoke(0x3684,0x859a24b1,0xe53e41f6,"sceKernelCheckCallback",0),"deleted callback is not dispatched");
 }
 #ifdef _WIN32
 static void check_audio_ports(Machine& m,int pid){
@@ -295,6 +305,28 @@ static void check_gxm_switch(Machine& m,int pid){
               m.read(0x1950,4)==0x20000004&&m.read(0x1954,4)==0xffffffff&&
               !receive(0x36d0)&&!m.read(0x1950,4)&&receive(0x36d4)==0x80802020u&&
               k.shell_events==shell_queue,"client consumes its launch notification exactly once, independently of Shell");
+        m.imports.emplace(0x36d8,Import{0x36d8,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
+        m.imports.emplace(0x36dc,Import{0x36dc,0xc436f916,0xd72ea399,"sceRegMgrSetKeyInt"});
+        std::memcpy(m.ptr(0x1960,15),"/CONFIG/SYSTEM",15);
+        std::memcpy(m.ptr(0x1970,11),"initialize",11);
+        k.registry["/CONFIG/SYSTEM/initialize"]=7;
+        k.registry_attributes["/CONFIG/SYSTEM/initialize"]={32,1};
+        auto registry=[&](uint32_t address){
+            child.r[15]=address;child.r[0]=0x1960;child.r[1]=0x1970;child.r[2]=0x1980;
+            check(m.service(child),"client registry call");return child.r[0];
+        };
+        m.write(0x1980,42,4);permission=0;
+        check(registry(0x36d8)==0x80010058u&&m.read(0x1980,4)==42,"client does not inherit Shell registry rights");
+        permission=0x40;
+        check(!registry(0x36d8)&&m.read(0x1980,4)==7,"system client reads console setting into its own image");
+        bool rejected=false;try{registry(0x36dc);}catch(const Fault&){rejected=true;}
+        check(rejected&&k.registry.at("/CONFIG/SYSTEM/initialize")==7,"registry reads do not grant writes");
+        m.imports.emplace(0x36e0,Import{0x36e0,0x8af17416,0xf42e27ad,"_sceAppMgrSendNotificationRequest"});
+        k.registry["/CONFIG/SHELL/trc_check_notify"]=1;
+        m.write(0x1990,0,4);m.write(0x19cc,0x31415926,4);
+        child.r[15]=0x36e0;child.r[0]=0x1990;child.r[1]=1;
+        check(m.service(child)&&!child.r[0]&&k.notification_requests.size()==1&&
+              k.notification_requests.front().back()==0x31415926,"child submits its own notification payload to Shell");
         permission=previous;
         m.imports.emplace(0x3634,Import{0x3634,0xd197e3c7,0x15f81e8c,"sceCtrlPeekBufferPositive2"});
         child.r[15]=0x3634;child.r[0]=0;child.r[1]=0x18c0;child.r[2]=1;
@@ -439,6 +471,30 @@ static void check_gxm_switch(Machine& m,int pid){
     check(m.gxm.displayed==1&&!m.gxm.display_busy,"shared display counter, separate queues");
 }
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
+    {
+        Machine m;auto& k=*m.kernel_objects;
+        m.threads.try_emplace(1);k.processes.try_emplace(2);
+        constexpr uint32_t timeout=0x1800;
+        m.map(0x1000,4096,6);
+        KernelObjects::Callback callback{"display",0x2101,0,1};
+        m.microseconds=2000;
+        for(bool pipe:{false,true}){
+            m.write(timeout,500,4);m.threads.at(1).state=Thread::waiting;
+            if(pipe){
+                auto& wait=k.pipe_receivers[1];
+                wait.callbacks=true;wait.timeout_address=timeout;wait.deadline=2380;
+            }else k.sema_waiters[1]={1,1,true,false,0,timeout,2380};
+            {
+                ProcessMemoryScope child(m,2);
+                if(!pipe)m.map(0x1000,4096,6);
+                m.write(timeout,0x55667788,4);
+                notify_callback(m,callback,2,0xffffffffu,1);
+                check(m.read(timeout,4)==0x55667788&&k.memory_process==2,"notifier's storage is unchanged");
+            }
+            check(m.read(timeout,4)==380&&m.threads.at(1).state==Thread::ready,
+                  "cross-process callback writes remaining time in the waiting process");
+        }
+    }
     {
         Machine console;auto& kernel=*console.kernel_objects;
         kernel.processes.try_emplace(2);kernel.processes.try_emplace(3);
@@ -1158,6 +1214,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[0]==k.display_owner[1],
                       "activation retains the shell overlay on each head");
                 m.current=1;
+                m.imports.emplace(0x34b8,Import{0x34b8,0x8af17416,0x63fac2a9,"sceAppMgrGetProcessIdByAppIdForShell"});
+                const auto lookup_pid=[&](int app){
+                    c.r[15]=0x34b8;c.r[0]=uint32_t(app);check(m.service(c),"Shell process lookup");return c.r[0];
+                };
+                check(lookup_pid(-2)==1&&lookup_pid(-4)==uint32_t(pid)&&lookup_pid(0x1004)==uint32_t(pid),
+                      "process lookup resolves the caller, active application and exact application ID");
+                check(lookup_pid(0x2004)==0x80802012u&&lookup_pid(-1)==0x80802012u,
+                      "stale IDs and absent selectors have no PID");
+                m.current=process.main_thread;
+                check(lookup_pid(0x1004)==0x8080201fu,"only Shell can query application PIDs");
+                m.current=1;
                 m.imports.emplace(0x30f4,Import{0x30f4,0x8af17416,0xda66ae0e,"_sceAppMgrGetRunningAppIdListForShell"});
                 auto list=[&](uint32_t limit,uint32_t bytes,uint32_t output=0x1b00){
                     m.write(0x1bf0,bytes,4);c.r[0]=output;c.r[1]=limit;c.r[2]=0x1bf0;c.r[15]=0x30f4;
@@ -1247,8 +1314,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           "a foreign mutex UID cannot back a Shell condition variable");
                     m.imports.emplace(0x30b8,Import{0x30b8,0x859a24b1,0xcb78710d,"sceKernelDeleteMutex"});
                     c.r[15]=0x30b8;c.r[0]=uint32_t(mutex);
-                    denied=false;try{m.service(c);}catch(const Fault&){denied=true;}
-                    check(denied&&m.mutexes.contains(mutex),"a foreign mutex UID cannot be deleted");
+                    check(m.service(c)&&c.r[0]==0xc0028141u&&m.mutexes.contains(mutex),"a foreign mutex UID cannot be deleted");
                     auto& shell=m.threads.at(1).cpu;
                     auto& worker=m.threads.at(process.main_thread).cpu;
                     m.load_exclusive(shell,0x5000,4);
@@ -1351,6 +1417,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         m.write(0x1800,0,4);
                         check(!vector(0x34a4)&&!k.message_pipes.at(pipe).used&&m.read(0x1800,4)==0xccddaabb,
                               "blocking child receive consumes the complete vector without sleeping");
+                    }
+                    m.current=1;
+                    m.imports.emplace(0x34a8,Import{0x34a8,0x859a24b1,0x1305a065,"sceKernelCloseMsgPipe"});
+                    c.r[15]=0x34a8;c.r[0]=opened_pipe;
+                    check(m.service(c)&&!c.r[0]&&!k.message_pipes.at(pipe).opens,"Shell closes the last pipe reference");
+                    m.current=process.main_thread;
+                    {
+                        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        m.imports.emplace(0x34ac,Import{0x34ac,0x859a24b1,0xdb32948a,"sceKernelDeleteSema"});
+                        m.imports.emplace(0x34b0,Import{0x34b0,0x859a24b1,0xe78bccf7,"sceKernelDeleteMsgPipe"});
+                        m.imports.emplace(0x34b4,Import{0x34b4,0x859a24b1,0xcb78710d,"sceKernelDeleteMutex"});
+                        worker.r[15]=0x34b4;worker.r[0]=uint32_t(mutex);
+                        check(m.service(worker)&&!worker.r[0]&&!m.mutexes.contains(mutex),"client releases its private mutex");
+                        worker.r[15]=0x34ac;worker.r[0]=uint32_t(sema);
+                        check(m.service(worker)&&!worker.r[0]&&!m.semaphores.contains(sema)&&
+                              !k.semaphore_creators.contains(sema),"client releases its semaphore");
+                        const auto bytes=k.pipe_bytes-uint32_t(k.message_pipes.at(pipe).buffer.size());
+                        worker.r[15]=0x34b0;worker.r[0]=uint32_t(pipe);
+                        check(m.service(worker)&&!worker.r[0]&&!k.message_pipes.contains(pipe)&&k.pipe_bytes==bytes,
+                              "client releases its pipe and restores the buffer budget");
                     }
                     m.current=1;
 #ifdef _WIN32

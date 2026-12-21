@@ -6300,10 +6300,42 @@ static bool private_child_service(const Import& im){
                (im.nid==0x9b8fc52fu&&im.name=="sceGxmVshSyncObjectDestroy")||
                (im.nid==0xad3fe572u&&im.name=="sceGxmVshSyncObjectOpen")||
                (im.nid==0xbeb4f93du&&im.name=="sceGxmVshSyncObjectClose");
+    // libgxm's internal and public target entry points share the size
+    // calculation and validate any supplied block against the active PID.
+    if(im.library==0x3fe654e6u)
+        return (im.nid==0x4dd98588u&&im.name=="sceGxmGetRenderTargetMemSizeInternal")||
+               (im.nid==0xc8a0f04eu&&im.name=="sceGxmCreateRenderTargetInternal");
     if(im.library==0xf76b66bdu)
         return (im.nid==0x6a6013e1u&&im.name=="sceGxmSyncObjectCreate")||
                (im.nid==0x889ae88cu&&im.name=="sceGxmSyncObjectDestroy")||
                (im.nid==0x8bde825au&&im.name=="sceGxmGetNotificationRegion")||
+               // Immediate context buffers, shader patcher objects and
+               // their allocators use the current image's mappings.
+               (im.nid==0xe84ce5b4u&&im.name=="sceGxmCreateContext")||
+               (im.nid==0xeddc5fb2u&&im.name=="sceGxmDestroyContext")||
+               (im.nid==0x05032658u&&im.name=="sceGxmShaderPatcherCreate")||
+               (im.nid==0xeaa5b100u&&im.name=="sceGxmShaderPatcherDestroy")||
+               (im.nid==0x2b528462u&&im.name=="sceGxmShaderPatcherRegisterProgram")||
+               (im.nid==0xf103af8au&&im.name=="sceGxmShaderPatcherUnregisterProgram")||
+               (im.nid==0xa949a803u&&im.name=="sceGxmShaderPatcherGetProgramFromId")||
+               (im.nid==0xb7bba6d5u&&im.name=="sceGxmShaderPatcherCreateVertexProgram")||
+               (im.nid==0x4ed2e49du&&im.name=="sceGxmShaderPatcherCreateFragmentProgram")||
+               (im.nid==0xac1ff2dau&&im.name=="sceGxmShaderPatcherReleaseVertexProgram")||
+               (im.nid==0xbe2743d1u&&im.name=="sceGxmShaderPatcherReleaseFragmentProgram")||
+               (im.nid==0x1997dc17u&&im.name=="sceGxmProgramParameterGetCategory")||
+               (im.nid==0x277794c4u&&im.name=="sceGxmProgramFindParameterByName")||
+               (im.nid==0x5c79d59au&&im.name=="sceGxmProgramParameterGetResourceIndex")||
+               (im.nid==0x633caa54u&&im.name=="sceGxmProgramFindParameterBySemantic")||
+               (im.nid==0x65dd0c84u&&im.name=="sceGxmSetUniformDataF")||
+               (im.nid==0xa4297e57u&&im.name=="sceGxmProgramIsNativeColorUsed")||
+               (im.nid==0xbc52320eu&&im.name=="sceGxmVertexProgramGetProgram")||
+               (im.nid==0x207af96bu&&im.name=="sceGxmCreateRenderTarget")||
+               (im.nid==0x0b94c50au&&im.name=="sceGxmDestroyRenderTarget")||
+               (im.nid==0x49553737u&&im.name=="sceGxmRenderTargetGetDriverMemBlock")||
+               (im.nid==0xed0f6e25u&&im.name=="sceGxmColorSurfaceInit")||
+               (im.nid==0x86456f7bu&&im.name=="sceGxmColorSurfaceSetClip")||
+               (im.nid==0xca9d41d1u&&im.name=="sceGxmDepthStencilSurfaceInit")||
+               (im.nid==0xa41db0d6u&&im.name=="sceGxmDepthStencilSurfaceInitDisabled")||
                // The texture descriptor and all stack arguments belong
                // to the selected client. These calls never queue a draw.
                (im.nid==0x4811aecbu&&im.name=="sceGxmTextureInitLinear")||
@@ -6501,12 +6533,14 @@ void Machine::dispatch(Cpu& c,unsigned budget){
     while(budget&&running){
     if(threads.contains(current)&&threads.at(current).state!=Thread::ready)return;
     if(kernel_objects->memory_process!=1&&
-       (c.r[15]==0xfffffffdu||c.r[15]==guest_return_address||
+       (c.r[15]==0xfffffffdu||
         (c.r[15]==host_thread_address&&current!=gxm.display_thread)))
         fault(c.r[15],c.r[0],"preload thread return or callback is not audited");
     if(c.r[15]==0xfffffffdu&&threads.contains(current)){
         complete_thread(*this,current,int(c.r[0]));return;
     }
+    // The active child check above binds both the CPU and its thread UID
+    // to the selected image. Only that thread may resume its allocator.
     if(c.r[15]==guest_return_address){
         auto frame=guest_frames.find(current);
         if(frame==guest_frames.end())fault(c.r[15],0,"guest returned to the HLE callback address without a pending service");

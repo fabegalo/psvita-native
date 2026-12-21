@@ -75,6 +75,57 @@ static void check_gxm_switch(Machine& m,int pid){
             child.r[15]=0x35e0;child.r[0]=block;
             check(m.service(child)&&!child.r[0]&&m.blocks.size()==before,"unmapped client surface is released");
         }
+        m.map(0x30000,0x16000,6);
+        check(!client(child,0x3600,0xc61e34fc,"sceGxmMapMemory",0x30000,0x11000,1)&&
+              !client(child,0x3604,0x008402c6,"sceGxmMapFragmentUsseMemory",0x41000,4096,0x43028),
+              "map context queues in the child");
+        const uint32_t params[]={0x44000,2048,0x30000,4096,0x31000,32768,0x39000,32768,0x41000,4096};
+        for(unsigned i=0;i<std::size(params);i++)m.write(0x43000+i*4,params[i],4);
+        check(!client(child,0x3608,0xe84ce5b4,"sceGxmCreateContext",0x43000,0x43030)&&
+              m.read(0x43030,4)==0x44000&&m.gxm.contexts.contains(0x44000),"client owns immediate context");
+
+        m.write(0x43208,0x80,4);m.write(0x43224,1,4);m.write(0x43228,0x18,4);
+        m.write(0x43244,0x010b0000,4);m.write(0x4324c,12,4);
+        check(!client(child,0x3614,0x633caa54,"sceGxmProgramFindParameterBySemantic",0x43200,11,0)&&
+              client(child,0x3614,0x633caa54,"sceGxmProgramFindParameterBySemantic",0x43200,11,1)==0x43240&&
+              client(child,0x3618,0x5c79d59a,"sceGxmProgramParameterGetResourceIndex",0x43240)==12,
+              "GXP metadata lookup checks the semantic index in the selected image");
+
+        child.r[13]=0x43300;child.r[3]=0;
+        const uint32_t color[]={0,64,64,64,0x30000};
+        for(unsigned i=0;i<std::size(color);i++)m.write(child.r[13]+i*4,color[i],4);
+        check(!client(child,0x361c,0xed0f6e25,"sceGxmColorSurfaceInit",0x43340)&&
+              m.read(0x43348,4)==0x30000&&m.read(0x43358,4)==(63|(63<<12)),
+              "child surface uses its own stride and color data");
+        child.r[13]=sp;
+        m.write(0x43404,64|(64<<16),4);m.write(0x43408,1,4);m.write(0x43410,0xffffffff,4);
+        check(!client(child,0x3620,0x207af96b,"sceGxmCreateRenderTarget",0x43400,0x43414)&&
+              m.gxm.render_targets.contains(m.read(0x43414,4)),"render target is registered in the client");
+
+        // Force a switch while the shader patcher's allocator is running.
+        for(auto offset:{4,8,12,16,28,32,48,52})m.write(0x43100+offset,0x3001,4);
+        child.r[14]=0x3121;
+        client(child,0x360c,0x05032658,"sceGxmShaderPatcherCreate",0x43100,0x43148);
+        check(child.r[14]==Machine::guest_return_address&&child.r[15]==0x3001&&child.r[1]==0xb8,
+              "patcher requests its object from the child allocator");
+    }
+    m.current=1;
+    check(m.gxm.contexts.empty()&&m.gxm.render_targets.empty(),"Shell cannot see the client context or target");
+    const auto saved=root.r;const auto prev=m.running;m.running=true;
+    root.r[15]=Machine::guest_return_address;
+    bool rejected=false;try{m.dispatch(root,1);}catch(const Fault&){rejected=true;}
+    check(rejected,"another thread cannot resume the client allocator");
+    root.r=saved;
+    m.current=process.main_thread;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        child.r[0]=0x45000;child.r[15]=Machine::guest_return_address;m.dispatch(child,1);m.running=prev;
+        check(child.r[15]==0x3121&&!child.r[0]&&m.read(0x43148,4)==0x45000&&m.read(0x45004,4)==0x3001,
+              "client patcher resumes on its original thread and mapping");
+        check(!client(child,0x3624,0x0b94c50a,"sceGxmDestroyRenderTarget",m.read(0x43414,4))&&
+              m.gxm.render_targets.empty(),"client releases its render target");
+        check(!client(child,0x3610,0xeddc5fb2,"sceGxmDestroyContext",0x44000)&&m.gxm.contexts.empty(),
+              "client releases its immediate context");
         child_fence=fence(child);display=m.gxm.display_thread;
         check(k.thread_process.at(display)==pid&&shell_fence!=child_fence&&
               !k.can_use_sync(m.current,shell_fence)&&!m.gxm.sync_objects.contains(shell_fence),

@@ -38,6 +38,7 @@ static void check_gxm_switch(Machine& m,int pid){
     };
     check(!init(root,0),"Shell GXM initialization");
     const auto shell_fence=fence(root);
+    m.write(0x1840,0x87654321,4);
     m.gxm.blocked.push_back({{},"offline"});
     m.gxm.shaders.push_back({});
     m.gxm.draws=5;
@@ -50,6 +51,30 @@ static void check_gxm_switch(Machine& m,int pid){
         bool denied=false;try{m.allocate_cdram(128*1024*1024);}catch(const Fault&){denied=true;}
         check(denied,"the Shell allocation counts against physical CDRAM");
         check(!init(child,0x3001)&&init(child,0x3001)==0x805b0001,"duplicate state is image-local");
+        const auto sp=child.r[13];child.r[13]=0x1860;child.r[3]=8;
+        m.write(0x1860,4,4);m.write(0x1864,1,4);
+        check(!client(child,0x35d0,0x4811aecb,"sceGxmTextureInitLinear",0x1840,0x1900,0x5000)&&
+              !client(child,0x35d4,0x416764e3,"sceGxmTextureSetMinFilter",0x1840,1)&&
+              client(child,0x35d8,0x126a3eb3,"sceGxmTextureGetWidth",0x1840)==8&&
+              client(child,0x35dc,0x5420a086,"sceGxmTextureGetHeight",0x1840)==4,
+              "the active client initializes a texture from its own stack");
+        child.r[13]=sp;
+        m.imports.emplace(0x35e0,Import{0x35e0,0x37fe725a,0xa91e15ee,"sceKernelFreeMemBlock"});
+        for(const auto type:{0x0c208060u,0x09408060u}){
+            const auto before=m.blocks.size();
+            child.r[15]=0x3294;child.r[0]=0;child.r[1]=type;child.r[2]=0x100000;child.r[3]=0;
+            check(m.service(child)&&m.blocks.size()==before+1,"private client surface allocation");
+            const auto block=child.r[0],base=m.blocks.at(int(block)).first;
+            check(!(base&0x3ffff)&&(base>=0xa0000000)==(type==0x09408060u)&&
+                  !client(child,0x35e4,0xc61e34fc,"sceGxmMapMemory",base,0x100000,3)&&m.gxm.mapped(base,0x100000,3),
+                  "the active client maps its own surface");
+            child.r[15]=0x35e0;child.r[0]=block;
+            bool pinned=false;try{m.service(child);}catch(const Fault&){pinned=true;}
+            check(pinned&&m.blocks.contains(int(block)),"the GPU pin prevents premature release");
+            check(!client(child,0x35e8,0x828c68e8,"sceGxmUnmapMemory",base),"client unmaps its own surface");
+            child.r[15]=0x35e0;child.r[0]=block;
+            check(m.service(child)&&!child.r[0]&&m.blocks.size()==before,"unmapped client surface is released");
+        }
         child_fence=fence(child);display=m.gxm.display_thread;
         check(k.thread_process.at(display)==pid&&shell_fence!=child_fence&&
               !k.can_use_sync(m.current,shell_fence)&&!m.gxm.sync_objects.contains(shell_fence),
@@ -59,6 +84,7 @@ static void check_gxm_switch(Machine& m,int pid){
               "the child queues a display callback");
     }
     m.current=1;
+    check(m.read(0x1840,4)==0x87654321,"the child texture does not overwrite the same VA in Shell");
     check(!m.gxm.display_thread&&m.gxm.display_queue.empty()&&m.gxm.sync_objects.contains(shell_fence)&&
           !k.can_use_sync(1,child_fence),"Shell has its own client and queue");
     m.current=display;
@@ -498,6 +524,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                             check(k.processes.at(k.memory_process).ordinary_threads.contains(machine.current)&&
                                   machine.threads.at(machine.current).stack_size==4096&&!cpu.r[0]&&!cpu.r[1],
                                   "ordinary user worker starts with its own page and no arguments");
+                            machine.imports.emplace(0x35f0,Import{0x35f0,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"});
+                            auto change=[&](int id,uint32_t priority){
+                                cpu.r[15]=0x35f0;cpu.r[0]=uint32_t(id);cpu.r[1]=priority;
+                                check(machine.service(cpu),"change ordinary worker priority");return cpu.r[0];
+                            };
+                            const auto& thread=machine.threads.at(machine.current);
+                            check(change(1,0x100000f6)==0xc0028021u&&change(0,0x10000120)==0x80028023u,
+                                  "a child must address a local thread with a legal relative value");
+                            check(!change(machine.current,0x100000f6)&&thread.priority==0x96&&
+                                  !change(0,0x100000e0)&&thread.priority==0x80,
+                                  "ordinary full-game workers use the game priority base for explicit and current UID");
                             cpu.r[0]=0x1400;cpu.r[1]=1;cpu.r[2]=0;cpu.r[15]=0x3434;
                             check(machine.service(cpu)&&!cpu.r[0],"user thread locks child work area");
                             cpu.r[0]=0x1c00;cpu.r[1]=0;cpu.r[15]=0x3438;
@@ -980,6 +1017,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     }
                     m.current=1;
                     check_gxm_switch(m,pid);
+                    const int ordinary=*process.ordinary_threads.begin();
+                    const int prior=m.threads.at(ordinary).priority;
+                    const Import change_priority{0x35f0,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"};
+                    m.imports.emplace(0x35f0,change_priority);
+                    c.r[15]=0x35f0;c.r[0]=uint32_t(ordinary);c.r[1]=0x100000f6;
+                    check(m.service(c)&&c.r[0]==0xc0028021u&&m.threads.at(ordinary).priority==prior,
+                          "Shell cannot reprioritize a private child thread");
                     int font=0;
                     m.current=process.main_thread;
                     {
@@ -1006,6 +1050,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     m.current=process.main_thread;
                     {
                         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                        m.imports.emplace(0x35c0,Import{0x35c0,0xf2ff276e,0x1d2988f1,"_sceIoIoctl"});
+                        worker.r[15]=0x35c0;worker.r[0]=uint32_t(font);worker.r[1]=0x1001;worker.r[2]=0x1880;worker.r[3]=0x18a0;
+                        std::memset(m.ptr(0x1880,48,true),0,48);m.write(0x18a0,28,4);
+                        check(m.service(worker)&&worker.r[0]==0x80010069u&&k.asset_handles.at(font).position==2,
+                              "the child sees the installed system file without a buffer cache");
                         m.imports.emplace(0x35bc,Import{0x35bc,0xf2ff276e,0xc70b8886,"sceIoClose"});
                         worker.r[15]=0x35bc;worker.r[0]=uint32_t(font);
                         check(m.service(worker)&&!worker.r[0]&&!k.asset_handles.contains(font),

@@ -3460,9 +3460,15 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         auto thread=threads.find(id);
         if(!r[1])fault(r[15],im.nid,"changing to the thread's initial priority (0) is not implemented");
         else if(r[1]&0x10000000u&&r[1]-0x100000e0u>0x3fu)result=0x80028023u;
-        else if(r[0]&&(thread==threads.end()||!kernel_objects->thread_process.count(id)))result=0xc0028021u;
+        else if(r[0]&&(thread==threads.end()||!kernel_objects->thread_process.contains(id)||
+                       kernel_objects->thread_process.at(id)!=int(process_id(*this,c))))result=0xc0028021u;
         else if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
-        else if(process_budget==ProcessBudget::full_game&&r[1]&0x10000000u)fault(r[15],im.nid,"full-game relative priorities depend on thread flags at +0xd0/+0xe8 that are not modelled");
+        // ThreadMgr 3.74 0x81006494..64be sets bit 14 at +0xd0
+        // for dialog-stack workers. With a normal user stack that bit
+        // is clear, so 0x81003e08 takes 0x81003f2c without reading +0xe8.
+        else if(process_budget==ProcessBudget::full_game&&(r[1]&0x10000000u)&&
+                !kernel_objects->processes.at(kernel_objects->memory_process).ordinary_threads.contains(id))
+            fault(r[15],im.nid,"full-game relative priority outside an ordinary user thread");
         else if(const uint32_t priority=user_priority(process_budget,r[1]);!priority)result=0x80028023u;
         else{
             // 0x81003e78: moving a thread into or out of the 128-251 band takes a
@@ -6298,6 +6304,22 @@ static bool private_child_service(const Import& im){
         return (im.nid==0x6a6013e1u&&im.name=="sceGxmSyncObjectCreate")||
                (im.nid==0x889ae88cu&&im.name=="sceGxmSyncObjectDestroy")||
                (im.nid==0x8bde825au&&im.name=="sceGxmGetNotificationRegion")||
+               // The texture descriptor and all stack arguments belong
+               // to the selected client. These calls never queue a draw.
+               (im.nid==0x4811aecbu&&im.name=="sceGxmTextureInitLinear")||
+               (im.nid==0x6679bef0u&&im.name=="sceGxmTextureInitLinearStrided")||
+               (im.nid==0x126a3eb3u&&im.name=="sceGxmTextureGetWidth")||
+               (im.nid==0x5420a086u&&im.name=="sceGxmTextureGetHeight")||
+               (im.nid==0xe868d2b3u&&im.name=="sceGxmTextureGetFormat")||
+               (im.nid==0xf65d4917u&&im.name=="sceGxmTextureGetType")||
+               (im.nid==0xf7b7b1e4u&&im.name=="sceGxmTextureGetMipmapCount")||
+               (im.nid==0x126cdaa3u&&im.name=="sceGxmTextureSetVAddrMode")||
+               (im.nid==0x4281763eu&&im.name=="sceGxmTextureSetUAddrMode")||
+               (im.nid==0x1ca9fe0bu&&im.name=="sceGxmTextureSetMipFilter")||
+               (im.nid==0x416764e3u&&im.name=="sceGxmTextureSetMinFilter")||
+               (im.nid==0xfa695fd7u&&im.name=="sceGxmTextureSetMagFilter")||
+               (im.nid==0xb65ee6f7u&&im.name=="sceGxmTextureSetLodBias")||
+               (im.nid==0xdd6aabfau&&im.name=="sceGxmTextureSetPalette")||
                (im.nid==0xec5c26b5u&&im.name=="sceGxmDisplayQueueAddEntry")||
                (im.nid==0xb98c5b0du&&im.name=="sceGxmDisplayQueueFinish")||
                (im.nid==0xc61e34fcu&&im.name=="sceGxmMapMemory")||
@@ -6316,6 +6338,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x539fd5c4u&&im.name=="_sceIoPread")||
                (im.nid==0xa604764au&&im.name=="_sceIoLseek")||
                (im.nid==0xe6c53567u&&im.name=="_sceIoGetstatByFd")||
+               (im.nid==0x1d2988f1u&&im.name=="_sceIoIoctl")||
                (im.nid==0xc70b8886u&&im.name=="sceIoClose");
     // D36 resolves descriptors against the caller's process node and
     // keeps the loopback interface in the console's SceNetPs instance.
@@ -6355,6 +6378,7 @@ static bool private_child_service(const Import& im){
         return (im.nid==0xa2cb322fu&&im.name=="sceKernelGetModelForCDialog")||
                (im.nid==0x832b4a65u&&im.name=="sceKernelGetSubbudgetInfo")||
                (im.nid==0xb9d5ebdeu&&im.name=="sceKernelAllocMemBlock")||
+               (im.nid==0xa91e15eeu&&im.name=="sceKernelFreeMemBlock")||
                (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
     if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
@@ -6368,7 +6392,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xef34ca42u&&im.name=="_sceAppMgrAppParamGetString");
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
-        return (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
+        return (im.nid==0xbd0139f2u&&im.name=="sceKernelChangeThreadPriority")||
+               (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
                (im.nid==0x940b9ebeu&&im.name=="_sceKernelCreateLwCond")||
                (im.nid==0x75fcf058u&&im.name=="_sceKernelDeleteLwCond")||
@@ -6415,9 +6440,11 @@ bool Machine::service_call(Cpu& c){
         // The libnet bootstrap seed is a synchronous copy into the active
         // image. Other controls can register callbacks or affect the stack.
         if(n=="sceNetSyscallControl"&&r[1]!=0x14)fault(r[15],r[1],"child network control is not audited");
-        // Plain USER_MAIN_RW comes from the active image's private block
-        // table. A publication or a CDRAM reservation is a different path.
-        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&(r[1]!=0x0c20d060u||r[3]))
+        // PAF allocates private USER_MAIN_NC_RW texture memory. Both main
+        // types map the same backing to CPU and software GPU. Private CDRAM
+        // is charged to the console budget, publication needs separate review.
+        if(n=="sceKernelAllocMemBlock"&&r[1]!=0x0e20d060u&&
+           (r[3]||(r[1]!=0x0c20d060u&&r[1]!=0x0c208060u&&r[1]!=0x09408060u)))
             fault(r[15],im.nid,"unverified child memory partition or options");
         if(n=="_sceKernelLockMutex"||n=="sceKernelUnlockMutex"){
             // ShellSvc serializes private objects. A contended lock can

@@ -66,6 +66,34 @@ uint32_t usse_fmad_f32(uint32_t a,uint32_t b,uint32_t c) {
     return result;
 }
 
+// VDP: products of finite F32 values are exact in double; their sum rounds there
+// and once more to F32. shortcut: SGX dot-product rounding is not hardware-verified;
+// denormal, infinite and NaN operands, overflow and denormal results stop.
+uint32_t usse_dot_f32(unsigned n,uint32_t a0,uint32_t b0,uint32_t a1,uint32_t b1,uint32_t a2,uint32_t b2,uint32_t a3,uint32_t b3) {
+    const uint32_t terms[8]={a0,b0,a1,b1,a2,b2,a3,b3};
+    double sum=0;
+    for(unsigned i=0;i<2*n;i+=2){
+        if(unverified_f32(terms[i])||unverified_f32(terms[i+1]))
+            throw Fault("USSE F32 dot product of denormal, infinite or NaN operands is unverified");
+        sum+=double(std::bit_cast<float>(terms[i]))*double(std::bit_cast<float>(terms[i+1]));
+    }
+    const uint32_t result=std::bit_cast<uint32_t>(float(sum));
+    if(unverified_f32(result))throw Fault("USSE F32 dot product overflow or denormal result is unverified");
+    return result;
+}
+// VCOMP RCP and RSQ, evaluated in double and rounded to F32. shortcut: the SGX complex unit's
+// precision is not hardware-verified; zero, negative RSQ inputs and special values stop.
+uint32_t usse_rcp_f32(uint32_t bits) {
+    if(unverified_f32(bits)||!(bits&0x7fffffffu))throw Fault("USSE RCP of zero, denormal, infinite or NaN values is unverified");
+    const uint32_t result=std::bit_cast<uint32_t>(float(1.0/double(std::bit_cast<float>(bits))));
+    if(unverified_f32(result))throw Fault("USSE RCP overflow or denormal result is unverified");
+    return result;
+}
+uint32_t usse_rsq_f32(uint32_t bits) {
+    if(unverified_f32(bits)||!(bits&0x7fffffffu)||bits>>31)
+        throw Fault("USSE RSQ of zero, negative, denormal, infinite or NaN values is unverified");
+    return std::bit_cast<uint32_t>(float(1.0/std::sqrt(double(std::bit_cast<float>(bits)))));
+}
 // VPCK F32 to F32 keeps the value. shortcut: denormal, infinite and NaN handling is unverified.
 uint32_t usse_move_f32(uint32_t bits) {
     if(unverified_f32(bits))throw Fault("USSE VPCK F32 move of denormal, infinite or NaN values is unverified");

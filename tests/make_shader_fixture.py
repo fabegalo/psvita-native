@@ -96,6 +96,63 @@ def dependent():
     return bytes(data)
 
 
+def tables(data, uniforms, updates=(), literals=(), units=0, containers=()):
+    """Append the SA update program, literal, dependent sampler and container tables."""
+    data = bytearray(data)
+    struct.pack_into('<I', data, 0x64, uniforms)
+    struct.pack_into('<I', data, 0x1c, units)
+    if updates:
+        struct.pack_into('<II', data, 0x44, len(updates), len(data) - 0x48)
+        data += struct.pack(f'<{len(updates)}Q', *updates)
+    if literals:
+        struct.pack_into('<II', data, 0x70, len(literals), len(data) - 0x74)
+        for offset, value in literals:
+            data += struct.pack('<If', offset, value)
+    if units:
+        struct.pack_into('<II', data, 0x80, 4, len(data) - 0x84)
+        data += b''.join(struct.pack('<HH', i, i) for i in range(4))
+    struct.pack_into('<II', data, 0x90, len(containers), len(data) - 0x94)
+    data += b''.join(struct.pack('<4H', *entry) for entry in containers)
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data)
+
+
+def vcomp(operation, dest, src1, mask, component=0):
+    """VCOMP RCP (0) or RSQ (1) on F32; dest/src1 are (bank select, pair number)."""
+    return (0b00110 << 59 | 1 << 55 | operation << 41 | component << 35 | dest[0] << 32 | src1[0] << 30 |
+            dest[1] << 21 | src1[1] << 7 | mask)
+
+
+def vbw(operation, dest, src1, immediate, rotate=0, op2=0):
+    """VBW with an immediate src2; dest/src1 are (bank select, register)."""
+    return (0b01 << 62 | operation << 59 | 1 << 55 | 1 << 48 | rotate << 38 | op2 << 35 | dest[0] << 32 |
+            src1[0] << 30 | 2 << 28 | dest[1] << 21 | (immediate >> 7 & 127) << 14 | src1[1] << 7 |
+            (immediate & 127))
+
+
+def updated():
+    """SA update program over default uniforms SA0-3 and literals SA4/5 = (4, 0.5):
+    SA2 = RSQ(SA4), SA1 = RCP(SA5), SA3 ^= sign. Then i0 = SA0-3,
+    o0 = VDP3(PA0-2, i0.xyz) and o1 = SA3 | 0."""
+    pa, sa, out = 2, 3, 1
+    updates = [vcomp(1, (pa, 1), (pa, 2), 1), vcomp(0, (pa, 0), (pa, 2), 0b10, component=1),
+               vbw(3, (pa, 3), (pa, 3), 1, rotate=31)]
+    copy = 0x38800d0000000000 | (4 << 35) | (sa << 30) | (15 << 24) | (60 << 18)
+    vdp = 0b00011 << 59 | 1 << 55 | 1 << 39 | out << 32 | pa << 30 | 4 << 18 | 2 << 12 | 1 << 9
+    copy_sign = vbw(2, (out, 1), (sa, 3), 0, op2=1)
+    data = fixture(0x190000, 4, 6, 4, [PHASE, copy, vdp, copy_sign, EMIT])
+    return tables(data, 4, updates, [(0, 4.0), (1, 0.5)], containers=[(14, 0, 0, 4), (19, 0, 4, 2)])
+
+
+def vertex_texture():
+    """Position as in the COLOR0 example; COLOR0 = vertex SMP of unit 0 at SA0/1 (LOD SA0)."""
+    smp = 0xe000c600c0000000 | (1 << 50) | (1 << 34) | (3 << 28) | (2 << 7)
+    move = 0x3880050000000000 | (4 << 35) | (1 << 32) | (3 << 24)
+    words = [PHASE, 0x08a5118590040001, 0x0883118190568001, smp, 0xf920000000000000,
+             move | 2 << 18, move | 3 << 18 | 1 << 6, EMIT]
+    return tables(fixture(0x190004, 4, 8, 8, words), 4, units=2, containers=[(14, 0, 0, 4), (19, 0, 4, 4)])
+
+
 def textured():
     """A non-dependent TEXCOORD0.xy query of unit 0 stored as F16x4 in PA0-PA1, then
     PA = SA (F16x4 color) * PA with V16NMAD."""
@@ -221,6 +278,8 @@ if __name__ == '__main__':
                     vnmad(True, (1, 0), (0, 60), (3, 0), 3, op=5, o=1),
                     vnmad(True, (1, 1), (0, 60), (3, 1), 3, op=5, o=1, swizzle1=2 | 3 << 3), EMIT]))
     programs.append(dependent())
+    programs.append(updated())
+    programs.append(vertex_texture())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

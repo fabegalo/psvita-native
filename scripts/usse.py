@@ -47,6 +47,14 @@ VEC4_SWIZZLES = (
      (X, Y, X, Y), (X, Y, W, Z), (Z, X, Y, W), (Z, W, Z, W), (Y, Z, X, Z), (X, X, Y, Y), (X, Z, W, W), (X, Y, Z, '1')),
     ((Y, Z, X, W), (Z, W, X, Y), (X, Z, W, Y), (Y, Y, W, W), (W, Y, Z, W), (W, Z, W, Z), (X, Y, Z, X), (Z, Z, W, W),
      (X, W, Z, X), (Y, Y, Y, X), (Y, Y, Y, Z), (X, Z, Y, W), (X, X, X, Y), (Z, Y, X, W), (Y, Y, Z, Z), (Z, Z, Z, Y)))
+# VMAD3/VDP3 swizzles, standard and extended; None marks undefined encodings.
+VEC3_SWIZZLES = (
+    ((X, X, X), (Y, Y, Y), (Z, Z, Z), (W, W, W), (X, Y, Z), (Y, Z, W), (X, X, Y), (X, Y, X),
+     (Y, Y, X), (Y, Y, Z), (Z, X, Y), (X, Z, Y), (Y, Z, X), (Z, Y, X), (Z, Z, Y), (X, Y, '1')),
+    ((X, Y, Y), (Y, X, Y), (X, X, Z), (Y, X, X), (X, Y, '0'), (X, '1', '0'), ('0', '0', '0'), ('1', '1', '1'),
+     ('h', 'h', 'h'), ('2', '2', '2'), (X, '0', '0'), None, None, None, None, None))
+# VDP per-lane source selectors.
+DP_CHANNELS = (X, Y, Z, W, '0', '1', '2', 'h')
 # VMAD2 three-bit source swizzles for src0, src1 and src2.
 VMAD2_SWIZZLES = (
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (Y, Z, X, W), (X, Y, W, W), (Z, W, X, Y)),
@@ -64,13 +72,14 @@ FORMATS = ('U8', 'S8', 'O8', 'U16', 'S16', 'F16', 'F32', 'C10')
 F16, F32 = 5, 6
 
 
-def operand(banks, extended, select, number, double):
+def operand(banks, extended, select, number, double, width=7):
     """Decode a register field. Double-register fields count 64-bit pairs. The
-    top temporaries of the 7-bit space name the four 4xF32 internal registers."""
+    top temporaries of the `width`-bit space name the four 4xF32 internal
+    registers (VCOMP and SMP decode 8-bit spaces)."""
     bank = banks[extended][select]
     if double and bank not in ('special', 'immediate'):
         number = (number << 1) & 0xff
-    limit = 128 - (8 if double else 4)
+    limit = (1 << width) - (8 if double else 4)
     if bank == 'temp' and number >= limit:
         return 'internal', (number - limit) >> int(double)
     return bank, number
@@ -101,7 +110,7 @@ def opcode_name(word):
 
 # SGX543 floating-point constant ROM, in register rather than pair units.
 # Verified words only. F16 selects the corresponding half of the raw pair.
-ROM_WORDS = {1: (0, 0x3f800000), 4: (0x40000000, 0x40800000), 15: (0x3c000000, 0x3b800000)}
+ROM_WORDS = {0: (0, 0), 1: (0, 0x3f800000), 4: (0x40000000, 0x40800000), 15: (0x3c000000, 0x3b800000)}
 
 
 class Lowering:
@@ -117,6 +126,15 @@ class Lowering:
         self.used_samplers = set()
         self.waiting = False
         self.lines = []
+        # A secondary (SA update) program addresses the SA file through the PA
+        # bank. Words from `sa_written` up exist only once that program wrote them.
+        self.updating = False
+        self.sa_name = 'sa'
+        self.sa_written = secondary
+        self.sa_reserved = range(0)
+
+    def bank(self, bank):
+        return 'sa' if self.updating and bank == 'pa' else bank
 
     def read(self, register, offset):
         """Expression for the 32-bit register `offset` words into a register
@@ -126,11 +144,14 @@ class Lowering:
             if (bank, number, offset) not in self.defined:
                 raise ShaderError(f'reads undefined internal register i{number}.{"xyzw"[offset]}')
             return f'fi[{4 * number + offset}]'
-        index = number + offset
+        bank, index = self.bank(bank), number + offset
         if bank == 'temp':
             if (bank, index) not in self.defined:
                 raise ShaderError(f'reads undefined temporary register r{index}')
             return f'r[{index}]'
+        if bank == 'sa' and (index in self.sa_reserved or
+                             index >= self.sa_written and (bank, index) not in self.defined):
+            raise ShaderError(f'reads sa[{index}] before the secondary program writes it')
         if bank not in self.limits:
             raise ShaderError(f'{bank} source bank is not implemented')
         if index >= self.limits[bank]:
@@ -138,7 +159,7 @@ class Lowering:
         if bank == 'out' and (bank, index) not in self.defined:
             raise ShaderError(f'reads unwritten output register o{index}')
         self.secondary_read |= bank == 'sa'
-        return f'{bank}[{index}]'
+        return f'{self.sa_name if bank == "sa" else bank}[{index}]'
 
     def target(self, register, offset):
         bank, number = register
@@ -146,17 +167,17 @@ class Lowering:
             self.internal = True
             self.defined.add((bank, number, offset))
             return f'fi[{4 * number + offset}]'
-        index = number + offset
+        bank, index = self.bank(bank), number + offset
         if bank == 'temp':
             self.defined.add((bank, index))
             self.temps = max(self.temps, index + 1)
             return f'r[{index}]'
-        if bank not in ('pa', 'out'):
+        if bank not in (('sa',) if self.updating else ('pa', 'out')):
             raise ShaderError(f'{bank} destination bank is not implemented')
-        if index >= self.limits[bank]:
+        if index >= self.limits[bank] or bank == 'sa' and index in self.sa_reserved:
             raise ShaderError(f'{bank}[{index}] exceeds the declared register file')
         self.defined.add((bank, index))
-        return f'{bank}[{index}]'
+        return f'{self.sa_name if bank == "sa" else bank}[{index}]'
 
     def block(self, values, writes):
         # Read every operand before the first write, so overlapping registers see old values.
@@ -172,10 +193,9 @@ class Lowering:
         return modify(self.read(register, selected), absolute, negate)
 
     def vmad(self, word):
-        """VMAD: dest = gpi0 * src1 + gpi1 per written F32 lane, single rounding."""
+        """VMAD3/VMAD4: dest = gpi0 * src1 + gpi1 per written F32 lane, single rounding."""
         unpredicated(bits(word, 58, 56))
-        if not word >> 52 & 1:
-            raise ShaderError('three-component VMAD is not implemented')
+        vec4 = bool(word >> 52 & 1)
         if word >> 50 & 1:
             raise ShaderError('VMAD end flag is not implemented')
         if bits(word, 45, 44):
@@ -183,12 +203,17 @@ class Lowering:
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 5, 0), True)
         gpi0, gpi1 = ('internal', bits(word, 29, 28)), ('internal', bits(word, 13, 12))
-        swizzles = (VEC4_SWIZZLES[word >> 34 & 1][bits(word, 21, 18)],
-                    VEC4_SWIZZLES[word >> 10 & 1][bits(word, 9, 6)],
-                    VEC4_SWIZZLES[word >> 54 & 1][bits(word, 17, 14)])
+        table = VEC4_SWIZZLES if vec4 else VEC3_SWIZZLES
+        swizzles = (table[word >> 34 & 1][bits(word, 21, 18)],
+                    table[word >> 10 & 1][bits(word, 9, 6)],
+                    table[word >> 54 & 1][bits(word, 17, 14)])
+        if None in swizzles:
+            raise ShaderError('undefined VMAD3 swizzle')
         mask = bits(word, 42, 39)
         if not mask:
             raise ShaderError('VMAD with an empty write mask is not implemented')
+        if not vec4 and mask & 0b1000:
+            raise ShaderError('VMAD3 writes to W are not implemented')
         if dest[0] != 'internal' and mask & 0b1100:
             raise ShaderError('F32 VMAD writes to Z/W of a unified-store destination are not implemented')
         lanes = [lane for lane in range(4) if mask >> lane & 1]
@@ -280,11 +305,11 @@ class Lowering:
     def move_f32(self, word):
         """Unconditional, single F32 move. NOSCHED does not alter register data."""
         # No predicate, synchronization, repeat, condition or extra sources.
-        fields = (1 << 43) | (15 << 35) | (15 << 30) | (15 << 24) | (63 << 18) | (63 << 6)
+        fields = (1 << 49) | (1 << 43) | (15 << 35) | (15 << 30) | (15 << 24) | (63 << 18) | (63 << 6)
         if word & ~fields != 0x3880050000000000:
             raise ShaderError('instruction form is not implemented')
         dest = operand(DEST_BANKS, 0, bits(word, 33, 32), bits(word, 23, 18), True)
-        source = operand(SOURCE_BANKS, 0, bits(word, 31, 30), bits(word, 11, 6), True)
+        source = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
         swizzle = VEC4_SWIZZLES[0][bits(word, 38, 35)]
         mask = bits(word, 27, 24)
         if not mask or (dest[0] != 'internal' and mask & 12):
@@ -343,6 +368,101 @@ class Lowering:
                   f'std::bit_cast<float>(psvn::usse_unpack_f16({self.half(src2, swizzle2, lane, absolute2)}))))'
                   for lane in lanes]
         self.block(values, self.half_writes(dest, lanes))
+
+    def vdp(self, word):
+        """VDP3/VDP4: the dot product of src1 and gpi0, stored in every written F32 lane."""
+        unpredicated(bits(word, 58, 56))
+        for bit, label in ((54, 'clip plane'), (50, 'end flag'), (46, 'GPI0 absolute value')):
+            if word >> bit & 1:
+                raise ShaderError(f'VDP {label} is not implemented')
+        if bits(word, 45, 44) or bits(word, 36, 34):
+            raise ShaderError('VDP repeats and clip planes are not implemented')
+        vec4 = bool(word >> 52 & 1)
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
+        src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 5, 0), True)
+        gpi0 = ('internal', bits(word, 29, 28))
+        swizzle0 = (VEC4_SWIZZLES if vec4 else VEC3_SWIZZLES)[0][bits(word, 21, 18)]
+        swizzle1 = tuple(DP_CHANNELS[bits(word, 8 + 3 * lane, 6 + 3 * lane)] for lane in range(4))
+        mask = bits(word, 42, 39)
+        if not mask or (dest[0] != 'internal' and mask & 0b1100):
+            raise ShaderError('VDP write mask is not implemented')
+        lanes = range(4 if vec4 else 3)
+        terms = [f'{self.channel(src1, swizzle1, lane, word >> 37 & 1, word >> 38 & 1)},'
+                 f'{self.channel(gpi0, swizzle0, lane)}' for lane in lanes]
+        value = f'psvn::usse_dot_f32({len(terms)},' + ','.join(terms + ['0u,0u'] * (4 - len(terms))) + ')'
+        written = [lane for lane in range(4) if mask >> lane & 1]
+        self.block([value], [f'{self.target(dest, lane)}=v0' for lane in written])
+
+    def vcomp(self, word):
+        """VCOMP RCP/RSQ: one F32 source lane, the result stored in every written lane."""
+        unpredicated(bits(word, 58, 56))
+        if bits(word, 54, 52) or word >> 50 & 1 or bits(word, 47, 44) or word >> 48 & 1:
+            raise ShaderError('VCOMP F16/C10 results, syncstart, end flag and repeats are not implemented')
+        if word >> 34 & 1 or bits(word, 29, 28) or bits(word, 20, 14) or bits(word, 6, 4):
+            raise ShaderError('VCOMP reserved bits must be clear')
+        operation, source_type, modifier = bits(word, 42, 41), bits(word, 40, 39), bits(word, 38, 37)
+        if operation > 1 or source_type or modifier:
+            raise ShaderError('VCOMP LOG/EXP, non-F32 sources and source modifiers are not implemented')
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), True, 8)
+        src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), True, 8)
+        mask = bits(word, 3, 0)
+        if not mask or (dest[0] != 'internal' and mask & 0b1100):
+            raise ShaderError('VCOMP write mask is not implemented')
+        function = ('psvn::usse_rcp_f32', 'psvn::usse_rsq_f32')[operation]
+        written = [lane for lane in range(4) if mask >> lane & 1]
+        self.block([f'{function}({self.read(src1, bits(word, 36, 35))})'],
+                   [f'{self.target(dest, lane)}=v0' for lane in written])
+
+    def vbw(self, word):
+        """VBW AND, OR and XOR on full 32-bit registers, with an optional immediate."""
+        operation = bits(word, 61, 59)
+        unpredicated(bits(word, 58, 56))
+        if operation not in (2, 3) or word >> 34 & 1:
+            raise ShaderError('VBW shifts, rotates and 16-bit forms are not implemented')
+        if bits(word, 53, 52) or word >> 50 & 1 or bits(word, 47, 44):
+            raise ShaderError('VBW repeats, syncstart and end flag are not implemented')
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), False)
+        src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False)
+        src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), False)
+        rotate, invert = bits(word, 42, 38), word >> 43 & 1
+        if src2[0] == 'immediate':
+            value = bits(word, 6, 0) | bits(word, 20, 14) << 7 | bits(word, 37, 36) << 14
+            value = (value << rotate | value >> (32 - rotate)) & 0xffffffff if rotate else value
+            right = f'0x{(~value if invert else value) & 0xffffffff:08x}u'
+        else:
+            if bits(word, 20, 14) or bits(word, 37, 36) or rotate:
+                raise ShaderError('VBW register source rotation is not implemented')
+            right = self.read(src2, 0)
+            right = f'~{right}' if invert else right
+        symbol = {2: '|' if word >> 35 & 1 else '&', 3: '^'}[operation]
+        if operation == 3 and word >> 35 & 1:
+            raise ShaderError('VBW operation 3 with op2 set is not implemented')
+        self.block([f'{self.read(src1, 0)}{symbol}({right})'], [f'{self.target(dest, 0)}=v0'])
+
+    def smp_f32(self, word):
+        """Vertex SMP2D on DRC0 with a replaced LOD, F32.xy -> F32.rgba."""
+        fields = ((1 << 55) | (1 << 50) | (1 << 48) | (1 << 39) | (1 << 34) | (3 << 28) |
+                  (127 << 21) | (127 << 14) | (127 << 7) | 127)
+        if word & ~fields != 0xe000c600c0000000:
+            raise ShaderError('unverified SMP controls or format')
+        if self.updating:
+            raise ShaderError('texture reads in the secondary program are not implemented')
+        unit = self.samplers.get(2 * bits(word, 13, 7))
+        if unit is None:
+            raise ShaderError('SMP source does not name a dependent sampler')
+        source = operand((('temp', 'pa'), ('out', 'sa')), word >> 50 & 1, word >> 34 & 1, bits(word, 20, 14), True, 8)
+        lod = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), True, 8)
+        dest = ('pa' if word >> 39 & 1 else 'temp', bits(word, 27, 21))
+        if 'internal' in (source[0], lod[0], dest[0]):
+            raise ShaderError('SMP internal-register operands are not implemented')
+        # The runtime samples only single-level textures with one shared filter, where
+        # the replaced LOD selects nothing. It is still a defined operand.
+        self.read(lod, 0)
+        u, v = self.read(source, 0), self.read(source, 1)
+        self.lines += ['    {', f'        const auto rgba=psvn::usse_sample_2d_f32({unit},{u},{v});',
+                       *(f'        {self.target(dest, k)}=rgba[{k}];' for k in range(4)), '    }']
+        self.used_samplers.add(unit)
+        self.waiting = True
 
     def vpck(self, word):
         """VPCK between F16 and F32: dest lane i <- converted source selector i."""
@@ -524,7 +644,38 @@ FLAG_NAMES = {1: 'per-instance mode', 3: 'discard', 4: 'depth replace', 5: 'spri
               17: 'index input', 18: 'instance input'}
 
 
-def dependent_samplers(data, units, secondary):
+def containers(data):
+    """GXP SA containers: (index, unknown, base SA word, size in words)."""
+    start, count = 0x94 + struct.unpack_from('<I', data, 0x94)[0], struct.unpack_from('<I', data, 0x90)[0]
+    if start < (0x98 if data[5] == 4 else 0x9c) or start % 4 or start + 8 * count > len(data):
+        raise ShaderError('invalid GXP container table range')
+    return [struct.unpack_from('<4H', data, start + 8 * i) for i in range(count)]
+
+
+def literal_words(data, secondary):
+    """Constant SA words: each literal names an offset into container 16, or else
+    container 19 (data), and the raw 32-bit value the driver loads there."""
+    count = struct.unpack_from('<I', data, 0x70)[0]
+    if not count:
+        return {}
+    start = 0x74 + struct.unpack_from('<I', data, 0x74)[0]
+    if start < 0x98 or start % 4 or start + 8 * count > len(data):
+        raise ShaderError('invalid GXP literal table range')
+    table = containers(data)
+    base = [entry for entry in table if entry[0] == 16] or [entry for entry in table if entry[0] == 19]
+    if len(base) != 1:
+        raise ShaderError('GXP literals without a unique literal container')
+    _, _, origin, size = base[0]
+    words = {}
+    for i in range(count):
+        offset, value = struct.unpack_from('<II', data, start + 8 * i)
+        if offset >= size or origin + offset >= secondary or origin + offset in words:
+            raise ShaderError('GXP literal outside its container')
+        words[origin + offset] = value
+    return words
+
+
+def dependent_samplers(data, units, secondary, literals=0):
     """Resolve SA addresses statically. Container 19 follows the default uniforms."""
     def u32(field):
         return struct.unpack_from('<I', data, field)[0]
@@ -537,11 +688,12 @@ def dependent_samplers(data, units, secondary):
 
     expected = {i for i in range(16) if units >> (4 * i) & 2}
     uniforms = u32(0x64)
-    if (not u32(0x14) & 1 or u32(0x70) or u32(0x78) or u32(0x88)
-            or u32(0x80) != 4 * len(expected) or secondary != uniforms + u32(0x80)):
+    # Literals, if any, follow the sampler state in the same data container.
+    if (u32(0x78) or u32(0x88) or u32(0x80) != 4 * len(expected)
+            or secondary != uniforms + u32(0x80) + literals):
         raise ShaderError('unsupported SA layout for dependent texture reads')
-    containers = ([(14, 0, 0, uniforms)] if uniforms else []) + [(19, 0, uniforms, u32(0x80))]
-    if table(0x94, '<4H') != containers:
+    expected_containers = ([(14, 0, 0, uniforms)] if uniforms else []) + [(19, 0, uniforms, u32(0x80) + literals)]
+    if containers(data) != expected_containers:
         raise ShaderError('unsupported dependent sampler container layout')
     mapping = table(0x84, '<HH')
     result = {}
@@ -577,10 +729,15 @@ def primary_program(data):
     dependent = units & 0x2222222222222222
     if bool(dependent) != bool(u32(0x80)):
         raise ShaderError('dependent texture reads disagree with sampler table')
-    if bool(units & 0x1111111111111111) != bool(flags & 0x800) or (units and not flags & 1):
+    if bool(units & 0x1111111111111111) != bool(flags & 0x800) or (units & 0x1111111111111111 and not fragment):
         raise ShaderError('non-dependent texture units disagree with program flag bit 11')
-    if u32(0x44) or struct.unpack_from('<H', data, 0x3a)[0] != 1:
-        raise ShaderError('secondary or multiple USSE phases require offline preparation')
+    if struct.unpack_from('<H', data, 0x3a)[0] != 1:
+        raise ShaderError('multiple USSE phases require offline preparation')
+    updates = u32(0x44)
+    update_start = 0x48 + u32(0x48)
+    if updates and (not 1 <= updates <= 4096 or update_start % 4 or
+                    not 0x98 <= update_start <= len(data) - 8 * updates):
+        raise ShaderError('invalid secondary USSE program range')
     primary, secondary = struct.unpack_from('<HH', data, 0x30)
     varying = 0x2c + u32(0x2c)
     outputs = 0 if fragment else data[varying + 19]
@@ -591,11 +748,43 @@ def primary_program(data):
     if start % 4:
         raise ShaderError('unaligned primary USSE code')
 
-    samplers = dependent_samplers(data, units, secondary) if dependent else {}
-    if samplers:
-        secondary = u32(0x64)  # arithmetic sees uniforms only, never texture control words
+    uniforms = u32(0x64)
+    literals = literal_words(data, secondary)
+    if any(index < uniforms for index in literals):
+        raise ShaderError('GXP literal overlaps the default uniforms')
+    samplers = dependent_samplers(data, units, secondary, len(literals)) if dependent else {}
+    private = bool(updates or literals)
+    if samplers and not private:
+        secondary = uniforms  # arithmetic sees uniforms only, never texture control words
     lowering = Lowering(primary, secondary, outputs)
     lowering.samplers = samplers
+    if samplers:
+        lowering.sa_reserved = range(uniforms, uniforms + u32(0x80))
+    update_lines = []
+    if private:
+        # The draw supplies the default uniforms. Literals and the SA update program,
+        # which runs before the primary program and reads only SA words, complete a
+        # private SA copy. Recomputing that pure function per invocation is equivalent.
+        if uniforms > secondary:
+            raise ShaderError('default uniforms exceed the SA file')
+        lowering.sa_name, lowering.sa_written = 'sx', uniforms
+        lowering.defined |= {('sa', index) for index in literals}
+        update_lines = [f'    sx[{index}]=0x{value:08x}u;' for index, value in sorted(literals.items())]
+    if updates:
+        lowering.updating = True
+        for index in range(updates):
+            word = struct.unpack_from('<Q', data, update_start + index * 8)[0]
+            try:
+                if word >> 59 == 0b11100:
+                    raise ShaderError('texture reads in the secondary program are not implemented')
+                lower(lowering, word, index, updates, True, primary, secondary, 0)
+            except ShaderError as exc:
+                raise ShaderError(f'{opcode_name(word)} {word:#018x} at secondary[{index}] '
+                                  f'(GXP+{update_start + 8 * index:#x}): {exc}') from None
+        lowering.updating = False
+        # Temporaries and internal registers do not survive into the primary program.
+        lowering.defined = {entry for entry in lowering.defined if entry[0] == 'sa'}
+        update_lines, lowering.lines = update_lines + lowering.lines, []
     for index in range(count):
         word = struct.unpack_from('<Q', data, start + index * 8)[0]
         try:
@@ -606,7 +795,14 @@ def primary_program(data):
     if lowering.waiting or lowering.used_samplers != set(samplers.values()):
         raise ShaderError('incomplete dependent texture reads')
     lines = (['    uint32_t fi[16]{};'] if lowering.internal else []) + \
-        ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else []) + lowering.lines
+        ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else [])
+    if private:
+        lines += [f'    uint32_t sx[{secondary}]{{}};',
+                  f'    for(unsigned i=0;i<{uniforms};i++)sx[i]=sa[i];' if uniforms else '    (void)sa;',
+                  *update_lines]
+        # The draw supplies the default uniform buffer only.
+        return (primary, uniforms, outputs), lines + lowering.lines
+    lines += lowering.lines
     # Some programs reserve SA space without a default buffer and never read it.
     used_secondary = secondary if lowering.secondary_read or u32(0x64) else 0
     return (primary, used_secondary, outputs), lines
@@ -621,7 +817,7 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
         lowering.waiting = False
         return
     if word >> 59 == 0b11100 and lowering.samplers:
-        return lowering.smp(word)
+        return lowering.smp_f32(word) if bits(word, 47, 46) == 3 else lowering.smp(word)
     if index == 0 and phase(word):
         return
     if phase(word) or word >> 52 == 0xfa4:
@@ -633,16 +829,23 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     top = word >> 59
     if top == 0b00000:
         return lowering.vmad2(word)
-    if top == 0b00011 and word >> 53 & 1:
-        return lowering.vmad(word)
+    if top == 0b00011:
+        return lowering.vmad(word) if word >> 53 & 1 else lowering.vdp(word)
+    if top == 0b00110:
+        return lowering.vcomp(word)
     if top == 0b01000:
         return lowering.vpck(word)
+    if 0b01010 <= top <= 0b01110:
+        return lowering.vbw(word)
+    # The exact-encoding fixtures name the SA file directly.
+    fixtures = not lowering.updating and lowering.sa_name == 'sa'
     operations = None
     if top == 0b00111:
-        operations = fragment_move(word, primary, secondary) if fragment else vertex_move(word, primary, secondary, outputs)
+        if fixtures:
+            operations = fragment_move(word, primary, secondary) if fragment else vertex_move(word, primary, secondary, outputs)
         if operations is None:
             return lowering.move_f32(word)
-    elif top == 0b00001 and not fragment:
+    elif top == 0b00001 and not fragment and fixtures:
         operations = vertex_mul(word, primary, outputs)
     if operations is None and top in (0b00001, 0b00010):
         return lowering.vnmad(word)
@@ -676,6 +879,14 @@ def generate(data):
               '    gxm.shaders.push_back({image,' + ','.join(map(str, registers)) + f',{symbol}_primary}});', '}']
     if any('psvn::usse_sample_2d(' in line for line in operations):
         source.insert(2, 'namespace psvn {std::array<uint32_t,2> usse_sample_2d(unsigned,uint32_t,uint32_t);}')
+    # Host operations added after the shared GXM header keep their declarations here.
+    for name, declaration in (
+            ('usse_sample_2d_f32', 'std::array<uint32_t,4> usse_sample_2d_f32(unsigned,uint32_t,uint32_t);'),
+            ('usse_dot_f32', 'uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,'
+                             'uint32_t,uint32_t,uint32_t,uint32_t);'),
+            ('usse_rcp_f32', 'uint32_t usse_rcp_f32(uint32_t);'), ('usse_rsq_f32', 'uint32_t usse_rsq_f32(uint32_t);')):
+        if any(f'psvn::{name}(' in line for line in operations):
+            source.insert(2, f'namespace psvn {{{declaration}}}')
     if any('std::min(' in line or 'std::max(' in line for line in operations):
         source.insert(1, '#include <algorithm>')
     return symbol, '\n'.join(source) + '\n'

@@ -180,8 +180,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const auto vp=program(m,c,vobject),fp=program(m,c,fobject);
     const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
     // GXP +0x1c/+0x20 hold four texture-use bits per unit for either stage (the same words
-    // SceGxm 0x81004330 tests). Vertex shading runs while the fragment units are bound.
-    if(m.read(vp.address+0x1c,4)|m.read(vp.address+0x20,4))stop("GXM vertex program texture reads are not implemented");
+    // SceGxm 0x81004330 tests). Vertex programs read their own units (ctx+0x2c0) by SMP.
+    const uint64_t vertex_units=m.read(vp.address+0x1c,4)|uint64_t(m.read(vp.address+0x20,4))<<32;
+    if(vertex_units&0x1111111111111111ull)stop("GXM vertex programs with non-dependent texture reads are not implemented");
     // Vertex outputs: position in o0-o3, then COLOR0 and COLOR1 (four F32 each), then
     // TEXCOORD0-9 by three vo2 bits each (xy, z, w). The layout must reproduce the program's
     // own output count; fog, point size, clip and half-packed outputs stop.
@@ -308,7 +309,12 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         return v;
     };
     std::vector<Vertex> vertices;
-    for(uint32_t i=0;i<count;i++)vertices.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
+    {
+        DrawSamplers vertex_samplers;
+        for(unsigned unit=0;unit<16;unit++)
+            if((vertex_units>>(4*unit))&2)vertex_samplers.units[unit]=texture(m,c,ctx+0x2c0+16*unit);
+        for(uint32_t i=0;i<count;i++)vertices.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
+    }
     std::vector<uint32_t> fpa(fp.code->primary);
     uint8_t* const surface=m.ptr(context.color,context.stride*4*(context.height-1)+context.width*4,true);
     const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
@@ -468,6 +474,17 @@ std::array<uint32_t,2> usse_sample_2d(unsigned unit,uint32_t u,uint32_t v){
     std::array<uint32_t,2> result{};
     for(unsigned k=0;k<4;k++)
         result[k/2]|=uint32_t(usse_pack_f16(std::bit_cast<uint32_t>(float(rgba[k]))))<<(16*(k&1));
+    return result;
+}
+
+// The vertex form stores four F32 components. texture() admits only single-level
+// textures with one shared filter, so the instruction's replaced LOD selects nothing.
+std::array<uint32_t,4> usse_sample_2d_f32(unsigned unit,uint32_t u,uint32_t v){
+    const auto* draw=DrawSamplers::active;
+    if(!draw||unit>=draw->units.size()||!draw->units[unit])throw Fault("USSE SMP without a bound texture");
+    const auto rgba=sample(*draw->units[unit],std::bit_cast<float>(usse_move_f32(u)),std::bit_cast<float>(usse_move_f32(v)));
+    std::array<uint32_t,4> result{};
+    for(unsigned k=0;k<4;k++)result[k]=std::bit_cast<uint32_t>(float(rgba[k]));
     return result;
 }
 

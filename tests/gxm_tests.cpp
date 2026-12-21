@@ -386,6 +386,22 @@ int main(){try{
             check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher,object})==0&&p.read(record+16,4)==0&&p.read(patcher+0x8c,4)==0,"last release unlinks and restores accounting");
             check(std::find(frees.begin(),frees.end(),object)!=frees.end(),"last release frees the host object");
             check(guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher+4,object})==0x805b0003,"foreign patcher release");
+            // A secondary phase starts at the offset relative to +72.
+            // Its leading instruction is charged only when it is retained.
+            p.write(0x1644,3,4);p.write(0x1648,0x58,4);
+            for(auto [first,bytes]:std::array<std::pair<uint32_t,uint32_t>,3>{
+                    {{0x38000000,192},{0xfac4ffff,184},{0xfa500000,192}}}){
+                p.write(0x16a4,first,4);
+                check(!guest("sceGxmShaderPatcherCreateVertexProgram",{patcher,record,0,0}),"vertex secondary phase");
+                const auto variant=p.read(0x1508,4);
+                check(p.read(variant+84,4)==bytes&&p.read(patcher+0x8c,4)==bytes,"secondary USSE size and accounting");
+                check(!guest("sceGxmShaderPatcherReleaseVertexProgram",{patcher,variant})&&!p.read(patcher+0x8c,4),
+                      "secondary phase release restores USSE budget");
+            }
+            p.write(0x1648,0xb0,4);
+            blocked([&]{guest("sceGxmShaderPatcherCreateVertexProgram",{patcher,record,0,0});});
+            check(!p.read(patcher+0x8c,4)&&!p.read(record+16,4),"truncated secondary leaves the patcher unchanged");
+            p.write(0x1644,0,4);p.write(0x1648,0,4);
             {
                 // Fragment variant: no inputs, so 24-byte PDS + 15 + 4*32 host bytes.
                 p.write(0x1614,1,4);p.write(0x1900,0x0154000f,4);p.write(patcher+0x80,0x04000020,4);

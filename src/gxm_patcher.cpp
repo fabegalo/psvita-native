@@ -245,11 +245,19 @@ uint32_t attribute_conversions(Machine& m,uint32_t program,uint32_t attributes,u
     }
     return std::max(n,1u)+9;
 }
-// SceGxm 3.74 0x81013968 for programs without a secondary USSE phase.
+// SceGxm 3.74 0x81013968 sizes the secondary phase. The patcher
+// repeats this calculation at 0x810139cc before emitting its USSE tail.
 uint32_t usse_tail_size(Machine& m,Cpu& c,uint32_t program){
-    if(m.read(program+68,4))m.fault(c.r[15],program,"GXP secondary USSE program sizing is not audited");
     if(sdk_compatibility(m)&16)m.fault(c.r[15],program,"legacy 8-byte USSE patcher layout is not implemented");
-    return 80;
+    const uint32_t count=m.read(program+68,4);
+    if(!count)return 80;
+    const uint32_t offset=m.read(program+72,4),size=m.read(program+8,4);
+    const uint64_t first=72ull+offset;
+    if(!offset||first+8ull*count>size||uint64_t(program)+size>0x100000000ull)
+        m.fault(c.r[15],program,"invalid GXP secondary USSE extent");
+    const auto high=m.read(program+uint32_t(first)+4,4);
+    const bool replace_first=(high&0xff700000u)==0xfa400000u;
+    return 8*(count+9-uint32_t(replace_first));
 }
 uint32_t align16(uint32_t value){return (value+15)&~15u;}
 // The patcher-owned USSE heaps return the block and its USSE offset in the stage bank.

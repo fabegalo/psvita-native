@@ -184,6 +184,19 @@ class HalfComplexResults(unittest.TestCase):
             usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, rsq | 1 << 50, fx.EMIT]))
 
 
+class DotProducts(unittest.TestCase):
+    def test_vnmad_dp_sums_four_lanes_once(self):
+        load = fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3)
+        # InitialSetup's V16DP r0.xyzw . r0.xyzw into i0.x: halves exact in double.
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, load, 0x10a448840f047000, fx.EMIT]))
+        halves = ['(r[0]&0xffffu)', '((r[0]>>16)&0xffffu)', '(r[1]&0xffffu)', '((r[1]>>16)&0xffffu)']
+        terms = '+'.join(f'psvn::usse_f16(uint16_t({h}))*psvn::usse_f16(uint16_t({h}))' for h in halves)
+        self.assertIn(f'v0=psvn::usse_round_f32({terms});', source)
+        dp32 = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 1, op=7)
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, dp32, fx.EMIT]))
+        self.assertIn('v0=psvn::usse_dot_f32(4,pa[0],pa[0],pa[1],pa[1],pa[2],pa[2],pa[3],pa[3]);', source)
+
+
 class InternalPack(unittest.TestCase):
     def test_f32_vpck_reads_four_internal_lanes_when_src2_is_immediate(self):
         internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)

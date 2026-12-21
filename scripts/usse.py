@@ -439,14 +439,16 @@ class Lowering:
         other F16 operands are halves. F16 forms evaluate in double and round once to
         the destination format. FRC is src1 - floor(src2), as the reversed SGX
         encoding describes it (inferred, not hardware-verified); floor is exact, so
-        only the subtraction rounds."""
+        only the subtraction rounds. DP stores the four-lane dot product of the
+        swizzled sources in every written lane (the reference translator reads all
+        four lanes whatever the mask; inferred, not hardware-verified)."""
         f32 = bool(word >> 59 & 1)
         operation = bits(word, 14, 12)
         name = ('V32' if f32 else 'V16') + NMAD_OPERATIONS[operation]
         unpredicated(bits(word, 58, 56))
         if word >> 52 & 1:
             raise ShaderError(f'{name} syncstart is not implemented')
-        if operation not in (0, 1, 2, 5, 6):
+        if operation not in (0, 1, 2, 5, 6, 7):
             raise ShaderError(f'{name} is not implemented')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 22), True)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
@@ -462,6 +464,12 @@ class Lowering:
             if dest[0] != 'internal' and mask & 0b1100:
                 raise ShaderError(f'{name} writes to Z/W of a unified-store destination are not implemented')
             lanes = [lane for lane in range(4) if mask >> lane & 1]
+            if operation == 7:
+                terms = [f'{self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)},'
+                         f'{self.channel(src2, swizzle2, lane, absolute2)}' for lane in range(4)]
+                self.block([f'psvn::usse_dot_f32(4,{",".join(terms)})'],
+                           [f'{self.target(dest, lane)}=v0' for lane in lanes])
+                return
             values = []
             for lane in lanes:
                 left = self.channel(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)
@@ -485,7 +493,13 @@ class Lowering:
         lanes = [lane for lane in range(4) if mask >> lane & 1]
         rounding = 'psvn::usse_round_f32' if dest[0] == 'internal' else 'psvn::usse_round_f16'
         values = []
-        for lane in lanes:
+        if operation == 7:
+            # Products of halves (or of F32 internal lanes) are exact in double; the sum
+            # rounds there and once more to the destination format.
+            dot = '+'.join(f'{value(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)}*{value(src2, swizzle2, lane, absolute2, 0)}'
+                           for lane in range(4))
+            values = [f'{rounding}({dot})', *('v0' for _ in lanes[1:])]
+        for lane in lanes if operation != 7 else ():
             x = value(src1, swizzle1, lane, mod1 >> 1, mod1 & 1)
             y = value(src2, swizzle2, lane, absolute2, 0)
             result = {0: f'{x}*{y}', 1: f'{x}+{y}', 2: f'{x}-std::floor({y})', 5: f'std::min({x},{y})',

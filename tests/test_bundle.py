@@ -330,7 +330,7 @@ class BundleChecks(unittest.TestCase):
             lower(vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, swizzle1=2, b=1))
         nmad = {
             'V16DSX is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=3),
-            'V32DP is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=7),
+            'V32DSY is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=4),
             'predicate 3': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, p=3),
             'V16MUL syncstart': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, y=1),
             'empty write mask': vnmad(False, (2, 0), (3, 0), (2, 0), 0),

@@ -58,25 +58,42 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     std::snprintf(words,sizeof words," (control words %08x %08x %08x %08x)",w0,w1,w2,w3);
     auto stop=[&](const char* reason){m.fault(c.r[15],slot,(std::string(reason)+words).c_str());};
     const uint32_t type=w1>>29,format=(w1&0x1f000000u)|(w0&0x80000000u)|((w3>>16)&0x7000u);
-    if(type!=3)stop("GXM texture types other than LINEAR are not implemented");
-    if(w0&0x7fe00007u||w0&0x1c000u||w2&3||w3&0x0c000000u)stop("GXM texture mipmaps, LOD state, gamma or unaudited control bits are not implemented");
-    const uint32_t min=(w0>>10)&3,mag=(w0>>12)&3;
-    // One level: minification and magnification sample the same image, so a shared
-    // filter needs no LOD.
+    const bool strided=type==6;
+    if(type!=3&&!strided)stop("GXM texture types other than LINEAR and LINEAR_STRIDED are not implemented");
+    if(w0&0x7801c001u||w2&3||w3&0x0c000000u)stop("GXM texture gamma or unaudited control bits are not implemented");
+    const uint32_t levels=(w0>>17)&15;
+    // sceGxmTextureInitLinear encodes one level as 0, no mip chain as 15.
+    // LOD bias cannot change a single-level sample with a shared filter.
+    if(!strided&&((levels!=0&&levels!=15)||(w0&6)))stop("GXM texture mip chains and minimum LOD are not implemented");
+    const uint32_t mag=(w0>>12)&3,min=strided?mag:(w0>>10)&3;
     if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
     Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
-    if(format!=0x95000000u)stop("GXM texture formats other than P8_ABGR are not implemented");
-    if(!(w3>>31))stop("GXM unnormalized palette textures are not implemented");
-    // P8_ABGR: one byte per texel, LINEAR rows padded to 8 texels, 256 palette words with
-    // R in the low byte.
-    const uint32_t data=w2&~3u,palette=(w3&0x3ffffffu)<<6,stride=(t.width+7)&~7u;
+    const bool indexed=format==0x95000000u;
+    if(!indexed&&format!=0x0c000000u)stop("GXM texture formats other than P8_ABGR and U8U8U8U8_ABGR are not implemented");
+    if(!(w3>>31))stop("GXM unnormalized textures are not implemented");
+    // LINEAR rows align to eight texels. LINEAR_STRIDED reuses min/mip,
+    // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
+    const uint32_t stride_bits=((w0>>9)&7)|((w0>>14)&0x1ff8)|((w0&6)<<12);
+    const uint32_t bytes=indexed?1:4,row_bytes=t.width*bytes;
+    const uint32_t stride=strided?(stride_bits+1)*4:((t.width+7)&~7u)*bytes;
+    if(stride<row_bytes||uint64_t(w2)+uint64_t(t.height-1)*stride+row_bytes>0x100000000ull)
+        stop("GXM texture stride or address range is invalid");
+    static_assert(sizeof(std::array<uint8_t,4>)==4);
     std::array<std::array<uint8_t,4>,256> colors;
-    for(uint32_t i=0;i<256;i++){const uint32_t v=m.read(palette+4*i,4);colors[i]={uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};}
+    if(indexed){
+        const uint32_t palette=(w3&0x3ffffffu)<<6;
+        for(uint32_t i=0;i<256;i++){
+            const uint32_t v=m.read(palette+4*i,4);
+            colors[i]={uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
+        }
+    }
     t.texels.resize(size_t(t.width)*t.height);
     for(uint32_t y=0;y<t.height;y++){
-        const uint8_t* row=m.ptr(data+y*stride,t.width);
-        for(uint32_t x=0;x<t.width;x++)t.texels[size_t(y)*t.width+x]=colors[row[x]];
+        const uint8_t* row=m.ptr(w2+y*stride,row_bytes);
+        auto* dst=t.texels.data()+size_t(y)*t.width;
+        if(indexed)for(uint32_t x=0;x<t.width;x++)dst[x]=colors[row[x]];
+        else std::memcpy(dst,row,row_bytes);
     }
     return t;
 }

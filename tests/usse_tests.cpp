@@ -88,6 +88,19 @@ static void p8_texture(psvn::Machine& m,uint32_t filter,uint32_t height){
     put(0x6000,0x3c003c00);put(0x6004,0x38003c00);
 }
 
+// Use the public initializer so the control words match the firmware path.
+static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last){
+    using namespace psvn;
+    constexpr uint32_t slot=0x1000+160,data=0x6800;
+    Cpu c;c.r[0]=slot;c.r[1]=data;c.r[2]=0x0c000000;c.r[3]=2;c.r[13]=0x5900;
+    m.write(c.r[13],2,4);m.write(c.r[13]+4,last,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,strided?"sceGxmTextureInitLinearStrided":"sceGxmTextureInitLinear"}))
+        throw Fault("initialize direct-color texture");
+    m.write(data+4,0xff112233,4);
+    m.write(data+(strided?last:32)+4,0x80402010,4);
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+
 int main() {
     try {
         psvn::Gxm gxm;
@@ -178,6 +191,17 @@ int main() {
             p8_texture(m,0,1);
         });}),"dependent sampler cannot use another unit");
         check(stopped(unbound),"faulting draw cannot leak a sampler");
+        // uv=(1,0.5), point clamp samples the second texel of row 1.
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,0);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,true,52);});
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,false,2);});}),
+              "multiple mip levels need LOD selection");
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,true,4);});}),
+              "a strided row cannot overlap the next one");
+        check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){
+            rgba_texture(m,false,1);m.write(0x1000+168,0xfffffffcu,4);
+        });}),"a texture must not wrap the guest address space");
         // TEXCOORD0 = (1, 0.5): POINT on a 2x1 texture clamps to texel 1 (green, a=0.5);
         // LINEAR on 2x2 averages column 1 (green a=0.5 and white): (0.5, 1, 0.5, 0.751).
         // Each texel F16 lane is then multiplied by the color uniform (1, 1, 1, 0.5).
@@ -187,7 +211,7 @@ int main() {
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,2u<<29|0x15u<<24|0x1001u,4);});}),
               "non-LINEAR texture types stop");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+164,3u<<29|0x0cu<<24|0x1001u,4);});}),
-              "texture formats other than P8 stop");
+              "unsupported extended texture formats stop");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){p8_texture(m,1,2);m.write(0x1000+160,0x80000490u,4);});}),
               "differing minification and magnification filters stop");
         check(stopped([&]{check_packed_draw(gxm.shaders[5],gxm.shaders[10],0);})&&stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[6],0);}),

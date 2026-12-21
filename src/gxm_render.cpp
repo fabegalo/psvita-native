@@ -396,14 +396,23 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         execute(vp,"vertex",pa,vsa,out);gxm.vertices++;
         const float w=std::bit_cast<float>(out[3]);
         Vertex v{};
-        for(unsigned k=0;k<3;k++){
-            const float coordinate=std::bit_cast<float>(out[k]);
-            if(!(w>0)||!(std::fabs(coordinate)<=w))stop("GXM primitive clipping is not implemented");
+        // shortcut (inferred, not hardware-verified): x and y beyond the clip volume
+        // rasterise directly in screen space, bounded by the surface and region clip.
+        // Screen-space edges and perspective-correct weights of the unclipped triangle
+        // give each covered pixel the same values as clipping against those planes.
+        // Near/far clipping and w <= 0 stop, as do window positions past +/-2^20
+        // pixels (the SGX guard band extent is unknown).
+        if(!(w>0)||!(std::fabs(std::bit_cast<float>(out[2]))<=w)){
+            char detail[160];
+            std::snprintf(detail,sizeof detail,"GXM near/far primitive clipping is not implemented (vertex %u clip position %g %g %g %g)",
+                          index,std::bit_cast<float>(out[0]),std::bit_cast<float>(out[1]),std::bit_cast<float>(out[2]),w);
+            stop(detail);
         }
         v.inverse_w=1.0/w;
         v.x=x_offset+x_scale*std::bit_cast<float>(out[0])*v.inverse_w;
         v.y=y_offset+y_scale*std::bit_cast<float>(out[1])*v.inverse_w;
         v.z=z_offset+z_scale*std::bit_cast<float>(out[2])*v.inverse_w;
+        if(!(std::fabs(v.x)<=0x1p20&&std::fabs(v.y)<=0x1p20))stop("GXM window position beyond the guard band is not implemented");
         for(uint32_t k=4;k<outputs;k++)
             v.varyings.push_back(std::bit_cast<float>(half_output[k]?usse_unpack_f16(usse_pack_f16(out[k])):out[k]));
         return v;

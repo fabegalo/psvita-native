@@ -261,6 +261,13 @@ int main() {
                   m.write(0x1000+452,0xc00000,4);m.gxm.render_targets.at(1).msaa=1;});}).find("multisampled")!=std::string::npos,
               "depth outside [0, 1], stencil, two-sided state and multisampled depth stop");
         check(depth_draw(0xc00000,1.f,true).empty(),"depth testing keeps the uniform spans equal to scalar coverage");
+        // Positions at +/-2 put every vertex outside the x/y clip planes: the quad still
+        // covers exactly the 16x8 surface. Positions far past the guard band stop.
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+            for(unsigned i=0;i<8;i++)m.write(0x5000+4*i,std::bit_cast<uint32_t>(i&1?(i&4?2.f:-2.f):(i&2?2.f:-2.f)),4);});
+        check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                  m.write(0x5000,std::bit_cast<uint32_t>(-1e6f),4);});}).find("guard band")!=std::string::npos,
+              "window positions beyond the guard band stop");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

@@ -37,6 +37,20 @@ uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
             for(uint32_t i=0;i<count;i++)m.write(uint32_t(first)+stride*i,c.fp_to_half(m.read(source+4*i,4)),2);
             return 0;
         }
+        // libgxm 3.74 0x8101d694: F32 vec3 elements occupy four words, so flat value k
+        // goes to word k + k/3 and the padding word is never written. Values are read
+        // and stored one at a time in order, which also fixes overlapping copies.
+        if(type==0&&components==3){
+            if(!count)return 0;
+            const uint64_t first=offset+offset/3,last=uint64_t(offset)+count-1,end=p+4*(uint64_t(index)+last+last/3+1);
+            if(end>0x100000000ull||uint64_t(source)+4ull*count>0x100000000ull)fail("GXM uniform address overflow");
+            m.ptr(source,4*count);m.ptr(uint32_t(p+4*(index+first)),uint32_t(end-(p+4*(index+first))),true);
+            for(uint32_t i=0;i<count;i++){
+                const uint64_t k=uint64_t(offset)+i;
+                m.write(uint32_t(p+4*(index+k+k/3)),m.read(source+4*i,4),4);
+            }
+            return 0;
+        }
         if(type!=0||components<1||components>4||components==3){
             char reason[112];
             std::snprintf(reason,sizeof reason,"unsupported GXM uniform scalar type or vector packing (type %u, %u components, offset %u, count %u)",

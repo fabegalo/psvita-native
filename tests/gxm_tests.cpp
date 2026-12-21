@@ -40,6 +40,14 @@ int main(){try{
         try{call("sceGxmSetUniformDataF",{0x1b00,0x1a40,0,1,0x1a80});}catch(const Fault&){stopped=true;}
         check(stopped,"F16 uniform conversion stops on unimplemented FPSCR control modes");
         cpu.fpscr=0;
+        // F32 vec3: two elements of four words each; values 2-5 skip the padding word 3.
+        m.write(0x1a44,0x301,4);m.write(0x1a48,2,4);m.write(0x1a4c,1,4);
+        for(uint32_t i=0;i<16;i++)m.write(0x1b00+4*i,0xaaaaaaaau,4);
+        for(uint32_t i=0;i<4;i++)m.write(0x1a80+4*i,0x10+i,4);
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,2,4,0x1a80})==0&&m.read(0x1b08,4)==0xaaaaaaaau&&m.read(0x1b0c,4)==0x10&&
+              m.read(0x1b10,4)==0xaaaaaaaau&&m.read(0x1b14,4)==0x11&&m.read(0x1b18,4)==0x12&&m.read(0x1b1c,4)==0x13&&
+              m.read(0x1b20,4)==0xaaaaaaaau,"F32 vec3 elements use four words and skip the padding word");
+        check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,3,4,0x1a80})==0x805b0003,"F32 vec3 range covers elements times three");
     }
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {

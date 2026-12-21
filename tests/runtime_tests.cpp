@@ -1383,6 +1383,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                               "sending child cannot signal a foreign semaphore by direct UID");
                         worker.r[15]=0x3268;worker.r[0]=opened_sema;worker.r[1]=1;
                         check(m.service(worker)&&!worker.r[0]&&m.semaphores.at(43).count==1,"signal through the child handle");
+                        m.imports.emplace(0x32f8,Import{0x32f8,0x859a24b1,0x866ef048,"sceKernelPollSema"});
+                        worker.r[15]=0x32f8;worker.r[0]=43;worker.r[1]=1;
+                        check(m.service(worker)&&worker.r[0]==0xc0028101u&&m.semaphores.at(43).count==1,
+                              "child cannot poll a foreign semaphore by direct UID");
+                        worker.r[15]=0x32f8;worker.r[0]=opened_sema;worker.r[1]=1;
+                        check(m.service(worker)&&!worker.r[0]&&!m.semaphores.at(43).count,"child polls the token through its handle");
+                        worker.r[15]=0x32f8;worker.r[0]=opened_sema;worker.r[1]=1;
+                        check(m.service(worker)&&worker.r[0]==0x80028102u,"an empty poll fails without waiting");
+                        worker.r[15]=0x3268;worker.r[0]=opened_sema;worker.r[1]=1;
+                        check(m.service(worker)&&!worker.r[0]&&m.semaphores.at(43).count==1,"signal again for the wait");
                         m.imports.emplace(0x3274,Import{0x3274,0x859a24b1,0x45389b6b,"_sceKernelWaitSema"});
                         worker.r[15]=0x3274;worker.r[0]=opened_sema;worker.r[1]=1;worker.r[2]=0;
                         check(m.service(worker)&&!worker.r[0]&&!m.semaphores.at(43).count,"child can consume the published token");

@@ -6713,6 +6713,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x1a372ec8u&&im.name=="sceKernelUnlockMutex")||
                (im.nid==0x0e1cb9f6u&&im.name=="sceKernelOpenMsgPipe")||
                (im.nid==0xe6b761d1u&&im.name=="sceKernelSignalSema")||
+               (im.nid==0x866ef048u&&im.name=="sceKernelPollSema")||
                (im.nid==0xcb78710du&&im.name=="sceKernelDeleteMutex")||
                (im.nid==0xdb32948au&&im.name=="sceKernelDeleteSema")||
                (im.nid==0xe78bccf7u&&im.name=="sceKernelDeleteMsgPipe")||

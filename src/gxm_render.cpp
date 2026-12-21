@@ -168,7 +168,8 @@ void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_forma
 static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count){
     auto& gxm=m.gxm;auto& context=gxm.contexts.at(ctx);
     auto stop=[&](const char* reason){m.fault(c.r[15],ctx,reason);};
-    if(primitive!=0&&primitive!=0x0c000000)stop("GXM primitive type is not implemented");
+    // SceGxmPrimitiveType: TRIANGLES 0, TRIANGLE_STRIP 0x0c000000, TRIANGLE_FAN 0x10000000.
+    if(primitive!=0&&primitive!=0x0c000000&&primitive!=0x10000000)stop("GXM primitive type is not implemented");
     if(index_format!=0&&index_format!=0x01000000)stop("GXM index format is invalid");
     if(m.read(ctx+532,4)&0x10003)stop("GXM culling or disabled viewport is not implemented");
     if(m.read(ctx+452,4)&0x38000)stop("GXM front polygon modes other than fill are not implemented");
@@ -440,6 +441,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         }
     };
     if(primitive==0)for(uint32_t i=0;i+2<count;i+=3)rasterize(vertices[i],vertices[i+1],vertices[i+2]);
+    // A fan shares its first vertex. Without culling the winding does not change coverage.
+    else if(primitive==0x10000000)for(uint32_t i=0;i+2<count;i++)rasterize(vertices[0],vertices[i+1],vertices[i+2]);
     else for(uint32_t i=0;i+2<count;i++)i%2?rasterize(vertices[i+1],vertices[i],vertices[i+2]):rasterize(vertices[i],vertices[i+1],vertices[i+2]);
     m.memory_barrier();gxm.draws++;
 }

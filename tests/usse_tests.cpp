@@ -10,7 +10,7 @@ void register_test_programs(psvn::Gxm&);
 // Replay a two-triangle quad through the software draw path with a padded color surface.
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
                               uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr,
-                              uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false){
+                              uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false,uint32_t primitive=0x0c000000){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -42,7 +42,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
         m.write(0x5100+2*i,i,2);
     }
     if(setup)setup(m);
-    c.r[0]=ctx;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;put(c.r[13],4);
+    c.r[0]=ctx;c.r[1]=primitive;c.r[3]=0x5100;c.r[13]=0x5200;put(c.r[13],4);
     if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
@@ -121,6 +121,12 @@ int main() {
         check_packed_draw(gxm.shaders[0],counted(gxm.shaders[4]),0xff0080ffu);
         check(calls==1,"one uniform-only shade for both triangles");
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,nullptr,nullptr,true);
+        // Indices 0,1,3,2 cover the quad only as a fan, (0,1,3) and (0,3,2); as a strip
+        // the second triangle (1,3,2) overlaps the first and leaves the (0,3,2) half empty.
+        auto fan=[](psvn::Machine& m){m.write(0x5104,3,2);m.write(0x5106,2,2);};
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,fan,nullptr,false,0x10000000);
+        check(stopped([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,fan);}),
+              "fan indices are not a strip");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

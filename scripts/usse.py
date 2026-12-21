@@ -60,7 +60,8 @@ VMAD2_SWIZZLES = (
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (Y, Z, X, W), (X, Y, W, W), (Z, W, X, Y)),
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Y, Y, Z), (Y, Y, W, W), (W, Y, Z, W)),
     ((X, X, X, X), (Y, Y, Y, Y), (Z, Z, Z, Z), (W, W, W, W), (X, Y, Z, W), (X, Z, W, W), (X, X, Y, Z), (X, Y, Z, Z)))
-SOURCE0_BANKS = (('temp', 'pa'),)
+# src0 banks; the extended row (output, secondary attributes) as the reference decodes it.
+SOURCE0_BANKS = (('temp', 'pa'), ('out', 'sa'))
 # Twelve-bit swizzles: three bits per lane, X-W or the constants 0, 1, 2 and 1/2.
 SWIZZLE_CHANNELS = (X, Y, Z, W, '0', '1', '2', 'h')
 F16_CONSTANTS = {'0': '0x0000u', '1': '0x3c00u', '2': '0x4000u', 'h': '0x3800u'}
@@ -405,24 +406,41 @@ class Lowering:
         register data, and the one instance executed here is valid, so skip-invalid
         (bit 55) does not change it. The end flag (bit 50) is accepted on the last
         instruction only. F16 copies unified-store halves verbatim; a unified F16
-        destination takes mask bit 0 for X/Y and bit 2 for Z/W, like F16 VMAD2."""
-        # No predicate, synchronization, condition, repeat or src0/src2 operands.
+        destination takes mask bit 0 for X/Y and bit 2 for Z/W, like F16 VMAD2.
+        A conditional F32 move (move type 1) copies src1 where its src0 lane passes the
+        test against zero (bits 54/39: ==, !=, <, <=) and src2 elsewhere; src0 takes
+        src1's swizzle when bit 53 is set, its own lanes otherwise, and bit 50 extends
+        its bank instead of ending the program. The test reads an F32 value, so NaN,
+        infinite and denormal tests stop."""
+        # No predicate, synchronization or repeat.
         fields = ((1 << 55) | (1 << 51) | (1 << 50) | (1 << 49) | (1 << 43) | (1 << 40) | (15 << 35) | (15 << 30)
                   | (15 << 24) | (63 << 18) | (63 << 6))
+        conditional = bits(word, 47, 46) == 1
+        if conditional:
+            fields |= (1 << 54) | (1 << 53) | (1 << 48) | (1 << 46) | (1 << 39) | (1 << 34) | (3 << 28) | (63 << 12) | 63
         if word & ~fields != 0x3800040000000000:
             raise ShaderError('instruction form is not implemented')
-        if word >> 50 & 1 and not last:
+        if word >> 50 & 1 and not last and not conditional:
             raise ShaderError('VMOV end flag before the last instruction is not implemented')
         f32 = bool(word >> 40 & 1)
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 23, 18), True)
         source = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), True)
         swizzle = VEC4_SWIZZLES[0][bits(word, 38, 35)]
         mask = bits(word, 27, 24)
+        if conditional and not f32:
+            raise ShaderError('conditional VMOV.F16 is not implemented')
         if f32:
             if not mask or (dest[0] != 'internal' and mask & 12):
                 raise ShaderError('invalid VMOV.F32 write mask')
             lanes = [lane for lane in range(4) if mask >> lane & 1]
             values = [self.channel(source, swizzle, lane) for lane in lanes]
+            if conditional:
+                test = operand(SOURCE0_BANKS, word >> 50 & 1, word >> 34 & 1, bits(word, 17, 12), True)
+                other = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 5, 0), True)
+                compare = ('==', '!=', '<', '<=')[(word >> 54 & 1) << 1 | (word >> 39 & 1)]
+                test_swizzle = swizzle if word >> 53 & 1 else (X, Y, Z, W)
+                values = [f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(test, test_swizzle, lane)})){compare}0.0f'
+                          f'?{value}:{self.channel(other, swizzle, lane)}' for lane, value in zip(lanes, values)]
             self.block(values, [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)])
             return
         if 'internal' in (dest[0], source[0]):

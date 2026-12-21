@@ -217,6 +217,24 @@ class HalfDual(unittest.TestCase):
             self.generate(f32)
 
 
+class ConditionalMove(unittest.TestCase):
+    def test_f32_vmovc_selects_by_the_src0_test(self):
+        load = [fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3), fx.vnmad(True, (1, 0), (2, 0), (2, 0), 3),
+                fx.vnmad(True, (1, 3), (2, 0), (2, 0), 3)]
+        # InitialSetup: out0.x = r0.x < 0 ? out0.x : out6.x.
+        word = 0x38c04d0151000003
+
+        def generate(move):
+            return usse.generate(fx.fixture(0x190000, 4, 0, 8, [PHASE, *load, move, fx.EMIT]))[1]
+        self.assertIn('v0=std::bit_cast<float>(psvn::usse_move_f32(r[0]))<0.0f?out[0]:out[6];', generate(word))
+        for bits, compare in ((0, '=='), (1 << 39, '!='), (1 << 54 | 1 << 39, '<=')):
+            self.assertIn(f'(r[0])){compare}0.0f?', generate(word & ~(1 << 54) | bits))
+        with self.assertRaisesRegex(usse.ShaderError, 'conditional VMOV.F16'):
+            generate(word & ~(1 << 40))
+        with self.assertRaisesRegex(usse.ShaderError, 'instruction form'):
+            generate(word | 1 << 52)
+
+
 class DotProducts(unittest.TestCase):
     def test_vnmad_dp_sums_four_lanes_once(self):
         load = fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3)

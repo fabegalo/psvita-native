@@ -317,7 +317,7 @@ class BundleChecks(unittest.TestCase):
                       'psvn::usse_move_f32((pa[0]^0x80000000u)))*std::bit_cast<float>(psvn::usse_move_f32(sa[3]))));', lines)
         move = 0x38800d0000000000 | (1 << 35) | (3 << 30) | (1 << 24) | (60 << 18)
         self.assertIn('        fi[0]=v0;', lower(move))
-        for unsupported in (move | 1 << 46, move | 1 << 52, move | 1 << 56):
+        for unsupported in (move | 2 << 46, move | 1 << 52, move | 1 << 56):
             with self.assertRaisesRegex(usse.ShaderError, 'instruction form'):
                 lower(unsupported)
         with self.assertRaisesRegex(usse.ShaderError, 'write mask'):

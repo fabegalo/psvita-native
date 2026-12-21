@@ -54,6 +54,7 @@ struct KernelObjects {
         decltype(Machine::service_host_time) service_host_time;
         decltype(Machine::libkernel_addresses) libkernel_addresses{};
         uint32_t process_param=0;
+        int sampling_mode=0;
         ProcessBudget process_budget=ProcessBudget::unspecified;
         std::map<std::size_t,int> module_loader_process;
         std::map<uint32_t,SystemModule> system_modules;

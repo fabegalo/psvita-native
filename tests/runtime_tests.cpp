@@ -16,6 +16,30 @@ namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void 
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
+static void check_client_callbacks(Machine& m,Cpu& child){
+    auto& k=*m.kernel_objects;
+    auto invoke=[&](uint32_t address,uint32_t lib,uint32_t nid,const char* name,uint32_t arg){
+        m.imports.emplace(address,Import{address,lib,nid,name});
+        child.r[15]=address;child.r[0]=arg;check(m.service(child),"client callback service");return child.r[0];
+    };
+    m.write(0x18f4,0x6263,4);
+    child.r[1]=0;child.r[2]=0x3001;child.r[3]=53;
+    const int id=int(invoke(0x363c,0x859a24b1,0xb19cf7e9,"sceKernelCreateCallback",0x18f4));
+    check(k.callbacks.contains(id)&&k.callbacks.at(id).thread==m.current,"callback belongs to the child thread");
+    const auto subscribe=[&](){
+        return invoke(0x3640,0xe23fad62,0x743a066f,"sceHidKeyboardRegisterEnumHintCallback",uint32_t(id));
+    };
+    check(!subscribe()&&!subscribe()&&k.callbacks.at(id).notify_count==1,"a single keyboard hint reaches the client");
+    child.r[14]=0x3121;
+    invoke(0x3644,0x859a24b1,0xe53e41f6,"sceKernelCheckCallback",0);
+    check(child.r[15]==0x3001&&child.r[14]==Machine::guest_return_address&&child.r[1]==1&&child.r[3]==53,
+          "only the owning thread receives its callback arguments");
+    const auto previous=m.running;m.running=true;
+    child.r[15]=child.r[14];child.r[0]=0;m.dispatch(child,1);m.running=previous;
+    check(child.r[15]==0x3121&&child.r[0]==1&&!k.callbacks.at(id).notify_count,"child returns from its hint");
+    check(!invoke(0x3648,0xe23fad62,0x8068d61e,"sceHidKeyboardUnregisterEnumHintCallback",uint32_t(id))&&
+          !k.callbacks.at(id).keyboard_enum_hint,"child releases its hint");
+}
 static void check_gxm_switch(Machine& m,int pid){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(pid);
@@ -42,10 +66,49 @@ static void check_gxm_switch(Machine& m,int pid){
     m.gxm.blocked.push_back({{},"offline"});
     m.gxm.shaders.push_back({});
     m.gxm.draws=5;
+    auto sampling=[&](Cpu& cpu,uint32_t mode){
+        m.imports.emplace(0x3628,Import{0x3628,0xd197e3c7,0xa497b150,"sceCtrlSetSamplingMode"});
+        cpu.r[15]=0x3628;cpu.r[0]=mode;check(m.service(cpu),"controller mode");return cpu.r[0];
+    };
+    check(!sampling(root,2),"Shell controller mode");
     int display=0;uint32_t child_fence=0;
     m.current=process.main_thread;
     {
         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        check(!sampling(child,1)&&sampling(child,4)==0x80340001u&&sampling(child,1)==1,
+              "the new child receives a private controller mode and rejects invalid modes");
+        m.imports.emplace(0x362c,Import{0x362c,0x3e4f4a81,0x1b9c5d14,"sceTouchSetSamplingState"});
+        child.r[15]=0x362c;child.r[0]=0;child.r[1]=1;
+        check(m.service(child)&&!child.r[0]&&process.touch_sampling_mask==1&&!k.processes.at(1).touch_sampling_mask,
+              "the foreground app enables its own touch reader");
+        m.imports.emplace(0x3630,Import{0x3630,0x8af17416,0x37e94672,"_sceAppMgrGetRecommendedScreenOrientation"});
+        auto orientation=[&](){
+            child.r[15]=0x3630;child.r[0]=0x18f0;check(m.service(child),"child orientation");return child.r[0];
+        };
+        auto& permission=process.capability->at(0);const auto previous=permission;
+        permission=0x40;
+        check(!orientation()&&m.read(0x18f0,4)==k.recommended_orientation,"child reads panel orientation");
+        permission=0;
+        check(orientation()==0x8080201fu&&!m.read(0x18f0,4),"child cannot inherit Shell orientation rights");
+        m.imports.emplace(0x3638,Import{0x3638,0x8af17416,0x10e23253,"_sceAppMgrSetShellScreenOrientation"});
+        auto request=[&](){
+            child.r[15]=0x3638;child.r[0]=4;check(m.service(child),"child orientation request");return child.r[0];
+        };
+        const auto saved_orientation=k.applications[0]->shell_orientation;
+        check(request()==0x8080201fu,"client request requires system authority");
+        permission=0x40;
+        check(!request()&&!request()&&k.applications[k.path_launch->slot]->shell_orientation==4&&
+              k.applications[0]->shell_orientation==saved_orientation&&
+              std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& e){return e[0]==0x11;})==1,
+              "orientation requests update the caller and coalesce the Shell notification");
+        permission=previous;
+        m.imports.emplace(0x3634,Import{0x3634,0xd197e3c7,0x15f81e8c,"sceCtrlPeekBufferPositive2"});
+        child.r[15]=0x3634;child.r[0]=0;child.r[1]=0x18c0;child.r[2]=1;
+        k.foreground[1]=-1;
+        bool intercepted=false;try{m.service(child);}catch(const Fault&){intercepted=true;}
+        check(intercepted,"controller samples cannot reach a background child");k.foreground[1]=pid;
+        check(m.service(child)&&child.r[0]==1&&m.read(0x18cc,4)==0x80808080,"foreground child reads the handheld");
+        check_client_callbacks(m,child);
         check(!m.gxm.initialized&&m.gxm.blocked.size()==1&&m.gxm.shaders.size()==1&&m.gxm.draws==5,
               "GXP catalog and device counters survive an image change");
         bool denied=false;try{m.allocate_cdram(128*1024*1024);}catch(const Fault&){denied=true;}
@@ -110,6 +173,7 @@ static void check_gxm_switch(Machine& m,int pid){
               "patcher requests its object from the child allocator");
     }
     m.current=1;
+    check(sampling(root,0)==2,"Shell retained its own controller mode");
     check(m.gxm.contexts.empty()&&m.gxm.render_targets.empty(),"Shell cannot see the client context or target");
     const auto saved=root.r;const auto prev=m.running;m.running=true;
     root.r[15]=Machine::guest_return_address;
@@ -119,6 +183,7 @@ static void check_gxm_switch(Machine& m,int pid){
     m.current=process.main_thread;
     {
         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        check(m.sampling_mode==1,"the child retains its mode across a callback");
         child.r[0]=0x45000;child.r[15]=Machine::guest_return_address;m.dispatch(child,1);m.running=prev;
         check(child.r[15]==0x3121&&!child.r[0]&&m.read(0x43148,4)==0x45000&&m.read(0x45004,4)==0x3001,
               "client patcher resumes on its original thread and mapping");

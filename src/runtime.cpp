@@ -1629,6 +1629,7 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     service_host_time.swap(m.service_host_time);
     libkernel_addresses.swap(m.libkernel_addresses);
     std::swap(process_param,m.process_param);
+    std::swap(sampling_mode,m.sampling_mode);
     std::swap(process_budget,m.process_budget);
     auto& k=*m.kernel_objects;
     // ThreadMgr shares the published object and open count, but the
@@ -6200,7 +6201,13 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // shortcut: vblanks are the 60 Hz session grid, not a modeled display controller.
         poll();auto& thread=threads.at(current);thread.wake=(microseconds/16667+1)*16667;thread.state=Thread::waiting;
     }
-    else if(n=="sceCtrlSetSamplingMode"){if(r[0]>2)fault(r[15],im.nid,"sampling mode unsupported");result=sampling_mode;sampling_mode=int(r[0]);}
+    else if(n=="sceCtrlSetSamplingMode"){
+        // Ctrl 3.74 0x81002ae8 reads the PID, then fetches its process
+        // record. The old and new mode at +8 are private to this client.
+        if(r[0]>3)result=0x80340001u;
+        else if(r[0]==3)fault(r[15],im.nid,"controller mode 3 requires process flags at +0x20");
+        else{result=sampling_mode;sampling_mode=int(r[0]);}
+    }
     else if(im.library==0xd197e3c7u&&im.nid==0x324f1b66u){
         // Ctrl 3.74 0x81006c0c/0x81005e10: null fails; with no virtual controller
         // driver (only PS TV's psp2config loads ds3.skprx) the 16 bytes are
@@ -6383,7 +6390,9 @@ static bool private_child_service(const Import& im){
                (im.nid==0x8c3fbc87u&&im.name=="sceNetSyscallIcmConnect")||
                (im.nid==0x878274ceu&&im.name=="sceNetSyscallGetIfList");
     if(im.library==0x0b351269u)return im.nid==0x347c1bdbu&&im.name=="sceRegMgrSystemParamGetInt";
-    if(im.library==0x35c5acd4u)return im.nid==0x9b38eaecu&&im.name=="vshKernelCheckModelCapability";
+    if(im.library==0x35c5acd4u)
+        return (im.nid==0x9b38eaecu&&im.name=="vshKernelCheckModelCapability")||
+               (im.nid==0x334e9fd3u&&im.name=="vshMotionNoiseFilterIsAvailable");
     if(im.library==0x3503487eu)return im.nid==0x247ee33bu&&im.name=="_sceRtcGetCurrentTick";
     if(im.library==0xeaed1616u)
         return (im.nid==0xb4c5ef9eu&&im.name=="_sceKernelLoadModule")||
@@ -6421,10 +6430,39 @@ static bool private_child_service(const Import& im){
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
+               (im.nid==0x37e94672u&&im.name=="_sceAppMgrGetRecommendedScreenOrientation")||
+               (im.nid==0x10e23253u&&im.name=="_sceAppMgrSetShellScreenOrientation")||
+               (im.nid==0x75876896u&&im.name=="sceAppMgrSetRecommendedScreenOrientationActivated")||
                (im.nid==0xef34ca42u&&im.name=="_sceAppMgrAppParamGetString");
+    // Device subscriptions translate the requesting thread or callback
+    // back to the registering PID. Only its thread can dispatch a hint.
+    if(im.library==0xe23fad62u)
+        return (im.nid==0x743a066fu&&im.name=="sceHidKeyboardRegisterEnumHintCallback")||
+               (im.nid==0x8068d61eu&&im.name=="sceHidKeyboardUnregisterEnumHintCallback")||
+               (im.nid==0x1c740a7au&&im.name=="sceHidKeyboardRegisterReadHintCallback")||
+               (im.nid==0xf73c5fbau&&im.name=="sceHidKeyboardUnregisterReadHintCallback")||
+               (im.nid==0x34bdfaceu&&im.name=="sceHidKeyboardEnumerate");
+    if(im.library==0x9785db68u)
+        return (im.nid==0xa23fb154u&&im.name=="sceBtRegisterCallback")||
+               (im.nid==0x605ef71fu&&im.name=="sceBtUnregisterCallback");
+    // Ordinary handheld input. Touch rings belong to the current PID.
+    if(im.library==0xd197e3c7u)
+        return (im.nid==0xa497b150u&&im.name=="sceCtrlSetSamplingMode")||
+               (im.nid==0x0a06b7e4u&&im.name=="sceCtrlRegisterBdRMCCallback")||
+               (im.nid==0x103eb2b0u&&im.name=="sceCtrlUnregisterBdRMCCallback")||
+               (im.nid==0x324f1b66u&&im.name=="sceCtrlGetControllerPortInfo")||
+               (im.nid==0x15f81e8cu&&im.name=="sceCtrlPeekBufferPositive2");
+    if(im.library==0x3e4f4a81u)
+        return (im.nid==0x04440622u&&im.name=="sceTouchPeekRegion")||
+               (im.nid==0x10a2ca25u&&im.name=="sceTouchGetPanelInfo")||
+               (im.nid==0xf0704cf3u&&im.name=="sceTouchGetPixelDensity")||
+               (im.nid==0xbd59d652u&&im.name=="sceTouchActivateRegion")||
+               (im.nid==0x1b9c5d14u&&im.name=="sceTouchSetSamplingState");
     if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
     if(im.library==0x859a24b1u)
-        return (im.nid==0xbd0139f2u&&im.name=="sceKernelChangeThreadPriority")||
+        return (im.nid==0xb19cf7e9u&&im.name=="sceKernelCreateCallback")||
+               (im.nid==0xe53e41f6u&&im.name=="sceKernelCheckCallback")||
+               (im.nid==0xbd0139f2u&&im.name=="sceKernelChangeThreadPriority")||
                (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
                (im.nid==0x91262c5fu&&im.name=="_sceKernelDeleteLwMutex")||
                (im.nid==0x940b9ebeu&&im.name=="_sceKernelCreateLwCond")||
@@ -6469,6 +6507,8 @@ bool Machine::service_call(Cpu& c){
     auto& im=found->second;auto& n=im.name;auto&r=c.r;ServiceCall call{im};
     if(kernel_objects->memory_process!=1){
         if(!private_child_service(im))fault(r[15],im.nid,("child process service not audited: "+n).c_str());
+        if(n=="sceCtrlPeekBufferPositive2"&&kernel_objects->foreground[1]!=kernel_objects->memory_process)
+            fault(r[15],im.nid,"controller delivery outside the foreground application is not audited");
         // The libnet bootstrap seed is a synchronous copy into the active
         // image. Other controls can register callbacks or affect the stack.
         if(n=="sceNetSyscallControl"&&r[1]!=0x14)fault(r[15],r[1],"child network control is not audited");

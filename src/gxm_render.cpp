@@ -313,6 +313,15 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const double x_offset=std::bit_cast<float>(m.read(ctx+496,4)),x_scale=std::bit_cast<float>(m.read(ctx+500,4));
     const double y_offset=std::bit_cast<float>(m.read(ctx+504,4)),y_scale=std::bit_cast<float>(m.read(ctx+508,4));
     const double z_offset=std::bit_cast<float>(m.read(ctx+512,4)),z_scale=std::bit_cast<float>(m.read(ctx+516,4));
+    // A stop inside compiled shader code names the stage, guest GXP address and GUID.
+    auto execute=[&](const Program& p,const char* stage,std::span<uint32_t> primary,std::span<const uint32_t> secondary,std::span<uint32_t> output){
+        try{p.code->execute(primary,secondary,output);}
+        catch(const Fault& error){
+            char detail[96];
+            std::snprintf(detail,sizeof detail,"GXP %s program at 0x%08x (GUID %08x) stopped: ",stage,p.address,m.read(p.address+12,4));
+            m.fault(c.r[15],p.address,(detail+std::string(error.what())).c_str());
+        }
+    };
     std::vector<uint32_t> pa(vp.code->primary),out(vp.code->output);
     auto shade_vertex=[&](uint32_t index){
         std::fill(pa.begin(),pa.end(),0u);std::fill(out.begin(),out.end(),0u);
@@ -324,7 +333,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             if(reg+components>pa.size())stop("GXM vertex attribute exceeds the program's primary registers");
             for(uint32_t k=0;k<components;k++)pa[reg+k]=m.read(uint32_t(address)+4*k,4);
         }
-        vp.code->execute(pa,vsa,out);gxm.vertices++;
+        execute(vp,"vertex",pa,vsa,out);gxm.vertices++;
         const float w=std::bit_cast<float>(out[3]);
         Vertex v{};
         for(unsigned k=0;k<3;k++){
@@ -427,7 +436,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                     else fpa[query.pa+k]=value;
                 }
             }
-            fp.code->execute(fpa,fsa,{});
+            execute(fp,"fragment",fpa,fsa,{});
             return usse_pack_u8n_f16(fpa[0],fpa[1]);
         };
         // For a uniform source with no blending, a covered row is one interval.

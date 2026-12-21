@@ -22,7 +22,7 @@ uint16_t usse_round_f16(double);
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
                               uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr,
                               uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false,uint32_t primitive=0x0c000000,
-                              void(*verify)(psvn::Machine&)=nullptr){
+                              void(*verify)(psvn::Machine&)=nullptr,uint32_t covered=16*8){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -57,7 +57,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     }
     if(setup)setup(m);
     c.r[0]=ctx;c.r[1]=primitive;c.r[3]=0x5100;c.r[13]=0x5200;put(c.r[13],4);
-    if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=width*height)
+    if(g.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"})||g.fragments!=covered)
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
         if(m.read(0x7000+i*4,4)!=(i%stride<width?(pixel?pixel(i%stride):color):0u))throw Fault("packed draw color or padding");
@@ -268,6 +268,26 @@ int main() {
         check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
                   m.write(0x5000,std::bit_cast<uint32_t>(-1e6f),4);});}).find("guard band")!=std::string::npos,
               "window positions beyond the guard band stop");
+        // Near/far clipping: z = 2x with w = 1 keeps |x| <= 1/2 of the quad, window x 4..12,
+        // so columns 4-11 are covered and the rest of the surface stays zero. A quad
+        // entirely behind the near plane draws nothing; w = 0 on both planes stops.
+        static unsigned clip_mode;
+        static decltype(psvn::Gxm::ShaderPrimary::execute) clip_source;
+        clip_source=gxm.shaders[0].execute;
+        auto clipped=gxm.shaders[0];
+        clipped.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+            clip_source(pa,sa,out);
+            const float z=clip_mode==0?2*std::bit_cast<float>(pa[0]):clip_mode==1?-2.f:0.f;
+            out[2]=std::bit_cast<uint32_t>(z);out[3]=std::bit_cast<uint32_t>(clip_mode==2?0.f:1.f);
+        };
+        clip_mode=0;
+        check_packed_draw(clipped,gxm.shaders[4],0,0,0,nullptr,[](uint32_t x){return x>=4&&x<12?0xff0080ffu:0u;},
+                          false,0x0c000000,nullptr,8*8);
+        clip_mode=1;
+        check_packed_draw(clipped,gxm.shaders[4],0,0,0,nullptr,[](uint32_t){return 0u;},false,0x0c000000,nullptr,0);
+        clip_mode=2;
+        check(fault_text([&]{check_packed_draw(clipped,gxm.shaders[4],0);}).find("w <= 0")!=std::string::npos,
+              "near/far clipping keeps the inside part, drops primitives behind the near plane and stops on w = 0");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

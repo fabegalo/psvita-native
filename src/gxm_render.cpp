@@ -45,6 +45,8 @@ std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffe
 }
 
 struct Vertex {double x,y,z,inverse_w;std::vector<float> varyings;};
+// A shaded vertex before projection: clip-space position and F32 outputs from o4 on.
+struct Clipped {std::array<double,4> position;std::vector<float> varyings;};
 
 // A texture unit's SceGxmTexture control words, decoded once per draw into RGBA texels.
 // Word 0: bits 3-5/6-8 V/U address mode, 9 mip filter, 10-11/12-13 min/mag filter, 17-20
@@ -394,36 +396,97 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             for(uint32_t k=0;k<components;k++)pa[reg+k]=m.read(uint32_t(address)+4*k,4);
         }
         execute(vp,"vertex",pa,vsa,out);gxm.vertices++;
-        const float w=std::bit_cast<float>(out[3]);
-        Vertex v{};
-        // shortcut (inferred, not hardware-verified): x and y beyond the clip volume
-        // rasterise directly in screen space, bounded by the surface and region clip.
-        // Screen-space edges and perspective-correct weights of the unclipped triangle
-        // give each covered pixel the same values as clipping against those planes.
-        // Near/far clipping and w <= 0 stop, as do window positions past +/-2^20
-        // pixels (the SGX guard band extent is unknown).
-        if(!(w>0)||!(std::fabs(std::bit_cast<float>(out[2]))<=w)){
-            char detail[160];
-            std::snprintf(detail,sizeof detail,"GXM near/far primitive clipping is not implemented (vertex %u clip position %g %g %g %g)",
-                          index,std::bit_cast<float>(out[0]),std::bit_cast<float>(out[1]),std::bit_cast<float>(out[2]),w);
-            stop(detail);
-        }
-        v.inverse_w=1.0/w;
-        v.x=x_offset+x_scale*std::bit_cast<float>(out[0])*v.inverse_w;
-        v.y=y_offset+y_scale*std::bit_cast<float>(out[1])*v.inverse_w;
-        v.z=z_offset+z_scale*std::bit_cast<float>(out[2])*v.inverse_w;
-        if(!(std::fabs(v.x)<=0x1p20&&std::fabs(v.y)<=0x1p20))stop("GXM window position beyond the guard band is not implemented");
+        Clipped v{{std::bit_cast<float>(out[0]),std::bit_cast<float>(out[1]),std::bit_cast<float>(out[2]),std::bit_cast<float>(out[3])},{}};
         for(uint32_t k=4;k<outputs;k++)
             v.varyings.push_back(std::bit_cast<float>(half_output[k]?usse_unpack_f16(usse_pack_f16(out[k])):out[k]));
         return v;
     };
-    std::vector<Vertex> vertices;
+    // shortcut (inferred, not hardware-verified): x and y beyond the clip volume
+    // rasterise directly in screen space, bounded by the surface and region clip.
+    // Screen-space edges and perspective-correct weights of the unclipped triangle
+    // give each covered pixel the same values as clipping against those planes.
+    // Window positions past +/-2^20 pixels stop (the SGX guard band extent is unknown).
+    auto project=[&](const Clipped& clipped){
+        const auto [x,y,z,w]=clipped.position;
+        if(!(w>0)){
+            char detail[160];
+            std::snprintf(detail,sizeof detail,"GXM primitive vertex with w <= 0 after clipping (clip position %g %g %g %g)",x,y,z,w);
+            stop(detail);
+        }
+        Vertex v{};
+        v.inverse_w=1.0/w;
+        v.x=x_offset+x_scale*x*v.inverse_w;
+        v.y=y_offset+y_scale*y*v.inverse_w;
+        v.z=z_offset+z_scale*z*v.inverse_w;
+        if(!(std::fabs(v.x)<=0x1p20&&std::fabs(v.y)<=0x1p20))stop("GXM window position beyond the guard band is not implemented");
+        v.varyings=clipped.varyings;
+        return v;
+    };
+    std::vector<Clipped> shaded;
     {
         DrawSamplers vertex_samplers;
         for(unsigned unit=0;unit<16;unit++)
             if((vertex_units>>(4*unit))&2)vertex_samplers.units[unit]=texture(m,c,ctx+0x2c0+16*unit);
-        for(uint32_t i=0;i<count;i++)vertices.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
+        for(uint32_t i=0;i<count;i++)shaded.push_back(shade_vertex(m.read(indices+i*(wide?4:2),wide?4:2)));
     }
+    // Triangles keep their submitted winding, three projected vertices each.
+    // shortcut (inferred, not hardware-verified): a triangle crossing the near
+    // (z = -w) or far (z = w) plane is clipped in clip space (Sutherland-Hodgman) and
+    // fanned from its first remaining vertex. With the default viewport these planes
+    // are window depth 0 and 1. New vertices interpolate position and outputs linearly
+    // in clip space, which keeps perspective-correct iteration exact; new F16 outputs
+    // round to F16 again. Clipping a draw with screen-space iterators stops.
+    std::vector<Vertex> vertices;
+    std::vector<std::optional<Vertex>> projected(shaded.size());
+    auto inside=[](const Clipped& v){return v.position[3]>0&&std::fabs(v.position[2])<=v.position[3];};
+    auto emit=[&](uint32_t i0,uint32_t i1,uint32_t i2){
+        const std::array<uint32_t,3> corner{i0,i1,i2};
+        if(std::all_of(corner.begin(),corner.end(),[&](uint32_t i){return inside(shaded[i]);})){
+            for(uint32_t i:corner){
+                if(!projected[i])projected[i]=project(shaded[i]);
+                vertices.push_back(*projected[i]);
+            }
+            return;
+        }
+        for(const auto& input:iterated)
+            if(!input.perspective)stop("GXM near/far clipping with screen-space iterated outputs is not implemented");
+        std::vector<Clipped> polygon{shaded[i0],shaded[i1],shaded[i2]};
+        for(const double side:{-1.0,1.0}){
+            // Signed distance inside the plane: w + z (near) or w - z (far).
+            auto distance=[&](const Clipped& v){return v.position[3]-side*v.position[2];};
+            std::vector<Clipped> next;
+            for(size_t i=0;i<polygon.size();i++){
+                const auto& p=polygon[i];const auto& q=polygon[(i+1)%polygon.size()];
+                const double dp=distance(p),dq=distance(q);
+                if(dp>=0)next.push_back(p);
+                if((dp>=0)==(dq>=0))continue;
+                const double t=dp/(dp-dq);
+                auto mix=[&](double from,double to){return from==to?from:from+t*(to-from);};
+                Clipped r;
+                for(unsigned k=0;k<4;k++)r.position[k]=mix(p.position[k],q.position[k]);
+                // The new vertex lies on the plane: its depth is exactly -w or w.
+                r.position[2]=side<0?-r.position[3]:r.position[3];
+                for(size_t k=0;k<p.varyings.size();k++){
+                    const float from=p.varyings[k],to=q.varyings[k];
+                    float value=std::bit_cast<uint32_t>(from)==std::bit_cast<uint32_t>(to)?from:float(mix(from,to));
+                    if(half_output[4+k])value=std::bit_cast<float>(usse_unpack_f16(usse_pack_f16(std::bit_cast<uint32_t>(value))));
+                    r.varyings.push_back(value);
+                }
+                next.push_back(std::move(r));
+            }
+            polygon=std::move(next);
+            if(polygon.size()<3)return;
+        }
+        const Vertex first=project(polygon[0]);
+        for(size_t i=1;i+1<polygon.size();i++){
+            vertices.push_back(first);vertices.push_back(project(polygon[i]));vertices.push_back(project(polygon[i+1]));
+        }
+    };
+    // A fan shares its first vertex; odd strip triangles swap their first two vertices,
+    // so every triangle keeps the winding the cull mode judges.
+    if(primitive==0)for(uint32_t i=0;i+2<count;i+=3)emit(i,i+1,i+2);
+    else if(primitive==0x10000000)for(uint32_t i=0;i+2<count;i++)emit(0,i+1,i+2);
+    else for(uint32_t i=0;i+2<count;i++)i%2?emit(i+1,i,i+2):emit(i,i+1,i+2);
     std::vector<uint32_t> fpa(fp.code->primary);
     uint8_t* const surface=m.ptr(context.color,pixel_bytes*(context.stride*(context.height-1)+context.width),true);
     // F16 lanes R, G, B and A land in the half each swizzle names (ABGR is the identity).
@@ -607,11 +670,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             gxm.fragments++;
         }
     };
-    if(primitive==0)for(uint32_t i=0;i+2<count;i+=3)rasterize(vertices[i],vertices[i+1],vertices[i+2]);
-    // A fan shares its first vertex; odd strip triangles swap their first two vertices,
-    // so every triangle keeps the winding the cull mode judges.
-    else if(primitive==0x10000000)for(uint32_t i=0;i+2<count;i++)rasterize(vertices[0],vertices[i+1],vertices[i+2]);
-    else for(uint32_t i=0;i+2<count;i++)i%2?rasterize(vertices[i+1],vertices[i],vertices[i+2]):rasterize(vertices[i],vertices[i+1],vertices[i+2]);
+    for(size_t i=0;i+2<vertices.size();i+=3)rasterize(vertices[i],vertices[i+1],vertices[i+2]);
     m.memory_barrier();gxm.draws++;
 }
 

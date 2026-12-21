@@ -219,7 +219,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // Fragment inputs: each descriptor iterates one vertex output into consecutive PA
     // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
     // position, fog and other formats stop.
-    struct Input {uint32_t offset,components,pa;bool half;};
+    struct Input {uint32_t offset,components,pa;bool half;uint32_t written;};
     struct Query {uint32_t offset,unit,pa;bool half;Texture texture;};
     std::vector<Input> iterated;std::vector<Query> queries;bool iterator_bit25_clear=false;
     const uint32_t inputs=m.read(fp.varyings+12,2);
@@ -257,9 +257,18 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             if(!half&&type!=(color?0x100000u:0u))stop("GXP fragment input formats other than F32 and F16 are not implemented");
             const uint32_t registers=((size>>4)&3)+1;
             if(registers!=(half?(components+1)/2:components))stop("GXP fragment input register count does not match its format");
-            if(source[slot].second<components)stop("GXP fragment input reads a vertex output the vertex program does not write");
+            // An F16 iterator may name more components than the vertex program writes (Paf
+            // reads TEXCOORD0.xyzw after writing xyz). Their iterated value is unaudited, so
+            // those lanes carry an F16 NaN: every F16 conversion of it stops.
+            if(source[slot].second<components&&(!half||!source[slot].second)){
+                char detail[160];
+                std::snprintf(detail,sizeof detail,"GXP fragment input reads a vertex output the vertex program does not write"
+                              " (output %u: %u written, %u read; vertex GUID %08x, fragment GUID %08x)",
+                              slot,source[slot].second,components,m.read(vp.address+12,4),m.read(fp.address+12,4));
+                stop(detail);
+            }
             if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
-            iterated.push_back({source[slot].first,components,pa,half});pa+=registers;
+            iterated.push_back({source[slot].first,components,pa,half,std::min(components,source[slot].second)});pa+=registers;
         }else if(attribute&0x3ec00000u||size&0x30)stop("GXP fragment descriptor without an iterator has iterator state");
         if(query!=0xf){
             // A non-dependent texture query: the iterator samples texture unit `resource` at
@@ -352,7 +361,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if(std::fegetround()!=FE_TONEAREST)return false;
         for(const auto& v:vertices){
             if(!(v.inverse_w>0&&std::isfinite(v.inverse_w)))return false;
-            for(const auto& input:iterated)for(uint32_t k=0;k<input.components;k++){
+            for(const auto& input:iterated)for(uint32_t k=0;k<input.written;k++){
                 const auto n=input.offset+k;
                 const float value=v.varyings[n];
                 if(!std::isfinite(value)||std::bit_cast<uint32_t>(value)!=std::bit_cast<uint32_t>(vertices.front().varyings[n]))
@@ -392,6 +401,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             const double q=l0*a.inverse_w+l1*b.inverse_w+l2*d.inverse_w;
             std::fill(fpa.begin(),fpa.end(),0u);
             for(const auto& input:iterated)for(uint32_t k=0;k<input.components;k++){
+                if(k>=input.written){fpa[input.pa+k/2]|=0x7e00u<<(16*(k&1));continue;}
                 const uint32_t n=input.offset+k;
                 // shortcut: perspective-correct interpolation in double, rounded once to F32 (and
                 // then to F16 for an F16 iterator); SGX iterator precision is not hardware-verified.

@@ -173,6 +173,31 @@ int main() {
             check_packed_draw(gxm.shaders[9],cleared,0x400080ffu);
             check(stopped([&]{check_packed_draw(perspective,cleared,0x400080ffu);}),"iterator bit 25 clear with different vertex w");
         }
+        {
+            // The vertex program writes TEXCOORD0.xyz while the F16 iterator reads xyzw: the
+            // unwritten w lane is an F16 NaN, harmless only while the program never converts it.
+            static std::vector<uint8_t> xyz_gxp,read_gxp;
+            auto xyz=gxm.shaders[9];
+            xyz_gxp.assign(xyz.gxp.begin(),xyz.gxp.end());
+            uint32_t varyings,vo2;std::memcpy(&varyings,xyz_gxp.data()+0x2c,4);varyings+=0x2c;
+            std::memcpy(&vo2,xyz_gxp.data()+varyings+20,4);
+            check((vo2&7)==7,"fixture vertex program writes TEXCOORD0.xyzw");
+            vo2=(vo2&~7u)|3;std::memcpy(xyz_gxp.data()+varyings+20,&vo2,4);
+            --xyz_gxp.at(varyings+19);
+            xyz.gxp=xyz_gxp;
+            auto reader=gxm.shaders[10];
+            read_gxp.assign(reader.gxp.begin(),reader.gxp.end());
+            uint32_t fvaryings,first,attribute;std::memcpy(&fvaryings,read_gxp.data()+0x2c,4);fvaryings+=0x2c;
+            std::memcpy(&first,read_gxp.data()+fvaryings+16,4);
+            std::memcpy(&attribute,read_gxp.data()+fvaryings+16+first,4);
+            check(attribute==0x2ec0000fu,"fixture fragment program iterates TEXCOORD0 as F16x4");
+            check(stopped([&]{check_packed_draw(xyz,gxm.shaders[10],0);}),"converting the unwritten lane stops");
+            reader.execute=[](std::span<uint32_t> pa,std::span<const uint32_t>,std::span<uint32_t>){
+                if(pa[1]>>16!=0x7e00u)throw psvn::Fault("unwritten TEXCOORD0.w lane");
+                pa[0]=pa[1]=0x3c003c00u;
+            };
+            check_packed_draw(xyz,reader,0xffffffffu);
+        }
         auto special=gxm.shaders[9];
         special.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
             vertex_program(pa,sa,out);

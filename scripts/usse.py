@@ -520,12 +520,18 @@ class Lowering:
         written = [lane for lane in range(4) if mask >> lane & 1]
         self.block([value], [f'{self.target(dest, lane)}=v0' for lane in written])
 
-    def vcomp(self, word):
+    def vcomp(self, word, last=False):
         """VCOMP RCP/RSQ/LOG/EXP (base 2): one F32 source lane with an optional negate
-        (modifier 1) and absolute value (2), the result stored in every written lane."""
+        (modifier 1) and absolute value (2), the result stored in every written lane:
+        F32 (destination type 0, bits 54-53) or rounded to F16 (1), whose lanes are the
+        four halves of the destination pair. The end flag (bit 50) is accepted on the
+        last instruction only."""
         unpredicated(bits(word, 58, 56))
-        if bits(word, 54, 52) or word >> 50 & 1 or bits(word, 47, 44) or word >> 48 & 1:
-            raise ShaderError('VCOMP F16/C10 results, syncstart, end flag and repeats are not implemented')
+        if word >> 50 & 1 and not last:
+            raise ShaderError('VCOMP end flag before the last instruction is not implemented')
+        half = bits(word, 54, 53) == 1
+        if bits(word, 54, 53) > 1 or word >> 52 & 1 or bits(word, 47, 44) or word >> 48 & 1:
+            raise ShaderError('VCOMP C10 results, syncstart and repeats are not implemented')
         if word >> 34 & 1 or bits(word, 29, 28) or bits(word, 20, 14) or bits(word, 6, 4):
             raise ShaderError('VCOMP reserved bits must be clear')
         operation, source_type, modifier = bits(word, 42, 41), bits(word, 40, 39), bits(word, 38, 37)
@@ -534,11 +540,17 @@ class Lowering:
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), True, 8)
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), True, 8)
         mask = bits(word, 3, 0)
-        if not mask or (dest[0] != 'internal' and mask & 0b1100):
+        if not mask or (dest[0] != 'internal' and not half and mask & 0b1100):
             raise ShaderError('VCOMP write mask is not implemented')
         function = ('psvn::usse_rcp_f32', 'psvn::usse_rsq_f32', 'psvn::usse_log_f32', 'psvn::usse_exp_f32')[operation]
         written = [lane for lane in range(4) if mask >> lane & 1]
         value = modify(self.read(src1, bits(word, 36, 35)), modifier >> 1, modifier & 1)
+        if half:
+            if dest[0] == 'internal':
+                raise ShaderError('VCOMP F16 results in internal registers are not implemented')
+            self.block([f'psvn::usse_pack_f16({function}({value}))', *('v0' for _ in written[1:])],
+                       self.half_writes(dest, written))
+            return
         self.block([f'{function}({value})'],
                    [f'{self.target(dest, lane)}=v0' for lane in written])
 
@@ -691,6 +703,9 @@ class Lowering:
                         computed[lane] = f'psvn::usse_rsq_f32({a})'
                     elif operation == 'FRCP':
                         computed[lane] = f'psvn::usse_rcp_f32({a})'
+                    elif operation in ('FEXP', 'FLOG'):
+                        # The complex unit's base-2 functions, as in VCOMP EXP/LOG.
+                        computed[lane] = f'psvn::usse_{operation[1:].lower()}_f32({a})'
                     elif operation in ('VADD', 'FADD'):
                         computed[lane] = result(f'{f32(a)}+{f32(lane_value(1, lane))}')
                     elif operation in ('VMUL', 'FMUL'):
@@ -803,7 +818,11 @@ class Lowering:
         if not mask:
             raise ShaderError('VPCK with an empty write mask is not implemented')
         lanes = [lane for lane in range(4) if mask >> lane & 1]
-        if 'internal' in (src1[0], src2[0] if source == F32 else None):
+        # An F32 internal-register src1 holds four lanes; with an immediate src2 bank
+        # the selectors index those lanes and src2 is unused (inferred from the
+        # reference translator's operand rule, not hardware-verified).
+        four_lanes = source == F32 and src1[0] == 'internal' and src2[0] == 'immediate'
+        if 'internal' in (src1[0], src2[0] if source == F32 else None) and not four_lanes:
             raise ShaderError('VPCK internal-register sources are not implemented')
         if source == F32 and src1 == src2 and any(selectors[lane] >= 2 for lane in lanes):
             raise ShaderError('VPCK F32 selectors over one repeated source register are not implemented')
@@ -813,7 +832,9 @@ class Lowering:
         for lane in lanes:
             selected = selectors[lane]
             try:
-                if source == F32:
+                if four_lanes:
+                    value = self.read(src1, selected)
+                elif source == F32:
                     value = self.read(src1 if selected < 2 else src2, selected & 1)
                 else:
                     value = self.read(src1, selected >> 1, (selected & 1,))
@@ -842,7 +863,7 @@ DUAL_OPERATIONS = ('VMAD', 'VDP', 'VSSQ', 'VMUL', 'VADD', 'VMOV', 'FRSQ', 'FRCP'
                    'FMAD', 'FADD', 'FMUL', 'FSUBFLR', 'FEXP', 'FLOG', None, None)
 DUAL_INFO = {'VMAD': (3, True, True), 'FMAD': (3, False, False), 'VDP': (2, True, False), 'VSSQ': (1, True, False), 'VMUL': (2, True, True), 'VADD': (2, True, True),
              'VMOV': (1, True, True), 'FRSQ': (1, False, False), 'FRCP': (1, False, False),
-             'FADD': (2, False, False), 'FMUL': (2, False, False)}
+             'FADD': (2, False, False), 'FMUL': (2, False, False), 'FEXP': (1, False, False), 'FLOG': (1, False, False)}
 # VDUAL source swizzles by (vec4 form, extension bit). The vec4 standard table shares its
 # first twelve rows with VMAD's and ends in constant broadcasts; the vec3 rows name three
 # lanes (None: lane W is never read there). Decoded from the reversed SGX encoding;
@@ -1253,7 +1274,7 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
     if top == 0b00011:
         return lowering.vmad(word) if word >> 53 & 1 else lowering.vdp(word)
     if top == 0b00110:
-        return lowering.vcomp(word)
+        return lowering.vcomp(word, index == count - 1)
     if top == 0b01000:
         return lowering.vpck(word)
     if 0b01010 <= top <= 0b01110:

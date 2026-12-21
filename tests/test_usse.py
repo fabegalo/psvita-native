@@ -157,6 +157,45 @@ class ControlFlow(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'extended swizzle is undefined'):
             usse.generate(self.program([internal, rsq & ~(15 << 48) | 11 << 48 | 1 << 15]))
 
+    def test_vdual_flog_and_fexp_use_the_base_2_complex_unit(self):
+        rsq = fx.encode(fx.VDUAL, k=1, u=4, a=6, r=1, m=1, f=2, e=1, b=2, o=5, h=1, y=7)
+        internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
+        for operation, function in ((12, 'usse_exp_f32'), (13, 'usse_log_f32')):
+            # The vec3 form's bit 54 extends the first operation's field to entries 8-15.
+            word = fx.encode(fx.VDUAL, k=1, d=1, u=4, a=operation & 7, r=1, m=1, f=2, e=1, b=2, o=5, h=1, y=7)
+            _, source = usse.generate(self.program([internal, word]))
+            self.assertIn(f'psvn::{function}(', source)
+            self.assertNotIn('psvn::usse_rsq_f32(', source)
+        self.assertIn('psvn::usse_rsq_f32(', usse.generate(self.program([internal, rsq]))[1])
+
+
+class HalfComplexResults(unittest.TestCase):
+    def test_vcomp_rounds_f16_results_into_destination_halves(self):
+        # RSQ of pa0 into F16 lanes 0 and 3 of the r2/r3 pair.
+        rsq = fx.vcomp(1, (0, 1), (2, 0), 0b1001) | 1 << 53
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, rsq, fx.EMIT]))
+        self.assertIn('const uint32_t v0=psvn::usse_pack_f16(psvn::usse_rsq_f32(pa[0]));', source)
+        self.assertIn('const uint32_t v1=v0;', source)
+        self.assertIn('r[2]=(r[2]&0xffff0000u)|v0;', source)
+        self.assertIn('r[3]=(r[3]&0xffffu)|(v1<<16);', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'C10 results'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, rsq ^ 3 << 53, fx.EMIT]))
+        with self.assertRaisesRegex(usse.ShaderError, 'end flag before the last'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, rsq | 1 << 50, fx.EMIT]))
+
+
+class InternalPack(unittest.TestCase):
+    def test_f32_vpck_reads_four_internal_lanes_when_src2_is_immediate(self):
+        internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
+        # Paf's VPCK F32->F16 i0.xyzw into r0/r1 (src2 bank: immediate 0).
+        vpck = 0x40810d7e2019bc00 & ~(3 << 32)
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, internal, vpck, fx.EMIT]))
+        for lane in range(4):
+            self.assertIn(f'v{lane}=psvn::usse_pack_f16(fi[{lane}]);', source)
+        self.assertIn('r[1]=v2|(v3<<16);', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'internal-register sources'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, internal, vpck & ~(1 << 48), fx.EMIT]))
+
 
 class DependentSamplers(unittest.TestCase):
     def test_sampler_state_follows_the_table_offsets(self):

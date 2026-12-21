@@ -2026,6 +2026,35 @@ Cost: ready threads share host time, so rendering slows while other cores
 have work. Host threads per core were rejected: guest atomics and kernel
 state would then need host synchronization.
 
+### D43 — Offline-decrypted pd0 applications (approved 2026-12-21)
+
+InitialSetup mounts `pd0:/app/NPXS10007` with `_sceAppMgrGameDataMount`.
+That pre-install title is PFS ciphertext, except `sce_sys/param.sfo`
+and `sce_sys/clearsign`. Its license in `pd0:license/app/NPXS10007` has
+account ID 0, and its key is encrypted. The PFS key also needs the
+console's security processor, so neither this repository nor the pinned
+Vita3K importer can decrypt it.
+
+The maintainer approved this boundary:
+- The user decrypts the title with their own external tools and supplies
+  the plaintext tree. It mirrors the original's relative paths.
+- Preparation binds that tree to the original installation by path set,
+  file sizes and the byte-identical plain `param.sfo`. It records both
+  hash sets. This is identity metadata, not signature or entitlement
+  verification.
+- At run time the encrypted PFS mount is a read-only pass-through to the
+  bound plaintext. AppMgr's license step, and every other branch of
+  0x8101b4c0, follow the firmware as audited.
+- The runtime never holds keys, a license decrypter or a PFS cipher.
+  Without a bound tree, the mount still stops.
+
+Reason: the guide-title mount is on InitialSetup's path to LiveArea.
+Cost: the user must decrypt the title themselves.
+Rejected alternatives:
+- Failing the mount would invent a console state that differs from the
+  declared installation.
+- Keys or a decrypter in the runtime would break the execution policy.
+
 ### Named kernel objects
 
 `__sceKernelCreateLwMutex` (core 0x81022330) checks the name after the

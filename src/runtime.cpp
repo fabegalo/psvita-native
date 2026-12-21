@@ -3370,6 +3370,8 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         else if(!dialog&&option&&kernel_objects->memory_process!=1)fault(r[15],option,"unverified process thread memory types");
         else if(option&&!dialog&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
         else if(affinity&~0xf0000u)result=0x80028025u;
+        // ThreadMgr 3.74 0x8100114c lets only some budgets name core 3; the virtual cores cover 0-2.
+        else if(affinity&0x80000u)fault(r[15],affinity,"thread affinity to core 3 is not modeled");
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
         else if(attributes&0x05785fffu)result=0x8002000eu;
         // ThreadMgr 3.74 0x81006bc6 and 0x81006ed6: bit 25 selects the
@@ -3388,6 +3390,9 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
                 int id=(dialog||kernel_objects->memory_process!=1)?create_user_thread(*this,r[1],aligned,int(priority),dialog):
                     create_thread(r[1],aligned,int(priority));
                 threads.at(id).state=Thread::dormant;
+                // D42: bits 16-18 name user cores 0-2. Zero lets the thread run on any of
+                // them (inferred, not hardware-verified).
+                if(affinity)threads.at(id).cores=(affinity>>16)&7u;
                 result=uint32_t(id);
             }
         }
@@ -6837,6 +6842,8 @@ void Machine::dispatch(Cpu& c,unsigned budget){
 static Thread thread_context(Machine& m,int id,uint32_t entry,uint32_t stack_size,int priority,bool guard=false){
     if(m.threads.contains(id)||stack_size<4096||stack_size>16*1024*1024)throw Fault("invalid initial thread identity/stack");
     Thread t{};t.id=id;t.priority=priority;t.stack_size=stack_size;
+    // D42: a new thread queues behind every thread that has already run.
+    t.last_run=++m.dispatches;
     if(guard){
         // 0x81006b28..6b60 reserves the stack plus one protected page.
         // Reserve a contiguous VA range before mapping its writable part.
@@ -7311,6 +7318,31 @@ static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch)
     app.main_started=true;
     app.type=(app.type&~0xff0u)|0x10;
 }
+// D42: three virtual user cores share one host thread. Each core holds the
+// highest-priority ready thread its affinity allows, taken in priority order
+// with the least recently run first among equals; ready threads beyond the
+// cores wait. The cores then take turns, one dispatch budget at a time, in
+// least-recently-run order. The greedy core assignment is inferred, not
+// hardware-verified; ThreadMgr keeps a run queue per core.
+static int select_thread(Machine& machine){
+    std::array<int,3> running{};uint32_t used=0;
+    for(auto& slot:running){
+        int best=0;
+        for(auto&[id,thread]:machine.threads){
+            if(thread.state!=Thread::ready||!(thread.cores&~used)||std::find(running.begin(),running.end(),id)!=running.end())continue;
+            if(!best)best=id;
+            else if(const auto& other=machine.threads.at(best);thread.priority<other.priority||
+                    (thread.priority==other.priority&&thread.last_run<other.last_run))best=id;
+        }
+        if(!best)break;
+        const uint32_t free=machine.threads.at(best).cores&~used;
+        used|=free&-free;slot=best;
+    }
+    int selected=0;
+    for(int id:running)if(id&&(!selected||machine.threads.at(id).last_run<machine.threads.at(selected).last_run))selected=id;
+    if(selected)machine.threads.at(selected).last_run=++machine.dispatches;
+    return selected;
+}
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     check_shell_watchdog(machine,machine.microseconds);
@@ -7321,14 +7353,11 @@ static void run_ready(Machine& machine,unsigned budget){
     expire_pipe_waits(machine);
     expire_event_flag_waits(machine);
     finish_module_starts(machine);
-    int selected=0;
     for(auto&[id,thread]:machine.threads){
         if(thread.state==Thread::exited)machine.kernel_objects->io_thread_priorities.erase(id);
         if(thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake){thread.wake=0;thread.state=Thread::ready;}
-        if(thread.state!=Thread::ready)continue;
-        if(!selected||thread.priority<machine.threads.at(selected).priority||
-            (thread.priority==machine.threads.at(selected).priority&&((id>machine.current&&selected<=machine.current)||((id>machine.current)==(selected>machine.current)&&id<selected))))selected=id;
     }
+    const int selected=select_thread(machine);
     if(!selected){
         const auto start=std::chrono::steady_clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(1));
         machine.idle_host_microseconds+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());

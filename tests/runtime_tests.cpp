@@ -3834,12 +3834,28 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto worker=scheduled.create_thread(0x3001,4096,0x10000110);
     scheduled.native=[&](Machine& m,Cpu& cpu,unsigned){
         if(cpu.r[15]==0x2001){cpu.r[0]=2000;cpu.r[14]=0x2003;cpu.r[15]=0x4000;m.service(cpu);wake=m.threads.at(m.current).wake;slept=true;}
-        else if(cpu.r[15]==0x3001){check(slept&&!m.modules[0].initialized(),"initializer remains pending while another thread runs");worker_ran=true;m.threads.at(worker).state=Thread::exited;}
+        else if(cpu.r[15]==0x3001){check(!m.modules[0].initialized(),"another core runs the worker while the initializer is pending");worker_ran=true;m.threads.at(worker).state=Thread::exited;}
         else if(cpu.r[15]==0x2003){check(worker_ran&&m.microseconds>=wake&&!m.modules[0].initialized(),"timer wakes only after its deadline without completing module initialization early");resumed=true;cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
         else if(cpu.r[15]==0x1001){check(resumed&&m.modules[0].initialized(),"root entry follows completed initializer");m.running=false;}
         else throw Fault("unexpected scheduler contract PC");
     };
     scheduled.run(0x1001,1);check(resumed&&worker_ran,"timed wait schedules independent ready work and resumes original state");
+    {
+        // D42: three virtual cores take the best ready threads their affinity allows and run in turns.
+        Machine cores;std::vector<int> order;
+        const int high=cores.create_thread(0x3001,4096,10),mid=cores.create_thread(0x3005,4096,20),low=cores.create_thread(0x3009,4096,30),
+                  pinned=cores.create_thread(0x300d,4096,5),blocked=cores.create_thread(0x3011,4096,6);
+        cores.threads.at(pinned).cores=cores.threads.at(blocked).cores=1;
+        cores.native=[&](Machine& m,Cpu&,unsigned){
+            if(m.current==1){m.threads.at(1).state=Thread::exited;return;}
+            order.push_back(m.current);if(order.size()==9)m.running=false;
+        };
+        cores.run(0x1001,1);
+        check(order==std::vector<int>{high,mid,pinned,high,mid,pinned,high,mid,pinned},
+              "three cores rotate the best threads, and a core-0 thread waits behind a better core-0 thread");
+        check(std::count(order.begin(),order.end(),low)==0&&std::count(order.begin(),order.end(),blocked)==0,
+              "ready threads beyond the cores wait");
+    }
     Machine demand;demand.map(0x5000,4096,6);unsigned starts=0;bool argument_copy=false;
     demand.modules.push_back(Module{"own-caller",0x1001,{}});demand.modules.back().uid=demand.next_id++;
     demand.modules.push_back(Module{"own-demand-module",0x2001,{}});auto& dynamic=demand.modules.back();dynamic.dependency=true;
@@ -5119,6 +5135,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               bare_thread.cpu.tpidruro==bare_thread.cpu.tls+0x800&&model_query.read(bare_thread.cpu.tls+4,4)==bare&&
               !model_query.read(bare_thread.cpu.tpidruro,4)&&!model_query.read(bare_thread.cpu.tls+4092,4),
               "bit 25 keeps thread metadata and skips the module TLS template");
+        check(bare_thread.cores==7&&model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x50000)))).cores==5,
+              "affinity zero allows every virtual core; bits 16-18 select cores 0-2");
+        blocked=false;try{timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x80000));}catch(const Fault&){blocked=true;}
+        check(blocked,"core 3 affinity stops");
         check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82004000))==0x8002000e,
               "bit 25 does not relax invalid attribute checks");
         const auto options=thread_params(0x1800,0);

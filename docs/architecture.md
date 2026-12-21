@@ -2005,6 +2005,26 @@ This models the installed data revision at the HLE boundary. Hardware
 UpdateMgr 3.74 also consults the eMMC partition map and Syscon record 3
 (offset 8), whose physical contents are outside this model.
 
+### D42 — Three virtual user cores (approved 2026-12-21)
+
+Guest threads run on three virtual user cores, sharing one host thread
+and one scheduler. Each core holds the highest-priority ready thread its
+affinity allows. Among equal priorities, the thread that has waited longest
+runs first, and new threads queue last. Ready threads beyond the cores wait.
+The cores take turns, one dispatch budget at a time, in least-recently-run
+order. Exclusive monitors are still cleared on every switch.
+
+Thread creation keeps affinity bits 16-18 as cores 0-2. Zero allows all
+three. ThreadMgr 3.74 0x8100114c lets some budgets name core 3; that still
+stops. The greedy core assignment is inferred. ThreadMgr keeps a run queue
+per core, and its migration rules are not modelled.
+
+Reason: InitialSetup's ScePafJobDefault (priority 160) never ran while its
+main thread (147) rendered without blocking, so Paf's fade never advanced.
+Cost: ready threads share host time, so rendering slows while other cores
+have work. Host threads per core were rejected: guest atomics and kernel
+state would then need host synchronization.
+
 ### Named kernel objects
 
 `__sceKernelCreateLwMutex` (core 0x81022330) checks the name after the

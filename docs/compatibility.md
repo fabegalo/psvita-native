@@ -457,7 +457,7 @@ main thread now takes its priority and stack size from the process parameter:
 SceShellMain gets 0x100000ec (76) and 0x6000 bytes. Inherited priorities, options,
 SDK-dependent stacks above 32 MiB and non-system callers stop.
 
-The scheduler is still cooperative: the lowest priority value runs until it blocks.
+The scheduler is still cooperative. Three virtual user cores (D42) each hold the best ready thread their affinity allows, and take turns one dispatch budget at a time.
 `_sceKernelWaitLwCond` releases the whole LwMutex count and blocks.
 `_sceKernelSignalLwCond` succeeds without waiters. Otherwise the woken thread
 queues on the LwMutex (kernel waiter count at +4) and takes it back with its saved

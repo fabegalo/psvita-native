@@ -39,7 +39,10 @@ struct Cpu {
 };
 struct Region {uint32_t base,size,flags;std::vector<uint8_t> data;};
 struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant} state=ready;uint64_t wake=0;
-    uint32_t stack_base=0,stack_size=0;int exit_status=0;};
+    uint32_t stack_base=0,stack_size=0;int exit_status=0;
+    // D42: virtual user cores this thread may run on (bit n = core n) and the
+    // scheduler dispatch that last ran it.
+    uint32_t cores=7;uint64_t last_run=0;};
 struct Import {uint32_t address,library,nid;std::string name;};
 struct Machine;
 struct KernelObjects;
@@ -74,7 +77,7 @@ struct Machine {
     struct Semaphore {std::string name;uint32_t attributes;int initial,count,maximum;uint32_t opens=0;};
     std::map<int,Semaphore> semaphores;
     std::map<uint32_t,int> lwmutexes;
-    int current=1,next_id=2;
+    int current=1,next_id=2;uint64_t dispatches=0;
     uint32_t next_memory=0x90000000;
     uint64_t microseconds=0,frames=0,pcm_frames=0,input_reads=0,nonzero_pcm=0;
     uint64_t idle_host_microseconds=0; // host time the scheduler slept with no ready thread (diagnostics only)

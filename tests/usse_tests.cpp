@@ -122,6 +122,17 @@ static void half_texture(psvn::Machine& m){
     m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
 }
 
+// F16 R000 (alpha from the texel): texels (1,0) and (1,1) hold 1/2, so the
+// UCHAR4 output is 0x80000000.
+static void half_alpha_texture(psvn::Machine& m){
+    using namespace psvn;
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x6800;c.r[2]=0x0b006000;c.r[3]=2;c.r[13]=0x5900;
+    m.write(c.r[13],2,4);m.write(c.r[13]+4,1,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitLinear"}))throw Fault("initialize F16 alpha texture");
+    m.write(0x6802,0x3800,2);m.write(0x6812,0x3800,2);
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+
 // The packed-draw fixture into an 8-byte F16F16F16F16 surface with `swizzle`: every
 // covered pixel holds `pixel` and the padding stays zero.
 static void check_half_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,
@@ -335,6 +346,7 @@ int main() {
         // U8 rows align to eight bytes: 1RRR is opaque luminance, R111 white with alpha.
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff808080u,0,0,[](psvn::Machine& m){u8_texture(m,0x00005000);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,half_texture);
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80000000u,0,0,half_alpha_texture);
         // The constant fragment output (1, 1/2, 0, 1) stored as F16 in each surface swizzle.
         check_half_draw(gxm.shaders[0],gxm.shaders[4],5,0,0x3c00000038003c00ull);
         check_half_draw(gxm.shaders[0],gxm.shaders[4],0,2,0x3c00380000003c00ull);

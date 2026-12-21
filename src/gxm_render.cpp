@@ -70,24 +70,27 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
     Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
-    const bool indexed=format==0x95000000u,single=(format&~0x7000u)==0,half=(format&~0x7000u)==0x1b000000u;
-    if(!indexed&&!single&&!half&&(format&~0x7000u)!=0x0c000000u)
-        stop("GXM texture formats other than P8_ABGR, U8, U8U8U8U8 and F16F16F16F16 are not implemented");
+    const uint32_t base=format&~0x7000u;
+    const bool indexed=format==0x95000000u,half_single=base==0x0b000000u,single=base==0||half_single;
+    const bool half=half_single||base==0x1b000000u;
+    if(!indexed&&!single&&!half&&base!=0x0c000000u)
+        stop("GXM texture formats other than P8_ABGR, U8, F16, U8U8U8U8 and F16F16F16F16 are not implemented");
     // Swizzle names list the A, B, G and R results (ABGR is the identity). U8U8U8U8: ABGR,
     // ARGB, RGBA, BGRA, then 1BGR, 1RGB, RGB1 and BGR1. U8: R, 000R, 111R, RRRR, 0RRR, 1RRR,
-    // R000, R111. Each row gives the little-endian byte (F16F16F16F16: half) holding R, G,
-    // B and A; 4 is the constant one and 5 the constant zero.
+    // R000, R111 (F16 shares the one-component modes). Each row gives the little-endian
+    // byte (F16 formats: half) holding R, G, B and A; 4 is the constant one and 5 the
+    // constant zero.
     static constexpr std::array<std::array<uint8_t,4>,8> swizzles{{
         {0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0},{0,1,2,4},{2,1,0,4},{3,2,1,4},{1,2,3,4}}};
     static constexpr std::array<std::array<uint8_t,4>,8> single_swizzles{{
         {0,5,5,4},{0,5,5,5},{0,4,4,4},{0,0,0,0},{0,0,0,5},{0,0,0,4},{5,5,5,0},{4,4,4,0}}};
-    if(single&&!(format&0x7000u))stop("GXM U8 texture swizzle R is not implemented");
+    if(single&&!(format&0x7000u))stop("GXM one-component texture swizzle R is not implemented");
     const auto& order=(single?single_swizzles:swizzles)[(format>>12)&7];
     if(!(w3>>31))stop("GXM unnormalized textures are not implemented");
     // LINEAR rows align to eight texels. LINEAR_STRIDED reuses min/mip,
     // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
     const uint32_t stride_bits=((w0>>9)&7)|((w0>>14)&0x1ff8)|((w0&6)<<12);
-    const uint32_t bytes=indexed||single?1:half?8:4,row_bytes=t.width*bytes;
+    const uint32_t bytes=half?(single?2:8):indexed||single?1:4,row_bytes=t.width*bytes;
     const uint32_t stride=strided?(stride_bits+1)*4:((t.width+7)&~7u)*bytes;
     if(stride<row_bytes||uint64_t(w2)+uint64_t(t.height-1)*stride+row_bytes>0x100000000ull)
         stop("GXM texture stride or address range is invalid");
@@ -107,7 +110,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
             auto* dst=t.halves.data()+size_t(y)*t.width;
             for(uint32_t x=0;x<t.width;x++)for(unsigned k=0;k<4;k++){
                 uint16_t value=order[k]==4?0x3c00u:0;
-                if(order[k]<4)std::memcpy(&value,row+8*x+2*order[k],2);
+                if(order[k]<4)std::memcpy(&value,row+bytes*x+2*order[k],2);
                 dst[x][k]=value;
             }
         }

@@ -31,9 +31,13 @@ struct Gxm {
     struct Mapping {uint32_t size,attributes;MemoryKind kind=MemoryKind::data;uint32_t offset=0;};
     // A scene's color surface: linear pixels at data, stride in pixels. A8B8G8R8 uses 4
     // bytes; F16F16F16F16 uses 8 with `swizzle` (SceGxmColorSwizzle4Mode) ordering halves.
+    // Scene depth: one F32 per render-target pixel, kept on the host and filled with the
+    // depth stencil surface's background depth on first use. shortcut (inferred, not
+    // hardware-verified): without force load or store the scene neither reads nor
+    // writes the surface's depth memory.
     struct Context {std::array<Range,5> buffers;uint32_t target=0;uint32_t color=0,stride=0,width=0,height=0;
-        uint32_t pixel_bytes=4,swizzle=0;};
-    struct RenderTarget {uint32_t width,height,scenes,driver_size;int driver_block;};
+        uint32_t pixel_bytes=4,swizzle=0;std::vector<float> depth;float background_depth=1.0f;bool depth_ready=false;};
+    struct RenderTarget {uint32_t width,height,scenes,driver_size;int driver_block;uint32_t msaa=0;};
     bool initialized=false;
     std::array<uint32_t,5> parameters{};
     uint32_t parameter_buffer=0;

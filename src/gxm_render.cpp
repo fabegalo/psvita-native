@@ -218,10 +218,17 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         std::snprintf(detail,sizeof detail,"GXM disabled viewport or cull mode (flags 0x%x) is not implemented",cull_flags);
         stop(detail);
     }
-    if(m.read(ctx+452,4)&0x38000)stop("GXM front polygon modes other than fill are not implemented");
-    const uint32_t depth=m.read(ctx+452,4)&0x1c00000;
-    // As in SceGxm 3.74 0x810070b8, a zero or ALWAYS function needs no depth read.
-    if(depth&&depth!=0x1c00000)stop("GXM depth testing is not implemented");
+    const uint32_t front=m.read(ctx+452,4),front_stencil=m.read(ctx+460,4);
+    if(front&0x38000)stop("GXM front polygon modes other than fill are not implemented");
+    // libgxm 3.74 0x810070dc reads the back state only when +0x1c4 bit 0x800 is set.
+    if(front&0x800)stop("GXM two-sided depth and stencil state is not implemented");
+    // sceGxmSetFrontStencilFunc (0x8100a814) packs func<<25, fail, depth-fail and pass ops
+    // <<22/<<19/<<16 and both masks into +0x1cc; any state but ALWAYS with KEEP ops sets
+    // +0x1c4 bit 0x100.
+    if(front&0x100||(front_stencil>>16)!=0xe00)stop("GXM stencil testing is not implemented");
+    // SceGxmDepthFunc in bits 22-24 (NEVER 0 ... ALWAYS 7); bit 20 disables depth writes.
+    const uint32_t depth_func=(front>>22)&7;const bool depth_write=!(front&0x100000);
+    const bool depth_active=depth_func!=7||depth_write;
     const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
     const auto vp=program(m,c,vobject),fp=program(m,c,fobject);
     const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
@@ -420,8 +427,30 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if(pixel_bytes==4)std::memcpy(at,bytes,3);
         else for(unsigned k=0;k<4;k++)if(k!=positions[3])std::memcpy(at+2*k,bytes+2*k,2);
     };
-    const auto width=std::min(context.width,gxm.render_targets.at(context.target).width);
-    const auto height=std::min(context.height,gxm.render_targets.at(context.target).height);
+    const auto& target=gxm.render_targets.at(context.target);
+    const auto width=std::min(context.width,target.width);
+    const auto height=std::min(context.height,target.height);
+    // shortcut (inferred, not hardware-verified): window depth is interpolated linearly
+    // in screen space at each pixel center and compared as F32 against one F32 sample.
+    float* depth_buffer=nullptr;
+    if(depth_active){
+        if(target.msaa)stop("GXM depth testing on multisampled render targets is not implemented");
+        for(const auto& v:vertices)if(!(v.z>=0&&v.z<=1))stop("GXM window depth outside [0, 1] is not implemented");
+        if(!context.depth_ready){context.depth.assign(size_t(target.width)*target.height,context.background_depth);context.depth_ready=true;}
+        depth_buffer=context.depth.data();
+    }
+    auto depth_test=[&](int x,int y,double z0,double z1,double z2,int64_t w0,int64_t w1,int64_t w2,double total){
+        if(!depth_buffer)return true;
+        float& stored=depth_buffer[size_t(y)*target.width+size_t(x)];
+        const float z=float((w0*z0+w1*z1+w2*z2)/total);
+        bool pass;
+        switch(depth_func){
+            case 0:pass=false;break;case 1:pass=z<stored;break;case 2:pass=z==stored;break;case 3:pass=z<=stored;break;
+            case 4:pass=z>stored;break;case 5:pass=z!=stored;break;case 6:pass=z>=stored;break;default:pass=true;break;
+        }
+        if(pass&&depth_write)stored=z;
+        return pass;
+    };
     // Region clip (+0x1e8/+0x1ec, inclusive 32-pixel tiles): OUTSIDE keeps the tiles inside.
     const uint32_t region=m.read(ctx+0x1e8,4),region_y=m.read(ctx+0x1ec,4);
     int clip_x0=0,clip_y0=0,clip_x1=int(width)-1,clip_y1=int(height)-1;
@@ -528,6 +557,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                     return first<=last;
                 };
                 if(!intersect(w0,d0,t0)||!intersect(w1,d1,t1)||!intersect(w2,d2,t2))continue;
+                if(depth_buffer){
+                    for(int64_t x=first;x<=last;x++){
+                        const int64_t offset=x-x0,e0=w0+offset*d0,e1=w1+offset*d1,e2=w2+offset*d2;
+                        if(!depth_test(int(x),y,a.z,b.z,d.z,e0,e1,e2,total))continue;
+                        if(!uniform_color)uniform_color=shade(e0,e1,e2);
+                        store(surface+pixel_bytes*(size_t(y)*context.stride+size_t(x)),*uniform_color);
+                        gxm.fragments++;
+                    }
+                    continue;
+                }
                 if(!uniform_color){
                     const auto offset=first-x0;
                     uniform_color=shade(w0+offset*d0,w1+offset*d1,w2+offset*d2);
@@ -544,6 +583,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             const int64_t px=int64_t(x)*256+128,py=int64_t(y)*256+128;
             const int64_t w0=edge(bx,by,dx,dy,px,py),w1=edge(dx,dy,ax,ay,px,py),w2=edge(ax,ay,bx,by,px,py);
             if(w0<0||w1<0||w2<0||(!w0&&!t0)||(!w1&&!t1)||(!w2&&!t2))continue;
+            if(!depth_test(x,y,a.z,b.z,d.z,w0,w1,w2,total))continue;
             uint64_t rgba;
             if(constant_color){
                 if(!uniform_color)uniform_color=shade(w0,w1,w2);
@@ -709,7 +749,16 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         // repeats the call.
         if(stack(1)&&std::any_of(gxm.display_queue.begin(),gxm.display_queue.end(),[&](const auto& entry){return entry.old_sync==stack(1)||entry.new_sync==stack(1);}))
             return block();
-        (void)depth;
+        // libgxm 3.74 0x81004e44 copies the depth stencil surface's five words to +0x4f4;
+        // without one, 0x81004bb8 uses zero control and background depth 1.0. Word 0 bits
+        // 1 and 2 are the force load and force store modes (0x81019428, 0x8101944c), and
+        // word 3 is the background depth (0x810193e0).
+        context.background_depth=1.0f;context.depth_ready=false;context.depth.clear();
+        if(depth){
+            m.ptr(depth,20);
+            if(m.read(depth,4)&6)stop("GXM depth stencil surface force load or store is not implemented");
+            context.background_depth=std::bit_cast<float>(m.read(depth+12,4));
+        }
         m.ptr(color,48);
         // Word 1 (see sceGxmColorSurfaceInit): 0x10000 with the format's bits 31-28, 24-23
         // and 21-20; A8B8G8R8 linear has none, F16F16F16F16 linear has 0x01000000.
@@ -741,7 +790,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
     if(name=="sceGxmEndScene"){
         if(!scene)return 0x805b0006;
         if(c.r[1]||c.r[2])stop("GXM scene notifications are not implemented");
-        m.write(ctx+in_scene,0,1);context.target=0;
+        m.write(ctx+in_scene,0,1);context.target=0;context.depth_ready=false;context.depth.clear();
         return 0;
     }
     if(name=="sceGxmDraw"){

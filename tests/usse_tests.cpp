@@ -21,7 +21,8 @@ uint16_t usse_round_f16(double);
 // Replay a two-triangle quad through the software draw path with a padded color surface.
 static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::Gxm::ShaderPrimary& fragment,uint32_t color,
                               uint32_t blend=0,uint32_t destination=0,void(*setup)(psvn::Machine&)=nullptr,
-                              uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false,uint32_t primitive=0x0c000000){
+                              uint32_t(*pixel)(uint32_t)=nullptr,bool compare_spans=false,uint32_t primitive=0x0c000000,
+                              void(*verify)(psvn::Machine&)=nullptr){
     using namespace psvn;
     Machine m;Cpu c;m.map(0x1000,0x8000,6);
     auto& g=m.gxm;
@@ -36,6 +37,8 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
     };
     program(vp,0x3000,vertex);program(fp,0x4000,fragment);
     m.write(ctx+984,1,1);put(ctx+548,vp);put(ctx+68,fp);put(fp+100,1);
+    // Depth ALWAYS without writes and stencil ALWAYS with KEEP ops: no depth or stencil work.
+    put(ctx+452,0x01d00000);put(ctx+460,0x0e000000);
     put(vp+88,0x2200);put(vp+92,1);put(vp+96,0x2210);
     put(0x2204,0x0209);put(0x2210,8);put(ctx+640,0x5000);
     put(ctx+636,0x6100);
@@ -58,6 +61,7 @@ static void check_packed_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn:
         throw Fault("packed draw coverage");
     for(unsigned i=0;i<height*stride;i++)
         if(m.read(0x7000+i*4,4)!=(i%stride<width?(pixel?pixel(i%stride):color):0u))throw Fault("packed draw color or padding");
+    if(verify)verify(m);
     if(!compare_spans)return;
     // A source-only blend goes through the independent per-pixel coverage path.
     // Compare the entire padded surface and fragment counts, including overlaps.
@@ -152,6 +156,7 @@ static void check_half_draw(const psvn::Gxm::ShaderPrimary& vertex,const psvn::G
     };
     program(vp,0x3000,vertex);program(fp,0x4000,fragment);
     m.write(ctx+984,1,1);put(ctx+548,vp);put(ctx+68,fp);put(fp+100,format);
+    put(ctx+452,0x01d00000);put(ctx+460,0x0e000000);
     put(vp+88,0x2200);put(vp+92,1);put(vp+96,0x2210);
     put(0x2204,0x0209);put(0x2210,8);put(ctx+640,0x5000);
     put(ctx+636,0x6100);
@@ -223,6 +228,39 @@ int main() {
               fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,
                                                [](psvn::Machine& m){m.write(0x1000+532,3,4);});}).find("cull mode")!=std::string::npos,
               "clockwise culling removes the quad and cull mode 3 stops");
+        // The quad's window depth is 0 (zero z offset and scale). The scene's depth starts
+        // at the background value: LESS passes against 1 and fails against 0, LESS_EQUAL
+        // passes against 0 and NEVER draws nothing. Writes store the quad's depth 0.
+        static uint32_t depth_front;static float depth_background;
+        auto depth_setup=[](psvn::Machine& m){
+            m.write(0x1000+452,depth_front,4);m.gxm.contexts.at(0x1000).background_depth=depth_background;};
+        auto depth_draw=[&](uint32_t front,float background,bool spans=false){
+            depth_front=front;depth_background=background;
+            return fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,depth_setup,nullptr,spans,
+                0x0c000000,[](psvn::Machine& m){
+                    const auto& context=m.gxm.contexts.at(0x1000);
+                    const float expected=depth_front&0x100000?depth_background:0.f;
+                    if(context.depth.size()!=16*8||std::any_of(context.depth.begin(),context.depth.end(),
+                        [&](float value){return value!=expected;}))throw psvn::Fault("scene depth after the draw");
+                });});
+        };
+        check(depth_draw(0x400000,1.f).empty()&&depth_draw(0x500000,1.f).empty()&&depth_draw(0xc00000,0.f).empty()&&
+              depth_draw(0x1c00000,0.5f).empty()&&depth_draw(0x1800000,0.f).empty(),
+              "depth LESS, LESS_EQUAL, GREATER_EQUAL and ALWAYS pass and write the quad's depth unless disabled");
+        check(depth_draw(0x400000,0.f)=="packed draw coverage"&&depth_draw(0x500000,0.f)=="packed draw coverage"&&
+              depth_draw(0,1.f)=="packed draw coverage"&&depth_draw(0x1000000,0.f)=="packed draw coverage",
+              "depth LESS against 0, NEVER and GREATER against 0 cover nothing");
+        check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                  m.write(0x1000+452,0xc00000,4);m.write(0x1000+512,std::bit_cast<uint32_t>(2.f),4);});})
+                  .find("outside [0, 1]")!=std::string::npos&&
+              fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                  m.write(0x1000+460,0x0e010000,4);});}).find("stencil")!=std::string::npos&&
+              fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                  m.write(0x1000+452,0x01d00800,4);});}).find("two-sided")!=std::string::npos&&
+              fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                  m.write(0x1000+452,0xc00000,4);m.gxm.render_targets.at(1).msaa=1;});}).find("multisampled")!=std::string::npos,
+              "depth outside [0, 1], stencil, two-sided state and multisampled depth stop");
+        check(depth_draw(0xc00000,1.f,true).empty(),"depth testing keeps the uniform spans equal to scalar coverage");
         check_packed_draw(gxm.shaders[5],counted(gxm.shaders[6]),0x400080ffu);
         check(calls==1,"constant F32 iterator across both triangles");
         check_packed_draw(gxm.shaders[9],counted(gxm.shaders[10]),0x400080ffu);

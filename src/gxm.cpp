@@ -219,6 +219,12 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         // bindings are guest addresses in the original immediate-context work area.
         std::memset(m.ptr(host.base,0x554,true),0,0x554);
         for(unsigned i=0;i<16;i++)m.write(host.base+0x280+i*4,(0x3d0u+i)<<20,4);
+        // libgxm 3.74 0x8100ecf4 (called at 0x8100672c) fills the state block at +0x1c0:
+        // all dirty bits, front and back depth LESS_EQUAL with writes enabled (+0x1c4,
+        // +0x1d0), stencil ALWAYS with KEEP ops (+0x1cc, +0x1d8), +0x210 and +0x214.
+        for(auto [at,value]:{std::pair{0x1c0u,0xdfffu},{0x1c4u,0x00c00200u},{0x1d0u,0x00c00200u},{0x1ccu,0x0e000000u},
+                             {0x1d8u,0x0e000000u},{0x210u,0x3727c5acu},{0x214u,0x8000u}})
+            m.write(host.base+at,value,4);
         m.write(c.r[1],host.base,4);
         return 0;
     }
@@ -498,7 +504,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             if(pins(base,size))stop("GXM render target driver memory is already in use");
             m.ptr(base,size,true);
         }
-        render_targets.emplace(base,RenderTarget{width,height,scenes,size,uid});
+        render_targets.emplace(base,RenderTarget{width,height,scenes,size,uid,msaa});
         m.write(c.r[1],base,4);
         return 0;
     }

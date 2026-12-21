@@ -181,6 +181,11 @@ int main(){try{
     check(m.read(0x1210,4)==0xcafe0001&&m.gxm.contexts.empty(),"failed context leaves output and ownership intact");
     m.write(0x1128,0x04000000,4);
     check(call("sceGxmCreateContext",{0x1100,0x1210})==0&&m.read(0x1210,4)==0x44000,"caller-owned immediate context");
+    check(m.read(0x441c0,4)==0xdfff&&m.read(0x441c4,4)==0x00c00200&&m.read(0x441d0,4)==0x00c00200&&m.read(0x441cc,4)==0x0e000000&&
+          m.read(0x441d8,4)==0x0e000000&&m.read(0x44210,4)==0x3727c5ac&&m.read(0x44214,4)==0x8000,
+          "context starts with libgxm's default state: depth LESS_EQUAL with writes, stencil ALWAYS/KEEP");
+    // The setter checks below start from cleared state words.
+    for(uint32_t at:{0x441c0u,0x441c4u,0x441ccu,0x441d0u,0x441d8u,0x44210u,0x44214u})m.write(at,0,4);
     check(call("sceGxmUnmapMemory",{0x30000})==0&&call("sceGxmMapMemory",{0x30000,0x11000,1})==0,"idle context rings may be unmapped before destruction");
     check(call("sceGxmUnmapFragmentUsseMemory",{0x41000})==0&&call("sceGxmMapFragmentUsseMemory",{0x41000,4096,0x1214})==0&&m.read(0x1214,4)==0x04000000,"idle fragment ring may be unmapped and remapped");
     check(call("sceGxmSetVertexStream",{0x44000,15,0x10040})==0&&m.read(0x442bc,4)==0x10040,"vertex stream retains guest address");

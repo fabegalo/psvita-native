@@ -320,6 +320,7 @@ int main() {
             const auto uniforms=sa;
             gxm.run_shader_primary(gxm.shaders.at(17).gxp,pa,sa,out);
             check(out[0]==u(10.f)&&out[1]==u(-0.75f)&&sa==uniforms,"SA update program, literals, VDP3 and VBW");
+            check(out[2]==u(2.f)&&out[3]==u(6.5f),"VMAD3 standard and extended swizzles");
             pa[2]=0x7f800000u;
             check(stopped([&]{gxm.run_shader_primary(gxm.shaders.at(17).gxp,pa,sa,out);}),"VDP infinite operand stops");
         }

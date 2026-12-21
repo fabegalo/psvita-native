@@ -133,14 +133,15 @@ def vbw(operation, dest, src1, immediate, rotate=0, op2=0):
 def updated():
     """SA update program over default uniforms SA0-3 and literals SA4/5 = (4, 0.5):
     SA2 = RSQ(SA4), SA1 = RCP(SA5), SA3 ^= sign. Then i0 = SA0-3,
-    o0 = VDP3(PA0-2, i0.xyz) and o1 = SA3 | 0."""
+    o0 = VDP3(PA0-2, i0.xyz), o1 = SA3 | 0 and VMAD3 o2-3 = i0.zx * PA0-1 + i0.xy."""
     pa, sa, out = 2, 3, 1
     updates = [vcomp(1, (pa, 1), (pa, 2), 1), vcomp(0, (pa, 0), (pa, 2), 0b10, component=1),
                vbw(3, (pa, 3), (pa, 3), 1, rotate=31)]
     copy = 0x38800d0000000000 | (4 << 35) | (sa << 30) | (15 << 24) | (60 << 18)
     vdp = 0b00011 << 59 | 1 << 55 | 1 << 39 | out << 32 | pa << 30 | 4 << 18 | 2 << 12 | 1 << 9
     copy_sign = vbw(2, (out, 1), (sa, 3), 0, op2=1)
-    data = fixture(0x190000, 4, 6, 4, [PHASE, copy, vdp, copy_sign, EMIT])
+    vmad3 = vmad((out, 1), (pa, 0), 0b0011, gpi0=0, gpi1=0, swizzle0=10, swizzle1=4, swizzle2=4, o=0, g=1)
+    data = fixture(0x190000, 4, 6, 4, [PHASE, copy, vdp, copy_sign, vmad3, EMIT])
     return tables(data, 4, updates, [(0, 4.0), (1, 0.5)], containers=[(14, 0, 0, 4), (19, 0, 4, 2)])
 
 

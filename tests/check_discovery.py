@@ -94,6 +94,22 @@ with tempfile.TemporaryDirectory() as directory:
                           ('041c11f10800286000276760',True),('041c11f10800206000246460',True),
                           ('041c11f10800206000276f60',True),('041c11f10800206000276660',True)):
         assert published(body)==expected,body
+    # A member starts at owner+0x60. STR.W r2,[r4,#0x60] followed by
+    # STR.W r1,[r4,#0x74] publishes the secondary at relative offset 20.
+    def paired(primary='c4f86020',secondary='c4f87410',top=-20,typeinfo=0,relocated=True,advance='1431'):
+        table=struct.pack('<IIIi4I',0,0,0x2001,top,typeinfo,0x2009,0,0)
+        code=bytes.fromhex('41f20001c0f2000111f10802'+advance+primary+secondary+'7047')
+        refs=[(0x1021,0x1000,'code'),(0x1025,0x1000,'code'),(0x1014,0x2009,'data')]
+        if relocated:refs.append((0x1008,0x2001,'data'))
+        psvn.discover_entries([image(0x1000,0x1021,table+code,refs),modules[1]],{},[],folder,Path(sys.argv[1]))
+        return 0x2009 in modules[1][1]['aot_discovery']['entries']
+    assert paired()
+    assert paired(primary='c4f860201431',advance='')  # delayed ADDS r1,#20
+    assert paired(primary='c4f8602004f1640b')  # ADD.W r11,r4,#100 preserves r4
+    assert not paired(primary='c4f8602004f16404') and not paired(primary='c4f860200434')
+    assert not paired(primary='') and not paired(primary='c4f8602000bf')
+    assert not paired(secondary='c5f87410') and not paired(secondary='c4f87810')
+    assert not paired(top=-16) and not paired(typeinfo=1) and not paired(relocated=False)
     # ADDS r1,#8; STR r1,[sp,#4]: a local object or spill of the address point.
     assert published('08310191')
     # STR r2,[r4,#12]; ADDS.W r0,r1,#8; STR r2,[r4,#16]; ADDS r5,r4,#4; STR r0,[r4|r5].

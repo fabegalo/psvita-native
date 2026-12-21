@@ -957,8 +957,12 @@ near a table, it follows constants, relocated pointers, offsets, stack slots and
 copies through ARM and Thumb paths, conditional branches and AAPCS calls. A
 store is a vtable publication when the stored value derives from a reference to
 the table header and points at a relocated slot after offset-to-top 0 (or the
-store displacement) and a null type_info. Instructions it does not model clobber
-exactly the registers their native lowering writes; stores through unknown
+store displacement) and a null type_info. For an embedded object, paired
+unconditional stores at fixed offsets from the same register can establish
+a relative displacement. The first must publish the primary address point of
+the same relocated group, with contiguous relocated slots up to the secondary
+header. Tracked immediate address arithmetic may intervene if it preserves the
+base register. Instructions it does not model clobber exactly the registers their native lowering writes; stores through unknown
 pointers or calls drop frame slots, and a store into RX ends the path.
 
 An SCE module's own EHABI index (module info `exidx_top/end`) ends its

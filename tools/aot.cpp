@@ -1057,7 +1057,11 @@ enum Kind:uint8_t{UNKNOWN,CONSTANT,LOW,POINTER,STACK};
 // POINTER keeps the relocated reference it derives from: an address point must
 // come from a reference to its table symbol, at or before its header.
 struct Value{Kind kind=UNKNOWN;uint32_t v=0,origin=0;bool operator==(const Value&) const=default;};
-struct Path{std::array<Value,16> r{};std::map<uint32_t,Value> stack;uint32_t pc=0;unsigned it=0;};
+struct PrimaryStore {unsigned reg;uint32_t offset,origin;};
+struct Path{
+    std::array<Value,16> r{};std::map<uint32_t,Value> stack;uint32_t pc=0;unsigned it=0;
+    std::optional<PrimaryStore> primary;
+};
 using Relocations=Evidence;
 struct Limits{unsigned instructions=256,paths=32;};
 
@@ -1141,6 +1145,7 @@ private:
         uint64_t h=1469598103934665603ull;
         auto mix=[&](uint64_t v){h=(h^v)*1099511628211ull;};
         mix(s.it);
+        if(s.primary){mix(s.primary->reg);mix(s.primary->offset);mix(s.primary->origin);}
         for(auto& v:s.r){mix(v.kind);mix(v.v);mix(v.origin);}
         for(auto& [k,v]:s.stack){mix(k);mix(v.kind);mix(v.v);mix(v.origin);}
         return h;
@@ -1151,7 +1156,7 @@ private:
         return false;
     }
     struct Step {
-        Path& s;bool conditional;std::set<uint32_t>& found;const Tracer& t;bool contradiction=false;
+        Path& s;bool conditional;std::set<uint32_t>& found;const Tracer& t;std::optional<PrimaryStore> previous;bool contradiction=false;
         void put(unsigned d,Value v){
             if(d==15)return;
             if(conditional&&!(s.r[d]==v))v={};
@@ -1162,7 +1167,7 @@ private:
             auto b=s.r[n];if(b.kind!=STACK)return {};
             auto it=s.stack.find(b.v+k);return it==s.stack.end()?Value{}:it->second;
         }
-        void store(unsigned n,uint32_t k,Value v){
+        void store(unsigned n,uint32_t k,Value v,bool fixed){
             auto b=s.r[n];
             // Code cannot store into its RX image: the interpretation is wrong.
             if(b.kind==POINTER&&t.inside(b.v,1)){contradiction=true;return;}
@@ -1175,7 +1180,19 @@ private:
             }
             // Any other address may alias a tracked frame slot.
             s.stack.clear();
-            if(b.kind!=CONSTANT&&b.kind!=LOW&&t.point(v,k))found.insert(v.v);
+            if(b.kind==CONSTANT||b.kind==LOW)return;
+            if(t.point(v,k))found.insert(v.v);
+            // An embedded object may publish both vptrs through its owner's
+            // register. A pair of unconditional, fixed-offset stores
+            // to that base proves the relative displacement. The primary must
+            // be the first address point of the same relocated table group.
+            if(!fixed||conditional||(k&3)||v.kind!=POINTER)return;
+            if(v.v-v.origin==8&&t.point(v,std::nullopt))s.primary=PrimaryStore{n,k,v.origin};
+            else if(previous&&previous->reg==n&&previous->origin==v.origin&&k>previous->offset&&
+                    v.v-v.origin>=20&&t.point(v,k-previous->offset)){
+                for(auto slot=v.origin+8;slot<v.v-8;slot+=4)if(!t.relocations.data.count(slot))return;
+                found.insert(v.v);
+            }
         }
         bool push(uint32_t list){
             if(conditional||s.r[13].kind!=STACK||(list&0xa000))return false;
@@ -1202,16 +1219,23 @@ private:
         bool transfer(unsigned n,unsigned rt,uint32_t offset,bool index,bool add,bool writeback,bool load_word){
             if(n==15||rt==15||(writeback&&n==rt))return false;
             uint32_t delta=add?offset:0u-offset;
-            if(load_word)put(rt,load(n,index?delta:0));else store(n,index?delta:0,s.r[rt]);
+            if(load_word)put(rt,load(n,index?delta:0));else store(n,index?delta:0,s.r[rt],index&&add&&!writeback);
             if(writeback)put(n,plus(s.r[n],delta));
             return true;
+        }
+        void add_offset(unsigned d,unsigned n,uint32_t delta){
+            // A constructor may compute the next member address between the
+            // stores. Only tracked immediate additions that preserve the base
+            // keep this evidence. Calls, branches and other writes break it.
+            if(previous&&!conditional&&d!=previous->reg&&d<13)s.primary=previous;
+            put(d,plus(s.r[n],delta));
         }
         bool thumb16(const arm_insn& i){
             unsigned h=i.raw&65535;
             if((h&0xf800)==0x2000){put((h>>8)&7,{CONSTANT,h&255});return true;}
             if((h&0xff00)==0x4600){unsigned d=(h&7)|((h>>4)&8),m=(h>>3)&15;if(d==15||m==15)return false;put(d,s.r[m]);return true;}
             if((h&0xfc00)==0x1c00){uint32_t k=(h>>6)&7;put(h&7,plus(s.r[(h>>3)&7],h&0x200?0u-k:k));return true;}
-            if((h&0xf000)==0x3000){unsigned d=(h>>8)&7;uint32_t k=h&255;put(d,plus(s.r[d],h&0x800?0u-k:k));return true;}
+            if((h&0xf000)==0x3000){unsigned d=(h>>8)&7;uint32_t k=h&255;add_offset(d,d,h&0x800?0u-k:k);return true;}
             if((h&0xf800)==0xa800){put((h>>8)&7,plus(s.r[13],(h&255)*4));return true;}
             if((h&0xff00)==0xb000){uint32_t k=(h&127)*4;put(13,plus(s.r[13],h&0x80?0u-k:k));return true;}
             if((h&0xf000)==0x6000)return transfer((h>>3)&7,h&7,((h>>6)&31)*4,true,true,false,h&0x800);
@@ -1228,11 +1252,11 @@ private:
                 if(d==15)return true; // CMN/CMP write only flags.
                 if(n==15)return false;
                 uint32_t k=thumb_immediate((((h>>10)&1)<<11)|(((w>>12)&7)<<8)|(w&255));
-                put(d,plus(s.r[n],(h&0xfbe0)==0xf1a0?0u-k:k));return true;
+                add_offset(d,n,(h&0xfbe0)==0xf1a0?0u-k:k);return true;
             }
             if(((h&0xfbf0)==0xf200||(h&0xfbf0)==0xf2a0)&&!(w&0x8000)&&n!=15&&d!=15){
                 uint32_t k=(((h>>10)&1)<<11)|(((w>>12)&7)<<8)|(w&255);
-                put(d,plus(s.r[n],(h&0xfbf0)==0xf2a0?0u-k:k));return true;
+                add_offset(d,n,(h&0xfbf0)==0xf2a0?0u-k:k);return true;
             }
             if((h&0xfff0)==0xf8c0)return transfer(n,w>>12,w&4095,true,true,false,false);
             if((h&0xfff0)==0xf8d0)return transfer(n,w>>12,w&4095,true,true,false,true);
@@ -1285,7 +1309,8 @@ private:
                 if(thumb&&i.op==OP_IT&&i.it_mask)next_it=4-std::countr_zero(unsigned(i.it_mask));
                 uint32_t writes=written(native),next=(i.addr+i.width)|(thumb?1u:0u);
                 bool call=i.cls==A_CALL||((writes>>15)&1&&(writes>>14)&1);
-                Step step{s,conditional,found,*this};
+                Step step{s,conditional,found,*this,s.primary};
+                s.primary.reset();
                 if(call){
                     // AAPCS: the callee preserves r4-r11 and SP; it may write any memory.
                     for(unsigned r:{0u,1u,2u,3u,12u,14u})s.r[r]={};

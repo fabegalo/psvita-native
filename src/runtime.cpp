@@ -6638,6 +6638,8 @@ static bool private_child_service(const Import& im){
         return (im.nid==0x19b76d11u&&im.name=="_sceAppMgrConvertVs0UserDrivePath")||
                (im.nid==0x5f22e192u&&im.name=="sceAppMgrIsNonGameProgram")||
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
+               // AppMgr 3.74 0x81009cec has no caller check and reads only the shell slots.
+               (im.nid==0xc648ea9bu&&im.name=="sceAppMgrIsPidShellAndCrashed")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
                (im.nid==0xf42e27adu&&im.name=="_sceAppMgrSendNotificationRequest")||

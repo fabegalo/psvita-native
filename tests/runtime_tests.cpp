@@ -832,6 +832,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(machine.service(cpu)&&cpu.r[0]==0x80020012u,"retail subbudget query rejects before dereferencing output");
                     cpu.r[15]=0x328c;
                     check(machine.service(cpu)&&!cpu.r[0],"system process identity is distinct from its full-game budget");
+                    cpu.r[15]=0x32a0;cpu.r[0]=uint32_t(*machine.kernel_objects->shell_pid);
+                    check(machine.service(cpu)&&!cpu.r[0],"child asks whether the running shell crashed");
                     cpu.r[15]=0x3290;cpu.r[0]=0x1920;cpu.r[1]=0x1924;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1920,4)==960&&machine.read(0x1924,4)==544&&
                           proc.sysroot_title_id=="TEST00001"&&proc.display_flags==0,"Path4 metadata supplies the display query");
@@ -1097,6 +1099,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     g.imports.emplace(0x3238,Import{0x3238,0x859a24b1,0x92667ae5,"_sceKernelCreateMutex"});
                     g.imports.emplace(0x329c,Import{0x329c,0x37fe725a,0x832b4a65,"sceKernelGetSubbudgetInfo"});
                     g.imports.emplace(0x328c,Import{0x328c,0x8af17416,0xfff8f7f0,"sceAppMgrIsGameProgram"});
+                    g.imports.emplace(0x32a0,Import{0x32a0,0x8af17416,0xc648ea9b,"sceAppMgrIsPidShellAndCrashed"});
                     g.imports.emplace(0x3290,Import{0x3290,0x5ed8f994,0x2ebfc7cb,"_sceDisplayGetMaximumFrameBufResolution"});
                     g.imports.emplace(0x3294,Import{0x3294,0x37fe725a,0xb9d5ebde,"sceKernelAllocMemBlock"});
                     g.imports.emplace(0x3298,Import{0x3298,0x2dd91812,0xec8ddaad,"sceKernelCDialogSetLeaseLimit"});

@@ -2015,8 +2015,9 @@ The cores take turns, one dispatch budget at a time, in least-recently-run
 order. Exclusive monitors are still cleared on every switch.
 
 Thread creation keeps affinity bits 16-18 as cores 0-2. Zero allows all
-three. ThreadMgr 3.74 0x8100114c lets some budgets name core 3; that still
-stops. The greedy core assignment is inferred. ThreadMgr keeps a run queue
+three. ThreadMgr 3.74 0x8100114c lets some budgets name core 3. Core 3 is
+not modelled: a mask that also names other cores runs only on them (the
+Shell uses 0xf0000), and a mask naming core 3 alone stops. The greedy core assignment is inferred. ThreadMgr keeps a run queue
 per core, and its migration rules are not modelled.
 
 Reason: InitialSetup's ScePafJobDefault (priority 160) never ran while its

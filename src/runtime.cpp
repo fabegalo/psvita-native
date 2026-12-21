@@ -3371,8 +3371,9 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         else if(!dialog&&option&&kernel_objects->memory_process!=1)fault(r[15],option,"unverified process thread memory types");
         else if(option&&!dialog&&(option_size!=8||read(option+4,4)))fault(r[15],option,"unsupported thread creation option size or attributes");
         else if(affinity&~0xf0000u)result=0x80028025u;
-        // ThreadMgr 3.74 0x8100114c lets only some budgets name core 3; the virtual cores cover 0-2.
-        else if(affinity&0x80000u)fault(r[15],affinity,"thread affinity to core 3 is not modeled");
+        // ThreadMgr 3.74 0x8100114c lets only some budgets name core 3. The virtual cores cover 0-2,
+        // so a mask naming core 3 alone stops; with other cores it runs only on those.
+        else if((affinity&0xf0000u)==0x80000u)fault(r[15],affinity,"thread affinity to core 3 alone is not modeled");
         else if(!((*capability)[0]&0x40))fault(r[15],im.nid,"non-system-program thread attribute contract is not audited");
         else if(attributes&0x05785fffu)result=0x8002000eu;
         // ThreadMgr 3.74 0x81006bc6 and 0x81006ed6: bit 25 selects the
@@ -3392,7 +3393,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
                     create_thread(r[1],aligned,int(priority));
                 threads.at(id).state=Thread::dormant;
                 // D42: bits 16-18 name user cores 0-2. Zero lets the thread run on any of
-                // them (inferred, not hardware-verified).
+                // them (inferred, not hardware-verified); bit 19 (core 3) is not modeled.
                 if(affinity)threads.at(id).cores=(affinity>>16)&7u;
                 result=uint32_t(id);
             }

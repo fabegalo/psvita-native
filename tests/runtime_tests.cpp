@@ -5150,10 +5150,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               bare_thread.cpu.tpidruro==bare_thread.cpu.tls+0x800&&model_query.read(bare_thread.cpu.tls+4,4)==bare&&
               !model_query.read(bare_thread.cpu.tpidruro,4)&&!model_query.read(bare_thread.cpu.tls+4092,4),
               "bit 25 keeps thread metadata and skips the module TLS template");
-        check(bare_thread.cores==7&&model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x50000)))).cores==5,
-              "affinity zero allows every virtual core; bits 16-18 select cores 0-2");
+        check(bare_thread.cores==7&&model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x50000)))).cores==5&&
+              model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0xa0000)))).cores==2,
+              "affinity zero allows every virtual core; bits 16-18 select cores 0-2 and core 3 is dropped");
         blocked=false;try{timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x80000));}catch(const Fault&){blocked=true;}
-        check(blocked,"core 3 affinity stops");
+        check(blocked,"core 3 affinity alone stops");
         check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82004000))==0x8002000e,
               "bit 25 does not relax invalid attribute checks");
         const auto options=thread_params(0x1800,0);

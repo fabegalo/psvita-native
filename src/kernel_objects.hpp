@@ -312,6 +312,8 @@ struct KernelObjects {
         bool executable=false; // D30: SCE or ELF image; listed for getstat, never served as data
     };
     std::map<std::string,SystemFile> sa0,vs0,pd0_data;
+    // D43: names of the pd0 installation outside data/; directories end in '/'. Never served.
+    std::set<std::string> pd0_entries;
     uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0;
     struct ReadHandle {const SystemFile* file;uint32_t owner;uint64_t* bytes_read;int64_t position=0;std::optional<uint32_t> priority{};};
     std::map<int,ReadHandle> asset_handles;

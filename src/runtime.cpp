@@ -2330,6 +2330,69 @@ static uint32_t work_dir_mount(Machine& m,Cpu& c,uint32_t nid,uint32_t id,std::a
     std::memcpy(out.data(),name.c_str(),name.size()+1);
     return 0;
 }
+// AppMgr 3.74 path normaliser 0x81015a44 (0x124-byte output): "host0:" is copied as is; otherwise repeated '/' collapse,
+// a trailing '/' is dropped, ':' gains a following '/', and ".." or an output of 0x124 bytes is 0x80800001.
+static std::optional<std::string> appmgr_normalise(const std::string& path){
+    if(path.size()>=0x124)return std::nullopt;
+    if(path.starts_with("host0:"))return path;
+    std::string out;
+    for(size_t i=0;i<path.size();){
+        const char ch=path[i++];
+        if(ch=='/'){
+            out+='/';
+            while(i<path.size()&&path[i]=='/')i++;
+            if(i==path.size()){if(out.size()>=0x124)return std::nullopt;out.pop_back();break;}
+        }else if(ch==':'){
+            out+=':';
+            if(i==path.size()||path[i]!='/'){
+                if(out.size()>=0x124)return std::nullopt;
+                out+='/';
+            }
+        }else if(ch=='.'){
+            out+='.';
+            if(i<path.size()&&path[i]=='.')return std::nullopt;
+        }else out+=ch;
+        if(out.size()>=0x124)return std::nullopt;
+    }
+    return out;
+}
+// D43: kernel getstat of a pd0 path. Installed data assets are known; an entry outside data/ that exists in the
+// installation is ciphertext and stops until a bound decrypted tree is implemented. Anything else is absent (exFAT).
+static uint32_t pd0_kernel_getstat(Machine& m,Cpu& c,uint32_t nid,const std::string& path){
+    auto& k=*m.kernel_objects;
+    if(k.pd0_data.empty())return absent_partition_error(m,c,nid,"pidata");
+    const auto key=asset_key(path.substr(4));
+    if(key.starts_with("data/")){
+        if(k.pd0_data.contains(key.substr(5)))m.fault(c.r[15],nid,"kernel read of a pd0 data asset is not audited");
+        return 0x80010002u;
+    }
+    // Directories are listed with a trailing '/'. A file used as a directory is not audited.
+    for(size_t end=key.find('/');end!=std::string::npos;end=key.find('/',end+1))
+        if(k.pd0_entries.contains(key.substr(0,end)))m.fault(c.r[15],nid,("pd0 path through a file is not audited: "+path).c_str());
+    if(k.pd0_entries.contains(key)||k.pd0_entries.contains(key+"/"))
+        m.fault(c.r[15],nid,("pd0 entry outside data/ needs a bound decrypted tree (D43): "+path).c_str());
+    return 0x80010002u;
+}
+// AppMgr 3.74 GameDataMount core 0x8101b4c0. Only the branch that ends at the missing PARAM.SFO is implemented;
+// the second and third paths are read only after it.
+static uint32_t game_data_mount(Machine& m,Cpu& c,uint32_t nid,const std::optional<std::string>& path,bool output){
+    auto& k=*m.kernel_objects;const int pid=int(process_id(m,c));
+    if(!path||!output)return 0x80800001u;
+    auto app=std::find_if(k.applications.begin(),k.applications.end(),[&](auto& a){return a&&a->pid==pid;});
+    if(app==k.applications.end())return 0x80801002u; // 0x81002de8
+    // 0x8101b56c: a normaliser failure is returned. 0x8101b588 looks for a node of id 0x384 with the same normalised
+    // source (0x80800017); this runtime never creates one.
+    if(!appmgr_normalise(*path))return 0x80800001u;
+    if(std::any_of(k.app_mount_globals.begin(),k.app_mount_globals.end(),[](const auto& g){return g.id==0x384;}))
+        m.fault(c.r[15],nid,"GameDataMount comparison with an id 0x384 mount is not audited");
+    // 0x8101b67a: "%s/%s" with "sce_sys/param.sfo" in 0x124 bytes, then 0x8101505c(pid, path, 1): the kernel getstat at
+    // 0x8102f998 runs on the raw path, without overlay resolution. 0x8101b86e turns 0x80010002 into 0x8080000d.
+    const auto param=(*path+"/sce_sys/param.sfo").substr(0,0x123);
+    if(!param.starts_with("pd0:"))m.fault(c.r[15],nid,("GameDataMount source device is not audited: "+*path).c_str());
+    const auto error=pd0_kernel_getstat(m,c,nid,param);
+    if(!error)m.fault(c.r[15],nid,"GameDataMount of an installed title is not implemented");
+    return error==0x80010002u?0x8080000du:error;
+}
 // AppMgr 3.74 ksceAppMgrUmount 0x81019294 -> 0x810191c4: release, then the overlay, then the process node.
 static uint32_t app_umount(Machine& m,Cpu& c,uint32_t nid,const std::array<char,17>& name){
     auto& k=*m.kernel_objects;const int pid=int(process_id(m,c));
@@ -5432,6 +5495,23 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else result=work_dir_mount(*this,c,im.nid,id,name);
         if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
     }
+    else if(n=="_sceAppMgrGameDataMount"){
+        // AppMgr 3.74 0x8103406d runs 0x81032a54 on its own stack. It copies 0x18 option bytes from r3 (word 0 is the
+        // output) and up to 0x124 bytes of each non-null path (r0, r1, r2); a full copy without NUL is 0x8002710b.
+        // With an output, the core gets a zeroed 16-byte name that is copied out whatever the result.
+        ptr(r[3],0x18);const uint32_t output=read(r[3],4);
+        std::optional<std::string> paths[3];bool unterminated=false;
+        for(int i=0;i<3&&!unterminated;i++)if(r[i]){
+            std::string path;
+            for(unsigned j=0;j<0x124;j++){auto byte=read(r[i]+j,1);if(!byte)break;path+=char(byte);}
+            if(path.size()==0x124)unterminated=true;else paths[i]=path;
+        }
+        if(unterminated)result=0x8002710bu;
+        else{
+            result=game_data_mount(*this,c,im.nid,paths[0],output!=0);
+            if(output)std::memset(ptr(output,16,true),0,16);
+        }
+    }
     else if(n=="_sceAppMgrUmount"){
         // _sceAppMgrUmount 0x81034228 copies exactly 16 bytes of the mount name, then ksceAppMgrUmount 0x81019294:
         // null 0x80800001, no application 0x80801002, no node whose first 16 name bytes match 0x80800002.
@@ -6702,6 +6782,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                // AppMgr 3.74 0x81009cec has no caller check and reads only the shell slots.
                (im.nid==0xc648ea9bu&&im.name=="sceAppMgrIsPidShellAndCrashed")||
+               // 0x8101b4c0 looks up the caller's own application slot.
+               (im.nid==0x454eb183u&&im.name=="_sceAppMgrGameDataMount")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
                (im.nid==0xf42e27adu&&im.name=="_sceAppMgrSendNotificationRequest")||
@@ -7530,6 +7612,16 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
             throw Fault("invalid pd0 data installation");
 #endif
         load_assets(m.kernel_objects->pd0_data,root/"data",true);
+#ifdef _WIN32
+        // D43: the rest of the installation is listed by name only, so absence answers are not invented.
+        namespace fs=std::filesystem;
+        for(auto item=fs::recursive_directory_iterator(root);item!=fs::recursive_directory_iterator();++item){
+            if(item->path()==root/"data"){item.disable_recursion_pending();continue;}
+            if(GetFileAttributesW(item->path().c_str())&FILE_ATTRIBUTE_REPARSE_POINT)throw Fault("invalid pd0 installation entry");
+            if(m.kernel_objects->pd0_entries.size()>=4096)throw Fault("oversized pd0 installation");
+            m.kernel_objects->pd0_entries.insert(asset_key(item->path().lexically_relative(root).generic_string())+(item->is_directory()?"/":""));
+        }
+#endif
     }
     if(argc>14&&argv[14][0]){
         auto vd0=WritableMount::open(argv[14],fold_ascii);

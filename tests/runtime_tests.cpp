@@ -4478,6 +4478,33 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             path(denied);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}
             check(blocked,"pd0 does not expose applications, licenses or traversal");
         }
+        {
+            // AppMgr 3.74 _sceAppMgrGameDataMount (0x8103406d -> 0x8101b4c0) when the title's PARAM.SFO is absent.
+            io.map(0x4000,0x1000,6);
+            auto mount=[&](uint32_t source,uint32_t output){
+                io.write(0x1300,output,4);if(output)std::memset(io.ptr(output,16,true),0xaa,16);
+                io.imports.insert_or_assign(0x2000,Import{0x2000,0x8af17416,0x454eb183,"_sceAppMgrGameDataMount"});
+                cpu.r[15]=0x2000;cpu.r[0]=source;cpu.r[1]=0;cpu.r[2]=0;cpu.r[3]=0x1300;io.service(cpu);return cpu.r[0];
+            };
+            path("pd0:/app/NPXS10007");
+            check(mount(0x1000,0)==0x80800001u,"a null output reaches the core as 0x80800001");
+            check(mount(0x1000,0x1340)==0x80801002u&&!io.read(0x1340,4),"a caller without an application slot gets 0x80801002 and a zeroed name");
+            k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
+            check(mount(0,0x1340)==0x80800001u,"a null path is 0x80800001");
+            path("pd0:/app/../NPXS10007");
+            check(mount(0x1000,0x1340)==0x80800001u,"the AppMgr normaliser rejects a parent component");
+            std::memset(io.ptr(0x4000,0x124,true),'a',0x124);
+            check(mount(0x4000,0x1340)==0x8002710bu,"a path with no NUL in 0x124 bytes is 0x8002710b");
+            path("pd0:/app/NPXS10007");
+            check(mount(0x1000,0x1340)==0x8080000du&&!io.read(0x1340,4)&&!io.read(0x134c,4),"a title absent from pd0 is 0x8080000d with a zeroed name");
+            k.pd0_entries.insert("app/");
+            check(mount(0x1000,0x1340)==0x8080000du,"an installed app directory without the title is still 0x8080000d");
+            k.pd0_entries.insert("app/npxs10007/");k.pd0_entries.insert("app/npxs10007/sce_sys/");k.pd0_entries.insert("app/npxs10007/sce_sys/param.sfo");
+            blocked=false;try{mount(0x1000,0x1340);}catch(const Fault&){blocked=true;}
+            check(blocked,"an installed, encrypted title stops until a decrypted tree is bound (D43)");
+            k.pd0_entries.clear();k.pd0_data.clear();k.emmc_absent.emplace();k.emmc_absent->insert("pidata");
+            check(mount(0x1000,0x1340)==0x80010013u,"an absent pidata partition is returned unchanged");
+        }
     }
     Machine model_query;Cpu model_cpu;model_query.imports.emplace(0x3000,Import{0x3000,1,1,"vshKernelCheckModelCapability"});model_cpu.r[15]=0x3000;
     blocked=false;try{model_query.service(model_cpu);}catch(const Fault&){blocked=true;}check(blocked,"model service cannot bypass missing process capabilities");

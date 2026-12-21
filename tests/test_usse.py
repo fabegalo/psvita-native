@@ -78,3 +78,37 @@ class ProgramFlags(unittest.TestCase):
         usse.generate(fx.fixture(0x190006, 4, 0, 4, [phase, xy, zw, emit]))
         with self.assertRaisesRegex(usse.ShaderError, 'per-instance mode'):
             usse.generate(fx.fixture(0x181003, 4, 0, 0, [phase, 0x40800d7ea0198002]))
+
+
+class ControlFlow(unittest.TestCase):
+    def program(self, words, buffer_words=6):
+        data = fx.fixture(0x190000, 4, 5, 4, [PHASE, *words, fx.EMIT])
+        return fx.tables(data, buffer_words, containers=[(14, 0, 0, 4), (19, 0, 4, 1)], buffer=(14, 0, 12))
+
+    def test_uniform_buffer_loads_stay_inside_the_buffer(self):
+        load = fx.encode(fx.VLDST, o=1, s=1, r=1, b=1, a=1, k=1, h=1, q=2, u=2, w=4)
+        usse.generate(self.program([load, WDF, fx.vnmad(True, (1, 0), (0, 0), (0, 0), 3)]))
+        with self.assertRaisesRegex(usse.ShaderError, 'outside the default uniform buffer'):
+            usse.generate(self.program([load, WDF], buffer_words=5))
+        with self.assertRaisesRegex(usse.ShaderError, 'not the default uniform buffer register'):
+            usse.generate(self.program([load ^ 1 << 14, WDF]))
+        with self.assertRaisesRegex(usse.ShaderError, r'reads sa\[4\]'):
+            usse.generate(self.program([fx.vnmad(True, (1, 0), (3, 2), (3, 0), 3)]))
+
+    def test_branches_merge_definitions_and_go_forward_only(self):
+        test = fx.encode(fx.VTST, s=1, d=1, e=1, a=1, i=2, z=2, m=1, b=1, k=2, f=1, u=14, q=12)
+        skipped = fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3)
+        read = fx.vnmad(True, (1, 0), (0, 0), (2, 0), 3)
+        with self.assertRaisesRegex(usse.ShaderError, r'undefined temporary register r0'):
+            usse.generate(self.program([test, 0xfd00004000000002, skipped, read]))
+        with self.assertRaisesRegex(usse.ShaderError, 'backward'):
+            usse.generate(self.program([test, 0xfd000040000ffffe]))
+        with self.assertRaisesRegex(usse.ShaderError, 'undefined predicate p1'):
+            usse.generate(self.program([0xfe00004000000002, skipped, read]))
+
+    def test_vdual_stops_on_unverified_swizzles(self):
+        rsq = fx.encode(fx.VDUAL, k=1, u=4, a=6, r=1, m=1, f=2, e=1, b=2, o=5, h=1, y=7)
+        internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
+        usse.generate(self.program([internal, rsq]))
+        with self.assertRaisesRegex(usse.ShaderError, 'VDUAL swizzle'):
+            usse.generate(self.program([internal, rsq | 5 << 48]))

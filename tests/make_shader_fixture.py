@@ -106,9 +106,14 @@ def dependent(f32=False):
     return bytes(data)
 
 
-def tables(data, uniforms, updates=(), literals=(), units=0, containers=()):
-    """Append the SA update program, literal, dependent sampler and container tables."""
+def tables(data, uniforms, updates=(), literals=(), units=0, containers=(), buffer=None):
+    """Append the SA update program, literal, dependent sampler, uniform buffer and
+    container tables. `buffer` is one (resident buffer, container 19 register, base)."""
     data = bytearray(data)
+    if buffer:
+        struct.pack_into("<I", data, 0x18, 0x30000000)
+        struct.pack_into('<II', data, 0x78, 1, len(data) - 0x7c)
+        data += struct.pack('<HHI', *buffer)
     struct.pack_into('<I', data, 0x64, uniforms)
     struct.pack_into('<I', data, 0x1c, units)
     if updates:
@@ -153,6 +158,31 @@ def updated():
     vmad3 = vmad((out, 1), (pa, 0), 0b0011, gpi0=0, gpi1=0, swizzle0=10, swizzle1=4, swizzle2=4, o=0, g=1)
     data = fixture(0x190000, 4, 6, 4, [PHASE, copy, vdp, copy_sign, vmad3, EMIT])
     return tables(data, 4, updates, [(0, 4.0), (1, 0.5)], containers=[(14, 0, 0, 4), (19, 0, 4, 2)])
+
+
+VLDST = '111oopppsnmycrbakkkkddeetgffihjlqquuvvvvvvvwwwwwwwxxxxxxxzzzzzzz'
+VTST = '01001ppps-oydrceavttiizzmhhhnnbbkkffgggggggwlluuuujjjjjjjqqqqqqq'
+VDUAL = '0010cgsskdtpuuuunaaalriiiiwwwwmmffeebbbbbbbooohhjqvvxxyyyzzzzzzz'
+
+
+def controlled():
+    """Default uniforms SA0-3 with buffer words 4-5 past them (base register SA4).
+    r0-1 = buffer[4-5]; i0 = PA0-3 + SA0-3; if PA0 > ROM 12 (1/2): o0-1 = r0-1 * SA0-1,
+    else o0-1 = r0-1 + SA0-1. Then VDUAL: o2 = RSQ(i0.x) with i1.xyz = PA0-2, and
+    i2.xyz = i0 + i1 with o3 = PA0-2 . PA0-2."""
+    temp, pa, sa, out = 0, 2, 3, 1
+    load = encode(VLDST, o=1, s=1, r=1, b=1, a=1, k=1, h=1, q=2, u=2, w=4)
+    wait = 0xf920000000000000
+    internal = vnmad(True, (0, 60), (pa, 0), (sa, 0), 15, op=1)
+    test = encode(VTST, s=1, d=1, e=1, a=1, i=2, z=2, m=1, b=1, k=pa, f=1, u=14, q=12)
+    then = vnmad(True, (out, 0), (temp, 0), (sa, 0), 3)
+    other = vnmad(True, (out, 0), (temp, 0), (sa, 0), 3, op=1)
+    rsq = encode(VDUAL, k=1, u=4, a=6, r=1, m=out, f=pa, e=1, b=2, o=5, h=1, y=7)
+    ssq = encode(VDUAL, k=1, u=4, a=4, i=4, w=4, m=out, f=pa, e=2, b=3, o=2, h=2, v=1, y=7)
+    words = [PHASE, load, wait, internal, test, 0xfd00004000000003, then, 0xf800004000000002, other,
+             rsq, ssq, EMIT]
+    return tables(fixture(0x190000, 4, 5, 4, words), 6, containers=[(14, 0, 0, 4), (19, 0, 4, 1)],
+                  buffer=(14, 0, 12))
 
 
 def vertex_texture():
@@ -292,6 +322,7 @@ if __name__ == '__main__':
     programs.append(dependent(f32=True))
     programs.append(updated())
     programs.append(vertex_texture())
+    programs.append(controlled())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

@@ -124,7 +124,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==20,"shader registration");
+        check(gxm.shaders.size()==21,"shader registration");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;
@@ -438,6 +438,17 @@ int main() {
         });
         check(stopped([&]{check_packed_draw(gxm.shaders[19],gxm.shaders[6],0,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});}),
               "vertex SMP does not read fragment units");
+        {
+            // Default uniform buffer words past the SA copy, VTST/BR if-else and VDUAL pairs.
+            const std::array<uint32_t,6> sa{u(3.f),u(2.f),0,0,u(5.f),u(7.f)};
+            for(const float x:{1.f,0.25f}){
+                std::array<uint32_t,4> pa{u(x),u(2.f),u(2.f),0},out{};
+                gxm.shaders[20].execute(pa,sa,out);
+                const bool taken=x>0.5f;
+                check(out[0]==u(taken?15.f:8.f)&&out[1]==u(taken?14.f:9.f),"predicated branch selects one block");
+                check(out[2]==psvn::usse_rsq_f32(u(x+3.f))&&out[3]==u(x*x+8.f),"VDUAL issues both operations");
+            }
+        }
         check(psvn::usse_fmad_f32(u(2.f),u(3.f),u(-6.f))==0,"exact cancellation gives +0");
         check(stopped([&]{psvn::usse_fmad_f32(u(3e38f),u(2.f),0);}),"F32 multiply-add overflow stops");
         check(stopped([&]{psvn::usse_fmad_f32(u(1e-30f),u(1e-10f),0);}),"F32 multiply-add denormal result stops");

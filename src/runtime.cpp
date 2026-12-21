@@ -1207,12 +1207,13 @@ static KernelName kernel_name(Machine& m,uint32_t address){
     for(unsigned i=0;address&&i<0x20;i++){auto byte=m.read(address+i,1);if(!byte){name.terminated=true;break;}name.text+=char(byte);}
     return name;
 }
-enum class PublishedClass {none,semaphore,message_pipe,event_flag,mutex};
+enum class PublishedClass {none,semaphore,message_pipe,event_flag,mutex,simple_event};
 static std::pair<PublishedClass,int> find_published(Machine& m,const std::string& name){
     for(auto& [uid,object]:m.semaphores)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::semaphore,uid};
     for(auto& [uid,object]:m.kernel_objects->message_pipes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::message_pipe,uid};
     for(auto& [uid,object]:m.kernel_objects->event_flags)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::event_flag,uid};
     for(auto& [uid,object]:m.mutexes)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::mutex,uid};
+    for(auto& [uid,object]:m.kernel_objects->simple_events)if((object.attributes&0x80)&&object.name==name)return {PublishedClass::simple_event,uid};
     return {PublishedClass::none,0};
 }
 static int mutex_uid(Machine& m,Cpu& cpu,uint32_t handle){
@@ -1991,31 +1992,59 @@ static void complete_thread(Machine& m,int id,int status,bool remove=false){
 void latch_overlays(Machine& m){
     auto& k=*m.kernel_objects;
     for(unsigned head=0;head<2;head++){
-        auto& pending=k.pending_overlay[head];
-        if(!pending||pending->latch>m.microseconds)continue;
-        if(k.display_owner[head][1]!=pending->owner)m.fault(0,head,"IFTU overlay ownership changed before latch");
-        // A disabled plane (base 0) leaves no overlay to compose.
-        if(pending->base)k.active_overlay[head]=pending;else k.active_overlay[head].reset();
-        if(!head){
-            m.framebuffer=pending->base;m.pitch=pending->pitch;m.width=pending->width;m.height=pending->height;
-        }
-        pending.reset();
+        auto latch=[&](unsigned plane,auto& pending,auto& active){
+            if(!pending||pending->latch>m.microseconds)return false;
+            if(k.display_owner[head][plane]!=pending->owner)m.fault(0,head,"IFTU plane ownership changed before latch");
+            if(pending->base)active=pending;else active.reset();
+            pending.reset();
+            return true;
+        };
+        const bool base=latch(0,k.pending_base[head],k.active_base[head]);
+        const bool overlay=latch(1,k.pending_overlay[head],k.active_overlay[head]);
+        if(head||(!base&&!overlay))continue;
+        // Apply both flips before selecting a plane. Disabling one leaves the other intact.
+        if(k.active_base[0]&&k.active_overlay[0])m.fault(0,head,"simultaneous IFTU planes need merge composition");
+        const auto& plane=k.active_base[0]?k.active_base[0]:k.active_overlay[0];
+        if(!plane){m.framebuffer=m.pitch=m.width=m.height=0;continue;}
+        m.framebuffer=plane->base;m.pitch=plane->pitch;m.width=plane->width;m.height=plane->height;
     }
 }
+
+// Re-resolve the display owner's mapping at scanout, without switching the CPU,
+// saving host pointers across frames or reading another PID at the same address.
+static const uint8_t* panel_source(Machine& m,int owner,uint32_t address,uint32_t size){
+    auto& k=*m.kernel_objects;
+    if(owner==k.memory_process)return m.ptr(address,size);
+    const auto process=k.processes.find(owner==1?k.memory_process:owner);
+    if(process==k.processes.end())m.fault(0,address,"display plane owner no longer exists");
+    auto& space=process->second.address_space;
+    for(auto& r:space.memory){
+        if(address<r.base||uint64_t(address)+size>uint64_t(r.base)+r.size)continue;
+        if(!(r.flags&4))m.fault(0,address,"display plane memory not readable");
+        if(r.data.empty())return view_address(m,owner,space.blocks,r,address,size,false,0);
+        return r.data.data()+(address-r.base);
+    }
+    m.fault(0,address,"unmapped display plane");
+}
+
 void compose_panel(Machine& m){
     auto& k=*m.kernel_objects;
     if(k.display_viewport[0][0]||k.display_viewport[0][1])m.fault(0,0,"display viewport scaling is not implemented");
-    if(k.display_merge_configured||k.display_color_configured||k.active_overlay[0]){
-        const auto& plane=k.active_overlay[0];
-        if(!plane||k.display_owner[0][0]!=-1||k.display_owner[0][1]!=plane->owner||
-           plane->base!=m.framebuffer||k.display_merge_conf[0]!=std::array<uint32_t,2>{2,256})
-            m.fault(0,0,"IFTU merge/color-conversion requires the sole full-alpha overlay");
+    int owner=k.memory_process;
+    if(k.display_merge_configured||k.display_color_configured||k.active_overlay[0]||k.active_base[0]){
+        const bool base=k.active_base[0].has_value();
+        const auto& plane=base?k.active_base[0]:k.active_overlay[0];
+        if(!plane||(base&&k.active_overlay[0])||
+           k.display_owner[0][base?0:1]!=plane->owner||plane->base!=m.framebuffer||
+           k.display_merge_conf[0]!=std::array<uint32_t,2>{2,256})
+            m.fault(0,0,"IFTU merge/color-conversion requires a sole full-alpha plane");
         if(k.display_invert[0]>1)m.fault(0,k.display_invert[0],"unsupported panel color-conversion mode");
+        owner=plane->owner;
     }
     // Display 3.74 0x810030be/0x810031c8: full-range RGB has diagonal
     // coefficients 512/512. Inversion negates them and adds full scale.
     const auto mask=k.display_invert[0]==1?255u:0u;
-    auto source=m.ptr(m.framebuffer,m.pitch*m.height*4);
+    const auto* source=panel_source(m,owner,m.framebuffer,m.pitch*m.height*4);
     m.scanout.resize(size_t(m.width)*m.height*3);m.scanout_width=m.width;m.scanout_height=m.height;
     for(unsigned y=0;y<m.height;y++)for(unsigned x=0;x<m.width;x++){
         auto p=source+(size_t(y)*m.pitch+x)*4;
@@ -3474,16 +3503,18 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         // priority is range-checked like thread creation. The user export returns 0 on success.
         const int id=r[0]?int(r[0]):current;
         auto thread=threads.find(id);
+        const auto& process=kernel_objects->processes.at(kernel_objects->memory_process);
         if(!r[1])fault(r[15],im.nid,"changing to the thread's initial priority (0) is not implemented");
         else if(r[1]&0x10000000u&&r[1]-0x100000e0u>0x3fu)result=0x80028023u;
         else if(r[0]&&(thread==threads.end()||!kernel_objects->thread_process.contains(id)||
                        kernel_objects->thread_process.at(id)!=int(process_id(*this,c))))result=0xc0028021u;
         else if(process_budget==ProcessBudget::unspecified)fault(r[15],im.nid,"current process budget descriptor is unspecified");
         // ThreadMgr 3.74 0x81006494..64be sets bit 14 at +0xd0
-        // for dialog-stack workers. With a normal user stack that bit
-        // is clear, so 0x81003e08 takes 0x81003f2c without reading +0xe8.
+        // for dialog-stack workers. ProcessMgr 0x81001b64 creates the
+        // main thread with a normal user stack, like ordinary workers.
+        // Bit 14 is clear and 0x81003e08 takes 0x81003f2c.
         else if(process_budget==ProcessBudget::full_game&&(r[1]&0x10000000u)&&
-                !kernel_objects->processes.at(kernel_objects->memory_process).ordinary_threads.contains(id))
+                id!=process.main_thread&&!process.ordinary_threads.contains(id))
             fault(r[15],im.nid,"full-game relative priority outside an ordinary user thread");
         else if(const uint32_t priority=user_priority(process_budget,r[1]);!priority)result=0x80028023u;
         else{
@@ -3535,6 +3566,49 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             else if(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000)){
                 lw_relock(*this,thread->id,false);
             }
+        }
+    }
+    else if(im.library==0x859a24b1u&&im.nid==0x9c187fadu){
+        // ThreadMgr 3.74 0x8102ba1c copies the 4-byte option, then
+        // 0x8102e6c4 copies the name. Core 0x81026200 checks the user
+        // attributes, option size and initial event mask, in this order.
+        const auto option=r[3]?read(r[3],4):0;
+        auto name=kernel_name(*this,r[0]);
+        const uint32_t pid=process_id(*this,c);
+        if(name.null)result=0x80020006u;
+        else if((r[1]&0x80)&&!name.terminated)result=0xc0024002u;
+        else if(r[1]&~0x2980u)result=0x8002000eu;
+        else if(option>4)result=0x8002000bu;
+        else if(r[2]&0x00ffffffu)result=0x8002000du;
+        else if(r[1]&~0x180u)fault(r[15],r[1],"simple event limit attributes are not audited");
+        else{
+            auto& events=kernel_objects->simple_events;
+            // 0x810262a6 and 0x81026380 track public and private counts.
+            const auto owned=std::count_if(events.begin(),events.end(),[&](const auto& pair){
+                const auto& e=pair.second;
+                return e.creator==pid&&!((e.attributes^r[1])&0x80);
+            });
+            if(owned>=((r[1]&0x80)?256:2048)){result=0xc002450du;return true;}
+            if((r[1]&0x80)&&find_published(*this,name.text).first!=PublishedClass::none)
+                fault(r[15],im.nid,"duplicate published simple event name");
+            // 0x81026318 adds the creation event. The creation payload
+            // contains the caller's PID and thread UID, high word last.
+            name.text.resize(std::min<size_t>(31,name.text.size()));
+            const int uid=next_id++;
+            events.emplace(uid,KernelObjects::SimpleEvent{name.text,r[1],pid,r[2]|4u,pid|(uint64_t(current)<<32)});
+            result=uint32_t(uid);
+        }
+    }
+    else if(im.library==0x859a24b1u&&im.nid==0x324218cdu){
+        // 0x8102cf48 translates the caller's PUID before checking bits.
+        // 0x8101dae6 replaces the payload and accumulates posted events.
+        auto& events=kernel_objects->simple_events;
+        auto it=events.find(int(r[0]));
+        if(it==events.end()||it->second.creator!=process_id(*this,c))result=0xc0028201u;
+        else if(r[1]&0x00ffffffu)result=0x8002000du;
+        else{
+            it->second.data=r[2]|(uint64_t(r[3])<<32);
+            it->second.events|=r[1];
         }
     }
     else if(im.library==0x859a24b1u&&im.nid==0x4e0ea70du){
@@ -6171,13 +6245,39 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // The original user wrapper copies width before height, including when their destinations alias.
         if(r[0])write(r[0],maximum_width,4);if(r[1])write(r[1],maximum_height,4);
     }
+    else if(n=="_sceDisplayGetFrameBufInternal"){
+        // DriverUser +0x4270 -> Display 3.74 +0x79b4/+0x77f4/+0x48e4.
+        // Both timing values read the caller's last descriptor, even before
+        // vblank. The syscall copies exactly the original option length.
+        const auto head=r[0],plane=r[1],a=r[2],opt=r[3];
+        ptr(opt,16);
+        const auto timing=read(opt,4),bytes=read(opt+4,4);
+        if(a&&bytes>28)result=0x8002710bu;
+        else{
+            if(a&&bytes){ptr(a,bytes);ptr(a,bytes,true);}
+            const auto size=a&&bytes>=4?read(a,4):0;
+            if(head>1||plane>1)result=0xc0290000u;
+            else if(!a)result=0xc0290002u;
+            else if(size!=24&&size!=28)result=0xc0290001u;
+            else if(timing>1)result=0xc0290006u;
+            else{
+                const auto& words=kernel_objects->processes.at(int(process_id(*this,c))).display_frames[head][plane];
+                for(unsigned i=0;i<std::min(size,bytes);i++)write(a+i,words[i/4]>>(8*(i%4)),1);
+                result=0;
+            }
+        }
+    }
     else if(n=="_sceDisplaySetFrameBufInternal"){
         // DriverUser 3.74 +0x4230 supplies timing and descriptor size on the stack.
         const auto head=r[0],a=r[2],opt=r[3];
         auto& k=*kernel_objects;
         const auto pid=int(process_id(*this,c));
-        if(head>1||r[1]!=1||k.display_owner[head][1]!=pid||k.display_owner[head][0]!=-1)
+        // Paf 3.74 +0x8e6b0 selects the caller's plane on both heads. The
+        // application owns plane 0 and the Shell retains plane 1.
+        const auto plane=r[1];
+        if(head>1||plane>1||k.display_owner[head][plane]!=pid)
             fault(r[15],head,"unsupported internal display head, plane or ownership");
+        auto& pending=plane?k.pending_overlay[head]:k.pending_base[head];
         // Display 3.74 0x810041b8 accepts 24- and 28-byte descriptors; a 24-byte one
         // uses scanout word 0x100000, which a 28-byte one carries at +0x18 (0x81004542).
         if(!a){
@@ -6186,8 +6286,8 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             // and the plane shows nothing. The immediate form (0x810048b6) is not audited.
             if(!opt||read(opt,4)!=1)fault(r[15],head,"immediate internal framebuffer disable is not audited");
             latch_overlays(*this);
-            if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
-            k.pending_overlay[head]=KernelObjects::Overlay{pid,0,0,0,0,(microseconds/16667+1)*16667};
+            if(pending)fault(r[15],head,"multiple submissions on one plane before vblank are not audited");
+            pending=KernelObjects::Overlay{pid,0,0,0,0,(microseconds/16667+1)*16667};
         }
         else{
         const auto size=read(a,4);
@@ -6202,13 +6302,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             fault(r[15],a,"invalid internal framebuffer geometry");
         ptr(base,stride*h*4);
         latch_overlays(*this);
-        if(k.pending_overlay[head])fault(r[15],head,"multiple overlay submissions before vblank are not audited");
-        k.pending_overlay[head]=KernelObjects::Overlay{pid,base,stride,w,h,(microseconds/16667+1)*16667};
-        framebuffer_submitted(*this,pid,head,1);
+        if(pending)fault(r[15],head,"multiple submissions on one plane before vblank are not audited");
+        pending=KernelObjects::Overlay{pid,base,stride,w,h,(microseconds/16667+1)*16667};
+        // Display +0x43e6..+0x4426 and +0x45e2: a disable retains this
+        // process-local record. A short descriptor gains the default scanout word.
+        k.processes.at(pid).display_frames[head][plane]={size,base,stride,0,w,h,0x100000};
+        framebuffer_submitted(*this,pid,head,plane);
         }
     }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
-        if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
+        if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0]||kernel_objects->active_base[0]||kernel_objects->pending_base[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
         else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");
             framebuffer_submitted(*this,int(process_id(*this,c)),0,0);present();}}
@@ -6476,7 +6579,11 @@ static bool private_child_service(const Import& im){
                (im.nid==0xb680e3a0u&&im.name=="sceKernelCloseMemBlock")||
                (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
-    if(im.library==0x5ed8f994u)return im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution";
+    if(im.library==0x5ed8f994u)
+        return (im.nid==0x2ebfc7cbu&&im.name=="_sceDisplayGetMaximumFrameBufResolution")||
+               (im.nid==0x86a8e436u&&im.name=="_sceDisplayGetFrameBufInternal")||
+               (im.nid==0x7a8cb78eu&&im.name=="_sceDisplaySetFrameBufInternal")||
+               (im.nid==0x5795e898u&&im.name=="sceDisplayWaitVblankStart");
     if(im.library==0x67e45817u)return im.nid==0x8154d696u&&im.name=="sceRegMgrUtilityGetInt";
     if(im.library==0x8af17416u)
         return (im.nid==0x19b76d11u&&im.name=="_sceAppMgrConvertVs0UserDrivePath")||
@@ -6484,6 +6591,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xfff8f7f0u&&im.name=="sceAppMgrIsGameProgram")||
                (im.nid==0xdc7f8de5u&&im.name=="_sceAppMgrAppParamGetInt")||
                (im.nid==0x46998afcu&&im.name=="_sceAppMgrGetStatusByName")||
+               (im.nid==0x3eeec172u&&im.name=="_sceAppMgrReceiveEventNum")||
+               (im.nid==0xa90546f4u&&im.name=="_sceAppMgrReceiveEvent")||
                (im.nid==0x37e94672u&&im.name=="_sceAppMgrGetRecommendedScreenOrientation")||
                (im.nid==0x10e23253u&&im.name=="_sceAppMgrSetShellScreenOrientation")||
                (im.nid==0x75876896u&&im.name=="sceAppMgrSetRecommendedScreenOrientationActivated")||
@@ -6538,6 +6647,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
                (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
                (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId")||
+               (im.nid==0x9c187fadu&&im.name=="_sceKernelCreateSimpleEvent")||
+               (im.nid==0x324218cdu&&im.name=="sceKernelSetEvent")||
                (im.nid==0x92667ae5u&&im.name=="_sceKernelCreateMutex")||
                (im.nid==0x2aac8bfdu&&im.name=="_sceKernelCreateMsgPipeWithLR")||
                (im.nid==0x0d76458eu&&im.name=="_sceKernelCreateSema")||

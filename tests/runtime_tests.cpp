@@ -86,6 +86,49 @@ static void check_audio_ports(Machine& m,int pid){
     }
 }
 #endif
+static void check_simple_event(Machine& m,int pid){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(pid);
+    auto& child=m.threads.at(process.main_thread).cpu;
+    auto& shell=m.threads.at(1).cpu;
+    int id=0;
+    auto signal=[&](Cpu& cpu,uint32_t bits){
+        m.imports.emplace(0x36c4,Import{0x36c4,0x859a24b1,0x324218cd,"sceKernelSetEvent"});
+        cpu.r[15]=0x36c4;cpu.r[0]=uint32_t(id);cpu.r[1]=bits;cpu.r[2]=12;cpu.r[3]=34;
+        check(m.service(cpu),"simple event post");return cpu.r[0];
+    };
+    m.current=process.main_thread;
+    {
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        m.imports.emplace(0x36bc,Import{0x36bc,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"});
+        const auto priority=m.threads.at(m.current).priority;
+        child.r[15]=0x36bc;child.r[0]=0;child.r[1]=0x100000ed;
+        check(m.service(child)&&!child.r[0]&&m.threads.at(m.current).priority==141,
+              "the application main thread uses normal full-game priority translation");
+        child.r[15]=0x36bc;child.r[0]=0;child.r[1]=uint32_t(priority);
+        check(m.service(child)&&!child.r[0],"restore main priority");
+        m.imports.emplace(0x36c0,Import{0x36c0,0x859a24b1,0x9c187fad,"_sceKernelCreateSimpleEvent"});
+        auto create=[&](uint32_t name,uint32_t attr,uint32_t initial,uint32_t option=0){
+            child.r[15]=0x36c0;child.r[0]=name;child.r[1]=attr;child.r[2]=initial;child.r[3]=option;
+            check(m.service(child),"simple event create");return child.r[0];
+        };
+        std::memset(m.ptr(0x1900,32,true),'X',32);m.write(0x1940,8,4);
+        check(create(0,0x180,0)==0x80020006u&&create(0x1900,0x180,0)==0xc0024002u,
+              "publishing needs a bounded name");
+        m.write(0x1906,0,1);
+        check(create(0x1900,0x181,1,0x1940)==0x8002000eu&&create(0x1900,0x180,1,0x1940)==0x8002000bu&&
+              create(0x1900,0x180,1)==0x8002000du,"simple event validation order");
+        id=int(create(0x1900,0x180,0x1000000));
+        const auto& event=k.simple_events.at(id);
+        check(event.creator==uint32_t(pid)&&event.events==0x1000004&&event.data==(uint32_t(pid)|(uint64_t(m.current)<<32)),
+              "initial event reports process and thread");
+        check(signal(child,1)==0x8002000du&&!signal(child,0x80000000u)&&event.events==0x81000004u&&
+              event.data==(12|(uint64_t(34)<<32)),"event mask accumulates while the 64-bit payload is replaced");
+    }
+    m.current=1;
+    check(signal(shell,0x20000000u)==0xc0028201u&&k.simple_events.at(id).events==0x81000004u,
+          "Shell cannot post to the child by raw UID");
+}
 static void check_child_publication(Machine& m,int pid){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(pid);
@@ -125,6 +168,61 @@ static void check_child_publication(Machine& m,int pid){
     }
     m.current=1;
 }
+static void check_child_panel(Machine& m,int pid){
+    auto& k=*m.kernel_objects;
+    auto& process=k.processes.at(pid);
+    const auto saved_time=m.microseconds;
+    constexpr uint32_t address=0x18e0,descriptor=0x1880,option=0x18a0;
+    m.write(address,0xffccbb28,4);
+    auto submit=[&](unsigned head,unsigned plane,uint32_t frame){
+        m.current=process.main_thread;
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        auto& cpu=m.threads.at(m.current).cpu;
+        m.imports.emplace(0x36a0,Import{0x36a0,0x5ed8f994,0x7a8cb78e,"_sceDisplaySetFrameBufInternal"});
+        const uint32_t words[]={28,address,2,0,1,2,0x100000};
+        for(unsigned i=0;i<7;i++)m.write(descriptor+i*4,words[i],4);
+        m.write(option,1,4);m.write(option+4,28,4);
+        m.write(address,0xff030201,4);m.write(address+8,0x00abcdef,4);
+        cpu.r[15]=0x36a0;cpu.r[0]=head;cpu.r[1]=plane;cpu.r[2]=frame;cpu.r[3]=option;
+        check(m.service(cpu)&&!cpu.r[0],"submit internal display plane");
+    };
+    auto query=[&](unsigned head,unsigned plane,uint32_t timing,uint32_t size,uint32_t expected){
+        m.current=process.main_thread;
+        ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+        auto& cpu=m.threads.at(m.current).cpu;
+        m.imports.emplace(0x37ec,Import{0x37ec,0x5ed8f994,0x86a8e436,"_sceDisplayGetFrameBufInternal"});
+        m.write(option,timing,4);m.write(option+4,size,4);
+        m.write(descriptor,size,4);m.write(descriptor+4,0xffffffff,4);m.write(descriptor+24,0x1234,4);
+        cpu.r[15]=0x37ec;cpu.r[0]=head;cpu.r[1]=plane;cpu.r[2]=descriptor;cpu.r[3]=option;
+        check(m.service(cpu)&&cpu.r[0]==expected,"display descriptor status");
+        if(size==24)check(m.read(descriptor+24,4)==0x1234,"short descriptor preserves its tail");
+        return m.read(descriptor+4,4);
+    };
+    check(!query(0,0,0,28,0)&&query(0,0,2,24,0xc0290006)==0xffffffff&&
+          query(0,0,1,32,0x8002710b)==0xffffffff,"fresh descriptor and rejected timing or copy size");
+    bool rejected=false;try{submit(0,1,descriptor);}catch(const Fault&){rejected=true;}
+    check(rejected&&!k.pending_overlay[0],"the child cannot submit the Shell overlay");
+    submit(0,0,descriptor);
+    check(query(0,0,1,28,0)==address&&query(0,0,0,24,0)==address&&!query(1,0,0,28,0)&&!query(0,1,1,28,0),
+          "last submission is process and plane local before vblank");
+    submit(1,0,descriptor);
+    m.current=1;
+    check(k.pending_base[0]&&k.pending_base[1]&&!m.framebuffer&&process.submitted_framebuffer[0][0]&&
+          !process.submitted_framebuffer[0][1],"the two base planes are pending independently");
+    m.microseconds=k.pending_base[0]->latch-1;latch_overlays(m);
+    check(!m.framebuffer,"no premature base flip");
+    m.microseconds++;latch_overlays(m);compose_panel(m);
+    check(m.scanout==std::vector<uint8_t>{1,2,3,239,205,171}&&k.memory_process==1&&m.read(address,4)==0xffccbb28,
+          "panel reads the child mapping at the correct pitch without switching the Shell");
+    submit(0,0,0);submit(1,0,0);
+    check(query(0,0,0,28,0)==address,"disabling scanout retains the last descriptor");
+    m.current=1;
+    check(m.framebuffer==address,"the active base survives until vblank");
+    m.microseconds+=16667;latch_overlays(m);
+    check(!m.framebuffer&&!k.active_base[0]&&!k.active_base[1],"both child planes released");
+    m.microseconds=saved_time;
+}
+
 static void check_gxm_switch(Machine& m,int pid){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(pid);
@@ -186,6 +284,17 @@ static void check_gxm_switch(Machine& m,int pid){
               k.applications[0]->shell_orientation==saved_orientation&&
               std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& e){return e[0]==0x11;})==1,
               "orientation requests update the caller and coalesce the Shell notification");
+        m.imports.emplace(0x36d0,Import{0x36d0,0x8af17416,0x3eeec172,"_sceAppMgrReceiveEventNum"});
+        m.imports.emplace(0x36d4,Import{0x36d4,0x8af17416,0xa90546f4,"_sceAppMgrReceiveEvent"});
+        auto receive=[&](uint32_t address){
+            child.r[15]=address;child.r[0]=0x1950;
+            check(m.service(child),"client event read");return child.r[0];
+        };
+        const auto shell_queue=k.shell_events;
+        check(!receive(0x36d0)&&m.read(0x1950,4)==1&&!receive(0x36d4)&&
+              m.read(0x1950,4)==0x20000004&&m.read(0x1954,4)==0xffffffff&&
+              !receive(0x36d0)&&!m.read(0x1950,4)&&receive(0x36d4)==0x80802020u&&
+              k.shell_events==shell_queue,"client consumes its launch notification exactly once, independently of Shell");
         permission=previous;
         m.imports.emplace(0x3634,Import{0x3634,0xd197e3c7,0x15f81e8c,"sceCtrlPeekBufferPositive2"});
         child.r[15]=0x3634;child.r[0]=0;child.r[1]=0x18c0;child.r[2]=1;
@@ -1247,8 +1356,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
 #ifdef _WIN32
                     check_audio_ports(m,pid);
 #endif
+                    check_simple_event(m,pid);
                     check_child_publication(m,pid);
                     check_gxm_switch(m,pid);
+                    check_child_panel(m,pid);
                     const int ordinary=*process.ordinary_threads.begin();
                     const int prior=m.threads.at(ordinary).priority;
                     const Import change_priority{0x35f0,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"};
@@ -3543,8 +3654,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.write(0x1818,0x100000,4);
     check(!submit(1,0x1940)&&apps.pending_overlay[1]&&apps.pending_overlay[1]->base==0x1940,"a 28-byte descriptor carrying the default scanout word matches the 24-byte form");
     ipc.write(0x1800,24,4);ipc.write(0x1824,24,4);
-    apps.display_owner[0][0]=2;blocked=false;try{compose_panel(ipc);}catch(const Fault&){blocked=true;}
-    check(blocked,"a second owned plane cannot be dropped");apps.display_owner[0][0]=-1;
+    apps.display_owner[0][0]=2;compose_panel(ipc);
+    check(ipc.scanout==std::vector<uint8_t>{254,253,252,191,127,0},"assigning an idle base plane preserves the Shell overlay");
+    apps.active_base[0]=apps.active_overlay[0];apps.active_base[0]->owner=2;
+    blocked=false;try{compose_panel(ipc);}catch(const Fault&){blocked=true;}
+    check(blocked,"a second active plane cannot be dropped");
+    apps.active_base[0].reset();apps.display_owner[0][0]=-1;
     {
         // Display 3.74 0x810078b8 -> 0x810041b8 with a null descriptor: base 0 for the plane, applied at the next vblank.
         ipc.microseconds+=16667;latch_overlays(ipc);

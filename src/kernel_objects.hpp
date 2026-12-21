@@ -77,6 +77,8 @@ struct KernelObjects {
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
         std::array<std::array<bool,2>,2> submitted_framebuffer{};
+        // Display +0x09c4 clears the process record including both heads and planes.
+        std::array<std::array<std::array<uint32_t,7>,2>,2> display_frames{};
         std::optional<uint32_t> compiled_sdk; // ProcessMgr 3.74 +0x148, captured from the main process parameter.
         // ProcessMgr 3.74 list at proc+0x2c8, newest first: callbacks notified with the pid when the process object is destroyed.
         std::vector<int> termination_callbacks;
@@ -257,7 +259,7 @@ struct KernelObjects {
     std::array<std::array<std::optional<std::array<uint32_t,4>>,2>,2> display_viewport{};
     bool display_color_configured=false;
     struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
-    std::array<std::optional<Overlay>,2> pending_overlay,active_overlay;
+    std::array<std::optional<Overlay>,2> pending_overlay,active_overlay,pending_base,active_base;
     std::array<std::optional<int>,2> framebuffer_callback;
     // Ctrl 3.74 remapping-enable byte at 0x81009c70; the retained 16-byte map is not yet modelled.
     bool ctrl_remapping_enabled=false;
@@ -464,6 +466,10 @@ struct KernelObjects {
     struct EventWait {int thread;uint32_t bits,mode,output;uint32_t timeout_address=0;uint64_t deadline=0;};
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern,creator;std::vector<EventWait> waiting{};uint32_t opens=0;};
     std::map<int,EventFlag> event_flags;
+    // A ThreadMgr simple event carries a 64-bit payload. It is not a
+    // bit-pattern EventFlag and is addressed through a distinct UID.
+    struct SimpleEvent {std::string name;uint32_t attributes,creator,events;uint64_t data;};
+    std::map<int,SimpleEvent> simple_events;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};
     struct TimerWait {int thread;uint32_t pattern_out,data_out;};

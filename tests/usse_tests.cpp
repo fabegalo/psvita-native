@@ -97,10 +97,10 @@ static void p8_texture(psvn::Machine& m,uint32_t filter,uint32_t height){
 }
 
 // Use the public initializer so the control words match the firmware path.
-static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last){
+static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last,uint32_t format=0x0c000000){
     using namespace psvn;
     constexpr uint32_t slot=0x1000+160,data=0x6800;
-    Cpu c;c.r[0]=slot;c.r[1]=data;c.r[2]=0x0c000000;c.r[3]=2;c.r[13]=0x5900;
+    Cpu c;c.r[0]=slot;c.r[1]=data;c.r[2]=format;c.r[3]=2;c.r[13]=0x5900;
     m.write(c.r[13],2,4);m.write(c.r[13]+4,last,4);
     if(m.gxm.service(m,c,Import{0x8001,0,1,strided?"sceGxmTextureInitLinearStrided":"sceGxmTextureInitLinear"}))
         throw Fault("initialize direct-color texture");
@@ -216,6 +216,9 @@ int main() {
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,0);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,true,52);});
+        // Texel word 0x80402010 as ARGB is R=0x40 G=0x20 B=0x10 A=0x80; as RGB1, R=0x80 G=0x40 B=0x20 A=1.
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80102040u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c001000);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff204080u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c006000);});
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,false,2);});}),
               "multiple mip levels need LOD selection");
         check(stopped([&]{check_packed_draw(gxm.shaders[9],gxm.shaders[12],0,0,0,[](psvn::Machine& m){rgba_texture(m,true,4);});}),

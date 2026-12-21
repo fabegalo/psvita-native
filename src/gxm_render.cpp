@@ -70,7 +70,13 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
     Texture t{(w1>>12&0xfff)+1,(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1,{}};
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
     const bool indexed=format==0x95000000u;
-    if(!indexed&&format!=0x0c000000u)stop("GXM texture formats other than P8_ABGR and U8U8U8U8_ABGR are not implemented");
+    if(!indexed&&(format&~0x7000u)!=0x0c000000u)stop("GXM texture formats other than P8_ABGR and U8U8U8U8 are not implemented");
+    // U8U8U8U8 swizzles name components from bit 31 down: ABGR, ARGB, RGBA, BGRA, then
+    // 1BGR, 1RGB, RGB1 and BGR1 with alpha one. Each row gives the little-endian byte
+    // holding R, G, B and A; 4 is the constant one.
+    static constexpr std::array<std::array<uint8_t,4>,8> swizzles{{
+        {0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0},{0,1,2,4},{2,1,0,4},{3,2,1,4},{1,2,3,4}}};
+    const auto& order=swizzles[(format>>12)&7];
     if(!(w3>>31))stop("GXM unnormalized textures are not implemented");
     // LINEAR rows align to eight texels. LINEAR_STRIDED reuses min/mip,
     // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
@@ -93,7 +99,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot){
         const uint8_t* row=m.ptr(w2+y*stride,row_bytes);
         auto* dst=t.texels.data()+size_t(y)*t.width;
         if(indexed)for(uint32_t x=0;x<t.width;x++)dst[x]=colors[row[x]];
-        else std::memcpy(dst,row,row_bytes);
+        else for(uint32_t x=0;x<t.width;x++)for(unsigned k=0;k<4;k++)dst[x][k]=order[k]<4?row[4*x+order[k]]:uint8_t(255);
     }
     return t;
 }

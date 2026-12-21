@@ -187,7 +187,8 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==22,"shader registration");
+        check(gxm.shaders.size()==23,"shader registration");
+        check(gxm.shaders[22].undefined_lanes==8&&gxm.shaders[4].undefined_lanes==0,"undefined fragment result lanes are registered");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Count real primary executions without changing the generated shaders.
         static unsigned calls;

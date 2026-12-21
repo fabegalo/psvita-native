@@ -242,7 +242,7 @@ class BundleChecks(unittest.TestCase):
     def test_usse_vmad_vpck_decode_and_stops(self):
         temp, out, pa, sa = 0, 1, 2, 3
         registers, lines = usse.primary_program(fixture(0x190000, 4, 16, 4, transform()))
-        self.assertEqual(registers, (4, 16, 4))
+        self.assertEqual(registers, (4, 16, 4, 0))
         self.assertIn('        const uint32_t v2=psvn::usse_fmad_f32(fi[2],sa[10],fi[6]);', lines)
         self.assertIn('        const uint32_t v1=psvn::usse_fmad_f32(fi[0],sa[3],fi[7]);', lines)
         self.assertEqual(lines[0], '    uint32_t fi[16]{};')
@@ -277,7 +277,7 @@ class BundleChecks(unittest.TestCase):
         program = fixture(0x1001, 4, 2, 0, [PHASE, NOP, vpck(6, 5, (pa, 0), (pa, 0), (pa, 1), 0b1111, (0, 1, 2, 3))])
         program = program[:0x64] + bytes(4) + program[0x68:]
         registers, lines = usse.primary_program(program)
-        self.assertEqual(registers, (4, 0, 0))
+        self.assertEqual(registers, (4, 0, 0, 0))
         self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
         # Mask bit 1 alone writes the high half and keeps the low half.
         lines = lower(vpck(6, 5, (pa, 1), (pa, 0), (pa, 1), 0b0010, (0, 1, 0, 0)))
@@ -300,7 +300,7 @@ class BundleChecks(unittest.TestCase):
                 lower(word)
         # V16NMAD MUL: one F16 product per written lane, rounded once; mask bits are lanes.
         registers, lines = usse.primary_program(textured())
-        self.assertEqual(registers, (2, 2, 0))
+        self.assertEqual(registers, (2, 2, 0, 0))
         self.assertIn('        const uint32_t v0=psvn::usse_round_f16(psvn::usse_f16(uint16_t((sa[0]&0xffffu)))*'
                       'psvn::usse_f16(uint16_t((pa[0]&0xffffu))));', lines)
         self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
@@ -353,7 +353,7 @@ class BundleChecks(unittest.TestCase):
 
     def test_dependent_sample(self):
         registers, lines = usse.primary_program(dependent())
-        self.assertEqual(registers, (2, 2, 0))
+        self.assertEqual(registers, (2, 2, 0, 0))
         self.assertTrue(any('usse_sample_2d(1,pa[0],pa[1])' in line for line in lines))
         for offset, mask, reason in ((0x84, 0x1000, 'table range'), (0xe0, 1, 'sampler mapping'),
                                      (0xe6, 2, 'sampler mapping'), (0xfc, 2, 'container layout'),

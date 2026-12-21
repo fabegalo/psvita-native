@@ -78,10 +78,15 @@ class EndFlag(unittest.TestCase):
 
         source = program([internal, mad, cover])
         self.assertIn('pa[1]=(pa[1]&0xffff0000u)|v2', source)
-        with self.assertRaisesRegex(usse.ShaderError, 'ends with a half computed from an undefined'):
-            program([internal, mad])
+        self.assertIn(',0});', source)
+        # A fragment result may keep the lane undefined: the draw checks the color mask.
+        self.assertIn(',8});', program([internal, mad]))
         with self.assertRaisesRegex(usse.ShaderError, r'reads pa\[1\], computed from an undefined'):
             program([internal, mad, read])
+        # Any other register left undefined at the end stops.
+        temp = fx.vmad2((0, 0), (1, 0), (3, 0), (0, 60), 0b0101, d=1)
+        with self.assertRaisesRegex(usse.ShaderError, 'ends with a half computed from an undefined'):
+            program([internal, temp])
 
     def test_vbw_end_flag_only_on_the_last_instruction(self):
         move = fx.vbw(2, (1, 0), (2, 0), 0, op2=1) | 1 << 50

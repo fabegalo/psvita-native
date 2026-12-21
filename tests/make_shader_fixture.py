@@ -194,6 +194,12 @@ def fraction():
     return fixture(0x190000, 4, 0, 4, [PHASE, vnmad(True, (1, 0), (2, 0), (2, 0), 3, op=2), EMIT])
 
 
+def undefined_alpha():
+    """Fragment F16 PA0-1 = PA * SA + i0 where only i0.xyz is defined: lane W stays undefined."""
+    internal = vnmad(True, (0, 60), (2, 0), (2, 0), 0b0111, op=1)
+    return fixture(0x180001, 4, 4, 0, [PHASE, internal, vmad2((2, 0), (1, 0), (3, 0), (0, 60), 0b0101, d=1)])
+
+
 def vertex_texture():
     """Position as in the COLOR0 example; COLOR0 = vertex SMP of unit 0 at SA0/1 (LOD SA0)."""
     smp = 0xe000c600c0000000 | (1 << 50) | (1 << 34) | (3 << 28) | (2 << 7)
@@ -333,6 +339,7 @@ if __name__ == '__main__':
     programs.append(vertex_texture())
     programs.append(controlled())
     programs.append(fraction())
+    programs.append(undefined_alpha())
     functions = [usse.generate(data) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

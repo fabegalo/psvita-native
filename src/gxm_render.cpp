@@ -328,6 +328,15 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const uint32_t blend_copy=m.read(fobject+104,4),blend=blend_copy?m.read(blend_copy,4):0;
     if(blend_copy&&(blend&0xff)!=15)stop("GXM partial color write masks are not implemented");
     if(blend_copy&&pixel_bytes!=4)stop("GXM blending into F16 color surfaces is not implemented");
+    // The program leaves these result lanes undefined (see usse.py primary_program).
+    // Only a color mask that discards them, with no blend factor reading them, would
+    // keep them unobserved; partial masks are not implemented.
+    if(const uint32_t undefined=fp.code->undefined_lanes){
+        char detail[128];
+        std::snprintf(detail,sizeof detail,"GXM fragment program leaves result lanes 0x%x undefined (blend info 0x%08x)",
+                      undefined,blend_copy?blend:0u);
+        stop(detail);
+    }
     for(unsigned shift:{16u,20u,24u,28u})if(blend_copy&&((blend>>shift)&15)>9)stop("GXM saturating blend factors are not implemented");
     // Attributes: F32 components land in PA[regIndex...]; registers the program reads beyond
     // componentCount need patcher fill code that is not implemented.

@@ -16,6 +16,8 @@ struct Gxm {
         std::span<const uint8_t> gxp;
         uint16_t primary, secondary, output;
         void (*execute)(std::span<uint32_t>,std::span<const uint32_t>,std::span<uint32_t>);
+        // Fragment result lanes (bit k: F16x4 lane k) the program leaves undefined.
+        uint8_t undefined_lanes=0;
     };
     std::vector<ShaderPrimary> shaders;
     // GXP images found in the prepared modules whose offline lowering stopped.

@@ -144,8 +144,9 @@ class Lowering:
         self.reachable = True
         self.predicates = False
         # Unified-store halves (bank, index, half) whose F16 lane result read an undefined
-        # internal lane. That lane is not stored. Reading such a half, or ending the program
-        # with one, stops, so the skipped value can never be observed.
+        # register. That lane is not stored. Reading such a half or reaching control flow
+        # stops; at the end only a fragment result may keep one (see primary_program), so
+        # the skipped value can never be observed.
         self.poisoned = set()
 
     def bank(self, bank):
@@ -157,7 +158,7 @@ class Lowering:
         16-bit halves the caller uses."""
         bank, number = register
         if any((self.bank(bank), number + offset, half) in self.poisoned for half in halves):
-            raise ShaderError(f'reads {self.bank(bank)}[{number + offset}], computed from an undefined internal lane')
+            raise ShaderError(f'reads {self.bank(bank)}[{number + offset}], computed from an undefined register')
         if bank == 'internal':
             if (bank, number, offset) not in self.defined:
                 raise ShaderError(f'reads undefined internal register i{number}.{"xyzw"[offset]}')
@@ -304,7 +305,7 @@ class Lowering:
             except ShaderError as error:
                 # A unified F16 lane that reads an undefined internal lane is dead if a
                 # later write covers its half before any read (Paf overwrites W with VPCK).
-                if dest[0] == 'internal' or 'undefined internal register' not in str(error):
+                if dest[0] == 'internal' or 'reads undefined' not in str(error):
                     raise
                 poisoned.append(lane)
                 continue
@@ -760,7 +761,7 @@ class Lowering:
     def merge(self, index):
         """At a branch target, only registers defined on every incoming path stay defined."""
         if self.poisoned and self.labels:
-            raise ShaderError('control flow with a half computed from an undefined internal lane')
+            raise ShaderError('control flow with a half computed from an undefined register')
         if index in self.labels:
             if self.waiting:
                 raise ShaderError('branch target with a pending data-ready counter')
@@ -808,14 +809,21 @@ class Lowering:
             raise ShaderError('VPCK F32 selectors over one repeated source register are not implemented')
         convert = {(F32, F32): 'psvn::usse_move_f32({})', (F32, F16): 'psvn::usse_pack_f16({})',
                    (F16, F32): 'psvn::usse_unpack_f16({})', (F16, F16): '{}'}[source, target]
-        values = []
+        values, poisoned = [], []
         for lane in lanes:
             selected = selectors[lane]
-            if source == F32:
-                value = self.read(src1 if selected < 2 else src2, selected & 1)
-            else:
-                value = self.read(src1, selected >> 1)
-                value = f'(({value}>>16)&0xffffu)' if selected & 1 else f'({value}&0xffffu)'
+            try:
+                if source == F32:
+                    value = self.read(src1 if selected < 2 else src2, selected & 1)
+                else:
+                    value = self.read(src1, selected >> 1, (selected & 1,))
+                    value = f'(({value}>>16)&0xffffu)' if selected & 1 else f'({value}&0xffffu)'
+            except ShaderError as error:
+                # As in F16 VMAD2: an unstored lane whose half must never be observed.
+                if target != F16 or dest[0] == 'internal' or 'reads undefined' not in str(error):
+                    raise
+                poisoned.append(lane)
+                continue
             values.append(convert.format(value))
         if target == F32:
             if dest[0] != 'internal' and mask & 0b1100:
@@ -824,7 +832,7 @@ class Lowering:
         else:
             if dest[0] == 'internal':
                 raise ShaderError('VPCK F16 internal-register destinations are not implemented')
-            writes = self.half_writes(dest, lanes)
+            writes = self.half_writes(dest, [lane for lane in lanes if lane not in poisoned], poisoned)
         self.block(values, writes)
 
 
@@ -1175,8 +1183,17 @@ def primary_program(data):
                               f'(GXP+{start + 8 * index:#x}): {exc}') from None
     if lowering.waiting or lowering.used_samplers != set(samplers.values()):
         raise ShaderError('incomplete dependent texture reads')
+    # A fragment program may leave lanes of its F16x4 result (PA0-1, lane = 2 * register +
+    # half) undefined; the draw stops unless its color mask discards them. Other
+    # undefined halves stop here.
+    undefined = 0
+    if fragment:
+        for bank, index, half in list(lowering.poisoned):
+            if bank == 'pa' and index < 2:
+                undefined |= 1 << (2 * index + half)
+                lowering.poisoned.discard((bank, index, half))
     if lowering.poisoned:
-        raise ShaderError('the program ends with a half computed from an undefined internal lane')
+        raise ShaderError('the program ends with a half computed from an undefined register')
     lines = (['    bool p[4]{};'] if lowering.predicates else []) + \
         (['    uint32_t fi[16]{};'] if lowering.internal else []) + \
         ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else [])
@@ -1185,11 +1202,11 @@ def primary_program(data):
                   f'    for(unsigned i=0;i<{block};i++)sx[i]=sa[i];' if block else '    (void)sa;',
                   *update_lines]
         # The draw supplies the default uniform buffer only.
-        return (primary, uniforms, outputs), lines + lowering.lines
+        return (primary, uniforms, outputs, undefined), lines + lowering.lines
     lines += lowering.lines
     # Some programs reserve SA space without a default buffer and never read it.
     used_secondary = secondary if lowering.secondary_read or u32(0x64) else 0
-    return (primary, used_secondary, outputs), lines
+    return (primary, used_secondary, outputs, undefined), lines
 
 
 def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
@@ -1271,7 +1288,8 @@ def generate(data):
               f'static void {symbol}_primary(std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){{',
               *operations, '}', f'void {symbol}(psvn::Gxm& gxm){{',
               '    static constexpr uint8_t image[]={' + ','.join(map(str, data)) + '};',
-              '    gxm.shaders.push_back({image,' + ','.join(map(str, registers)) + f',{symbol}_primary}});', '}']
+              '    gxm.shaders.push_back({image,' + ','.join(map(str, registers[:3])) +
+              f',{symbol}_primary,{registers[3]}}});', '}']
     if any('psvn::usse_sample_2d(' in line for line in operations):
         source.insert(2, 'namespace psvn {std::array<uint32_t,2> usse_sample_2d(unsigned,uint32_t,uint32_t);}')
     # Host operations added after the shared GXM header keep their declarations here.

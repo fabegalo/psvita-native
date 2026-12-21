@@ -398,9 +398,9 @@ static void check_gxm_switch(Machine& m,int pid){
         child.r[13]=0x43300;child.r[3]=0;
         m.write(0x43300,0,4);m.write(0x43304,0,4);m.write(0x43308,0x43340,4);m.write(0x4330c,0,4);
         check(client(child,0x3640,0xfe300e2f,"sceGxmEndScene",ctx)==0x805b0006u&&
-              !client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0,m.read(0x43414,4))&&
+              !client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0x13,m.read(0x43414,4))&&m.read(ctx+0x4a8,4)==3&&
               client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0,m.read(0x43414,4))==0x805b0007u&&m.gxm.scenes==1,
-              "child scene begin and nesting checks");
+              "child scene begin keeps the four scene flags and checks nesting");
         child.r[3]=0x43540;
         check(client(child,0x3648,0xbc059afc,"sceGxmDraw",ctx)==0x805b0008u&&
               !client(child,0x364c,0x895df2e9,"sceGxmSetVertexStream",ctx,1,0x43500)&&m.read(ctx+644,4)==0x43500&&

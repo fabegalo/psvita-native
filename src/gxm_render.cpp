@@ -680,7 +680,11 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(scene)return 0x805b0007;
         const uint32_t target=c.r[2],color=stack(2),depth=stack(3);
         if(!target||!color)return 0x805b0004;
-        if(c.r[1]||c.r[3]||stack(0))stop("GXM scene flags, valid region or vertex sync are not implemented");
+        // libgxm 3.74 masks the scene flags to their four bits (0x81004b0c) and stores them
+        // at +0x4a8 (0x81004cf8) for the kick; they order vertex, fragment and transfer
+        // work between scenes. Draws and transfers run at call time here, in order, so
+        // every such dependency already holds.
+        if(c.r[3]||stack(0))stop("GXM scene valid region or vertex sync are not implemented");
         if(!gxm.render_targets.contains(target))stop("GXM scene render target does not exist");
         for(unsigned i=1;i<4;i++)if(!gxm.mapped(context.buffers[i].base,context.buffers[i].size,1))stop("GXM context ring lacks a GPU-readable mapping");
         const auto ring=context.buffers[4];
@@ -719,6 +723,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         m.write(ctx+488,0x80000000u|(((rt.width-1)>>5)&255),4);m.write(ctx+492,((rt.height-1)>>5)&255,4);
         for(auto [at,value]:{std::pair{496u,half_width},{500u,half_width},{504u,half_height},{508u,-half_height},{512u,0.5f},{516u,0.5f}})
             m.write(ctx+at,std::bit_cast<uint32_t>(value),4);
+        m.write(ctx+0x4a8,c.r[1]&15,4);
         m.write(ctx+in_scene,1,1);gxm.scenes++;
         return 0;
     }

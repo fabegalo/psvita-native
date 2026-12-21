@@ -224,9 +224,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // Fragment inputs: each descriptor iterates one vertex output into consecutive PA
     // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
     // position, fog and other formats stop.
-    struct Input {uint32_t offset,components,pa;bool half;uint32_t written;};
+    struct Input {uint32_t offset,components,pa;bool half;uint32_t written;bool perspective;};
     struct Query {uint32_t offset,unit,pa;bool half;Texture texture;};
-    std::vector<Input> iterated;std::vector<Query> queries;bool iterator_bit25_clear=false;
+    std::vector<Input> iterated;std::vector<Query> queries;
     const uint32_t inputs=m.read(fp.varyings+12,2);
     if(m.read(fp.varyings+8,1))stop("GXP fragment output start other than PA0 is not implemented");
     auto texcoord=[&](uint32_t n){
@@ -248,11 +248,13 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         const uint32_t id=attribute&0x4000f000u,query=attribute&0x40fu;
         if(id!=0xf000){
             // A PA iterator: one vertex output, F32 or F16 pairs.
-            // Bits 26-27 are set on every iterator. Bit 25 is clear on some F16 iterators; its
-            // hardware meaning is unaudited, and it is accepted only where iteration cannot
-            // depend on it (all vertices share one w; samples are pixel centres).
+            // The attribute word is laid out like an SGX PDS DOUTI word: bits 0-3 name the texture
+            // issue and bits 12-15 the iterator (USE) issue; SceGxm passes it through. Bits 25-27
+            // are zero in descriptors without an iterator, and 26-27 are set on every iterator.
+            // shortcut: bit 25 is taken as the iterator's perspective correction, so a clear bit
+            // iterates in screen space; this reading is structural, not hardware-verified.
             if((attribute&0x0c000000u)!=0x0c000000u)stop("GXP fragment iterator descriptor has unaudited bits");
-            if(!(attribute&0x02000000u))iterator_bit25_clear=true;
+            const bool perspective=attribute&0x02000000u;
             const uint32_t type=attribute&0x30100000u,components=((attribute>>22)&3)+1;
             unsigned slot;
             if(id==0xa000||id==0xb000)slot=id==0xa000?0:1;
@@ -273,7 +275,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 stop(detail);
             }
             if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
-            iterated.push_back({source[slot].first,components,pa,half,std::min(components,source[slot].second)});pa+=registers;
+            iterated.push_back({source[slot].first,components,pa,half,std::min(components,source[slot].second),perspective});pa+=registers;
         }else if(attribute&0x3ec00000u||size&0x30)stop("GXP fragment descriptor without an iterator has iterator state");
         if(query!=0xf){
             // A non-dependent texture query: the iterator samples texture unit `resource` at
@@ -386,9 +388,6 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     };
     // Samplers are immutable for this draw. Keep shading lazy for
     // clipped draws and blend the packed result per destination.
-    if(iterator_bit25_clear)for(const auto& v:vertices)
-        if(std::bit_cast<uint64_t>(v.inverse_w)!=std::bit_cast<uint64_t>(vertices.front().inverse_w))
-            stop("GXP fragment iterator bit 25 clear with varying vertex w is not implemented");
     const bool constant_color=constant_inputs();
     std::optional<uint32_t> uniform_color;
     auto rasterize=[&](const Vertex& a,const Vertex& b,const Vertex& d){
@@ -419,7 +418,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 const uint32_t n=input.offset+k;
                 // shortcut: perspective-correct interpolation in double, rounded once to F32 (and
                 // then to F16 for an F16 iterator); SGX iterator precision is not hardware-verified.
-                const uint32_t value=std::bit_cast<uint32_t>(float((l0*a.varyings[n]*a.inverse_w+l1*b.varyings[n]*b.inverse_w+l2*d.varyings[n]*d.inverse_w)/q));
+                const uint32_t value=std::bit_cast<uint32_t>(float(input.perspective?
+                    (l0*a.varyings[n]*a.inverse_w+l1*b.varyings[n]*b.inverse_w+l2*d.varyings[n]*d.inverse_w)/q:
+                    l0*a.varyings[n]+l1*b.varyings[n]+l2*d.varyings[n]));
                 if(input.half)fpa[input.pa+k/2]|=uint32_t(usse_pack_f16(value))<<(16*(k&1));
                 else fpa[input.pa+k]=value;
             }

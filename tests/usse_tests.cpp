@@ -170,7 +170,8 @@ int main() {
         check_packed_draw(perspective,counted(gxm.shaders[10]),0x400080ffu);
         check(calls==1,"constant iterator with different positive vertex w");
         {
-            // Iterator attribute bit 25 clear: accepted while every vertex has one w.
+            // Iterator attribute bit 25 clear: screen-space iteration. The x ramp with w=3 on
+            // the left vertices keeps its screen-linear values; perspective iteration bends it.
             static std::vector<uint8_t> clear_gxp;
             auto cleared=gxm.shaders[10];
             clear_gxp.assign(cleared.gxp.begin(),cleared.gxp.end());
@@ -181,7 +182,18 @@ int main() {
             high&=~2;
             cleared.gxp=clear_gxp;
             check_packed_draw(gxm.shaders[9],cleared,0x400080ffu);
-            check(stopped([&]{check_packed_draw(perspective,cleared,0x400080ffu);}),"iterator bit 25 clear with different vertex w");
+            check_packed_draw(perspective,cleared,0x400080ffu);
+            auto deep_ramp=gxm.shaders[9];
+            deep_ramp.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
+                vertex_program(pa,sa,out);
+                const bool left=out[0]>>31;
+                out[4]=left?0u:0x3f800000u;
+                if(left)for(unsigned i=0;i<4;i++)out[i]=std::bit_cast<uint32_t>(std::bit_cast<float>(out[i])*3.f);
+            };
+            auto linear=[](uint32_t x){return 0x40008000u|((2*x+1)*255+16)/32;};
+            check_packed_draw(deep_ramp,cleared,0,0,0,nullptr,linear);
+            check(stopped([&]{check_packed_draw(deep_ramp,gxm.shaders[10],0,0,0,nullptr,linear);}),
+                  "a set bit 25 iterates the ramp with perspective");
         }
         {
             // The vertex program writes TEXCOORD0.xyz while the F16 iterator reads xyzw: the

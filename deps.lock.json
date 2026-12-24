@@ -22,6 +22,1991 @@
         }
       ],
       "adaptations": []
+    },
+    {
+      "repository": "Thealexbarney/LibAtrac9",
+      "revision": "efca2e3af35562a09a9bb6deed90e45b4b824dc4",
+      "license": "MIT",
+      "license_path": "third_party/libatrac9/LICENSE",
+      "license_sha256": "cdb280ff931233bdefef0dfdd1d884217d97cb24a96530a41ce7848790df86f7",
+      "approval": "D47 approved by maintainer on 2026-12-23; C decoder only",
+      "selected_files": [
+        {
+          "path": "third_party/libatrac9/band_extension.c",
+          "sha256": "ea1399808408c0a99b0bb0f38ed109b620e75bf26732fd2e366ec770b834450f",
+          "upstream_path": "C/src/band_extension.c"
+        },
+        {
+          "path": "third_party/libatrac9/band_extension.h",
+          "sha256": "4d6387c9961d766c79b81e15face475143789abca0d86c58bfa7d847c51c98c7",
+          "upstream_path": "C/src/band_extension.h"
+        },
+        {
+          "path": "third_party/libatrac9/bit_allocation.c",
+          "sha256": "3dffdd6493edde271747d373be698c731fcce6624a4d5c4bf6b595ef196de30b",
+          "upstream_path": "C/src/bit_allocation.c"
+        },
+        {
+          "path": "third_party/libatrac9/bit_allocation.h",
+          "sha256": "94205c1505913d76399bfa95ea0db7bde13fab74246c27319f3ef9e37140cb5c",
+          "upstream_path": "C/src/bit_allocation.h"
+        },
+        {
+          "path": "third_party/libatrac9/bit_reader.c",
+          "sha256": "b716ebc4cef20cf7694c68a43a99e5d0d6133e89f0bfb01229204597bbfb2bc6",
+          "upstream_path": "C/src/bit_reader.c"
+        },
+        {
+          "path": "third_party/libatrac9/bit_reader.h",
+          "sha256": "697d696eed5762747dad473b5539674d78e27c5762113a2e2e9dc8854997863d",
+          "upstream_path": "C/src/bit_reader.h"
+        },
+        {
+          "path": "third_party/libatrac9/decinit.c",
+          "sha256": "6108b141b191874ad5fb69f64b44fb5ef12eb36afeba217b2caa2a4068cd3ba9",
+          "upstream_path": "C/src/decinit.c"
+        },
+        {
+          "path": "third_party/libatrac9/decinit.h",
+          "sha256": "b17a53246a1ebe463efab34d4feb1c13080daa8f4bcfbce482f7c1750db0c58d",
+          "upstream_path": "C/src/decinit.h"
+        },
+        {
+          "path": "third_party/libatrac9/decoder.c",
+          "sha256": "03bff54414e026ce060c434c7ac0b13f15c373c2ee85e1ccaabe28f310f3ef9d",
+          "upstream_path": "C/src/decoder.c"
+        },
+        {
+          "path": "third_party/libatrac9/decoder.h",
+          "sha256": "22c555fb2bd99e6818a5b45edd557fb2cd8e852912968910ddc6350215e187bd",
+          "upstream_path": "C/src/decoder.h"
+        },
+        {
+          "path": "third_party/libatrac9/error_codes.h",
+          "sha256": "e3087375041c0c20e378e41a768c6919ef90a1f6160299a58b00933987cf0543",
+          "upstream_path": "C/src/error_codes.h"
+        },
+        {
+          "path": "third_party/libatrac9/huffCodes.c",
+          "sha256": "188a84b46f6e94aa07a96e2c2561b4b2f7cabb2c6fc9cdba2e34b4d3203cb1e6",
+          "upstream_path": "C/src/huffCodes.c"
+        },
+        {
+          "path": "third_party/libatrac9/huffCodes.h",
+          "sha256": "d30ec8a6d53ae9c648b5ff031aab807dd37cc72abf91211ca2700b5d2b52259a",
+          "upstream_path": "C/src/huffCodes.h"
+        },
+        {
+          "path": "third_party/libatrac9/imdct.c",
+          "sha256": "a839aa973654118d76a96064e91648b17e2b5b4dbae893047eaca0423c9880dc",
+          "upstream_path": "C/src/imdct.c"
+        },
+        {
+          "path": "third_party/libatrac9/imdct.h",
+          "sha256": "1a55459c18a63f5c9c260975367b36083948c04e547ec24f1260d4a7b905da5e",
+          "upstream_path": "C/src/imdct.h"
+        },
+        {
+          "path": "third_party/libatrac9/quantization.c",
+          "sha256": "2f83cc8274c045b91abee05f2b3d6a1a3537556689a74fa9b824be684ced82ed",
+          "upstream_path": "C/src/quantization.c"
+        },
+        {
+          "path": "third_party/libatrac9/quantization.h",
+          "sha256": "9153e52c8351527d5792334dda5a5e6693ee17c34a0697a999b06d45b07ad5e9",
+          "upstream_path": "C/src/quantization.h"
+        },
+        {
+          "path": "third_party/libatrac9/scale_factors.c",
+          "sha256": "3d43cd1b4bbce34a9f71220e6b79744cb2acae7ec44fb2ce2eda04d533817ad8",
+          "upstream_path": "C/src/scale_factors.c"
+        },
+        {
+          "path": "third_party/libatrac9/scale_factors.h",
+          "sha256": "d8357a279602cdf607f5c89bdbd78bb342b582ef590a09f9d45775cd7ac3133e",
+          "upstream_path": "C/src/scale_factors.h"
+        },
+        {
+          "path": "third_party/libatrac9/structures.h",
+          "sha256": "364e55d1ca3daef90f597c10894d27ac7afe0ad94420a8113bbaa16dc32f2be9",
+          "upstream_path": "C/src/structures.h"
+        },
+        {
+          "path": "third_party/libatrac9/tables.c",
+          "sha256": "a94d19943f441ead78af4bab4c6375c2a51384d6155f57a69f2d9cbcaf40daf6",
+          "upstream_path": "C/src/tables.c"
+        },
+        {
+          "path": "third_party/libatrac9/tables.h",
+          "sha256": "52982516af04b9fd6772d62eef56d91969bd18f9bfa1b5d134f0dcd39139264a",
+          "upstream_path": "C/src/tables.h"
+        },
+        {
+          "path": "third_party/libatrac9/unpack.c",
+          "sha256": "9e8d012b2a6dd25334e49e6fa12e07a7476afbad976ad43e2ef7ff2d6f91003a",
+          "upstream_path": "C/src/unpack.c"
+        },
+        {
+          "path": "third_party/libatrac9/unpack.h",
+          "sha256": "ec3c1ff8ad0c02d47d148b8eb9d05ba4cfcddc22f4042b729887e9e70dad5bf3",
+          "upstream_path": "C/src/unpack.h"
+        },
+        {
+          "path": "third_party/libatrac9/utility.c",
+          "sha256": "e927d12ffcf6fb291c8a6114915074092dd58a0d6a19596bc4f23a4274f73f0c",
+          "upstream_path": "C/src/utility.c"
+        },
+        {
+          "path": "third_party/libatrac9/utility.h",
+          "sha256": "228994d11e06ba2a9f2e54b1d82b49d25ef404071008bf72f4a2c91c8933e242",
+          "upstream_path": "C/src/utility.h"
+        }
+      ],
+      "adaptations": []
+    },
+    {
+      "repository": "cisco/openh264",
+      "revision": "1bca62311e447fd9c39fc93de2c4b96cd5ce971c",
+      "license": "BSD-2-Clause",
+      "license_path": "third_party/openh264/LICENSE",
+      "license_sha256": "dd5c1c9668512530fa5a96e4c29ac4033d70a7eeb0eed7a42fddb6dd794ebdbb",
+      "approval": "D48 approved by maintainer on 2026-12-23; decoder only, without assembly",
+      "selected_files": [
+        {
+          "path": "third_party/openh264/codec/api/wels/codec_api.h",
+          "sha256": "21f29b20c24f7c7946f2e243d0bc2532fb3542f6c28af338209477e70d9036c9",
+          "upstream_path": "codec/api/wels/codec_api.h"
+        },
+        {
+          "path": "third_party/openh264/codec/api/wels/codec_app_def.h",
+          "sha256": "a40581a24263866dca19911928f7bc4eb354ff78d9dd56dbf0f55fc4fd923726",
+          "upstream_path": "codec/api/wels/codec_app_def.h"
+        },
+        {
+          "path": "third_party/openh264/codec/api/wels/codec_def.h",
+          "sha256": "f974d269b5935e8dc7265b8bfc02f60e5185b4d6165d30541d2758a4506f1979",
+          "upstream_path": "codec/api/wels/codec_def.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/WelsThreadLib.h",
+          "sha256": "5cbe136b24d82efb881af8d050207adddad152cfca87d0a89b2e970a1e894fce",
+          "upstream_path": "codec/common/inc/WelsThreadLib.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/asmdefs_mmi.h",
+          "sha256": "fe0a4384782b120e0b3d066cd380d9dca8ec81143574a3b861364cb1f630bd2a",
+          "upstream_path": "codec/common/inc/asmdefs_mmi.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/copy_mb.h",
+          "sha256": "ca84802706a5845c6eaeb18f4135480c8f743d6b1306a070c18c6158c176af1e",
+          "upstream_path": "codec/common/inc/copy_mb.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/cpu.h",
+          "sha256": "451002306adb22e5eeea2b036581d57c774f72f5c4524310108da6ddc5a3d3fd",
+          "upstream_path": "codec/common/inc/cpu.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/cpu_core.h",
+          "sha256": "9e92e20b452caaeea033648823cb4e479edbe490fb8a3f4c19f737b9d1a4d2f1",
+          "upstream_path": "codec/common/inc/cpu_core.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/crt_util_safe_x.h",
+          "sha256": "a486c6a3e5a7d16f6052b4b4c3162605e5005c6bbc9ba2465c31dc0f8457e311",
+          "upstream_path": "codec/common/inc/crt_util_safe_x.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/deblocking_common.h",
+          "sha256": "a569f286c11cf9320530adbb7d0ad20cb9680c18038634c77f5106f1b2f88838",
+          "upstream_path": "codec/common/inc/deblocking_common.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/expand_pic.h",
+          "sha256": "774470e6dec708cc44e0d50982939cd6e6a0f0b7337f1934f323be48fe2de4ce",
+          "upstream_path": "codec/common/inc/expand_pic.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/golomb_common.h",
+          "sha256": "2250df8ab9c364372bc13dd8d9f4ef70c592bc1d10fd11376e792ce89ea3a17e",
+          "upstream_path": "codec/common/inc/golomb_common.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/ls_defines.h",
+          "sha256": "56275df0d8b346e9fcd135aa34cad43836e0990d9e43276f3b6e20b2ebd6a20b",
+          "upstream_path": "codec/common/inc/ls_defines.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/macros.h",
+          "sha256": "f38229be1ceaf886f7cb214a5cf129b8e20b52fddef4a9eac5fea81dbf266e48",
+          "upstream_path": "codec/common/inc/macros.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/mc.h",
+          "sha256": "7c82f09b592bac2384c2b6142adbcb3033047cd119ecb8a09d65afaf2a52633f",
+          "upstream_path": "codec/common/inc/mc.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/measure_time.h",
+          "sha256": "985dd987b9fc0c25bb8faa622618ca8542ba1e2e16dbc7787b9bb3d5c2033022",
+          "upstream_path": "codec/common/inc/measure_time.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/memory_align.h",
+          "sha256": "f49d041fdda06a0736b2e25aeb9fa6cf53be505ae785d0d8eee9a444dbb8f5dc",
+          "upstream_path": "codec/common/inc/memory_align.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/typedefs.h",
+          "sha256": "30c0bf2f0b2d0b7ec4fec661937074d6a091348f53709f6badd2225c072cd6fc",
+          "upstream_path": "codec/common/inc/typedefs.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/utils.h",
+          "sha256": "1ce0308b6b67d9cd1c9be0a6ee614cc9be6750f14c6a90f5a2211f965782b439",
+          "upstream_path": "codec/common/inc/utils.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/version.h",
+          "sha256": "039641ae59fab53b4ccb355664ed9595fc9ad81c41c95c6d6ef3ebc8f02f2a15",
+          "upstream_path": "codec/common/inc/version.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/welsCodecTrace.h",
+          "sha256": "25dbd80573e5ac23f3191a4b24b7a7ef9611f5b5a57f25a3baad144ee9c0deac",
+          "upstream_path": "codec/common/inc/welsCodecTrace.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/wels_common_defs.h",
+          "sha256": "2b43834ba7d0877dac4789edf8f7327dd5d18cef04d4d0b560df8229378297af",
+          "upstream_path": "codec/common/inc/wels_common_defs.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/inc/wels_const_common.h",
+          "sha256": "add39a7795ae63e03f090cc43bbdf902c3d6880fae0553ee56ed8e641c07b922",
+          "upstream_path": "codec/common/inc/wels_const_common.h"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/WelsThreadLib.cpp",
+          "sha256": "5cd62045024b6f3f27c8c6c6984cb388d8260b2e2243c4e949426392c28bda10",
+          "upstream_path": "codec/common/src/WelsThreadLib.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/common_tables.cpp",
+          "sha256": "2cf0a5fc3fce813413566af2ced506eb91a1e0c3f625abc9ca9bf70e0ffef958",
+          "upstream_path": "codec/common/src/common_tables.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/copy_mb.cpp",
+          "sha256": "4e92ecf889948653d9e13cb5908a0fa380c08c456818a2b15f3eda433760d6a9",
+          "upstream_path": "codec/common/src/copy_mb.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/cpu.cpp",
+          "sha256": "7986de475e6dc306e41114ec73d976646f3952faf180482b35e14e3d95224d2f",
+          "upstream_path": "codec/common/src/cpu.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/crt_util_safe_x.cpp",
+          "sha256": "4a5f93234dbc80a65565a98c1242604a4bc962abcecc9f866c153c7af8744688",
+          "upstream_path": "codec/common/src/crt_util_safe_x.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/deblocking_common.cpp",
+          "sha256": "d7af286ef04ac48db556dcd86a802c0d04d0a666e2f0882a09cbc0755bc44da2",
+          "upstream_path": "codec/common/src/deblocking_common.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/expand_pic.cpp",
+          "sha256": "4b05758ca7e7e5022291f29a8f7cc5742ea9c9e47d589e4c345279914233bc0b",
+          "upstream_path": "codec/common/src/expand_pic.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/mc.cpp",
+          "sha256": "f843761e416ec64516055f4dfd394abd84314e55e6a023af9c7e03bf078d8385",
+          "upstream_path": "codec/common/src/mc.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/memory_align.cpp",
+          "sha256": "1ae5c11642e08e0c166ccdf7da31eac0996c53bae52f452c191ad88cf0406cb3",
+          "upstream_path": "codec/common/src/memory_align.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/utils.cpp",
+          "sha256": "e34c3e2a348a26c72d6f0e51a99431fb6671d6f78588f5d940a66c85f0f2c2a5",
+          "upstream_path": "codec/common/src/utils.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/common/src/welsCodecTrace.cpp",
+          "sha256": "f8603252289c687f5caa903d013ddb27fa9c95734f43cfb74cb319b475c8824c",
+          "upstream_path": "codec/common/src/welsCodecTrace.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/au_parser.h",
+          "sha256": "4c89d69262ff6f91454a7e4d8ddd81cbc27385bca4ed43a24972847aba47b4ec",
+          "upstream_path": "codec/decoder/core/inc/au_parser.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/bit_stream.h",
+          "sha256": "97d1bac47b9318344e274dd8fa5ca5c14f1fa3089a90bedc90b6a29a06ffb878",
+          "upstream_path": "codec/decoder/core/inc/bit_stream.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/cabac_decoder.h",
+          "sha256": "30362dd4e5e6d643b82a239f4ee4b79bbe62fc3dab00995291afc01ed4c0f4da",
+          "upstream_path": "codec/decoder/core/inc/cabac_decoder.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/deblocking.h",
+          "sha256": "42ccea235b1e04e77909efae18f49eb67adaa85cc2b54fb6f8978bfdeb3166b4",
+          "upstream_path": "codec/decoder/core/inc/deblocking.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/dec_frame.h",
+          "sha256": "cad43288c9215cdd05adb9d6e6c706cbbd271efde805ec15bf8aff3b8eea7fe3",
+          "upstream_path": "codec/decoder/core/inc/dec_frame.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/dec_golomb.h",
+          "sha256": "631981ea7e2028ae25a415d7fcf8fe8bb80c8da8889e7415852dffe049aa8f14",
+          "upstream_path": "codec/decoder/core/inc/dec_golomb.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/decode_mb_aux.h",
+          "sha256": "4b1278b054b4414c95258a1f137c437e90ce859002f956f12a14a5413cb2ca8a",
+          "upstream_path": "codec/decoder/core/inc/decode_mb_aux.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/decode_slice.h",
+          "sha256": "5439ff622db02d0462714ba4d10a653d2eed99b6d5ff2089c09f51912892d633",
+          "upstream_path": "codec/decoder/core/inc/decode_slice.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/decoder.h",
+          "sha256": "131b08e6a7bdc344b19ffd9cbae456e4cb733b359e5b806058813577e5f8a3c4",
+          "upstream_path": "codec/decoder/core/inc/decoder.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/decoder_context.h",
+          "sha256": "f7a43305d10811567604e5f115293e5312ce88b1baa424571a7885eae9b48573",
+          "upstream_path": "codec/decoder/core/inc/decoder_context.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/decoder_core.h",
+          "sha256": "d131b01544871b9e2bd034d116a65ca4b74c3d0f0186ab3dd30cb137f5e2e72b",
+          "upstream_path": "codec/decoder/core/inc/decoder_core.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/error_code.h",
+          "sha256": "40bbfb948cd17f7c9411babcdfefbb416edba3003263bb6d12e9a9892b72b9c3",
+          "upstream_path": "codec/decoder/core/inc/error_code.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/error_concealment.h",
+          "sha256": "fa242f6b2b76bfad0f6a72d69d682f7fc3a8ab94b92862d89e19e4405a68b7af",
+          "upstream_path": "codec/decoder/core/inc/error_concealment.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/fmo.h",
+          "sha256": "a447a2a9164c7a0e6c2b11f3003d2084d7577ed53f3543627c3edf1a6c6b093a",
+          "upstream_path": "codec/decoder/core/inc/fmo.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/get_intra_predictor.h",
+          "sha256": "bc65fee8a611b9a58b16fad408781e020509d7c7e46e08756efb4bf3e33a1335",
+          "upstream_path": "codec/decoder/core/inc/get_intra_predictor.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/manage_dec_ref.h",
+          "sha256": "abc1ffa64fccc036b01b66f8508186aa3c58508dadf21c0573fee68bdaf6574e",
+          "upstream_path": "codec/decoder/core/inc/manage_dec_ref.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/mb_cache.h",
+          "sha256": "be5045ee37489ee46121eb1d79504b0ca4e1751804e9a4831b2f5aa32cc82944",
+          "upstream_path": "codec/decoder/core/inc/mb_cache.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/memmgr_nal_unit.h",
+          "sha256": "e278695ea288486dea743d2f738e90f8394af24087aebded6ad1559a16654a3d",
+          "upstream_path": "codec/decoder/core/inc/memmgr_nal_unit.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/mv_pred.h",
+          "sha256": "3d2f86039dea83184f8f7819517c781cc372d9bf12a0dbe92530754d35931dca",
+          "upstream_path": "codec/decoder/core/inc/mv_pred.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/nal_prefix.h",
+          "sha256": "9e77718308cb98790c267468ad8287068a372a633ceefe6ae71bb16fe5e6bc81",
+          "upstream_path": "codec/decoder/core/inc/nal_prefix.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/nalu.h",
+          "sha256": "0f4283ce96a38f031d4cc8a8418c312cc54dec6eb4623f8dd3d13b2075be0df9",
+          "upstream_path": "codec/decoder/core/inc/nalu.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/parameter_sets.h",
+          "sha256": "f367a2d4859abd46d8ab0fa948eb0ce0a79abaefe69fb616c1cd3d06bb2ecaa9",
+          "upstream_path": "codec/decoder/core/inc/parameter_sets.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/parse_mb_syn_cabac.h",
+          "sha256": "adb62291e011c355ffe0cf30289cc3cab9db7cc2665c8103744f29c71e4c9696",
+          "upstream_path": "codec/decoder/core/inc/parse_mb_syn_cabac.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/parse_mb_syn_cavlc.h",
+          "sha256": "50ff7c31e2f500b226cf2e0e03bf83309197a51c308cc6f7b90111e5fe44ca59",
+          "upstream_path": "codec/decoder/core/inc/parse_mb_syn_cavlc.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/pic_queue.h",
+          "sha256": "ef54bbffe5a98108e4a5fa3e4df60acf918173025d78998cbe93b44a652814fa",
+          "upstream_path": "codec/decoder/core/inc/pic_queue.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/picture.h",
+          "sha256": "f245f9c03086a653d8706da9e1c1b838b4ceb73bca0c51130780ad5a60292297",
+          "upstream_path": "codec/decoder/core/inc/picture.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/rec_mb.h",
+          "sha256": "69e8af4491aabdd8a0e2b987671fae768cb29ece18bc750bbaa650a095e34be7",
+          "upstream_path": "codec/decoder/core/inc/rec_mb.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/slice.h",
+          "sha256": "bd2297a67e481f91c7129801ee0f14d806d2a31327555caa4b750d7ab2a586c9",
+          "upstream_path": "codec/decoder/core/inc/slice.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/vlc_decoder.h",
+          "sha256": "1848e1665a713572e244c60b38d8984f3e798ad757c60580148baf75286a8041",
+          "upstream_path": "codec/decoder/core/inc/vlc_decoder.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/wels_common_basis.h",
+          "sha256": "c6314fbce4688722dce84fac729017060a55b93fd50ed5c9b092f11d30a7aafb",
+          "upstream_path": "codec/decoder/core/inc/wels_common_basis.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/wels_const.h",
+          "sha256": "cec9d4eb210e6f9c5bac178035465e8ec54591126e6de68e984ee79b2a60b59b",
+          "upstream_path": "codec/decoder/core/inc/wels_const.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/inc/wels_decoder_thread.h",
+          "sha256": "50dba53e10b381b63527859d74f3ba759589c5e788ccc3392458d8b9a7a7bfde",
+          "upstream_path": "codec/decoder/core/inc/wels_decoder_thread.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/au_parser.cpp",
+          "sha256": "d6b55fd5150d142f253812688d778bf6c4704b35c96c45478c72d2164a7ff45f",
+          "upstream_path": "codec/decoder/core/src/au_parser.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/bit_stream.cpp",
+          "sha256": "9abc8dc92483d0b1afaae95bf3b1bafc596ed1a3d7b7098ce3cfcff7e0381f20",
+          "upstream_path": "codec/decoder/core/src/bit_stream.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/cabac_decoder.cpp",
+          "sha256": "b2ed4d0a8fd1327096785905e02ebbf5b4b69f4fc676c3f5bdeeff5bb01d0d22",
+          "upstream_path": "codec/decoder/core/src/cabac_decoder.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/deblocking.cpp",
+          "sha256": "9bbf86d797dfd0e2e80b675ce3f41bd99916917155d544be47bb84b5a4e2569a",
+          "upstream_path": "codec/decoder/core/src/deblocking.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/decode_mb_aux.cpp",
+          "sha256": "8d11bcceffcc8f3f4dbc9a0e5c93938ca2dd0d5597f5b1fb99520dad27778030",
+          "upstream_path": "codec/decoder/core/src/decode_mb_aux.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/decode_slice.cpp",
+          "sha256": "799fdce8d09f5c0213c6e49ec4fe3de8d9614e02c42d04ddbe7da023da50760e",
+          "upstream_path": "codec/decoder/core/src/decode_slice.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/decoder.cpp",
+          "sha256": "0cd731408a7a4898215ba8072b2d7b19937b9411121a19c4308b8d35748d8433",
+          "upstream_path": "codec/decoder/core/src/decoder.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/decoder_core.cpp",
+          "sha256": "3c0694c75be484129198ab364bd2ef7b8e023201e7a1af36da6be2daf07e63e1",
+          "upstream_path": "codec/decoder/core/src/decoder_core.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/decoder_data_tables.cpp",
+          "sha256": "5c783e8b9e48a4371f6f4aee26e5005ac323ef77609fb053ce2cd9ae3e89096a",
+          "upstream_path": "codec/decoder/core/src/decoder_data_tables.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/error_concealment.cpp",
+          "sha256": "b2de1cb75949c08b86d271ff1a3d20aef59ca0c9c4467e6f870d2cd679b87cd6",
+          "upstream_path": "codec/decoder/core/src/error_concealment.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/fmo.cpp",
+          "sha256": "818ba44372ed1fdc772ed25b901c0813f77354728f115d3834d06bf669b58dcb",
+          "upstream_path": "codec/decoder/core/src/fmo.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/get_intra_predictor.cpp",
+          "sha256": "44db630168d926db75b79c68ac6e9d6e90e5d3793edc742b4f56cda80fa4da3f",
+          "upstream_path": "codec/decoder/core/src/get_intra_predictor.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/manage_dec_ref.cpp",
+          "sha256": "41bb5aeced3a976aabf6f538950ed026ac79b6b2de9b6ea82db6c319792aa2a5",
+          "upstream_path": "codec/decoder/core/src/manage_dec_ref.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/memmgr_nal_unit.cpp",
+          "sha256": "9cab45b19afdbf05900b5b4e1bd7c6f3db863c0f81c86cc2be3f48a726cc07dc",
+          "upstream_path": "codec/decoder/core/src/memmgr_nal_unit.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/mv_pred.cpp",
+          "sha256": "7a28903250011cbc7ac56603f9187a0f69fc2ba1f159ab9003a3509900a3e6bd",
+          "upstream_path": "codec/decoder/core/src/mv_pred.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/parse_mb_syn_cabac.cpp",
+          "sha256": "c0f9e36a3fe22d60d2daef2ffc0f7bbd2c74ac9e2a3d3b7d7a54b16aff5564c4",
+          "upstream_path": "codec/decoder/core/src/parse_mb_syn_cabac.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/parse_mb_syn_cavlc.cpp",
+          "sha256": "15aada6026d18e137542035e418690440d757095763bcfc3a035f9a6a47fcbce",
+          "upstream_path": "codec/decoder/core/src/parse_mb_syn_cavlc.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/pic_queue.cpp",
+          "sha256": "390209c3cfeed9773d7b1a10dbcff57dd7b37867e30f24a72d6fff96712f6733",
+          "upstream_path": "codec/decoder/core/src/pic_queue.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/rec_mb.cpp",
+          "sha256": "1c3a0dc45a2e1d4d9b6fe0fcc993054c3ae1135bf71d349e564ffcc7aa864a61",
+          "upstream_path": "codec/decoder/core/src/rec_mb.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/core/src/wels_decoder_thread.cpp",
+          "sha256": "1be467e9d2ce31be9efb61f67b8a04ab509574143bc0b8449c35a205d8640660",
+          "upstream_path": "codec/decoder/core/src/wels_decoder_thread.cpp"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/plus/inc/welsDecoderExt.h",
+          "sha256": "0b242ac9b385d65c59c5d43eb6f694549c263b060319df5f5c623ee2883d2b16",
+          "upstream_path": "codec/decoder/plus/inc/welsDecoderExt.h"
+        },
+        {
+          "path": "third_party/openh264/codec/decoder/plus/src/welsDecoderExt.cpp",
+          "sha256": "16f447fd58c7238c8afa9e8b33c21cb7dec2556691ccc4c9c01a66354b2919a2",
+          "upstream_path": "codec/decoder/plus/src/welsDecoderExt.cpp"
+        }
+      ],
+      "adaptations": [
+        {
+          "patch": "third_party/openh264/psvita-native.patch",
+          "patch_sha256": "abab4da4cf18a4fd189fef1768e7640ea51450d25d2eec6ddac43c5187237c82",
+          "description": "Direct prediction of B slices keeps the reference flags of each list, and skipped macroblocks with 8x8 motion are deblocked inside.",
+          "files": [
+            {
+              "path": "third_party/openh264/codec/decoder/core/src/deblocking.cpp",
+              "base_sha256": "5d65bd58f715221562a9e87cec668c4d2845ba59d748f26a391ca2fe3ef532c9",
+              "result_sha256": "9bbf86d797dfd0e2e80b675ce3f41bd99916917155d544be47bb84b5a4e2569a"
+            },
+            {
+              "path": "third_party/openh264/codec/decoder/core/src/mv_pred.cpp",
+              "base_sha256": "dd2c05f7316ca11911812562ce13179d9a2c2a02cba5d1723443b4ad1a8302bc",
+              "result_sha256": "7a28903250011cbc7ac56603f9187a0f69fc2ba1f159ab9003a3509900a3e6bd"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repository": "ittiam-systems/libxaac",
+      "revision": "10a262f43c6e7113e1f67a2a034c4ff2e1d3f01a",
+      "license": "Apache-2.0",
+      "license_path": "third_party/libxaac/LICENSE",
+      "license_sha256": "e9bfdabc6c9e85a9bdae4c7194d5228ee10cc39603c57aa12cb03c36463d16ad",
+      "approval": "D48 approved by maintainer on 2026-12-23; decoder only, without assembly",
+      "selected_files": [
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_op.h",
+          "sha256": "a76fa6e7eae493a57394b0017925b10808893e8f727611150d20f88bb225393e",
+          "upstream_path": "common/ixheaac_basic_op.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_ops.h",
+          "sha256": "5c7e741f57f44abad51dc8090d7175ed5423684461c1301f9c11349427543b55",
+          "upstream_path": "common/ixheaac_basic_ops.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_ops16.h",
+          "sha256": "6e8aa78016e53fd7f124e077f5ecc5bd37b8e3a5701bf5180ae15711f0dc592e",
+          "upstream_path": "common/ixheaac_basic_ops16.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_ops32.h",
+          "sha256": "d79a4a2fb304471ca6f844477e3bf522adffe0dd7a9687a4f4fcb1bd6875be83",
+          "upstream_path": "common/ixheaac_basic_ops32.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_ops40.h",
+          "sha256": "6bd376a61a71f368d02011e4c63f942eafd8985394afed534a2b7529ea21275f",
+          "upstream_path": "common/ixheaac_basic_ops40.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_basic_ops_arr.h",
+          "sha256": "8c0cb48738681162b82081765cb0e7973a9ec21b504a45b350fbd7cdd7213db8",
+          "upstream_path": "common/ixheaac_basic_ops_arr.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_constants.h",
+          "sha256": "8e51b074d85b8a2d7832bde2b808096d8214993d8d2912799289f8413edd9e64",
+          "upstream_path": "common/ixheaac_constants.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_error_standards.h",
+          "sha256": "0bbab674dc11135514cd8542b30b213a2e19ab5ee5534030bf5685f3c13e9ea3",
+          "upstream_path": "common/ixheaac_error_standards.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_esbr_fft.c",
+          "sha256": "990797c76b3cef1cb2f75fd328d99b65f9ee57528b3d538c668afca7a357d64c",
+          "upstream_path": "common/ixheaac_esbr_fft.c"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_esbr_rom.c",
+          "sha256": "d9f32b130cf722a7a52581c50849a93aed2f9d39e7acb7b5be8a766e97d444b5",
+          "upstream_path": "common/ixheaac_esbr_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_esbr_rom.h",
+          "sha256": "c4783d0e4051204950b7ea864925488df02dd0af3a4fac4f954dc6188a8da05c",
+          "upstream_path": "common/ixheaac_esbr_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_fft_ifft_32x32_rom.c",
+          "sha256": "85d5086fcf50a2248c51f184b9ac4511c004205979b17210811d3b561d738683",
+          "upstream_path": "common/ixheaac_fft_ifft_32x32_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_fft_ifft_rom.h",
+          "sha256": "bb0fc4de7b5da517bb1059b1df309032196befd35088cef18f18990128681f7b",
+          "upstream_path": "common/ixheaac_fft_ifft_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_sbr_const.h",
+          "sha256": "e0e28017cf67bfd65f672fcd883eccc7c82abbf282c687ce74442113d7be1754",
+          "upstream_path": "common/ixheaac_sbr_const.h"
+        },
+        {
+          "path": "third_party/libxaac/common/ixheaac_type_def.h",
+          "sha256": "88bdc0231796b6c12930e1f783780ce00c601d96798675aba00c33c3b4ea70cf",
+          "upstream_path": "common/ixheaac_type_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/generic/ixheaacd_qmf_dec_generic.c",
+          "sha256": "64bd7d73e4176fb23209af4393c52e39e6cc6eee8d6fc19d4de6d4c0ec35e5f0",
+          "upstream_path": "decoder/generic/ixheaacd_qmf_dec_generic.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_Windowing.c",
+          "sha256": "0615cf9d422628a1009350b54c2bf8ad552531b43d97f67b4954b1297006e49c",
+          "upstream_path": "decoder/ixheaacd_Windowing.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_config.h",
+          "sha256": "cbc51c273c431690692013fd7ff1cfadc0a064e33a319fafbbf46920f9f9bdbe",
+          "upstream_path": "decoder/ixheaacd_aac_config.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_ec.c",
+          "sha256": "431bc1748a4010dddb3f6d0f4744a2779c92ad8bf19d2e317cdfbc67e26248e5",
+          "upstream_path": "decoder/ixheaacd_aac_ec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_imdct.c",
+          "sha256": "93535d159fb2c4a0ad4d4a2c9e3d4545bbd98c4e6df5430db8de7aa7f421bb3a",
+          "upstream_path": "decoder/ixheaacd_aac_imdct.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_imdct.h",
+          "sha256": "d8286f1caf5073dd03b3fa89c771bf45ac50b17a7a4d1d9ec765e03b56757b9c",
+          "upstream_path": "decoder/ixheaacd_aac_imdct.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_rom.c",
+          "sha256": "db5a3e1dc91cf7f837637c6af91e3a8f1f756638b6b1a1716d59929767ee87cf",
+          "upstream_path": "decoder/ixheaacd_aac_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_rom.h",
+          "sha256": "3f3282384c81ff5616701ce749f4a16d106405ddc93875020d7c5bde5b5256af",
+          "upstream_path": "decoder/ixheaacd_aac_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aac_tns.c",
+          "sha256": "124b60605700139583b5094a751894ff8bbb806459fa4d85e8b7898aa8d04409",
+          "upstream_path": "decoder/ixheaacd_aac_tns.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aacdec.h",
+          "sha256": "127d6d136a227abe2d569dafd71fef6d00a0d8cd058f5be4fcdb55b19680ef45",
+          "upstream_path": "decoder/ixheaacd_aacdec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aacdecoder.c",
+          "sha256": "fa4c9859f7a06942fe4399ac7847a41ec9e54c9b596eea8eb916e426972c0869",
+          "upstream_path": "decoder/ixheaacd_aacdecoder.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_aacpluscheck.c",
+          "sha256": "168c036c7bdd2f97aa1b4b8418cee2decb8cc31f262263ba5edbe7b42fa6125d",
+          "upstream_path": "decoder/ixheaacd_aacpluscheck.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_bitparse.c",
+          "sha256": "18071798bbc5edf38fe84abe375b1c3700f6c0dc57078bb975c4157c0505d957",
+          "upstream_path": "decoder/ixheaacd_acelp_bitparse.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_com.h",
+          "sha256": "6c7b904ff636389d192ea3b8fcbcec1f11d3e18c58c68af631e74e5433bb7ba0",
+          "upstream_path": "decoder/ixheaacd_acelp_com.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_decode.c",
+          "sha256": "3c583169ee0529e8dd6b8b46b55d43306112f9742a85c1d1cbe7c6d5447fdc36",
+          "upstream_path": "decoder/ixheaacd_acelp_decode.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_info.h",
+          "sha256": "86ea5700b484912f714d58090eca4659f5d7e61bff6ef7cf8ae35f008ce9fb07",
+          "upstream_path": "decoder/ixheaacd_acelp_info.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_mdct.c",
+          "sha256": "85821691cbc52806d80b18001a98ef0bbc69dc43e90b80f383284dd0c7529816",
+          "upstream_path": "decoder/ixheaacd_acelp_mdct.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_acelp_tools.c",
+          "sha256": "b3f01ec4357457eba09e0de445270dc1a0e968c821e7a8c455d3495d92e22a84",
+          "upstream_path": "decoder/ixheaacd_acelp_tools.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_adts.h",
+          "sha256": "bda8596383b69fd03697c5f5e28c703659a7c8858f6463f1382be4e50f331e2d",
+          "upstream_path": "decoder/ixheaacd_adts.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_adts_crc_check.c",
+          "sha256": "e84b783222e44533d39af60d6e42a34bf2dbdcb3f22fb41a0a399bdf321fe11a",
+          "upstream_path": "decoder/ixheaacd_adts_crc_check.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_adts_crc_check.h",
+          "sha256": "d6a1ff2b79fd3f43cec0ad8133083751fddbe7276e4802cefdad2c089c633f29",
+          "upstream_path": "decoder/ixheaacd_adts_crc_check.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_api.c",
+          "sha256": "79cd56c9f41b0f128998e64083f6f9aab05d3e4435463313b981b8e6853be370",
+          "upstream_path": "decoder/ixheaacd_api.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_api_defs.h",
+          "sha256": "f1316a8e59e124f67de27a96c102a840c19503d152bc270714cbcb65b0c3e598",
+          "upstream_path": "decoder/ixheaacd_api_defs.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_apicmd_standards.h",
+          "sha256": "7893aadd1cfe1ee3d004ba783bd0e602f060c4effac6293f1839debc2dd4903e",
+          "upstream_path": "decoder/ixheaacd_apicmd_standards.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_arith_dec.c",
+          "sha256": "bbb21dd22bcd029468e452250f17312a542e549b3ca373086a632e6f00e1e3c9",
+          "upstream_path": "decoder/ixheaacd_arith_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_arith_dec.h",
+          "sha256": "9aa35cdf927f8c34a4a912defe2f0d1b2ee7331cfa9f5b0ddbcfdb078c9a0724",
+          "upstream_path": "decoder/ixheaacd_arith_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_audioobjtypes.h",
+          "sha256": "a54b6aebbf540632ec7a99995d925f950f463d3014bb266a76bc035bf0b09115",
+          "upstream_path": "decoder/ixheaacd_audioobjtypes.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_avq_dec.c",
+          "sha256": "a08efbea799c5bc6f015b8dd57ef3a915fdae0f26804fe807dadf31e44832db8",
+          "upstream_path": "decoder/ixheaacd_avq_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_avq_rom.c",
+          "sha256": "d511db5b4c710d1a818d66973b4a14cc94535e5a48ac8c477e91a43edbebcfe2",
+          "upstream_path": "decoder/ixheaacd_avq_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_basic_funcs.c",
+          "sha256": "c0e4dd4c5dcd1781a8dd5a3feb043501e801bbb60f7c58f421fcb3d27135e6cd",
+          "upstream_path": "decoder/ixheaacd_basic_funcs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_basic_funcs.h",
+          "sha256": "4b9970d0750f81aa5b4fd9a6bc747eaf6b8761d1695761a416d7423976e48bd5",
+          "upstream_path": "decoder/ixheaacd_basic_funcs.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_basic_ops.c",
+          "sha256": "13f0fd7bd7abb510b33df9617d6a36e8696208e93b756d574494ecccb5bd5101",
+          "upstream_path": "decoder/ixheaacd_basic_ops.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_bit_extract.h",
+          "sha256": "855d493c57667cb0da15ef9e25d19e747e669e6369ad3239ac1f7ba011dbacf4",
+          "upstream_path": "decoder/ixheaacd_bit_extract.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_bitbuffer.c",
+          "sha256": "f00c647ca6c28671d62f44833d36f899a6dff8001e9090a9da2415406359ea89",
+          "upstream_path": "decoder/ixheaacd_bitbuffer.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_bitbuffer.h",
+          "sha256": "c3c1d4ca58706c04d37c4aa7cc57e4c431c11928cf7f512941e7194a8e04159d",
+          "upstream_path": "decoder/ixheaacd_bitbuffer.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_block.c",
+          "sha256": "4f6393a28166fd922b0d07ae8cec8fcd1f7cb84a54c02dc5cd8a87964aa61a0a",
+          "upstream_path": "decoder/ixheaacd_block.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_block.h",
+          "sha256": "b4057d52d4bbc04cfdefcf61cd20ddf8cfeb4ced72c783debbf2e1f794243e1a",
+          "upstream_path": "decoder/ixheaacd_block.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_channel.c",
+          "sha256": "5c012c2dfa5a1a7d465cc76f6e57add5c8f9e150bbdddcca52e56be608bee8d3",
+          "upstream_path": "decoder/ixheaacd_channel.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_channel.h",
+          "sha256": "bcd17b1347ed39c99748e3f99a86e9d36fc6eb3905372c96af8d00e085e4e47e",
+          "upstream_path": "decoder/ixheaacd_channel.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_channelinfo.h",
+          "sha256": "4e1bc993aa3a46ee0ea9fcaf83a13dd8960f99a41eb9168cca61633f0cf98907",
+          "upstream_path": "decoder/ixheaacd_channelinfo.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_cnst.h",
+          "sha256": "3f4ecfea411bc916442e622436f679e0ff4aa1cf02be11bf47e04bf8e71b91c5",
+          "upstream_path": "decoder/ixheaacd_cnst.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_common_initfuncs.c",
+          "sha256": "e0a64f479ed9ce5b6cefa34f4a97dcacd768a4cfd3807e139d385d3b3c94cae7",
+          "upstream_path": "decoder/ixheaacd_common_initfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_common_lpfuncs.c",
+          "sha256": "acffa251c374daba241f0c6aabfe08bb2e676d47b97ef1896baadc41b7207715",
+          "upstream_path": "decoder/ixheaacd_common_lpfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_common_rom.c",
+          "sha256": "2afeb81f798e961efd153740582da6f76fd0a9edcdece55af5f5bf4c1228812c",
+          "upstream_path": "decoder/ixheaacd_common_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_common_rom.h",
+          "sha256": "521a1d27f5118429e3c4f66eda6227a8b2f58c4507af2dcec240482ac0160fa6",
+          "upstream_path": "decoder/ixheaacd_common_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_config.h",
+          "sha256": "e5e1288a61665f4a35161326cd62a715bddac703635086cfb421621f77ddc443",
+          "upstream_path": "decoder/ixheaacd_config.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_create.c",
+          "sha256": "850fd86c3d5920b905aaa100aae572e1e473a236741cbb7c44637e11f0bc28d2",
+          "upstream_path": "decoder/ixheaacd_create.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_create.h",
+          "sha256": "108b02b98d5af2bfba35051661bbdcedb0e44e61a02bda5cab936f7bc92accfb",
+          "upstream_path": "decoder/ixheaacd_create.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_dec_main.h",
+          "sha256": "78b5b4f41312aa0969adac0118a99b09b6b9698248fdc194f470d4b1ea08d8d9",
+          "upstream_path": "decoder/ixheaacd_dec_main.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_decode_main.c",
+          "sha256": "10e97471098750fc140ff93543e9ed22b1acd139b8f2e4611b4c27cb7b04ad11",
+          "upstream_path": "decoder/ixheaacd_decode_main.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_defines.h",
+          "sha256": "c029c3284ca42f1f9b09981b8ae5182f4ebb3dd7777e1a44b0abdf76ac31f103",
+          "upstream_path": "decoder/ixheaacd_defines.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_definitions.h",
+          "sha256": "3e94c7f08c6c2279118395f5dd699760561ac000e63f956d963b2915bbb4a403",
+          "upstream_path": "decoder/ixheaacd_definitions.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_drc_data_struct.h",
+          "sha256": "f6e9efb620fde20a636a349ec708f17600afee05c03c66ace45b5c5f0638c1fc",
+          "upstream_path": "decoder/ixheaacd_drc_data_struct.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_drc_dec.h",
+          "sha256": "cb1a430a92e99294e478a76b1556c0605df713b3e848e9208d34df1f294995a7",
+          "upstream_path": "decoder/ixheaacd_drc_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_drc_freq_dec.c",
+          "sha256": "cd0dcc8f041bfc15c55823bc356b2f0c61141476ab3c1e2ef97181016d816c5b",
+          "upstream_path": "decoder/ixheaacd_drc_freq_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_dsp_fft32x32s.c",
+          "sha256": "a55da550721b5925102871dfbd13cc208cc3a0d166a8a88da7ec69215b29c872",
+          "upstream_path": "decoder/ixheaacd_dsp_fft32x32s.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_dsp_fft32x32s.h",
+          "sha256": "88c9cec17f61961a18decf8cf99cc624d22b9e376ac59df2e26c64c8414825de",
+          "upstream_path": "decoder/ixheaacd_dsp_fft32x32s.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ec.h",
+          "sha256": "edf64f3fb91c1ba123f09d7f124e3abc3d1db636c4eca9025e00c7593269aecc",
+          "upstream_path": "decoder/ixheaacd_ec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ec_defines.h",
+          "sha256": "7b13bbeb83f8c3b5c96e2cc7f9d4be4f736df5ab1c72f2e300f574c9ec7836ab",
+          "upstream_path": "decoder/ixheaacd_ec_defines.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ec_rom.c",
+          "sha256": "b6ca70964f46d9040fc30772b5567d9a590aedbec715f8d46c116f7f57afdfde",
+          "upstream_path": "decoder/ixheaacd_ec_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ec_rom.h",
+          "sha256": "bb5d4c2afcf76476ad3bf1630180d379fe3c964846724aa62167a21780e1366e",
+          "upstream_path": "decoder/ixheaacd_ec_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ec_struct_def.h",
+          "sha256": "e6c99544f89029bdcc5ee5f6e9e14bc74fa0b645f290984db4f0355f27dc2f0b",
+          "upstream_path": "decoder/ixheaacd_ec_struct_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_calc.c",
+          "sha256": "29f5e841c53932d0ae22a1832d0ca78ee6c35f8db36387ef91d13d0dce55e479",
+          "upstream_path": "decoder/ixheaacd_env_calc.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_calc.h",
+          "sha256": "f3b0fecb61a7550b544f210ecf2701522ea91311af0d7ee636950c33983b832d",
+          "upstream_path": "decoder/ixheaacd_env_calc.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_dec.c",
+          "sha256": "f9047719db4e9be4cb2750baa47c1f412428974a999eb846b629e69f861dc587",
+          "upstream_path": "decoder/ixheaacd_env_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_dec.h",
+          "sha256": "79bcaee811b2c20bd933646392e00ede886f6cad60520ff456a1b78c70256a78",
+          "upstream_path": "decoder/ixheaacd_env_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_extr.c",
+          "sha256": "80a310ea367e06341b1300ba647caaf58424525c8a7ccd35ab45715da7dde45b",
+          "upstream_path": "decoder/ixheaacd_env_extr.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_extr.h",
+          "sha256": "15da6b5554602787c37bd418cbfedaa6d24cba916ef5723276a58fe62b3444ad",
+          "upstream_path": "decoder/ixheaacd_env_extr.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_env_extr_part.h",
+          "sha256": "8f5bac6533a2ec4213f25e769ca943211c1fa6ef02058be5e59b1e4740737f7e",
+          "upstream_path": "decoder/ixheaacd_env_extr_part.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_error_codes.h",
+          "sha256": "d0f449f558e9040830209f2b4aea8725c93945d898cc5de5c8a89e84026f9676",
+          "upstream_path": "decoder/ixheaacd_error_codes.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_esbr_envcal.c",
+          "sha256": "edd95afb1bdbe0fc48747a03bc29f11271cf4748b99ca068f06503597a4a445a",
+          "upstream_path": "decoder/ixheaacd_esbr_envcal.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_esbr_polyphase.c",
+          "sha256": "a08e47d025398bd8f2686c66f3fc08e8d8044fe0dee342e105b33327ba1e9662",
+          "upstream_path": "decoder/ixheaacd_esbr_polyphase.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ext_ch_ele.c",
+          "sha256": "8a543f3de1bd9c4b6277913902ff3b524b39ae90dad41fa39b40d4472b881ca3",
+          "upstream_path": "decoder/ixheaacd_ext_ch_ele.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_fft.c",
+          "sha256": "96c4df2654059c055b7ff0ac47f0e61689e246aacf096159a4e9492769477dea",
+          "upstream_path": "decoder/ixheaacd_fft.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_fft_ifft_32x32.c",
+          "sha256": "d9eceb7f233a65fb7d9fe9f640d760a83233a91e2a7aee67e49a74262aed2a03",
+          "upstream_path": "decoder/ixheaacd_fft_ifft_32x32.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_freq_sca.c",
+          "sha256": "b0f120a400dd6c385c6c25d9dbe5b3bdc857daf5395e5fe026a2ebdd022f3bbd",
+          "upstream_path": "decoder/ixheaacd_freq_sca.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_freq_sca.h",
+          "sha256": "3cc822584bc137bfcd4559c717cd65205e91185385eb8040d7ee2027c2e1f0e3",
+          "upstream_path": "decoder/ixheaacd_freq_sca.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_func_def.h",
+          "sha256": "279239235b22d97e49d91fe68d2c499c35c25c0c09a540a3b780c2453d7fb0ab",
+          "upstream_path": "decoder/ixheaacd_func_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_function_selector.h",
+          "sha256": "56f41d9cd841f3f3491eb0a8970ab1f5f4061f575864ab13fbf01d765ca939ec",
+          "upstream_path": "decoder/ixheaacd_function_selector.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_fwd_alias_cnx.c",
+          "sha256": "426abaf856051d3f1ff6bff352dff8155dd47275c390cf1e87b593c7b5f98c19",
+          "upstream_path": "decoder/ixheaacd_fwd_alias_cnx.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hbe_dft_trans.c",
+          "sha256": "3c6a3b977847e337a6bfab0dff16a8f249f065a0717c209a1cf98b2b330a73f5",
+          "upstream_path": "decoder/ixheaacd_hbe_dft_trans.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hbe_trans.c",
+          "sha256": "d54275bb601308b8d2ac0a39e73b4782c2653e7d8a0c8b252619153facb4c825",
+          "upstream_path": "decoder/ixheaacd_hbe_trans.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hcr.h",
+          "sha256": "88c019d318309ac0be183d394e6c52af3f1c55a5fe7c96d3d6cb2290e39cba70",
+          "upstream_path": "decoder/ixheaacd_hcr.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_headerdecode.c",
+          "sha256": "585ccb5a45d5e1efe4b062e55f7883463c737954e0c4ce666db7af8fb1007847",
+          "upstream_path": "decoder/ixheaacd_headerdecode.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_headerdecode.h",
+          "sha256": "00952104bb0e35d323e545f8f1d96d079cf8bb4c33f4282efc5b860aef34276d",
+          "upstream_path": "decoder/ixheaacd_headerdecode.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_huff_code_reorder.c",
+          "sha256": "4cc63483726f831b6b7355cab8e4658e58a8083d46b1f67856e7520b576e0294",
+          "upstream_path": "decoder/ixheaacd_huff_code_reorder.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_huff_tools.c",
+          "sha256": "ded08bc95067e5798c13c90b2043145b1c0bd21d0d111f59238f5eefb8112546",
+          "upstream_path": "decoder/ixheaacd_huff_tools.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hufftables.c",
+          "sha256": "7dad06322dd68a4f311d7236fc3d0e35b4b5209923058b40a7915d91c176477d",
+          "upstream_path": "decoder/ixheaacd_hufftables.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hybrid.c",
+          "sha256": "52a0e6153ee7c5bcbcb158fde46205241b3bca6de0e00c6b385fe4da3ffdf144",
+          "upstream_path": "decoder/ixheaacd_hybrid.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_hybrid.h",
+          "sha256": "7c1e0faf5eb5c0db9b5f71e6c1e83401dd78a41b6a186a845272cf3e5891cfaf",
+          "upstream_path": "decoder/ixheaacd_hybrid.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_imdct.c",
+          "sha256": "d62cb057b2c674b971d3b746b4f7f1105ee5b214208b117a0d3fe47e5f65b0ae",
+          "upstream_path": "decoder/ixheaacd_imdct.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_info.h",
+          "sha256": "5b8768e8c8549aac7b011f0ed36722bd6af92d48c18ae07962ff64882857f30a",
+          "upstream_path": "decoder/ixheaacd_info.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_init_config.c",
+          "sha256": "01657056bf0785cc0b3d6128884a9aa31ceab38b8a0153de8cfca422d6dc7ec1",
+          "upstream_path": "decoder/ixheaacd_init_config.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_initfuncs.c",
+          "sha256": "7a09c28788a439296fc783263bf29614fcd7e434a63b481f97c668267e359946",
+          "upstream_path": "decoder/ixheaacd_initfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_interface.h",
+          "sha256": "78ea616366dab18e39a47f1a596095a644fb28d8763ca43d38e7bcb15abd7ac4",
+          "upstream_path": "decoder/ixheaacd_interface.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_intrinsics.h",
+          "sha256": "12dc1adc0d8f8905f2e940fa85b398c8c57f13319e07a851b0b1cdc692b3217a",
+          "upstream_path": "decoder/ixheaacd_intrinsics.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_latmdemux.c",
+          "sha256": "331dc5db44d9bd0a181e5d97ed248090cbfd25c596c0b1382260cce08ad08319",
+          "upstream_path": "decoder/ixheaacd_latmdemux.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_latmdemux.h",
+          "sha256": "9619e5b6cd405d4e8a7c3889eef27f0f2c685b3c1955ed07a90a393dba38c735",
+          "upstream_path": "decoder/ixheaacd_latmdemux.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ld_mps_config.c",
+          "sha256": "4ed54f86e6a6f04467fa958b89a91ee83ffa9473749977e329bd25e233b7ad9e",
+          "upstream_path": "decoder/ixheaacd_ld_mps_config.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ld_mps_dec.c",
+          "sha256": "237177be7afb9df25a6647e28fcbf62cad6814d0c6b1930424a0ceb51500a189",
+          "upstream_path": "decoder/ixheaacd_ld_mps_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ld_mps_dec.h",
+          "sha256": "095453c2ecb79129db86d2ea6ee12130347aa9f3d321354f9180f1b52422cb47",
+          "upstream_path": "decoder/ixheaacd_ld_mps_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_longblock.c",
+          "sha256": "abe0bb5f618e7e4d5961c65636167f23d2ce816d64768a2c15a319ba4abc1cb2",
+          "upstream_path": "decoder/ixheaacd_longblock.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lpc.c",
+          "sha256": "77bd2ea0d8678f251c46ccb0fffcf70161d24d34f2bbd8ec1d4c232eeba0137b",
+          "upstream_path": "decoder/ixheaacd_lpc.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lpc_dec.c",
+          "sha256": "7b410fab9c5cdb619e95e97af9c8c010759bab6bd864462a048093302ada5069",
+          "upstream_path": "decoder/ixheaacd_lpc_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lpfuncs.c",
+          "sha256": "9de79085515ac4b82be9eefe03e4841f252a327f8ac4f2eecad473568819ca97",
+          "upstream_path": "decoder/ixheaacd_lpfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lpp_tran.c",
+          "sha256": "75b39ddceca48cd84aa402cc5cd058febf4b7d907d38eb1b06666090c4ea96d9",
+          "upstream_path": "decoder/ixheaacd_lpp_tran.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lpp_tran.h",
+          "sha256": "226738a4a878733088d1bd264fbeb8fe01a2f6cabe8ac5116ff53e4a3285166e",
+          "upstream_path": "decoder/ixheaacd_lpp_tran.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lt_predict.c",
+          "sha256": "7011b7484ad51385eb68e3b5224463f44f9f332480b10676715ab24e3f75d075",
+          "upstream_path": "decoder/ixheaacd_lt_predict.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_lt_predict.h",
+          "sha256": "b3b21463ff77c84140f5b0a72b4c6964481da374432aec50d674c7f3cc19c154",
+          "upstream_path": "decoder/ixheaacd_lt_predict.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_main.h",
+          "sha256": "caeb47cab7facd424a2d347e2c42a408b0355765e98e84ea8d5fd387325f76b6",
+          "upstream_path": "decoder/ixheaacd_main.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_memory_standards.h",
+          "sha256": "2c2472ed237a65e9580b8f66818d8b1f5831f9f8ceaa9c338a26b64d4aaa29d7",
+          "upstream_path": "decoder/ixheaacd_memory_standards.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_aac_struct.h",
+          "sha256": "78a0a4499814cf7b284d8be9a1443b2d299341b538e17a13eb7a0f48cde56557",
+          "upstream_path": "decoder/ixheaacd_mps_aac_struct.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_apply_common.c",
+          "sha256": "4fad130f6376489f39d9b4ac2d68bdf1f9acc52074866777ff903074cd01aabe",
+          "upstream_path": "decoder/ixheaacd_mps_apply_common.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_apply_common.h",
+          "sha256": "85838f95e8496f840dbd861950b1cda96ad0ccecb28beb9c007cffdb4247721f",
+          "upstream_path": "decoder/ixheaacd_mps_apply_common.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_apply_m1.c",
+          "sha256": "0d7842bfb01598a8941a5a48146ec98629db8b691e4106c4a5be546890730d39",
+          "upstream_path": "decoder/ixheaacd_mps_apply_m1.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_apply_m2.c",
+          "sha256": "e216d3ab6cccecb61d15e375161c22343b51c2e7fc66843a49a80001eb01878a",
+          "upstream_path": "decoder/ixheaacd_mps_apply_m2.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_basic_op.h",
+          "sha256": "dd65ba00c10851c15b95f46090f9268cb3cb2d3e8e7ddddde386bf026e20a96c",
+          "upstream_path": "decoder/ixheaacd_mps_basic_op.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_bitdec.c",
+          "sha256": "1f16a7dec822e66277de71ac74e00570aefe59457444be710fef261716c8049f",
+          "upstream_path": "decoder/ixheaacd_mps_bitdec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_bitdec.h",
+          "sha256": "a4d80150d222a6c5d18c2bd305216c0dd2912d8bca158fdb820d7220ba9868da",
+          "upstream_path": "decoder/ixheaacd_mps_bitdec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_blind.c",
+          "sha256": "bd52bd7a6f085e8522224e3746db7aebdb5d932df5b1dc8f3e936d7e51884f78",
+          "upstream_path": "decoder/ixheaacd_mps_blind.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_blind.h",
+          "sha256": "6ade18822a8e559a9682233d0dd2b4904bdd582ff1306b3bff8e1f0d5a931308",
+          "upstream_path": "decoder/ixheaacd_mps_blind.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_common.c",
+          "sha256": "3db5eaf3682ad86ee57f006eaca95fda790e7b69771b8439efef4cc8ecd246b0",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_common.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_common.h",
+          "sha256": "8550b845ba2dd9e889b1ce92dfcec562191edf17bd455c0eb62b0933685d9468",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_common.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_emm.c",
+          "sha256": "56db32b3fb6232913dd6a1940a94c5fc4b056e5eef9603c1a0b52d56b159f557",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_emm.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_515x.c",
+          "sha256": "3c525c20556cd058e5a5a56dce9b38a46822b0460f2c52858137bfb547a1f6b4",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_515x.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_51sx.c",
+          "sha256": "93de75f1e8bf8ca6fe00e74947225f28eb810adafdd69b493db14a2badf4eaab",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_51sx.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_52xx.c",
+          "sha256": "706fd0fa1a9247556204e5cef04d3a5389ed4443dc4bcb2e6bfaa07ca1d1f764",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_52xx.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_727x.c",
+          "sha256": "6d44779bdf5992f9098545fedab2682acbd4e674fb91d97d617a718417b263d9",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_727x.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_757x.c",
+          "sha256": "99c8087954642b32a4ecc882707d8bcf10f9d4c99fd17143c5bc491c744ba6a6",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_757x.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_calc_m1m2_tree_config.h",
+          "sha256": "802e74843dbddc372a59472703267f0d1abd1eea76f412751b0c6ed4ab779d79",
+          "upstream_path": "decoder/ixheaacd_mps_calc_m1m2_tree_config.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_dec.c",
+          "sha256": "9f4bd539cee01fa03563204532fd7ba99c307eb6ce597bd2df9a123b7d315a9d",
+          "upstream_path": "decoder/ixheaacd_mps_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_dec.h",
+          "sha256": "8f087d850b4dd05adb0826a965e6d9ffb4c8dff73b8eecccbf5e1bfdb4325b43",
+          "upstream_path": "decoder/ixheaacd_mps_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_decor.h",
+          "sha256": "e663dd81ce64e91582d803cf2974906ca63da3ae9b50bc8f1504e48838595ce8",
+          "upstream_path": "decoder/ixheaacd_mps_decor.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_decorr.c",
+          "sha256": "9ef28312ea7d55d39ee54290663de5e76ce03911bab6ed2d03fb406b1e9954db",
+          "upstream_path": "decoder/ixheaacd_mps_decorr.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_defines.h",
+          "sha256": "0ca0da759d4e238181c4f292bdc1782474596afe7c6f874024270612bb166c6c",
+          "upstream_path": "decoder/ixheaacd_mps_defines.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_get_index.c",
+          "sha256": "b3936b177fec65ab49edf434282e42908ec96429731e1576598de5882a12d4f7",
+          "upstream_path": "decoder/ixheaacd_mps_get_index.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_get_index.h",
+          "sha256": "38b0e8b88c603a6599c7c3bc0209488b03bc030438ae1582159b440a5e0c4e8b",
+          "upstream_path": "decoder/ixheaacd_mps_get_index.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_huff_tab.h",
+          "sha256": "75c6fe5896cf5b8b96787dc5222131f795a30120a4dff9bb8388186c5793fcfa",
+          "upstream_path": "decoder/ixheaacd_mps_huff_tab.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_hybfilter.h",
+          "sha256": "f45d873d99adba83b5aa32889146b170498fe59bb1be0ec0e8818ad9329facea",
+          "upstream_path": "decoder/ixheaacd_mps_hybfilter.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_hybrid_filt.c",
+          "sha256": "a23a2df289d8a471bfd37f77addd6e423fa94e46ac90bdf1e9d369ca3ace74e5",
+          "upstream_path": "decoder/ixheaacd_mps_hybrid_filt.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_initfuncs.c",
+          "sha256": "e84b258fa9ab1f24e7a1bb89a2c85dd3eb1e370642ac56ce1d88e9e1ac493e34",
+          "upstream_path": "decoder/ixheaacd_mps_initfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_interface.h",
+          "sha256": "4a30aefd4834f1aff711acef5540c3642e9bb9c54b991ea5ba478495c2eaea99",
+          "upstream_path": "decoder/ixheaacd_mps_interface.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_m1m2.h",
+          "sha256": "f9266c9005781711a52acecfa192b1e963728cceeaf6391107efa4ad500f714f",
+          "upstream_path": "decoder/ixheaacd_mps_m1m2.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_m1m2_common.c",
+          "sha256": "7157388172772d71a2aa8769177c730ab37aad9c8790a24b07c2ac02b47f3400",
+          "upstream_path": "decoder/ixheaacd_mps_m1m2_common.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_macro_def.h",
+          "sha256": "1959b535ea3826be47149a3064eafb58c95e190dec934b02ef2c7d41a735e819",
+          "upstream_path": "decoder/ixheaacd_mps_macro_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_mdct_2_qmf.c",
+          "sha256": "474ba8d297e54593abc04630f7da58cd0fde2061991ad3e423884a817953b87c",
+          "upstream_path": "decoder/ixheaacd_mps_mdct_2_qmf.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_mdct_2_qmf.h",
+          "sha256": "64d59f27a524be7af9a673d925e952dc3b7269ea2ed3785270ce56436661fb1c",
+          "upstream_path": "decoder/ixheaacd_mps_mdct_2_qmf.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_nlc_dec.h",
+          "sha256": "d17d479e1ae9a5df1b1908d6358af58b807195d3dd9afcba74e85dce97ec7213",
+          "upstream_path": "decoder/ixheaacd_mps_nlc_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_parse.c",
+          "sha256": "4a2064ca8c1c6f9e0e9ca6b2e25b1771e04637133502eb0cc026d72b0812018a",
+          "upstream_path": "decoder/ixheaacd_mps_parse.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_poly_filt.c",
+          "sha256": "c31b362c4314b04af7736f61fe6265905e97cca892c11e78e3e4613e88551417",
+          "upstream_path": "decoder/ixheaacd_mps_poly_filt.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_polyphase.c",
+          "sha256": "370de02ad263b5f094fbcf5bc078ac7f0db5ed952d47e7ae6bc6f11cf07894f5",
+          "upstream_path": "decoder/ixheaacd_mps_polyphase.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_polyphase.h",
+          "sha256": "eee09c14235e7e9446fd5672d57567df760cc863b1903da091df34b709e23ba4",
+          "upstream_path": "decoder/ixheaacd_mps_polyphase.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_pre_mix.c",
+          "sha256": "d9df16e1bef28d1cd209a6193e3d1d805c38baed0f87225fed9bc7586c15cf32",
+          "upstream_path": "decoder/ixheaacd_mps_pre_mix.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_process.c",
+          "sha256": "28406bcffac6759ca66ed941b4d8ea4b554f88776c44f3e536e67f3d0cbb63aa",
+          "upstream_path": "decoder/ixheaacd_mps_process.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_process.h",
+          "sha256": "b8179a04c723ff3d7e2a59ff5be7f411fa10ea3b9c9d2c5f735de7f1ed56d8a3",
+          "upstream_path": "decoder/ixheaacd_mps_process.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res.h",
+          "sha256": "291eddcc075bb41f23ea2f6410d2a9882cd27d7784ea0c32749677290fc3a3e7",
+          "upstream_path": "decoder/ixheaacd_mps_res.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_block.c",
+          "sha256": "0a2326c8808d0cc541814d471c480028dfe514a215eab54263eaede1b732b851",
+          "upstream_path": "decoder/ixheaacd_mps_res_block.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_block.h",
+          "sha256": "77aa1cda1aead33715049a42651cbc7fde5b613e3c55f37b0be6a42c2cc4c5cd",
+          "upstream_path": "decoder/ixheaacd_mps_res_block.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_channel.c",
+          "sha256": "bc10b7c3d3c340021f5a7615eb437e17e286f5f5c4343d5b6bb0e73d5bde3449",
+          "upstream_path": "decoder/ixheaacd_mps_res_channel.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_channel.h",
+          "sha256": "e970f3a3bc6a66b5c3c3621957ad30cfb39d2d92d9ca5af9a12cd89459a4266f",
+          "upstream_path": "decoder/ixheaacd_mps_res_channel.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_channel_info.c",
+          "sha256": "b7df66aff9bc30d4a2fd72d42a20776fb6d993e34cf85298a3bf50431bbecdb0",
+          "upstream_path": "decoder/ixheaacd_mps_res_channel_info.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_channelinfo.h",
+          "sha256": "7b5e3fa91b281451e93c1051010b0dfc9c42438891f0c7c967eddd4cb09bf87e",
+          "upstream_path": "decoder/ixheaacd_mps_res_channelinfo.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_huffman.h",
+          "sha256": "d89632f0cb41635dc2c149db83474f9fae49a7b50674cdd8fb1b05f1e3b88a9b",
+          "upstream_path": "decoder/ixheaacd_mps_res_huffman.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_longblock.c",
+          "sha256": "8636d3f68a0723b0068e072112066dfbf584b040966657ca9e6efb1af82fc79c",
+          "upstream_path": "decoder/ixheaacd_mps_res_longblock.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_pns_js_thumb.c",
+          "sha256": "cf014a6e7306d6c6e7105b589703687ee84ced76e883a5f4459227cd1e8f67ee",
+          "upstream_path": "decoder/ixheaacd_mps_res_pns_js_thumb.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_pulsedata.c",
+          "sha256": "b1d8fd4999646337ba3eeb42e456636cc85c9a25444535338257654eeeb1353a",
+          "upstream_path": "decoder/ixheaacd_mps_res_pulsedata.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_pulsedata.h",
+          "sha256": "290a4fb1eedd2796718ed0f9e64dd1e49c966583979daeeb242845fbe3f94328",
+          "upstream_path": "decoder/ixheaacd_mps_res_pulsedata.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_rom.h",
+          "sha256": "360c1741ddc24511672c369594b11b5f78de4dfad0af199dc191e777cc11bf8d",
+          "upstream_path": "decoder/ixheaacd_mps_res_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_tns.c",
+          "sha256": "daa360787104a303065d5d8b887b497d3fdc74822e26915ad0b9d7ff5d381ea2",
+          "upstream_path": "decoder/ixheaacd_mps_res_tns.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_res_tns.h",
+          "sha256": "e945600d21fa819f9060c2a2af442f25ee55964741dbd5a50d57b83aeec5fce0",
+          "upstream_path": "decoder/ixheaacd_mps_res_tns.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_reshape_bb_env.c",
+          "sha256": "0f99fa4559c1aa50e976709c1fee40b3647ce614b5431408a783a31d75212271",
+          "upstream_path": "decoder/ixheaacd_mps_reshape_bb_env.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_reshape_bb_env.h",
+          "sha256": "aeba5b67529a2c841d013668a75b27ad30a95f7262096de4e0bc398ab88e625c",
+          "upstream_path": "decoder/ixheaacd_mps_reshape_bb_env.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_rom.c",
+          "sha256": "099657576edff3a14c47377c5f4137aead5d879f3cdcc861fb2484fe7fb4a4ab",
+          "upstream_path": "decoder/ixheaacd_mps_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_smoothing.c",
+          "sha256": "a1613cb0d770425cc82438a77f5808d808eddced45279528a93d8fa2dccb8520",
+          "upstream_path": "decoder/ixheaacd_mps_smoothing.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_smoothing.h",
+          "sha256": "148e7c075417c1c9b95f31515095fcd10100ab446f67db4526d5df79b5b5b438",
+          "upstream_path": "decoder/ixheaacd_mps_smoothing.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_struct_def.h",
+          "sha256": "8bfc32cfb0f7ee89de9de0f0e1308e7ce5117efb58e5703b4edcb0d37e9e17e5",
+          "upstream_path": "decoder/ixheaacd_mps_struct_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_tables.h",
+          "sha256": "a796f12682bfe6b1e9268e78c0cd77d17d150bf5e5417fecf48d9df227d5c5de",
+          "upstream_path": "decoder/ixheaacd_mps_tables.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_temp_process.c",
+          "sha256": "351f418901850199fa50fd3ca77d358b21cd60291edc76941e6946218f011ecf",
+          "upstream_path": "decoder/ixheaacd_mps_temp_process.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_temp_reshape.c",
+          "sha256": "1c19e96f0b8fb5f5072a6d2ef8889a8c46e81633baceba3dca13997bd2873ed7",
+          "upstream_path": "decoder/ixheaacd_mps_temp_reshape.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_tonality.c",
+          "sha256": "f495ecf62a20fba0811aaadcdb3cd0141678bb6f2c935f67dae8a5e4843f05fb",
+          "upstream_path": "decoder/ixheaacd_mps_tonality.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_tonality.h",
+          "sha256": "43938906aa4f3882e52fb0c36f5d4455f0dee7071a54cb7b5c6d5bcf3252366c",
+          "upstream_path": "decoder/ixheaacd_mps_tonality.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_mps_tp_process.h",
+          "sha256": "d9f347b52f62bf8740230922c52cc66d24468224b37d87a7dfba2e806f264721",
+          "upstream_path": "decoder/ixheaacd_mps_tp_process.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_multichannel.c",
+          "sha256": "94c14d2389a494c3586b060ed47fa84364677b0e4462b3e54c70e5137b4b1e49",
+          "upstream_path": "decoder/ixheaacd_multichannel.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_multichannel.h",
+          "sha256": "f69e00671d1ac7e024b979806fce46619737cf6bebbaaaeb6f36085e085e39a5",
+          "upstream_path": "decoder/ixheaacd_multichannel.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_peak_limiter.c",
+          "sha256": "ef147fb22f2aac29c396f84aee1d0c4e28b906800ecdb42857114015437a2f3a",
+          "upstream_path": "decoder/ixheaacd_peak_limiter.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_peak_limiter_struct_def.h",
+          "sha256": "d0d31ed2a37f5c537991bffaecbb4c22c7cdfddd97e8a276784c282a2a0dcd8e",
+          "upstream_path": "decoder/ixheaacd_peak_limiter_struct_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pns.h",
+          "sha256": "dc04d863c601fc59be622a91090f393ac213caadbc4becb7380f83bf7aba3a96",
+          "upstream_path": "decoder/ixheaacd_pns.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pns_js_thumb.c",
+          "sha256": "6e11911aac53f93bbe0489d1e302974c714c7645870c7d3476e34a3674f19776",
+          "upstream_path": "decoder/ixheaacd_pns_js_thumb.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pred_vec_block.c",
+          "sha256": "e35ebd44bde0294eb2fdef16e576de7883ebd07b498c910a0b3703d2ddb41783",
+          "upstream_path": "decoder/ixheaacd_pred_vec_block.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_process.c",
+          "sha256": "8235f0379d7d850c660a7f0e0653831c76a9b8c8be0794f7016c30bf74d269f3",
+          "upstream_path": "decoder/ixheaacd_process.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ps_bitdec.c",
+          "sha256": "4743969f76c9e347c62649a56199ced8751a6c6e2aac78e35c770eefcdc1a05f",
+          "upstream_path": "decoder/ixheaacd_ps_bitdec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ps_bitdec.h",
+          "sha256": "27b741e52fea91b0dbaae2af65dc52057a4b2693e188b5fdcec773643d6c6b79",
+          "upstream_path": "decoder/ixheaacd_ps_bitdec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ps_dec.c",
+          "sha256": "0e653537f14420daae68d945a2e6318bd116572c800498bed44b457967465588",
+          "upstream_path": "decoder/ixheaacd_ps_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ps_dec.h",
+          "sha256": "14c6f72ddda109b689fc7df9558c1809909d30a1196ceb9ed42586ed38735d47",
+          "upstream_path": "decoder/ixheaacd_ps_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ps_dec_flt.c",
+          "sha256": "922e2008febc27a4ad5528aa493213173da246679b11e25602c17017de3652dd",
+          "upstream_path": "decoder/ixheaacd_ps_dec_flt.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pulsedata.h",
+          "sha256": "81660fe8e5190d0fcd6a8964fdeb7202b6179af0151f71ca3e170c5fe5733f2e",
+          "upstream_path": "decoder/ixheaacd_pulsedata.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pvc_dec.h",
+          "sha256": "366df9fe5b5eaf433eae26d08b2f9f4863a8ed0f776fd2e8603140ef05c6e8aa",
+          "upstream_path": "decoder/ixheaacd_pvc_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pvc_rom.c",
+          "sha256": "355ee55bdb0af004d76af0634b36ab5398acb1c3d9c5a78741b52a1fdb8a0d90",
+          "upstream_path": "decoder/ixheaacd_pvc_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_pvc_rom.h",
+          "sha256": "bb1cf7e5da2849e5c2d12668d942adf8e9184d2bf313be98457feb811159cd43",
+          "upstream_path": "decoder/ixheaacd_pvc_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_qmf_dec.c",
+          "sha256": "a5108109932cd6a3e460b3b3f88860254a9d49d1f29ded6110193cb784ba3aa7",
+          "upstream_path": "decoder/ixheaacd_qmf_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_qmf_dec.h",
+          "sha256": "ac08ac69959b0140fd32442199d439ab7ab8b1653cb39b21bb355d2ef59df7b8",
+          "upstream_path": "decoder/ixheaacd_qmf_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_qmf_poly.h",
+          "sha256": "3f3d9c47d2479e1486ec4f75308be150637f784f4b0bda26e877424ef7a462e6",
+          "upstream_path": "decoder/ixheaacd_qmf_poly.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_rev_vlc.c",
+          "sha256": "315d1def2b7f0a9ab3a63411a685ba6b0196b9cbfea750b7f40b965983d90d0c",
+          "upstream_path": "decoder/ixheaacd_rev_vlc.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_rom.c",
+          "sha256": "5c1d74edb65dc1fd9e9c4175c023e51eddc36570a2cc8bb23331c2c9567f8671",
+          "upstream_path": "decoder/ixheaacd_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_rvlc.h",
+          "sha256": "179fecd622a74af0d88d98ca2379b040e73b6ab8614e11c77d6f9b227535be22",
+          "upstream_path": "decoder/ixheaacd_rvlc.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_common.h",
+          "sha256": "afc7fec689463e20bfd164cd0b2132a4adca7ac977ff973d2ffe8efcf76b9e55",
+          "upstream_path": "decoder/ixheaacd_sbr_common.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_crc.c",
+          "sha256": "5194d89f5032a9d3a0558de741c8645c1053e8b13a4dffd4d07becf408fbe5ad",
+          "upstream_path": "decoder/ixheaacd_sbr_crc.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_crc.h",
+          "sha256": "baf3521301fb27912bd63891344f4debc7b6ec08f86dd4f7dd1f5ac38739d148",
+          "upstream_path": "decoder/ixheaacd_sbr_crc.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_dec.c",
+          "sha256": "6e160b524d62ca327495fa53ac533aa463b31ca8ab50ad42405ddff297d13998",
+          "upstream_path": "decoder/ixheaacd_sbr_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_dec.h",
+          "sha256": "1e8429bdeef3406edb686ed32443b682b3ad35a5e0f3b311ed06dde53446e7bb",
+          "upstream_path": "decoder/ixheaacd_sbr_dec.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_payload.h",
+          "sha256": "3e2dee6bc639db5ab551ad199f35cd0d8ff0f0d97d1c2cc8e029a068b9f42a0c",
+          "upstream_path": "decoder/ixheaacd_sbr_payload.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_rom.c",
+          "sha256": "0104df2c2dfc437ec14de8ad7fb0f45f4824b945b0583077ad82004030715d0d",
+          "upstream_path": "decoder/ixheaacd_sbr_rom.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_rom.h",
+          "sha256": "06bc7e9ef6969330cfc2f6a6ea51ba784b4bf8f413e6268a271a5acbe61e7bd4",
+          "upstream_path": "decoder/ixheaacd_sbr_rom.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbr_scale.h",
+          "sha256": "803104560bbf5eaafc099d490b623fa1886c6d114e6e0b4e103f6c812690f85f",
+          "upstream_path": "decoder/ixheaacd_sbr_scale.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrdec_initfuncs.c",
+          "sha256": "7bf7218bae374c4df88f3f9055fb6fb7ccb6e1b6fde8bad6383f3163b8694e83",
+          "upstream_path": "decoder/ixheaacd_sbrdec_initfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrdec_lpfuncs.c",
+          "sha256": "5aa92e7f170af74e84f74ecd91edce65382a171e420ef948b2b743ca39211675",
+          "upstream_path": "decoder/ixheaacd_sbrdec_lpfuncs.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrdecoder.c",
+          "sha256": "ade141aa50e0165fdc6a82ab6a97b3a787c7807e526d6d0c40f01dbbc906a17c",
+          "upstream_path": "decoder/ixheaacd_sbrdecoder.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrdecoder.h",
+          "sha256": "9cc7bd7cc6221d4fc67f53cca372ce7ceec0451438e1712bb550f9a637b6a0e6",
+          "upstream_path": "decoder/ixheaacd_sbrdecoder.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrdecsettings.h",
+          "sha256": "4b2e2d899c038ed056400fcd2d1d22f20491c397efda6f8f7097cc52881d0d1d",
+          "upstream_path": "decoder/ixheaacd_sbrdecsettings.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_sbrqmftrans.h",
+          "sha256": "bc05a0300e1bd65b02dfead62202454e084c4b7372c6595233f40d3f9d1e7f3f",
+          "upstream_path": "decoder/ixheaacd_sbrqmftrans.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_spectrum_dec.c",
+          "sha256": "66eee18e907fcc8ddb8f5ceb45c4e4ea2b8a4525c8fcb10857eb17bb973c9898",
+          "upstream_path": "decoder/ixheaacd_spectrum_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_stereo.c",
+          "sha256": "142317e5ea8e6da39ade1cc67005457a1cca5947bf682be6381d78a46f1dc633",
+          "upstream_path": "decoder/ixheaacd_stereo.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_stereo.h",
+          "sha256": "1170fcd685e3ca55be0cbaa32cfc4848146f65d13aaa6c5e43a6c2819ab93082",
+          "upstream_path": "decoder/ixheaacd_stereo.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_struct.h",
+          "sha256": "f57405e82b801184ccac85f40407ea4bc4c0ec6505f864a485ea529cbe856647",
+          "upstream_path": "decoder/ixheaacd_struct.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_struct_def.h",
+          "sha256": "f9f10c54d4fcd1715928b3e3a84586d929f861b51dc652cdad82a4b20d05cfbc",
+          "upstream_path": "decoder/ixheaacd_struct_def.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_tcx_fwd_alcnx.c",
+          "sha256": "8f717619f6f1d1ec55793e513f3c494a110694f1d1b32e5227f4a1f59093cbb5",
+          "upstream_path": "decoder/ixheaacd_tcx_fwd_alcnx.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_tcx_fwd_mdct.c",
+          "sha256": "da4e74714e3091d831e34ffd99c52ecf268ffab24468a7121ab5afd8603f8021",
+          "upstream_path": "decoder/ixheaacd_tcx_fwd_mdct.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_td_mdct.h",
+          "sha256": "15775967a98aa1e177cbd559c41e00be0d889629f5e68069afa5458fa698e785",
+          "upstream_path": "decoder/ixheaacd_td_mdct.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_thumb_ps_dec.c",
+          "sha256": "2e7dd7e6b056d7272dcd444b44771bb99c5417dc02f4885bb998468458779239",
+          "upstream_path": "decoder/ixheaacd_thumb_ps_dec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_tns.c",
+          "sha256": "b4306f9b2777bbe62b86a06abc15ed05d1b3b7ce91e1af8a41db4d13245364e7",
+          "upstream_path": "decoder/ixheaacd_tns.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_tns.h",
+          "sha256": "ff2848b322dc50fcc5e597b13f107235c25dac2dff5968e1861aa48d4d82868b",
+          "upstream_path": "decoder/ixheaacd_tns.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_tns_usac.h",
+          "sha256": "146d05dcdb9e80eb19658fc41801097d5aba236f11bc792b86b1dab9d868eea9",
+          "upstream_path": "decoder/ixheaacd_tns_usac.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_usac_ec.c",
+          "sha256": "968740a6a876bb79f1954dd359000518aa022191b7b1170db53de70cbf949487",
+          "upstream_path": "decoder/ixheaacd_usac_ec.c"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_vec_baisc_ops.h",
+          "sha256": "39dd6bb4afb42581b8d70807fc26e54301e9591c4b3bf2504c647e656737ef28",
+          "upstream_path": "decoder/ixheaacd_vec_baisc_ops.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_ver_number.h",
+          "sha256": "1aee20a6de337d99e9ce4608081dc6871b42705c99c8984932c19b589d969b08",
+          "upstream_path": "decoder/ixheaacd_ver_number.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/ixheaacd_windows.h",
+          "sha256": "55877670f1423af55a34ee0ab0b9c5b6961a0a9e84a85bcd76ca5f75996e275c",
+          "upstream_path": "decoder/ixheaacd_windows.h"
+        },
+        {
+          "path": "third_party/libxaac/decoder/x86/ixheaacd_function_selector_x86.c",
+          "sha256": "77eca54b3324ab4cf096aa0dc265393283934dc81d158c13bbf78161e08c163b",
+          "upstream_path": "decoder/x86/ixheaacd_function_selector_x86.c"
+        },
+        {
+          "path": "third_party/libxaac/NOTICE",
+          "sha256": "855075190a51406c8c0ae82b77b5a0083cf7a37248edf44a2db541b93d54783c",
+          "upstream_path": "NOTICE"
+        }
+      ],
+      "adaptations": [
+        {
+          "patch": "third_party/libxaac/psvita-native.patch",
+          "patch_sha256": "13c93006284b8915d7a7d2940376eff816f6d1b5847676f0a982e3be680191c7",
+          "description": "No limiter delay when the limiter is off, and a saturating shift in its scaling.",
+          "files": [
+            {
+              "path": "third_party/libxaac/decoder/ixheaacd_api.c",
+              "base_sha256": "b64e6b8dbd8df9605baa45db75bf348db0d4b6242e02548a3f3cc95e1654096b",
+              "result_sha256": "79cd56c9f41b0f128998e64083f6f9aab05d3e4435463313b981b8e6853be370"
+            },
+            {
+              "path": "third_party/libxaac/decoder/ixheaacd_peak_limiter.c",
+              "base_sha256": "d36f9cf966dfb935f8a0ecad503380cba7d99afc6d89f3f4e506a992de240fcc",
+              "result_sha256": "ef147fb22f2aac29c396f84aee1d0c4e28b906800ecdb42857114015437a2f3a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "repository": "KhronosGroup/Vulkan-Headers",
+      "revision": "6802bb4733b63ed5efd3adb308a6c885ef180ea1",
+      "license": "Apache-2.0",
+      "license_path": "third_party/vulkan-headers/LICENSE",
+      "license_sha256": "e9bfdabc6c9e85a9bdae4c7194d5228ee10cc39603c57aa12cb03c36463d16ad",
+      "approval": "D49 approved by maintainer on 2026-12-23; C headers only",
+      "selected_files": [
+        {
+          "path": "third_party/vulkan-headers/vulkan/vulkan_core.h",
+          "sha256": "2f64fd6c7c3f342b0e44f039f1c359b7f0e6cfcb71a7dca1cc5156282faa3b51",
+          "upstream_path": "include/vulkan/vulkan_core.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vulkan/vk_platform.h",
+          "sha256": "a2cd9085c66776845d2524c3b0e73ccf4827ba046aa6f676c4b8ddbed47d6552",
+          "upstream_path": "include/vulkan/vk_platform.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_av1std.h",
+          "sha256": "c75c1d324b97d247aef0008024bc7f3adb98c741ab7f66c882ec38fdacc7ee33",
+          "upstream_path": "include/vk_video/vulkan_video_codec_av1std.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_av1std_decode.h",
+          "sha256": "7e3a1ce177c12546d410f3179ce1b81f2da7a8eba4f525b29cd563ab4099c0e5",
+          "upstream_path": "include/vk_video/vulkan_video_codec_av1std_decode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_av1std_encode.h",
+          "sha256": "8d166b4543260a38347860443b1a59c7a5e86cdb0d0facaf4c704f667de030e3",
+          "upstream_path": "include/vk_video/vulkan_video_codec_av1std_encode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h264std.h",
+          "sha256": "fded484cef9f90fbbd089e0647268f36e5f4292179fbc5428a2c9e8d7709bbe9",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h264std.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h264std_decode.h",
+          "sha256": "37b970c3d80536ad1ac074cfe19b58ee03c3075378e02179e1dc5e4351266821",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h264std_decode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h264std_encode.h",
+          "sha256": "227e092b53c4e7ca1a948ed021704511c1ed16040cd6188ff6703e5ae66db64d",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h264std_encode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h265std.h",
+          "sha256": "0b81f8986ada015ef2e127449eff9d9634899bb59a0a9277a4054e9ec4416c12",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h265std.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h265std_decode.h",
+          "sha256": "879a0dd370a1b1ad184638906c52bdfe7d80d639fbc5a5baa8b02d7c5b60b147",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h265std_decode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_h265std_encode.h",
+          "sha256": "abb3e72af22e4e0a3dbe5dff7be1b275949388809fb3987830341e8f495ea1c7",
+          "upstream_path": "include/vk_video/vulkan_video_codec_h265std_encode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_vp9std.h",
+          "sha256": "0a47125865376a3fe7014b69ff6db9d04e30ebf8c4d15664f1d894649ad5c09d",
+          "upstream_path": "include/vk_video/vulkan_video_codec_vp9std.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codec_vp9std_decode.h",
+          "sha256": "1ceb1a8d0e3370e508cf688a6e57dc314cd82186b60f3cef420ea4b1b483865d",
+          "upstream_path": "include/vk_video/vulkan_video_codec_vp9std_decode.h"
+        },
+        {
+          "path": "third_party/vulkan-headers/vk_video/vulkan_video_codecs_common.h",
+          "sha256": "d2e7caa396c521d03d491a269572b1d31b925b5127d22fda14199951ebae89f8",
+          "upstream_path": "include/vk_video/vulkan_video_codecs_common.h"
+        }
+      ],
+      "adaptations": []
     }
   ],
   "tooling": [
@@ -36,6 +2021,48 @@
   ],
   "references": [
     {
+      "repository": "mmozeiko/pkg2zip",
+      "revision": "9222c4e00235dfe7914e9db0cc352da07e63d9f9",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "Unlicense",
+        "path": "LICENSE",
+        "scope": "Format reference for the package importer (D44); no code copied, linked or run."
+      },
+      "inspected_files": [
+        "LICENSE",
+        "pkg2zip.c"
+      ]
+    },
+    {
+      "repository": "motoharu-gosuto/psvpfstools",
+      "revision": "558b91ca401cbf2720b44e8d65e232ce248b795a",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "none found",
+        "path": null,
+        "scope": "Format reference for the package importer (D44); no code copied, linked or run."
+      },
+      "inspected_files": [
+        "psvpfsparser/FilesDbParser.cpp",
+        "psvpfsparser/UnicvDbParser.cpp"
+      ]
+    },
+    {
+      "repository": "Vita3K/psvpfsparser",
+      "revision": "05d43a06a6189302d31091c65e4fc8707476eef3",
+      "purpose": "audit-only",
+      "license_evidence": {
+        "declared": "none found",
+        "path": null,
+        "scope": "Format reference for the package importer (D44); no code copied, linked or run."
+      },
+      "inspected_files": [
+        "FilesDbParser.cpp",
+        "F00DNativeKeyEncryptor.cpp"
+      ]
+    },
+    {
       "repository": "Vita3K/Vita3K",
       "revision": "825a2ff275e968c81906624f8ab559b622dfafcd",
       "purpose": "audit-only",
@@ -49,7 +2076,26 @@
         "COPYING.txt",
         "vita3k/cpu/src/dynarmic_cpu.cpp",
         "vita3k/kernel/src/load_self.cpp",
-        "vita3k/shader/src/spirv_recompiler.cpp"
+        "vita3k/shader/src/spirv_recompiler.cpp",
+        "vita3k/shader/include/shader/usse_decoder_helpers.h",
+        "vita3k/shader/include/shader/usse_translator.h",
+        "vita3k/shader/src/translator/alu.cpp",
+        "vita3k/shader/src/translator/branch_cond.cpp",
+        "vita3k/shader/src/translator/data.cpp",
+        "vita3k/shader/src/translator/ialu.cpp",
+        "vita3k/shader/src/translator/special.cpp",
+        "vita3k/shader/src/translator/texture.cpp",
+        "vita3k/shader/src/translator/utils.cpp",
+        "vita3k/shader/src/usse_decode_helpers.cpp",
+        "vita3k/shader/src/usse_translator_entry.cpp",
+        "vita3k/io/src/io.cpp",
+        "vita3k/modules/SceAppUtil/SceAppUtil.cpp",
+        "vita3k/modules/SceAppMgr/SceAppMgr.cpp",
+        "vita3k/packages/include/packages/savedata.h",
+        "vita3k/renderer/src/texture/format.cpp",
+        "vita3k/renderer/src/texture/cache.cpp",
+        "vita3k/gxm/src/textures.cpp",
+        "vita3k/gxm/include/gxm/types.h"
       ]
     },
     {
@@ -140,6 +2186,7 @@
         "include/psp2/vshbridge.h",
         "include/psp2/motion_dev.h",
         "include/psp2/sysmodule.h",
+        "include/psp2/apputil.h",
         "include/psp2/kernel/threadmgr/thread.h",
         "include/psp2common/kernel/modulemgr.h",
         "include/psp2kern/kernel/sysroot.h",

@@ -1,0 +1,28 @@
+diff --git a/codec/decoder/core/src/deblocking.cpp b/codec/decoder/core/src/deblocking.cpp
+index 1837c76..63f986d 100644
+--- a/codec/decoder/core/src/deblocking.cpp
++++ b/codec/decoder/core/src/deblocking.cpp
+@@ -1181,7 +1181,8 @@ void WelsDeblockingMb (PDqLayer pCurDqLayer, PDeblockingFilter  pFilter, int32_t
+       * (uint32_t*)nBS[1][0] = 0;
+     }
+     //SKIP MB_16x16 or others
+-    if (IS_SKIP (iCurMbType)) {
++    // psvita-native: a skipped B macroblock with four direct 8x8 blocks has inner edges to filter (8.7.2.1).
++    if (IS_SKIP (iCurMbType) && ! (bBSlice && !IS_INTER_16x16 (iCurMbType))) {
+       * (uint32_t*)nBS[0][1] = * (uint32_t*)nBS[0][2] = * (uint32_t*)nBS[0][3] =
+                                  * (uint32_t*)nBS[1][1] = * (uint32_t*)nBS[1][2] = * (uint32_t*)nBS[1][3] = 0;
+     } else {
+diff --git a/codec/decoder/core/src/mv_pred.cpp b/codec/decoder/core/src/mv_pred.cpp
+index b2d122d..42a119d 100644
+--- a/codec/decoder/core/src/mv_pred.cpp
++++ b/codec/decoder/core/src/mv_pred.cpp
+@@ -562,7 +562,8 @@ int32_t PredMvBDirectSpatial (PWelsDecoderContext pCtx, int16_t iMvp[LIST_A][2],
+     mbType &= ~MB_TYPE_L0;
+     subMbType &= ~MB_TYPE_L0;
+   }
+-  GetMbType (pCurDqLayer)[iMbXy] = mbType;
++  // psvita-native: in a B_8x8 macroblock the lists of its direct blocks say nothing about the other blocks.
++  GetMbType (pCurDqLayer)[iMbXy] = bSkipOrDirect ? mbType : mbType | MB_TYPE_L0 | MB_TYPE_L1;
+ 
+   int16_t pMvd[4] = { 0 };
+ 

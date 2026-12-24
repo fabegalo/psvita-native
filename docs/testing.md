@@ -14,7 +14,8 @@ links and strict ELF/SELF boundaries, including inventory-only unsupported flags
 and variable imports. `cmake --build build --parallel 3` and
 `ctest --test-dir build --output-on-failure` exercise CPU flags, memory protection,
 software GXM mapping/fill/copy/CDRAM/fence contracts,
-VFP rounding/conversion contracts and a native AOT ARM/Thumb/NEON fixture, including
+VFP rounding/conversion, NaN operand order and payload, gradual underflow with
+tininess before rounding, VCMP/VCMPE and a native AOT ARM/Thumb/NEON fixture, including
 Thumb TEQ, ARM/Thumb UQSUB8 saturation with all status flags preserved,
 PC-relative table branches, an unprepared-PC stop and WFI rejection
 instead of a silent NOP. Offline module-discovery checks follow a reached literal
@@ -130,8 +131,8 @@ Activity uses the shared monotonic clock. Callback registration, expiry and disp
 input policy are not implemented; no callback or physical interrupt timing is certified.
 The privileged VSH power-switch setter checks original capabilities, stores its
 single three-bit user policy argument and preserves state on invalid values.
-Its idle-expiry side effect is absent for the supported freshly cleared slots;
-callback/expiry configuration still stops before unsupported effects could be lost.
+Idle tests cover the registry default, the lock screen's 15 s setting, its return to
+the default, activity, a dimmed display and the explicit suspend and display-off stops.
 RTC regressions cover null/zero-tick alarm cancellation, the VSH copy-before-
 permission order, shared software/Syscon disarm state, unchanged caller buffers
 and explicit stops for arming or alternate modes. Initial alarm state remains
@@ -187,7 +188,10 @@ cross-module binding closure. Conservative emitted-site counts can include
 data/overlapping modes; they are not runtime code coverage. Large generated modules
 are split into bounded translation units and compiled with at most three workers.
 If an indirect entry is missed, `prepare --entry 0xADDRESS` creates a separate
-artifact variant; use the same option with `run`. `run` checks identities and
+artifact variant; use the same option with `run`. For the Nth linked process (each
+`--firmware-process`, then each `--linked-application`) write `--entry N:0xADDRESS`, and add a module it loads later with
+`--linked-module N:vs0:PATH`. Long lists can go in a file passed as `@FILE`, with one
+argument per line. `run` checks identities and
 hashes and never starts the guest CPU decoder or compiler.
 Offline object reuse additionally verifies generated source, compiler, public
 runtime headers, target, flags and object hashes. Compilation writes a fresh
@@ -204,6 +208,23 @@ exercise mismatched IDs, a changed digest, and invalid ranges with a valid diges
 Item counts describe the package header. Executable inventory requires authorized
 module bytes. See the [PKG metadata layout](https://www.psdevwiki.com/ps3/PKG_files)
 and [PARAM.SFO format](https://www.psdevwiki.com/vita/PARAM.SFO).
+
+`inspect`, `prepare` and `run` also take a decrypted application folder, such as
+`content/games/PCSB00503`. It must carry the title ID as its name and hold
+`eboot.bin` and `sce_sys/param.sfo`. `inspect` lists which modules are still
+encrypted, and preparation stops on any of them. The session reads the folder in
+place as `app0:`.
+
+A PKG with DRM type 2 is installed with its license file (D44):
+
+```powershell
+python scripts/psvn.py import game.pkg --license work.bin --firmware-inventory <inventory.json>
+python scripts/psvn.py prepare .local/ux0/app/<TITLE_ID> --firmware-inventory <inventory.json> --firmware-closure
+```
+
+`--ux0` selects another destination. `tests/test_package_install.py` builds its own
+packages with invented keys: it checks the installed tree, damaged items, foreign
+licenses and rollback. The cases that need AES are skipped without the pinned package.
 
 ## Original PUP preparation
 
@@ -504,27 +525,15 @@ boundaries. A newly started app after returning to shell is a failed resume test
 
 Reruns of the original Shell use a copy of the console profile:
 `.local/consoles/pch-1000-run`, passed with `--clock-store --registry-store
---idstorage --emmc --snvs --tm0 --media --ur0 --vd0`.
+--idstorage --emmc --snvs --tm0 --media --ur0 --memory-card --vd0 --ud0`.
 
-Last local run, 2026-12-17, MSVC/clang build at adfdf0f:
-- AppMgr's shell watchdog expired at 34.9 guest seconds and 23.9 million
-  instructions.
-- Guest time is the host clock (D11), and software GXM took 11.6 s of it.
-- The main thread was alive: 459 vblank waits and 670 controller reads.
-- The Shell had not yet reached its `sceAppMgrReceiveShellEventNum` refresh
-  loop.
-
-Next decision (not taken):
-- (a) Do not charge the guest clock for host time spent inside services that
-  are instantaneous or run in parallel hardware on the console, such as
-  software GXM rasterisation.
-- (b) Derive guest time from executed guest work, which is deterministic but
-  needs separate pacing for display and audio.
-- (c) Keep the host clock and make execution fast enough for the boot to fit in
-  AppMgr's 30 s.
-
-Disabling or extending the watchdog is excluded, since it would simulate a
-result.
+Last local run, 2026-12-22, a clang-cl diagnostic build with scripted touch, from an
+empty profile: InitialSetup from first to last page, its exit, the home screen,
+page change and the Settings LiveArea in one session, ended without a stop. A
+second start covered the lock screen, closing and reopening the LiveArea.
+A drag needs consecutive samples less than 200 ms apart, so host load during a
+gesture can lose it. AppMgr's 30 s Shell watchdog counts the host clock (D11). Disabling
+or extending it is excluded, since it would simulate a result.
 
 Console `ur0:` (D34): `run --ur0` (default `.local/consoles/pch-1000/ur0/`)
 creates an empty partition and `ur0.entries` only when both are absent. It refuses

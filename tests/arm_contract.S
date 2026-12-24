@@ -652,3 +652,232 @@ steps:
     bx lr
 .thumb
     .inst.w 0xfff914e2 // invalid odd Q destination
+.balign 4
+    // Shifter operands: a zero ASR/LSR field is 32, a zero ROR field is RRX, and
+    // logical forms set C from the shifter or from a rotated immediate.
+    bics.w r1, r0, r0, asr #32
+    movs.w r2, r0, lsr #32
+    movs.w r3, r0, rrx
+    ands.w r4, r0, r0, lsl #4
+    tst.w r0, #0x80000000
+    orns r5, r0, r0, rrx
+    orn r6, r0, #15
+    eors r7, r0, #255
+    teq.w r0, r0, ror #8
+    mvns r9, #0x100
+    sub.w r8, r0, r0, asr #32
+    adc.w r10, r0, r0, rrx
+    bx lr
+.balign 4
+.arm
+    movs r11, r0, rrx
+    bx lr
+.thumb
+.balign 4
+.macro byte_moves
+    vswp d0, d1
+    vtrn.16 q1, q2
+    vzip.8 d6, d7
+    vzip.32 q4, q5
+    vuzp.32 q6, q7
+    vrev64.8 d16, d17
+    vrev32.8 q9, q9
+    vtbl.8 d20, {d21, d22}, d23
+    vtbx.8 d24, {d21, d22}, d23
+.endm
+.macro lane_arithmetic
+    vsub.i8 q0, q1, q2
+    vadd.i16 d0, d2, d4
+    vmul.i16 d1, d2, d4
+    vmin.s16 d6, d2, d4
+    vmax.u8 d7, d2, d4
+    vceq.i16 d8, d2, d4
+    vtst.8 d9, d2, d4
+    vcgt.s8 d10, d2, d4
+    vcge.u16 d11, d2, d4
+    vmla.i32 d12, d2, d4
+    vmls.i8 d13, d2, d4
+    vabs.s16 d14, d2
+    vsubl.u8 q8, d2, d4
+    vaddw.s16 q9, q10, d2
+    vsub.i64 d15, d2, d4
+    vmov.f32 q15, #0.5
+.endm
+.macro interleaved
+    vld4.32 {d0, d2, d4, d6}, [r0]!
+    vld2.32 {d16, d17}, [r0:128]
+    vld3.8 {d20, d21, d22}, [r0], r1
+    vst4.16 {d0, d1, d2, d3}, [r2]!
+.endm
+.macro fixed_point
+    vcvt.f32.s32 s14, s14, #2
+    vcvt.f32.u32 s15, s15, #10
+    vcvt.s32.f32 s16, s16, #16
+    vmov.f32 s18, #0.125
+.endm
+    byte_moves
+    lane_arithmetic
+    interleaved
+    fixed_point
+    rev.w r3, r4
+    rev16.w r5, r4
+    rev16 r6, r4
+    pld [r4, #-12]
+    bx lr
+.balign 4
+.arm
+    byte_moves
+    lane_arithmetic
+    interleaved
+    fixed_point
+    clz r3, r4
+    umull r5, r6, r4, r4
+    smlal r7, r8, r4, r9
+    umlals r7, r8, r4, r4
+    vpush {d8, d9}
+    vldmdb r2!, {s25}
+    vldmia r2!, {s26}
+    vstr s0, [r13, #4]
+    vldr s28, [pc, #-4]
+    vldr d15, [r13]
+    bx lr
+.thumb
+.balign 4
+.macro element_transfers
+    vld1.32 {d24[], d25[]}, [r0]
+    vld1.8 {d0[]}, [r0]!
+    vld2.16 {d3[], d4[]}, [r0], r1
+    vld3.8 {d1[], d3[], d5[]}, [r0]
+    vld4.16 {d19[], d21[], d23[], d25[]}, [r0:64]
+    vld4.32 {d26[], d27[], d28[], d29[]}, [r0:128]!
+    vld1.8 {d0[4]}, [r0], r1
+    vld1.32 {d7[1]}, [r0:32]!
+    vld2.32 {d8[1], d10[1]}, [r0]
+    vld3.16 {d11[3], d13[3], d15[3]}, [r0]!
+    vld4.16 {d4[2], d5[2], d6[2], d7[2]}, [r0]
+    vld1.32 {d30, d31}, [r0]
+    vst1.16 {d2[3]}, [r2]!
+    vst2.8 {d16[5], d17[5]}, [r2]
+    vst3.8 {d4[7], d5[7], d6[7]}, [r2], r1
+    vst4.32 {d18[0], d20[0], d22[0], d24[0]}, [r2:64]
+.endm
+    element_transfers
+    .inst.w 0xf9a00cc0 // VLD1 to all lanes has no 64-bit elements
+.balign 4
+.arm
+    element_transfers
+    .inst 0xf4a00cc0
+.thumb
+.balign 4
+.macro fixed_lanes
+    vcvt.s32.f32 q0, q0, #1
+    vcvt.u32.f32 d2, d3, #32
+    vcvt.f32.s32 q2, q3, #4
+    vld4.32 {d16, d18, d20, d22}, [r0:256]
+.endm
+    fixed_lanes
+    bx lr
+.balign 4
+.arm
+    fixed_lanes
+    vcmp.f32 s15, #0
+    vmrs APSR_nzcv, fpscr
+    vmovgt s13, r3
+    vmovle r3, s13
+    vmov.f32 s12, s14
+    vmul.f32 s14, s12, s13
+    vadd.f64 d8, d9, d10
+    vneg.f32 s16, s17
+    ldrsh r4, [r0, r1]
+    ldrsh r5, [r0, #46]
+    ldrsh r6, [r0, #2]!
+    ldrsb r7, [r0], #-1
+    strd r4, r5, [r2, #8]!
+    ldrd r8, r9, [r2], r1
+    bx lr
+.thumb
+.balign 4
+.macro narrow_lanes
+    vqrshrn.s32 d0, q0, #1
+    vqrshrun.s16 d4, q1, #8
+    vqshrn.u64 d5, q3, #32
+    vqshrn.s16 d6, q4, #1
+.endm
+    narrow_lanes
+    bx lr
+.balign 4
+.arm
+    narrow_lanes
+    bx lr
+.thumb
+.balign 4
+.macro lane_families
+    vqadd.s16 d16, d17, d21
+    vqadd.u64 q9, q10, q11
+    vqadd.s64 d18, d20, d22
+    vqsub.u8 q12, q13, q14
+    vqsub.s32 d24, d25, d26
+    vqsub.s64 d24, d25, d26
+    vhadd.s8 d0, d1, d2
+    vhsub.u16 q0, q1, q2
+    vrhadd.u8 d16, d16, d17
+    vrhadd.u16 d14, d14, d31
+    vabd.s16 d3, d4, d5
+    vaba.u32 q3, q4, q5
+    vmul.p8 d0, d0, d4
+    vqrdmulh.s16 d18, d18, d20
+    vqdmulh.s32 q2, q3, q4
+    vqrdmulh.s16 d3, d16, d0[2]
+    vqdmulh.s32 q8, q9, d3[1]
+    vaddhn.i32 d26, q13, q11
+    vrsubhn.i16 d1, q1, q2
+    vmlal.s16 q6, d17, d16
+    vmlal.u8 q15, d20, d25
+    vmlsl.s32 q5, d10, d3
+    vmull.u16 q13, d30, d16
+    vabal.u8 q0, d1, d2
+    vabdl.s16 q1, d2, d7
+    vrshr.u16 d18, d18, #2
+    vrshr.s64 d18, d19, #64
+    vrsra.s8 q2, q3, #8
+    vsra.s32 d5, d6, #3
+    vsra.u64 d5, d6, #64
+    vsri.32 d28, d7, #17
+    vsri.16 q4, q5, #16
+    vsli.16 d9, d8, #5
+    vsli.8 d9, d8, #0
+    vcnt.8 d18, d16
+    vclz.i16 q9, q8
+    vmvn d23, d22
+    vmov.16 d8[1], r7
+    vmov.8 d8[5], r7
+    vmov.s16 r3, d8[3]
+    vmov.u8 r4, d8[6]
+    vmov.s8 r5, d8[1]
+    vpmax.f32 d15, d1, d0
+    vpmin.f32 d2, d2, d3
+.endm
+    lane_families
+    bx lr
+.balign 4
+.arm
+    lane_families
+    bx lr
+.thumb
+.balign 4
+.macro saturation
+    usat r3, #10, r3
+    ssat r4, #5, r5, asr #3
+    ssat r6, #32, r5, lsl #4
+    usat r2, #31, r5, asr #31
+    vcvtb.f32.f16 s0, s20
+    vcvtt.f32.f16 s3, s20
+.endm
+    saturation
+    bx lr
+.balign 4
+.arm
+    saturation
+    usat r1, #7, r5, asr #32
+    bx lr
+.thumb

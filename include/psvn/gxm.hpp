@@ -1,14 +1,18 @@
 #pragma once
+#include <psvn/usse.hpp>
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <set>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace psvn {
 struct Machine;
+struct GpuScene;
 struct Cpu;
 struct Import;
 struct Gxm {
@@ -18,6 +22,7 @@ struct Gxm {
         void (*execute)(std::span<uint32_t>,std::span<const uint32_t>,std::span<uint32_t>);
         // Fragment result lanes (bit k: F16x4 lane k) the program leaves undefined.
         uint8_t undefined_lanes=0;
+        std::span<const uint8_t> vulkan{}; // the same program for the GPU renderer (scripts/spirv.py), or none
     };
     std::vector<ShaderPrimary> shaders;
     // GXP images found in the prepared modules whose offline lowering stopped.
@@ -36,13 +41,15 @@ struct Gxm {
     // hardware-verified): without force load or store the scene neither reads nor
     // writes the surface's depth memory.
     struct Context {std::array<Range,5> buffers;uint32_t target=0;uint32_t color=0,stride=0,width=0,height=0;
-        uint32_t pixel_bytes=4,swizzle=0;std::vector<float> depth;float background_depth=1.0f;bool depth_ready=false;};
+        uint32_t pixel_bytes=4,swizzle=0;bool multisampled=false;std::vector<uint32_t> samples;std::vector<float> depth;float background_depth=1.0f;bool depth_ready=false;uint32_t left=0,top=0;
+        std::shared_ptr<GpuScene> gpu{};}; // set while the GPU renderer (D49) holds the scene instead of samples and depth
     struct RenderTarget {uint32_t width,height,scenes,driver_size;int driver_block;uint32_t msaa=0;};
     bool initialized=false;
     std::array<uint32_t,5> parameters{};
     uint32_t parameter_buffer=0;
     uint32_t notification_buffer=0;
-    std::map<uint32_t,Mapping> mappings;
+    // Keyed by CPU address. Each kind is its own GPU heap, so one block may appear once per kind.
+    std::multimap<uint32_t,Mapping> mappings;
     std::map<uint32_t,Context> contexts;
     std::map<uint32_t,RenderTarget> render_targets;
     std::set<uint32_t> sync_objects;
@@ -57,13 +64,9 @@ struct Gxm {
     int display_thread=0;uint32_t display_slots=0;unsigned display_next=0;bool display_busy=false;
     uint32_t service(Machine&,Cpu&,const Import&);
     bool mapped(uint32_t address,uint32_t size,uint32_t attributes) const;
-    bool pins(uint32_t address,uint32_t size) const;
+    // What still uses part of the range, for a stop's evidence; empty when nothing does.
+    std::string pinned_by(uint32_t address,uint32_t size) const;
+    bool pins(uint32_t address,uint32_t size) const {return !pinned_by(address,size).empty();}
 };
-uint16_t usse_pack_f16(uint32_t bits);
 uint32_t usse_mul_one(uint32_t bits);
-uint32_t usse_fmad_f32(uint32_t a,uint32_t b,uint32_t c);
-uint32_t usse_move_f32(uint32_t bits);
-uint32_t usse_unpack_f16(uint32_t half);
-double usse_f16(uint16_t half);
-uint32_t usse_pack_u8n_f16(uint32_t low,uint32_t high);
 }

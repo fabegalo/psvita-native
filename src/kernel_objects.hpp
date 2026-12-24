@@ -1,23 +1,31 @@
 #pragma once
+#include <filesystem>
 #include <cstdint>
 #include <array>
 #include <cstddef>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
+#include "avc_decoder.hpp"
 #include "storage.hpp"
 #include <psvn/runtime.hpp>
 
 namespace psvn {
+class GpuRenderer;struct GpuPeek;
 class ProcessMemoryScope;
 struct KernelObjects {
     explicit KernelObjects(StartupContext context);
     const StartupContext startup_context;
     struct NativeBatch {std::size_t module;Cpu* cpu;uint64_t before;};
     std::optional<NativeBatch> native_batch;
+    // The application thread that Machine::dispatch checked and is running.
+    struct RunningChild {const Cpu* cpu=nullptr;int thread=0,process=0;} running_child;
+    uint64_t waits_checked=0; // time of the last look at the wait deadlines
+    std::vector<int> delayed; // threads that have not run since they asked for a plain delay
     struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};
     struct ModulePath {std::string path;bool demand=false;};
     // D4: an image owns the mappings and the AOT routes that refer to them.
@@ -34,6 +42,7 @@ struct KernelObjects {
         std::map<int,std::pair<uint32_t,uint32_t>> blocks;
         uint32_t next_memory=0x90000000,timer_base=0;
         bool exclusive_outstanding=false;
+        decltype(Machine::pages) pages;
         // Only the client state follows a process switch. Programs, fence
         // allocation and device counters stay on the console's GXM.
         Gxm gxm;
@@ -51,12 +60,13 @@ struct KernelObjects {
         decltype(Machine::native) native;
         decltype(Machine::service_pages) service_pages;
         size_t service_pages_keys=size_t(-1);
-        decltype(Machine::service_host_time) service_host_time;
+        decltype(Machine::service_sites) service_sites;
         decltype(Machine::libkernel_addresses) libkernel_addresses{};
         uint32_t process_param=0;
         int sampling_mode=0;
         ProcessBudget process_budget=ProcessBudget::unspecified;
         std::map<std::size_t,int> module_loader_process;
+        std::set<std::size_t> dialog_modules;
         std::map<uint32_t,SystemModule> system_modules;
         std::map<std::size_t,ModulePath> module_paths;
     private:
@@ -73,29 +83,73 @@ struct KernelObjects {
         uint32_t attribute,attribute2,attribute_minor;
         std::vector<uint8_t> sfo;
     };
-    struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;std::optional<uint64_t> pending_power_activity;
+    struct Process {int extra_tty=-1;std::optional<uint64_t> auth_id;std::optional<std::array<uint8_t,32>> capability,attribute;uint32_t power_locks=0,power_suspend_locks=0;std::optional<std::array<uint32_t,4>> power_clocks;uint32_t power_flags=0;std::optional<uint64_t> pending_power_activity;
         std::optional<uint16_t> display_flags;std::optional<std::string> sysroot_title_id;
         // Display 3.74 per-process record, +0x30 in each 0x44-byte plane.
         std::array<std::array<bool,2>,2> submitted_framebuffer{};
+        std::array<uint32_t,2> set_frame_vcount{}; // record +0x28 of plane 0: the vblank at which its last frame shows
         // Display +0x09c4 clears the process record including both heads and planes.
         std::array<std::array<std::array<uint32_t,7>,2>,2> display_frames{};
         std::optional<uint32_t> compiled_sdk; // ProcessMgr 3.74 +0x148, captured from the main process parameter.
         // ProcessMgr 3.74 list at proc+0x2c8, newest first: callbacks notified with the pid when the process object is destroyed.
         std::vector<int> termination_callbacks;
-        // SceTouch 3.74 0x8100146e..14bc enables region zero on each panel.
-        std::array<uint8_t,2> active_touch_regions{1,1};
+        // ProcessMgr 3.74 +0x20: the clock counts from the creation of the process (0x810036de) and stands still from
+        // 0x810024c2 to 0x81003e94. suspended_time is the system time that it does not count.
+        uint64_t suspended_at=0,suspended_time=0;
+        // SceTouch 3.74 +0x28, eight 16-byte regions per panel. 0x8100146e..14bc activates region zero over
+        // the panel's active area.
+        struct TouchRegion {bool active=false;std::array<int16_t,4> rect{};uint32_t attribute=0;}; // x, y, width, height
+        std::array<std::array<TouchRegion,8>,2> touch_regions{{{{{true,{0,0,1920,1088}}}},{{{true,{0,108,1920,782}}}}}};
         // SceTouch 3.74 clears the process record at 0x81001384.
-        uint8_t touch_sampling_mask=0;
+        // SceCtrl 3.74 process record +0x2c and, for a change that waits until every button is up, +0x28 and +0x2d.
+        uint32_t extended_sampling_mode=0; // Ctrl record +12
+        bool button_intercept=false;std::optional<bool> pending_button_intercept{};
+        // SceAvcodec 3.74 per-process ATRAC9 decoders (PLS +0x180): one slot per channel that sceAudiodecInitLibrary asked for.
+        struct At9Decoder {
+            std::shared_ptr<void> stream;
+            std::array<uint8_t,4> config{};
+            uint32_t channels=0,superframe=0,frames=0,frame_pcm=0;
+            uint32_t data_left=0,frames_left=0; // slot +4 and +0x34, of the superframe being decoded
+        };
+        std::vector<At9Decoder> at9_decoders{};
+        // The AAC decoders in memory of the process itself (PLS +0x10b0), whose number the firmware fixes.
+        struct AacDecoder {
+            std::shared_ptr<void> stream;
+            uint32_t channels=0,context=0;
+        };
+        std::array<AacDecoder,8> aac_decoders{};
+        // SceCodecEngineWrapper 3.74: blocks that the process handed over to the codecs, by identifier, and what is
+        // allocated in each (address and size).
+        struct CodecMemory {
+            uint32_t base=0,size=0;
+            std::map<uint32_t,uint32_t> allocations;
+        };
+        std::map<uint32_t,CodecMemory> codec_memory{};
+        // SceAvcodec 3.74 H.264 library (video PLS +8..+0x18) and one entry per stream (+0x1c, 0x660 bytes each).
+        struct VideoDecoder {
+            std::shared_ptr<AvcDecoder> stream;
+            uint32_t width=0,height=0;
+        };
+        struct VideoLibrary {
+            uint32_t width=0,height=0,references=0;
+            std::vector<VideoDecoder> decoders;
+        };
+        std::optional<VideoLibrary> video_library{};
+        uint8_t touch_sampling_mask=0,touch_force_mask=0,touch_extended_sampling_mask=0; // +4, +6 and +5, a bit per panel
+        uint32_t touch_privilege=0; // SceTouch 3.74 +8, set by sceTouchSetProcessPrivilege
         // SceTouch 3.74 rings at +0xa8+port*0x3498: 64 samples of 0xd0 bytes,
-        // zeroed with the record. Only host panel frames (D25) advance them.
+        // zeroed with the record. Panel frames (D25) advance them.
         struct TouchSample {
             uint64_t timestamp=0;
             uint32_t status=0;
             bool contact=false;
             uint8_t id=0;
             uint16_t x=0,y=0;
+            int owner=-1,region=-1; // the pid and region under the finger when it went down
+            uint32_t attribute=0;   // of that region
+            uint16_t info=0;
         };
-        struct TouchRing {std::array<TouchSample,64> samples{};uint32_t next=0;};
+        struct TouchRing {std::array<TouchSample,64> samples{};uint32_t next=0,read=0;}; // read: sceTouchRead's position
         std::array<TouchRing,2> touch_rings{};
         // D36 SceNetPs 3.74 per-process state. Its process-create handler 0x81001a78 adds the node
         // (0x81000c78: socket count at +20, maximum at +32) and the P2P context 0x81028b88
@@ -104,12 +158,13 @@ struct KernelObjects {
         struct NetContext {uint32_t sockets=0,most_sockets=0;bool limit_checked=false;uint16_t port=0x4a0e;
             std::array<uint8_t,16> key{};uint32_t flags=0;std::vector<NetPeer> peers;};
         std::optional<NetContext> net=NetContext{};
+        struct TlsTemplate {uint32_t address=0,count=0,size=0;} tls_template; // of the main module
         std::optional<ApplicationInfo> application_info; // immutable launch input
         std::optional<std::string> appmgr_title_id; // AppMgr PID-local record, distinct from Sysroot
         int main_thread=0; // ProcessMgr 3.74 +0x6c
         std::vector<size_t> preload_order;
         uint32_t dialog_lease_limit=0,dialog_leased=0; // ProcessMgr +0x464/+0x468
-        std::map<int,uint32_t> dialog_blocks;
+        std::map<int,uint32_t> dialog_blocks,contiguous_blocks;
         std::set<int> ordinary_threads; // ThreadMgr user stacks and TLS in ordinary process memory
         std::set<int> dialog_threads; // ThreadMgr user stacks and TLS in partition 0x10064
         AddressSpace address_space{};
@@ -118,6 +173,13 @@ struct KernelObjects {
     // SceTouch 3.74 BSS buffer 0x81009a78: 64 SceTouchData records shared by
     // every caller; fields a sample does not rewrite keep earlier bytes.
     std::array<uint8_t,64*0x90> touch_data_buffer{};
+    // Finger on the front panel, held by the host pointer, and the last vblank stored in the rings.
+    struct FrontContact {uint8_t id;uint16_t x,y;int owner=-1,region=-1;uint32_t attribute=0;bool sampled=false,lifted=false;};
+    std::optional<FrontContact> front_contact;
+    // --input-replay contacts: from `at` on, the point touched on the 960x544 screen, or none.
+    struct ReplayedTouch {uint64_t at;std::optional<std::pair<int,int>> point;};
+    std::vector<ReplayedTouch> touch_replay;std::size_t touch_replayed=0;
+    uint64_t touch_frame=0;
     // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
     uint8_t panel_hardware_flags=0;
     uint32_t model_info=0x10100;
@@ -127,11 +189,24 @@ struct KernelObjects {
     std::array<uint8_t,16> qa_flags{};
     // KBL +0x70, shared by all processes of this logical console.
     std::optional<std::array<uint8_t,16>> open_psid;
+    // SblSsMgr 3.74 0x81003440 reads the ConsoleId from a secure module; a private console file supplies it here.
+    std::optional<std::array<uint8_t,16>> console_id;
+    // Requests that need a key held only by the console's secure hardware; the runtime holds none (D43) and refuses them.
+    uint64_t secure_key_refusals=0;
+    // VshBridge 3.74 0x8100a000: SceShell reported that its boot is complete.
+    bool shell_ready=false;
+    // ScePower 3.74 0x81007c04: the mode (0 to 4) and configuration of LED 2, the PS button.
+    struct Led {uint32_t mode=0;std::array<uint32_t,2> config{};} ps_led;
+    // Display 3.74 0x810061c4: the vblank at which each thread last left a vblank wait.
+    std::map<int,uint64_t> vblank_seen;
+    // Display 3.74 0x81006e9c: callbacks on the primary head's vblank event, sorted by UID, and the last vblank delivered.
+    std::vector<int> vblank_callbacks;uint64_t vblank_delivered=0;
     // SceError 3.74 console-wide history format at 0x81002034, present when flag bit 0 is set.
     std::optional<uint32_t> error_history_format;
-    // Syscon hardware-info bits 1 and 7. D6 starts with a retail Wi-Fi PCH-1000.
+    // Syscon hardware-info bits 1, 7 and 4. D6 starts with a retail Wi-Fi PCH-1000, which has no internal memory card.
     bool wwan_present=false;
     bool idu_mode=false;
+    bool internal_memory_card=false;
     // D10 console registry: integer values by full key path, loaded from the persistent store.
     std::map<std::string,uint32_t> registry;
     // D38 string and binary values of the same store: the exact bytes RegMgr holds (stored length, NULs included); the
@@ -142,6 +217,9 @@ struct KernelObjects {
     std::array<uint8_t,0x800> registry_pool{};
     // RegMgr's cached byte slots (0x8101a690) are separate from the syscall scratch pool.
     std::array<uint8_t,0x800> registry_cache{};
+    // RegMgr's scratch 0x81019160: each uncached write reads the stored value into it to compare (0x8100035c), leaving
+    // the bytes after that value. Boot leaves decoded REG-BAS text there (0x81001b9a); -1 marks such a byte.
+    std::array<int16_t,0x7c0> registry_scratch=[]{std::array<int16_t,0x7c0> bytes{};bytes.fill(-1);return bytes;}();
     // AppMgr 3.74 bss 0x81083de8: the current user's two digits, filled once from the registry (0x810158e8).
     std::optional<std::string> appmgr_user_digits;
     std::optional<std::string> registry_store;
@@ -155,9 +233,12 @@ struct KernelObjects {
     std::map<int,int> thread_process{{1,1}};
     // IoFileMgr's thread-local I/O priority; independent of the CPU scheduler priority.
     std::map<int,uint32_t> io_thread_priorities;
-    struct EndWait {int target;uint32_t status;};
+    // With callbacks the call is entered again when it wakes; target 0 then means that the thread has ended.
+    struct EndWait {int target;uint32_t status;bool callbacks=false;};
     std::map<int,EndWait> thread_end_waits;
     std::set<int> deleted_threads;
+    // Published objects whose creator closed them by ending while other processes still have them open.
+    std::set<int> orphaned_objects;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
     // D29 virtual console power policy, shared by ScePower and Syscon services:
@@ -184,18 +265,36 @@ struct KernelObjects {
     // ScePower 3.74 module_start 0x810006e6 enables every callback bit;
     // only kernel kscePowerSetCallbackState (0x810007e8) narrows it.
     uint32_t power_callback_enable=0xffffffffu;
+    // ScePower 3.74 button thread 0x81001c4c: it wakes on changes of PS, power and START. PS held for
+    // `ps_push_time` (module start 0x810022ce) is a hold, an earlier release is a press.
+    struct PsButton {uint32_t sample=0;enum {armed,timing,latched} state=armed;uint64_t deadline=0;bool start_hidden=false;} ps_button;
+    static constexpr uint64_t ps_push_time=1000000;
     std::optional<uint32_t> wakeup_factor;
     // ScePower 3.74 clears all eight slots before registering callbacks for
     // suspend, dim and display off. Their last activity epochs are independent.
     std::array<std::optional<uint64_t>,8> pending_idle_activity;
     std::array<uint64_t,3> idle_epoch{};
-    std::optional<uint64_t> auto_suspend_interval;
+    // Slot 0 suspends, 1 dims the panel and 2 turns it off. A slot fires once, then stays expired until the next activity.
+    std::optional<std::array<uint64_t,3>> idle_intervals;
+    std::array<bool,3> idle_expired{};
+    uint32_t suspend_seconds=0; // AVConfig 3.74 0x81007290
+    // Ctrl 3.74 +0x9f4..+0xa08: the changed and held keys that count as user activity, then the pair used while key bit 17 is
+    // held, and the stick distances for both. Defaults from 0x8100282a.
+    std::array<uint32_t,4> idle_cancel_keys{0x343fffff,0x0431ffff,0x700e0000,0};
+    std::array<uint32_t,2> idle_cancel_threshold{0x20,0x20};
+    uint32_t idle_keys=0;
     uint64_t power_ticks=0;
-    struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;};
+    struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;bool fired=false;}; // counter in half seconds
     std::optional<RtcAlarm> rtc_alarm;
     std::optional<uint32_t> rtc_callback;
+    std::optional<uint32_t> rtc_secure_callback;
     // D11 console RTC: UTC tick (microseconds since 0001-01-01) at session microsecond 0.
     std::optional<uint64_t> rtc_base_tick;
+    // D11 Syscon RTC counter in microseconds at session microsecond 0; setting the date does not change it.
+    std::optional<uint64_t> rtc_counter;
+    // How far the original setter moved that base, and the session file that hands it to the console clock store.
+    uint64_t rtc_change=0;
+    std::string rtc_change_file;
     // Set only by the original VSH through vshRtcSetConf; RTC 3.74 starts with all four at zero.
     int32_t rtc_time_zone_minutes=0,rtc_dst_minutes=0;
     uint32_t rtc_date_format=0,rtc_time_format=0;
@@ -209,21 +308,46 @@ struct KernelObjects {
         // holds one of two mutually exclusive transitions.
         std::array<uint8_t,7> pending_events{};
         // AppMgr entry +0xaa0 reaches state 2 on process startup, independent of foreground.
-        bool main_started=false;};
+        bool main_started=false;
+        // +0xaa0 is 3 from the request that suspends the process until the one that resumes it.
+        bool suspended=false;
+        // Entry +0xac4: who asked for the end (2 for the destroy calls). Set once +0xaa0 leaves state 2 for 4.
+        std::optional<uint32_t> stop_reason{};
+        // Entry +0x138: 1 for the game class, 0 for a system application. Launch options +0x30 and +0x34 rest at
+        // entry +0x1ba4 and +0x548 and come back in the status.
+        uint32_t application_class=1,option_30=0,option_34=1;
+        // Ring at +0xafc, four strings. Reserving the entry (0x8100b748 -> 0x81012144) queues the launch string,
+        // empty when the caller gave none.
+        std::deque<std::string> parameters{};
+        // Entry +0x1ba8: the information bar that a common dialog asks for (visibility, colour and transparency bytes).
+        // Visibility 2, also its reset value, leaves the application's own choice at +0x1ba4 (option_30).
+        uint32_t dialog_infobar=2;};
     // AppMgr 3.74 0x810127fc: a separate FIFO with four 64-byte notification requests.
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
-    struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;};
-    struct Startup {uint32_t entry,priority=0x10000100,stack=0x40000;};
+    // bgm_proxy is the title AppMgr 3.74 keeps at +0x3c, set only by SetBgmProxyApp; bgm_priority is
+    // +0x30, the BGM port request (0 is none).
+    struct RunningApplication {uint32_t id;int pid;std::string name;uint32_t flags;std::string bgm_proxy{};uint32_t bgm_priority=0;};
+    struct Startup {uint32_t entry,priority=0x10000100,stack=0x40000,attributes=0,affinity=0;std::string name;};
     // Copied syscall inputs survive the return from the native batch. The
     // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
+        uint32_t application_class=1,option_30=0,option_34=1,status=0; // status: guest block of launch option +0x28
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
         int activation_caller=0,preload_thread=0;size_t preload_module=0;};
     std::optional<PathLaunch> path_launch;
+    // ProcessMgr 3.74 ends a process in its own worker. The scheduler does it once no native batch
+    // holds the image; `caller` waits there when another process asked.
+    struct ProcessEnd {int pid,caller=0;};
+    std::optional<ProcessEnd> process_end;
+    // ProcessMgr 3.74 0x81002870 queues suspend (4) and resume (8) commands; its worker runs them in order.
+    // `started` is when the drivers were last told about the front one.
+    struct ProcessTransition {int pid;bool resume;std::optional<uint64_t> started{};};
+    std::deque<ProcessTransition> process_transitions;
     // 3.74 bss 0x810818fc. Shell declaration reserves slot 0 directly
     // (0x81003246) without consuming a generation.
     uint32_t application_generation=0;
+    bool direct_application=false; // process 1 is the application folder mounted as app0:
     std::array<std::optional<Application>,20> applications;
     std::array<std::optional<RunningApplication>,20> running_applications;
     std::optional<uint8_t> bt_boot_configuration;
@@ -260,6 +384,9 @@ struct KernelObjects {
     bool display_color_configured=false;
     struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
     std::array<std::optional<Overlay>,2> pending_overlay,active_overlay,pending_base,active_base;
+    // Threads waiting for the vblank at which their IFTU capture of one plane is taken.
+    struct FrameCapture {int owner;unsigned plane;uint32_t base,pitch,width,height;};
+    std::map<int,FrameCapture> frame_captures;
     std::array<std::optional<int>,2> framebuffer_callback;
     // Ctrl 3.74 remapping-enable byte at 0x81009c70; the retained 16-byte map is not yet modelled.
     bool ctrl_remapping_enabled=false;
@@ -275,13 +402,24 @@ struct KernelObjects {
         std::optional<Sound> sound{};
     };
     std::optional<AvConfig> avconfig;
-    // One console-owned shared GXM parameter allocation; opening it from another process is not yet supported.
+    // One console-owned shared GXM parameter allocation; `references` counts its creator and the processes that opened it.
     struct GxmParameterBuffer {uint32_t base,size;int block,owner;uint32_t references=1;};
     std::optional<GxmParameterBuffer> shared_gxm_parameter_buffer;
-    // AppMgr 3.74 slot 0x81083eb4+i*0x1b0. Client entries (+0x70) stay at their
-    // creation value -1 because opening a shared framebuffer is not modelled.
-    struct SharedFb {uint32_t index,owner;int block;std::optional<std::array<uint8_t,0x40>> render_info{};};
+    // AppMgr 3.74 slot 0x81083eb4+i*0x1b0. The owner gives each client of the rendering list (+0x170) one turn per
+    // update: `turn` (+0x10) and `done` (+0x14) are the event flags of that exchange, one bit per client entry.
+    struct SharedFb {
+        // Client entry (+0x70, 16 bytes): process, mapped view, opacity byte of the last Begin and turn state.
+        enum class Turn {idle=1,offered=2,suspended=3,drawing=4};
+        struct Client {int process,view;uint8_t opaque=0;Turn state=Turn::idle;};
+        uint32_t index,owner;int block;std::optional<std::array<uint8_t,0x40>> render_info{};
+        std::array<std::optional<Client>,16> clients{};
+        int rendering=-1;
+        uint32_t turn=0,done=0;
+    };
     std::array<std::optional<SharedFb>,2> shared_fb{};
+    // A thread waiting for its turn, or the owner waiting for a client, with its PC on the import stub.
+    struct SharedFbWait {size_t slot;unsigned client;bool owner;uint8_t opaque;bool signalled=false;};
+    std::map<int,SharedFbWait> shared_fb_waits;
     // Update in progress (+0x364 slot, +0x360 handoff step), cleared by each Begin.
     std::optional<size_t> shared_fb_update;
     uint32_t shared_fb_update_step=0;
@@ -298,6 +436,12 @@ struct KernelObjects {
     uint32_t audio_adopt_mode=0;
     // Foreground snapshot from AppMgr 3.74 0x81005bbc, initialized before shell declaration.
     std::array<int32_t,7> foreground{{-1,-1,-1,-1,0,-1,0}};
+    // +0x70 and +0x80: the Shell's impose screen takes touch and keys from the application, or mutes its keys.
+    uint32_t impose_input=0,impose_mute=0;
+    // AppMgr 3.74 +0x144: activation stores the application here too, deactivation leaves it, and
+    // _sceAppMgrSetBackRenderPortOwner replaces it. foreground[1] is the process it resolves to.
+    int32_t back_render_port=-1;
+    int32_t input_owner()const{return foreground[4]?foreground[0]:foreground[3];}
     struct ShellWatchdog {uint64_t refreshed,next_check;};
     std::optional<ShellWatchdog> shell_watchdog;
     // D12 read-only console IdStorage: imported 512-byte leaves, or nullopt for leaves declared absent.
@@ -309,13 +453,21 @@ struct KernelObjects {
     struct SystemFile {
         std::array<uint8_t,0x58> stat{};
         std::vector<uint8_t> bytes;
-        bool executable=false; // D30: SCE or ELF image; listed for getstat, never served as data
+        bool executable=false; // D30: SCE or ELF image; `bytes` holds only a SELF header, the rest is never served
+        std::filesystem::path source; // app0: the file stays on disk and is read by range
     };
-    std::map<std::string,SystemFile> sa0,vs0,pd0_data;
+    std::map<std::string,SystemFile> sa0,vs0,pd0_data,app0;
+    // SceIoStat of each installed asset directory, by mount and asset key ("vs0:app/npxs10000").
+    std::map<std::string,std::array<uint8_t,0x58>> asset_directories;
     // D43: names of the pd0 installation outside data/; directories end in '/'. Never served.
     std::set<std::string> pd0_entries;
-    uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0;
+    uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0,app0_bytes_read=0;
     struct ReadHandle {const SystemFile* file;uint32_t owner;uint64_t* bytes_read;int64_t position=0;std::optional<uint32_t> priority{};};
+    // {process, driver memory} of the live GXM render targets in a scheduling class (creation flag 4 or 8).
+    std::map<std::pair<int,uint32_t>,uint32_t> gxm_target_classes;
+    std::map<uint32_t,std::vector<uint8_t>> gxm_stencil; // context: the scene's stencil per depth sample, empty before its first use
+    std::string renderer="software";std::shared_ptr<GpuRenderer> gpu;GpuPeek* gpu_peek=nullptr; // D49: empty while the software renderer draws
+    std::map<uint32_t,size_t> gxp_programs; // guest GXP address: its last index in Gxm::shaders
     std::map<int,ReadHandle> asset_handles;
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
@@ -339,20 +491,32 @@ struct KernelObjects {
     std::optional<WritableMount> ur0;
     // D37 writable vsh data partition (vd0:, FAT16 on sdstor0:int-lp-ign-vshdata), shared by every process of this console.
     std::optional<WritableMount> vd0;
+    // D37 writable updater partition (ud0:, FAT16 on sdstor0:int-lp-ign-updater).
+    std::optional<WritableMount> ud0;
+    // D45 virtual memory card (ux0:, exFAT on sdstor0:xmc-lp-ign-userext), shared by every process of this console.
+    std::optional<WritableMount> ux0;
+    std::array<uint8_t,0x700> download_queue{}; // AppMgr 0x81083e24: the background download status the Shell publishes
+    std::array<uint8_t,8> memory_card_id{}; // AppMgr 0x81083e68: the card's media ID, all zero until this boot read or wrote it
+    std::optional<WritableMount>& writable(const std::string& device){return device=="ur0"?ur0:device=="vd0"?vd0:device=="ux0"?ux0:ud0;}
+    // Permission a kernel service set for its own file operations (ksceKernelSetPermission) and, for a path inside a PFS
+    // save data drive (mode 5), how many leading components are the drive's source. Both last one service call.
+    // `sealed` marks a path inside an application's package drive (mode 2), which holds no writable node.
+    struct FileAccess {std::optional<uint32_t> level;std::size_t drive_depth=0;bool sealed=false;} file_access;
     // GcAuthMgr 3.74 Adhoc BB224 session context (0x81014b00): 20 of the 64 hardware random bytes SblSsMgr 0xac57f4f0
     // returns at the first AdhocBB224Init; set once per boot, kernel-private.
     std::optional<std::array<uint8_t,20>> gcauth_adhoc_bb224;
     // IoFileMgr 3.74 SceVfsFile objects on ur0: the entry key, file->flags (open flags & 0x4103)
     // and the file position. Descriptors share the kernel handle namespace.
     // registered/locked mirror file[0x27]/file[0x26] of the flock core 0x81003214; locked stays unknown until a lock call succeeds.
-    // `device` names the writable mount (ur0 or vd0) that `key` belongs to.
+    // `device` names the writable mount (ur0, vd0 or ud0) that `key` belongs to.
     struct WritableHandle {std::string key;uint32_t flags;uint64_t position=0;uint32_t owner;bool registered=false;std::optional<bool> locked{};std::string device="ur0";
         std::optional<uint32_t> priority{};
+        bool package=false; // opened by an application through the drive of an installed package, which shows type 1
         std::string identity() const{return device+':'+key;}};
     std::map<int,WritableHandle> writable_handles;
     // IoFileMgr 3.74 directory descriptors (sceIoDopen) on an exFAT writable mount: the directory's entry key, the exFAT
     // iterator cursor (the next 32-byte slot 0x8100ee4c reads) and the owning process. They share the descriptor namespace.
-    struct DirectoryHandle {std::string device,key;uint64_t cursor=0;uint32_t owner;};
+    struct DirectoryHandle {std::string device,key;uint64_t cursor=0;uint32_t owner;bool drive=false;}; // drive: through PfsMgr
     std::map<int,DirectoryHandle> directory_handles;
     // Files removed while open (IoFileMgr 3.74 SCEDEL~ silly rename): identities whose last close deletes the entry.
     std::set<std::string> deferred_removals;
@@ -370,9 +534,11 @@ struct KernelObjects {
     std::vector<AppMountGlobal> app_mount_globals;
     struct AppMount {int pid;uint32_t id;std::string name,drive;uint32_t overlay;uint64_t authid;};
     std::vector<AppMount> app_mounts;
-    // IoFileMgr 3.74 flock records, one per file identity: the single owner process and its level
-    // (0 none, 1 shared, 2 reserved, 3 exclusive). The last close of the file drops the record.
-    struct FileLock {uint32_t owner;int level=0;};
+    // IoFileMgr 3.74 flock records, one per file identity: the level each registered process holds (0 none,
+    // 1 shared, 2 reserved, 3 exclusive), in at most 16 slots. The last close of the file drops the record.
+    struct FileLock {std::map<uint32_t,int> owners;
+        int level(uint32_t owner) const{const auto found=owners.find(owner);return found==owners.end()?0:found->second;}
+        bool others(uint32_t owner,int least) const{return std::any_of(owners.begin(),owners.end(),[&](const auto& o){return o.first!=owner&&o.second>=least;});}};
     std::map<std::string,FileLock> file_locks;
     // D36 SceNetPs 3.74 console stack, volatile like the kernel's: descriptor table 0x81031854 (fd 0..1023,
     // each socket with its owner pid at so+192), the round-robin cursors [0x8102e004] (non-game fds
@@ -399,6 +565,8 @@ struct KernelObjects {
         std::array<Event,3> events{};
         uint32_t event_word=0; // Shared across callbacks at 0x810332e8 + 0x60.
         // SceNetPs 3.74 BSS block 0x8103320c, read and cleared by global control 0x22.
+        // Word 3 of each process's SceNetPs record (0x81000b7c), which 0x81000c78 creates with the process.
+        std::map<int,uint32_t> process_words;
         std::array<uint8_t,0x44> control_report{};};
     NetStack net;
     // IoFileMgr 3.74 event objects: mount events (event mask = flags & 0x333) and error events (mask 0, user info pointer).
@@ -410,10 +578,16 @@ struct KernelObjects {
     // module load, the module UID for an open by path). A system-module request loads
     // `remaining` in order with the same argument bytes before the caller resumes.
     struct ModuleStart {std::size_t module=0;int caller=0;uint32_t result_address=0,caller_result=0;
-        uint32_t system_id=0;bool system=false,return_uid=false;std::vector<std::size_t> remaining;std::vector<uint8_t> arguments;};
+        uint32_t system_id=0;bool system=false,return_uid=false;std::vector<std::size_t> remaining;std::vector<uint8_t> arguments;
+        // The thread runs module_stop; the module unloads when it returns, unless `keep`. `stop_status` is the last such return.
+        bool stopping=false,keep=false;uint32_t stop_status=0;
+        bool dialog=false;}; // the request carries ModuleMgr flag 0x10, see dialog_modules
     std::map<int,ModuleStart> module_starts;
     // Process that loaded a module through sceKernelLoadModule (ModuleMgr object +0x1c), by module index.
     std::map<std::size_t,int> module_loader_process;
+    // Modules loaded with ModuleMgr flag 0x10 (attribute bit 0, 0x81001568), by module index: their start and stop threads
+    // use the common dialog partition.
+    std::set<std::size_t> dialog_modules;
     // SceSysmodule 3.74 IDs whose whole module list is prepared, in load order, with the
     // process reference count of the ID.
     std::map<uint32_t,SystemModule> system_modules;
@@ -465,12 +639,20 @@ struct KernelObjects {
     std::map<int,int> event_flag_handles; // sceKernelOpenEventFlag handle -> creator UID
     std::map<int,int> mutex_handles; // sceKernelOpenMutex handle -> creator UID
     uint32_t pipe_bytes=0;
-    struct EventWait {int thread;uint32_t bits,mode,output;uint32_t timeout_address=0;uint64_t deadline=0;};
+    struct EventWait {int thread;uint32_t bits,mode,output;uint32_t timeout_address=0;uint64_t deadline=0;bool callbacks=false;};
+    // A CB waiter blocks with its PC on the import stub: thread -> the status its ended wait returns there.
+    std::map<int,uint32_t> event_ended;
+    // ThreadMgr 3.74 0x810047b0 with callbacks: a delay keeps its deadline while notified callbacks run.
+    struct CallbackDelay {uint64_t deadline;bool notified=false;};
+    std::map<int,CallbackDelay> delay_waits;
+    // ThreadMgr 3.74 thread signals: the pending bit 0x10 and the waiters (true once a send ended the wait).
+    std::set<int> pending_signals;
+    std::map<int,bool> signal_waits;
     struct EventFlag {std::string name;uint32_t attributes,initial,pattern,creator;std::vector<EventWait> waiting{};uint32_t opens=0;};
     std::map<int,EventFlag> event_flags;
     // A ThreadMgr simple event carries a 64-bit payload. It is not a
     // bit-pattern EventFlag and is addressed through a distinct UID.
-    struct SimpleEvent {std::string name;uint32_t attributes,creator,events;uint64_t data;};
+    struct SimpleEvent {std::string name;uint32_t attributes,creator,events;uint64_t data;bool io=false;}; // io: an IoFileMgr request
     std::map<int,SimpleEvent> simple_events;
     // ThreadMgr 3.74 timer: accumulated microseconds plus the running span.
     struct TimerEvent {uint32_t type,repeat;uint64_t interval,deadline;};
@@ -487,19 +669,37 @@ struct KernelObjects {
         uint32_t notify_argument=0;
         uint32_t notify_id=0xffffffffu;
         bool keyboard_enum_hint=false,keyboard_read_hint=false;
-        uint32_t power_mask=0;};
+        uint32_t power_mask=0,power_pending=0;};
     // Hid 3.74 0x81003480 scans at most eight slots. No host HID attached.
     std::array<std::optional<uint32_t>,8> keyboards{};
     std::map<int,Callback> callbacks;
+    // Thread event handlers in registration order; thread 0x10027 names every user thread of the process.
+    struct ThreadEventHandler {int pid;uint32_t thread,mask,function,argument;};
+    std::map<int,ThreadEventHandler> thread_event_handlers;
     // RegMgr 3.74 keeps 16 notification slots holding a callback GUID and up to five watched categories.
     // An empty category is RegMgr's watch-everything marker (0xfffe) set when a slot starts with no category.
     struct RegistryCallback {int callback;std::vector<std::string> categories;bool started=false;};
     std::array<std::optional<RegistryCallback>,16> registry_callbacks;
+    // The guest pixels, pitch and color conversion of the composed panel image (see compose_panel).
+    // `scanout` follows the source when somebody reads it (unpack_scanout).
+    struct PanelImage {std::vector<uint8_t> source;uint32_t pitch=0,mask=0,width=0,height=0;bool unpacked=true;} panel_image;
 };
 
-// Single pointer in the host window. A drag cannot cross guest applications.
+// SceTouch 3.74 handles the Display vblank sub-interrupt (0x810004f5, interrupt 8) by asking Syscon for one panel report,
+// and 0x8100179c stores it in both rings of every process whether or not a finger is down. Consumers rely on that: libpaf
+// 0x81045340 drops the contacts of a panel whose newest timestamp advanced by 200 ms or more between two reads. Brings the
+// rings up to the vblank before now; a process also receives the empty frames that precede its start.
+void sample_touch_panels(KernelObjects&,uint64_t now);
+// SceAvcodec audio decoder calls (src/audiodec.cpp); false for a call that is not implemented.
+bool audiodec_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);
+// SceAvcodec H.264 decoder and SceCodecEngineWrapper calls (src/videodec.cpp); false for a call that is not implemented.
+bool videodec_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);
+// Whether the range lies in one allocation of a block that the process handed over to the codecs.
+bool is_codec_memory(const KernelObjects::Process&,uint32_t address,uint32_t size);
+
+// Single pointer in the host window. The region where it goes down keeps the contact until it is lifted.
 struct FrontPointer {
-    int owner=-1;
+    bool down=false;
     uint8_t id=0;
     void release(KernelObjects&,uint64_t);
     void update(KernelObjects&,uint64_t,bool press,int x,int y,int width,int height);

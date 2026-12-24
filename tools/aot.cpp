@@ -27,12 +27,28 @@ static bool decode_instruction(const std::vector<uint8_t>& bytes,uint32_t base,u
         instruction.bf_lsb=(raw>>7)&31;instruction.bf_width=((raw>>16)&31)+1;
     }
     if(instruction.width==4&&((mode==ARM_T32&&(raw&0xffa00e00u)==0xec800a00u)||
-       (mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0fa00e00u)==0x0c800a00u))){
-        // The pinned decoder omits increment-after VFP lists without writeback.
+       (mode==ARM_A32&&(raw>>28)!=15&&((raw&0x0f800e00u)==0x0c800a00u||(raw&0x0fa00e00u)==0x0d200a00u)))){
+        // The pinned decoder omits increment-after VFP lists without writeback, and the A32 forms with it.
         instruction.op=raw&(1u<<20)?OP_VLDM:OP_VSTM;instruction.cls=raw&(1u<<20)?A_LOADM:A_STOREM;
         instruction.rn=(raw>>16)&15;instruction.vfp_dp=(raw>>8)&1;
         instruction.vd=instruction.vfp_dp?((raw>>12)&15)|((raw>>18)&16):((raw>>11)&30)|((raw>>22)&1);
-        instruction.imm=(raw&255)/(instruction.vfp_dp?2:1);instruction.mem_add=1;instruction.writeback=0;
+        instruction.imm=(raw&255)/(instruction.vfp_dp?2:1);instruction.mem_add=(raw>>23)&1;instruction.writeback=(raw>>21)&1;
+    }
+    if(mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0f200e00u)==0x0d000a00u){
+        // It also omits A32 VLDR and VSTR.
+        instruction.op=raw&(1u<<20)?OP_VLDR:OP_VSTR;instruction.cls=raw&(1u<<20)?A_LOAD:A_STORE;
+        instruction.rn=(raw>>16)&15;instruction.vfp_dp=(raw>>8)&1;
+        instruction.vd=instruction.vfp_dp?((raw>>12)&15)|((raw>>18)&16):((raw>>11)&30)|((raw>>22)&1);
+        instruction.imm=(raw&255)*4;instruction.has_imm=1;instruction.mem_add=(raw>>23)&1;instruction.writeback=0;
+    }
+    if(mode==ARM_A32&&(raw>>28)!=15&&(raw&0x0f000e00u)==0x0e000a00u){
+        // It decodes scalar VFP only for Thumb, whose encoding is the A32 one with condition AL.
+        const uint32_t word=(raw&0x0fffffffu)|0xe0000000u;
+        const uint8_t thumb[4]={uint8_t(word>>16),uint8_t(word>>24),uint8_t(word),uint8_t(word>>8)};arm_insn vfp;
+        if(arm_decode(thumb,pc,4,pc,ARM_T32,&vfp)&&vfp.width==4){
+            instruction.op=vfp.op;instruction.cls=vfp.cls;instruction.rt=vfp.rt;instruction.vfp_dp=vfp.vfp_dp;
+            instruction.vd=vfp.vd;instruction.vn=vfp.vn;instruction.vm=vfp.vm;instruction.has_imm=vfp.has_imm;instruction.imm=vfp.imm;
+        }
     }
     if(mode==ARM_T32&&instruction.width==4){
         unsigned head=instruction.raw>>16,tail=instruction.raw&65535,condition=(head>>6)&15;
@@ -64,8 +80,9 @@ struct Evidence {
         if((pc&~1u)>=*text_end)return false;
         // Bit 0 or halfword alignment proves Thumb; some Thumb assembly omits
         // bit 0, so a word-aligned even start admits either ISA.
+        // Assembly routines linked first have no index row: Thumb code below the first one stays reachable.
         auto it=functions.upper_bound(pc&~1u);
-        return it!=functions.begin()&&((pc&1)||!((--it)->second&3));
+        return (pc&1)||(it!=functions.begin()&&!((--it)->second&3));
     }
 };
 // A Thumb software divide can jump directly into a descending sequence
@@ -115,6 +132,15 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
     Reachability reached;
     reached.state.resize(bytes.size()+1); // Last byte may carry the Thumb bit.
     size_t visited=0;
+    // Hand-written ARM without its own index row falls inside the previous Thumb function. An explicit
+    // ARM entry there starts an ARM range that lasts until the next indexed function.
+    std::set<uint32_t> arm_entries;
+    const auto executable=[&](uint32_t pc){
+        if(evidence.executable(pc))return true;
+        if((pc&3)||pc>=*evidence.text_end)return false;
+        const auto entry=arm_entries.upper_bound(pc);const auto function=evidence.functions.upper_bound(pc);
+        return entry!=arm_entries.begin()&&(function==evidence.functions.begin()||*std::prev(entry)>=(std::prev(function)->first&~1u));
+    };
     // Derived flow cannot leave an indexed module's text, so every Thumb
     // halfword and ARM word position in it, plus the bounded seeds, bounds the
     // sites. Without that evidence a fixed budget guards against data runs.
@@ -127,7 +153,7 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
         auto address=pc&~1u;
         if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){if(origin!=Origin::flow)external.insert(pc);return;}
         if(!(pc&1)&&(pc&3))return;
-        if(origin!=Origin::seed&&!evidence.executable(pc))return;
+        if(origin!=Origin::seed&&!executable(pc))return;
         auto& state=reached.state[pc-base];
         if(state&(1u<<it))return;
         if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");
@@ -136,6 +162,7 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
     };
     std::string value;while(seeds>>value){size_t used;auto pc=std::stoull(value,&used,0);
         if(used!=value.size()||pc>0xffffffffull||(pc&~1ull)<base||(pc&~1ull)>=uint64_t(base)+bytes.size()||(!(pc&1)&&(pc&3)))throw std::runtime_error("invalid AOT entry/mode");
+        if(!(pc&1))arm_entries.insert(uint32_t(pc));
         push(uint32_t(pc),0,Origin::seed);if(pending.size()>262144)throw std::runtime_error("AOT entry manifest exceeds budget");}
     if(!seeds.eof())throw std::runtime_error("invalid AOT entry manifest");
     while(!pending.empty()) {
@@ -158,6 +185,12 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
         if(instruction.op==OP_BX&&instruction.rm==15)push(instruction.addr+(mode==ARM_T32?4:8),0);
         if(mode==ARM_T32&&instruction.width==2&&(instruction.raw&0xf800)==0xa000)
             reads.insert(((instruction.addr+4)&~3u)+(instruction.raw&255)*4);
+        // ADR.W, both directions, and LDR PC,[PC,index,LSL #2] also name a table of relocated targets.
+        if(const auto wide=instruction.raw>>16;mode==ARM_T32&&instruction.width==4&&!(instruction.raw&0x8000)&&((wide&0xfbff)==0xf20f||(wide&0xfbff)==0xf2af)){
+            const uint32_t from=(instruction.addr+4)&~3u,offset=(wide&0x400)<<1|(instruction.raw>>4&0x700)|(instruction.raw&255);
+            reads.insert((wide&0xa0)==0xa0?from-offset:from+offset);
+        }
+        if(mode==ARM_A32&&(instruction.raw&0x0ffffff0)==0x079ff100)reads.insert(instruction.addr+8);
         if(mode==ARM_T32&&instruction.width==4&&(instruction.raw>>16)==0xe8df&&(instruction.raw&0xffe0)==0xf000){
             unsigned size=instruction.raw&16?2:1;uint64_t table=uint64_t(instruction.addr)+4,limit=uint64_t(base)+bytes.size();
             // PC-relative tables end before their earliest forward destination; other indirect entries remain explicit misses.
@@ -229,6 +262,18 @@ static std::string emit_arm(const arm_insn& i) {
         if(writeback)s+=dst(rn,"updated");
         return s+"}";
     }
+    if((w&0x0e000090)==0x00000090&&(w&0x60)>=0x40){
+        // LDRSB, LDRSH, LDRD and STRD: extra load/store forms with bit 6 set.
+        const bool sign=w&(1u<<20),pre=w&(1u<<24),up=w&(1u<<23),immediate=w&(1u<<22),write=w&(1u<<21),wb=!pre||write,half=w&0x20;
+        if((!pre&&write)||(wb&&(rn==15||rn==rd||(!sign&&rn==rd+1)))||(!immediate&&((w&0xf00)||rm==15))||
+           (sign?rd==15:(rd&1)||rd==14||(!half&&!immediate&&(rm==rd||rm==rd+1))))throw std::runtime_error("unpredictable ARM extra load/store");
+        // A PC base reads as the instruction address plus eight.
+        std::string s="{uint32_t updated="+R(rn)+(up?"+":"-")+(immediate?lit(((w>>4)&0xf0)|(w&15)):R(rm))+",address="+(pre?"updated":R(rn))+";";
+        if(sign)s+=dst(rd,half?"uint32_t(int32_t(int16_t(m.read(address,2))))":"uint32_t(int32_t(int8_t(m.read(address,1))))");
+        else if(half)s+="m.write(address,"+R(rd)+",4);m.write(address+4,"+R(rd+1)+",4);";
+        else s+="uint32_t second=m.read(address+4,4);"+dst(rd,"m.read(address,4)")+dst(rd+1,"second");
+        return s+(wb?dst(rn,"updated"):"")+"}";
+    }
     if((w&0x0c000000)==0x04000000){
         bool load=w&(1<<20),pre=w&(1<<24),up=w&(1<<23),wb=w&(1<<21);
         auto offset=lit(w&4095);
@@ -260,15 +305,29 @@ static std::string emit_arm(const arm_insn& i) {
         auto v="("+R(rm)+"*"+R(rs)+(w&(1<<21)?"+"+R(acc):"")+")";
         return dst(dest,v)+(w&(1<<20)?"c.nz("+R(dest)+");":"");
     }
+    if((w&0x0f8000f0)==0x00800090){
+        // UMULL, UMLAL, SMULL and SMLAL; bit 22 selects signed operands, bit 21 accumulates RdHi:RdLo.
+        const unsigned hi=(w>>16)&15,lo=(w>>12)&15,rs=(w>>8)&15;
+        if(hi==15||lo==15||rm==15||rs==15||hi==lo)throw std::runtime_error("unpredictable ARM long multiply");
+        auto value=w&(1u<<22)?"uint64_t(int64_t(int32_t("+R(rm)+"))*int64_t(int32_t("+R(rs)+")))":"uint64_t("+R(rm)+")*"+R(rs);
+        if(w&(1u<<21))value+="+((uint64_t("+R(hi)+")<<32)|"+R(lo)+")";
+        return "{uint64_t product="+value+";"+dst(lo,"uint32_t(product)")+dst(hi,"uint32_t(product>>32)")+
+            (w&(1u<<20)?"c.nz(uint32_t(product>>32)|uint32_t(product!=0));":"")+"}";
+    }
+    if((w&0x0fff0ff0)==0x016f0f10){
+        if(rd==15||rm==15)throw std::runtime_error("unpredictable ARM CLZ");
+        return dst(rd,"uint32_t(std::countl_zero("+R(rm)+"))");
+    }
     if((w&0x0c000000)==0 && ((w&(1<<25))||!(w&0x90)||((w&0x90)!=0x90))){
         unsigned op=(w>>21)&15;bool flags=w&(1<<20);
         if(!flags&&op>=8&&op<=11)throw std::runtime_error("unsupported status instruction");
-        std::string b;
+        std::string b;bool rrx=false;
         if(w&(1<<25)) b="c.shift("+lit(w&255)+",3,"+lit(((w>>8)&15)*2)+","+(flags?"true":"false")+")";
         else {
             unsigned kind=(w>>5)&3,n=(w>>7)&31;
             auto amount=(w&16)?"("+R((w>>8)&15)+"&255u)":lit(!n&&(kind==1||kind==2)?32:n);
-            if(!(w&16)&&!n&&kind==3)b="((oldc<<31)|("+R(rm)+">>1))";
+            rrx=!(w&16)&&!n&&kind==3;
+            if(rrx)b="((oldc<<31)|("+R(rm)+">>1))";
             else b="c.shift("+R(rm)+","+lit(kind)+","+amount+","+(flags?"true":"false")+")";
         }
         std::string s="{uint32_t oldc=(c.cpsr>>29)&1,a="+R(rn)+",b="+b+",v=0;";
@@ -278,17 +337,33 @@ static std::string emit_arm(const arm_insn& i) {
         case 4:case 11:s+="v=c.add(a,b,0,"+f+");";break;case 5:s+="v=c.add(a,b,oldc,"+f+");";break;
         case 6:s+="v=c.add(a,~b,oldc,"+f+");";break;case 7:s+="v=c.add(b,~a,oldc,"+f+");";break;
         case 12:s+="v=a|b;";break;case 13:s+="v=b;";break;case 14:s+="v=a&~b;";break;case 15:s+="v=~b;";break;}
-        if(flags&&(op==0||op==1||op==8||op==9||op>=12))s+="c.nz(v);";
+        if(flags&&(op==0||op==1||op==8||op==9||op>=12)){
+            if(rrx)s+="c.cpsr=(c.cpsr&~(1u<<29))|(("+R(rm)+"&1u)<<29);";
+            s+="c.nz(v);";
+        }
         if(!(op>=8&&op<=11))s+=dst(rd,"v");return s+"}";
     }
     throw std::runtime_error("ARM operand form unsupported");
 }
-static std::string operand(const arm_insn& i) {
+// ARM ARM A8.4.3 DecodeImmShift: a zero LSR or ASR field shifts by 32 and a zero ROR field is RRX. `flags` names the
+// condition under which the shifter also sets C, which only logical forms do.
+static std::string operand(const arm_insn& i,const std::string& flags="false") {
     if(i.has_imm) return lit(i.imm);
-    auto value=reg(i.rm,i);
-    if(i.shift_amt) value="c.shift("+value+","+lit(i.shift_type)+","+lit(i.shift_amt)+",false)";
     if(i.shift_is_reg) throw std::runtime_error("unimplemented shifted register operand");
-    return value;
+    auto value=reg(i.rm,i);
+    if(i.shift_amt||i.shift_type==1||i.shift_type==2)
+        return "c.shift("+value+","+lit(i.shift_type)+","+lit(i.shift_amt?i.shift_amt:32)+","+flags+")";
+    if(i.shift_type!=3)return value;
+    auto rrx="[&]{const uint32_t a="+value+",v=(a>>1)|((c.cpsr<<2)&0x80000000u);";
+    if(flags!="false")rrx+="if("+flags+")c.cpsr=(c.cpsr&~(1u<<29))|((a&1u)<<29);";
+    return rrx+"return v;}()";
+}
+// ThumbExpandImm_C: a rotated modified immediate copies its top bit to C in a logical flag-setting form.
+static std::string logical_flags(const arm_insn& i,const std::string& result) {
+    std::string s;
+    if(i.width==4&&i.mode==ARM_T32&&i.has_imm&&((i.raw>>16)&0xfa00)==0xf000&&((i.raw>>16&0x400)||(i.raw&0x4000)))
+        s="c.cpsr=(c.cpsr&~(1u<<29))|"+lit((i.imm>>31)<<29)+";";
+    return s+"c.nz("+result+");";
 }
 static std::string emit(const arm_insn& i) {
     auto R=[&](int n){return reg(n,i);};
@@ -339,19 +414,93 @@ static std::string emit(const arm_insn& i) {
             if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMSR register");
             return "c.fpscr="+R(rt)+"&0xfff7009fu;";
         }
-        // VLD2, four consecutive D registers without explicit alignment.
-        // Deinterleave both streams before publishing any lanes or writeback.
-        if((w&0xffb00f30u)==(i.mode==ARM_T32?0xf9200300u:0xf4200300u)&&((w>>6)&3)!=3){
-            unsigned dest=((w>>12)&15)|((w>>18)&16),base=h&15,offset=tail&15;
-            if(dest>28||base==15)throw std::runtime_error("invalid VLD2 register group");
-            const unsigned size=(w>>6)&3;
-            auto s="{uint32_t a="+R(base)+",words[8]={};";
-            if(size==2)s+="for(unsigned j=0;j<8;j++)words[(j&1)*4+j/2]=m.read(a+4*j,4);";
-            else if(size==1)s+="for(unsigned j=0;j<16;j++)words[(j&1)*4+j/4]|=m.read(a+2*j,2)<<((j/2%2)*16);";
-            else s+="for(unsigned j=0;j<32;j++)words[(j&1)*4+j/8]|=m.read(a+j,1)<<((j/2%4)*8);";
-            s+="for(unsigned j=0;j<8;j++)c.v["+lit(dest*2)+"+j]=words[j];";
-            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(32):R(offset)));
+        // Copies whole D registers through a byte map: byte j of the outputs is byte from[j] of the inputs. Every
+        // input is read before the first output is written.
+        const auto byte_map=[&](const std::vector<uint8_t>& from){
+            std::string s="static constexpr uint8_t from["+std::to_string(from.size())+"]={";
+            for(auto x:from)s+=std::to_string(x)+",";
+            return s+"};for(unsigned j=0;j<"+lit(uint32_t(from.size()))+";j++)out[j]=in[from[j]];";
+        };
+        // VLD2/VST2, VLD3/VST3 and VLD4/VST4 (multiple structures), ARM ARM A8.8.322-A8.8.332 and A8.8.406-A8.8.416.
+        // Memory interleaves one element of each vector; the type selects the vector count and register spacing.
+        if((w&0xff900000u)==(i.mode==ARM_T32?0xf9000000u:0xf4000000u)&&((w>>8)&15)<10&&((w>>8)&15)!=2&&((w>>8)&15)!=6&&((w>>8)&15)!=7){
+            const unsigned type=(w>>8)&15,size=(w>>6)&3,align=(w>>4)&3,first=((w>>12)&15)|((w>>18)&16),base=h&15,offset=tail&15;
+            const unsigned vectors=type<2?4:type==4||type==5?3:2,banks=type==3?2:1,spacing=type==3||(type&1)?2:1;
+            if(size==3||base==15||first+(vectors-1)*spacing+banks>32||(vectors==3&&align>1)||(align==3&&vectors==2&&type!=3))
+                throw std::runtime_error("invalid NEON structure transfer");
+            const unsigned bytes=8*vectors*banks,element=1u<<size;const bool load=w&(1u<<21);
+            std::vector<unsigned> registers;std::vector<uint8_t> from(bytes);
+            for(unsigned bank=0;bank<banks;bank++)for(unsigned v=0;v<vectors;v++){
+                const unsigned slot=unsigned(registers.size());registers.push_back(first+v*spacing+bank);
+                for(unsigned k=0;k<8;k++){
+                    const unsigned memory=(((bank*8+k)/element)*vectors+v)*element+k%element;
+                    if(load)from[slot*8+k]=uint8_t(memory);else from[memory]=uint8_t(slot*8+k);
+                }
+            }
+            auto s="{uint32_t a="+R(base)+";uint8_t in["+std::to_string(bytes)+"],out["+std::to_string(bytes)+"];";
+            if(align)s+="if(a&"+lit((4u<<align)-1)+")m.fault("+lit(i.addr)+",a,\"unaligned NEON structure transfer\");";
+            if(load)s+="for(unsigned j=0;j<"+lit(bytes)+";j+=4){const uint32_t x=m.read(a+j,4);std::memcpy(in+j,&x,4);}";
+            else for(unsigned j=0;j<registers.size();j++)s+="std::memcpy(in+"+lit(8*j)+",&c.v["+lit(2*registers[j])+"],8);";
+            s+=byte_map(from);
+            if(load)for(unsigned j=0;j<registers.size();j++)s+="std::memcpy(&c.v["+lit(2*registers[j])+"],out+"+lit(8*j)+",8);";
+            else s+="for(unsigned j=0;j<"+lit(bytes)+";j+=4){uint32_t x;std::memcpy(&x,out+j,4);m.write(a+j,x,4);}";
+            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(bytes):R(offset)));
             return s+"}";
+        }
+        // VLD1-VLD4 and VST1-VST4 of one element per vector, to one lane (A8.8.321-A8.8.415) or replicated to all lanes.
+        if((w&0xff900000u)==(i.mode==ARM_T32?0xf9800000u:0xf4800000u)){
+            const unsigned vectors=((w>>8)&3)+1,first=((w>>12)&15)|((w>>18)&16),base=h&15,offset=tail&15,lane=(w>>4)&15;
+            const bool load=w&(1u<<21),all=((w>>10)&3)==3;
+            unsigned size=(w>>10)&3,spacing=1,index=0,count=vectors,align=0;bool valid=true;
+            if(all){
+                const bool aligned=lane&1;size=lane>>2;
+                if(vectors==1)count=lane&2?2:1;else if(lane&2)spacing=2;
+                valid=load&&(size!=3||(vectors==4&&aligned))&&!(aligned&&(vectors==3||(vectors==1&&!size)));
+                if(aligned)align=size==3?16:vectors==4&&size==2?8:vectors<<size;
+                if(size==3)size=2;
+            }else{
+                // The low bits below the lane index hold the register spacing, then the alignment.
+                index=lane>>(size+1);
+                const unsigned low=lane&((2u<<size)-1),stated=size==2?low&3:low&1;
+                if(size&&vectors>1&&(low>>size))spacing=2;
+                if(vectors==1){
+                    valid=size==0?!low:size==1?!(low&2):!(low&4)&&(low==0||low==3);
+                    if(stated)align=1u<<size;
+                }else if(vectors==2){valid=size<2||!(low&2);if(stated)align=2u<<size;}
+                else if(vectors==3)valid=!stated;
+                else{valid=size<2||stated!=3;if(stated)align=size==2?4u<<stated:4u<<size;}
+            }
+            const unsigned last=first+(vectors==1?count-1:(vectors-1)*spacing),element=1u<<size;
+            if(!valid||base==15||last>31)throw std::runtime_error("invalid NEON element transfer");
+            auto s="{uint32_t a="+R(base)+";";
+            if(align>1)s+="if(a&"+lit(align-1)+")m.fault("+lit(i.addr)+",a,\"unaligned NEON structure transfer\");";
+            // Every element is read before a register changes.
+            if(load)for(unsigned v=0;v<vectors;v++){
+                const auto name="e"+std::to_string(v);
+                s+="uint32_t "+name+"=m.read(a+"+lit(v*element)+","+lit(element)+");";
+                if(all&&size<2)s+=name+"*="+lit(size?0x00010001u:0x01010101u)+";";
+            }
+            for(unsigned v=0;v<count;v++){
+                const unsigned d=first+v*spacing,word=2*d+index*element/4,shift=8*(index*element%4);
+                if(all){for(unsigned j=0;j<2;j++)s+="c.v["+std::to_string(2*d+j)+"]=e"+std::to_string(vectors==1?0:v)+";";continue;}
+                const auto slot="c.v["+std::to_string(word)+"]";
+                if(!load)s+="m.write(a+"+lit(v*element)+","+slot+">>"+lit(shift)+(size==2?"":"&"+lit(size?0xffffu:0xffu))+","+lit(element)+");";
+                else if(size==2)s+=slot+"=e"+std::to_string(v)+";";
+                else s+=slot+"=("+slot+"&"+lit(~((size?0xffffu:0xffu)<<shift))+")|(e"+std::to_string(v)+"<<"+lit(shift)+");";
+            }
+            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(vectors*element):R(offset)));
+            return s+"}";
+        }
+        // VLD1 and VST1 (multiple elements) are plain word transfers. The pinned decoder reads other words of this
+        // space as integer loads and stores, so nothing may pass beyond this block.
+        if((w&0xff900000u)==(i.mode==ARM_T32?0xf9000000u:0xf4000000u)){
+            unsigned type=(i.raw>>8)&15,count=type==7?1:type==10?2:type==6?3:type==2?4:0;
+            unsigned first=(((i.raw>>12)&15)|(((i.raw>>22)&1)<<4))*2,base=h&15,offset=tail&15;
+            bool load=i.raw&(1u<<21);
+            if(!count||base==15||first+count*2>64)throw std::runtime_error("unsupported NEON structure transfer");
+            auto s="{uint32_t a="+R(base)+";";
+            for(unsigned j=0;j<count*2;j++)s+=load?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
+            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(count*8):R(offset)));return s+"}";
         }
         // VDUP (scalar): the lowest set bit selects element size, upper bits select the lane.
         if((w&0xffb00f90u)==(i.mode==ARM_T32?0xffb00c00u:0xf3b00c00u)){
@@ -598,6 +747,30 @@ static std::string emit(const arm_insn& i) {
             if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VCVT quad group");
             return "{for(unsigned j=0;j<"+lit(lanes)+";j++)c.neon_convert("+lit((w>>7)&3)+","+lit(2*d)+"+j,"+lit(2*m)+"+j);}";
         }
+        // VQSHRN, VQSHRUN, VQRSHRN and VQRSHRUN (A8.8.374, A8.8.377): shift right, optionally rounding, then saturate
+        // each lane to half its width and record saturation in FPSCR.QC. All lanes are read before D is written.
+        const uint32_t narrow=w&(thumb?0xef800e90u:0xfe800e90u);
+        if(narrow==(thumb?0xef800810u:0xf2800810u)&&(w&0x00380000u)&&((w&0x100)||(w&(1u<<(thumb?28:24))))){
+            const bool u=w&(1u<<(thumb?28:24)),same=w&0x100,round=w&0x40;const unsigned imm=(w>>16)&63,size=imm>=32?4:imm>=16?2:1,shift=16*size-imm;
+            if(m&1)throw std::runtime_error("invalid odd NEON narrowing source");
+            const std::string wide=same&&u?"uint64_t":"int64_t",from=std::string(same&&u?"uint":"int")+lit(16*size).substr(0,2)+"_t";
+            const auto signed_result=same&&!u;const uint64_t span=(1ull<<(8*size))-1;
+            const std::string low=signed_result?"-"+std::to_string(span/2+1)+"ll":"0",high=signed_result?std::to_string(span/2)+"ll":std::to_string(span)+"ll";
+            return "{"+from+" in["+lit(8/size)+"];uint64_t out=0;std::memcpy(in,&c.v["+lit(2*m)+"],16);for(unsigned j=0;j<"+lit(8/size)+";j++){"
+                +wide+" x=in[j];const bool up="+(round?"(x>>"+lit(shift-1)+")&1":"false")+";x=(x>>"+lit(shift)+")+up;"
+                "if(x>"+wide+"("+high+")){x="+wide+"("+high+");c.fpscr|=0x08000000u;}"+(same&&u?"":"else if(x<"+low+"){x="+low+";c.fpscr|=0x08000000u;}")+
+                "out|=(uint64_t(x)&"+std::to_string(span)+"ull)<<(j*"+lit(8*size)+");}std::memcpy(&c.v["+lit(2*d)+"],&out,8);}";
+        }
+        // VCVT between F32 and 32-bit fixed point (A8.8.305) with standard rounding: truncation to fixed point, nearest
+        // from it. Scaling by a power of two only moves the exponent; what no longer fits saturates like the clamp.
+        if((w&0xffa00e90u)==(thumb?0xffa00e10u:0xf3a00e10u)||(w&0xffa00e90u)==(thumb?0xefa00e10u:0xf2a00e10u)){
+            if(lanes==4&&((d|m)&1))throw std::runtime_error("invalid VCVT quad group");
+            const bool is_unsigned=w&(1u<<(thumb?28:24)),to_fixed=w&256;const unsigned fraction=64-((w>>16)&63);const auto scale=lit(fraction<<23);
+            return "{for(unsigned j=0;j<"+lit(lanes)+";j++){"+(to_fixed?
+                "uint32_t x=c.v["+lit(2*m)+"+j];const uint32_t e=(x>>23)&255u;if(e&&e!=255u)x=e+"+lit(fraction)+">=255u?(x&0x80000000u)|0x7f7fffffu:x+"+scale+";"
+                "c.v["+lit(2*d)+"+j]=x;c.neon_convert("+lit(is_unsigned?3:2)+","+lit(2*d)+"+j,"+lit(2*d)+"+j);":
+                "c.neon_convert("+lit(is_unsigned?1:0)+","+lit(2*d)+"+j,"+lit(2*m)+"+j);if(c.v["+lit(2*d)+"+j])c.v["+lit(2*d)+"+j]-="+scale+";")+"}}";
+        }
         bool equal32=(w&0xffb00f10u)==(thumb?0xff200810u:0xf3200810u);
         bool add32=(w&0xffb00f10u)==(i.mode==ARM_T32?0xef200800u:0xf2200800u);
         bool sub32=(w&0xffb00f10u)==(thumb?0xff200800u:0xf3200800u);
@@ -641,6 +814,16 @@ static std::string emit(const arm_insn& i) {
             if(source==15||dest==15||(i.mode==ARM_T32&&(source==13||dest==13||(h&15)!=source)))throw std::runtime_error("invalid RBIT register encoding");
             return "{uint32_t value="+R(source)+",result=0;for(unsigned bit=0;bit<32;bit++)result|=((value>>bit)&1u)<<(31-bit);"+D(dest,"result")+"}";
         }
+        // SSAT and USAT with an immediate or arithmetically shifted operand; saturation sets CPSR.Q.
+        if(i.mode==ARM_T32?(h&0xff50)==0xf300&&!(tail&0x8020)&&(!(h&32)||(tail&0x70c0)):(w>>28)!=15&&(w&0x0fa00030u)==0x06a00010u){
+            const bool is_unsigned=i.mode==ARM_T32?h&128:w&(1u<<22),arithmetic=i.mode==ARM_T32?h&32:w&64;
+            const unsigned source=i.mode==ARM_T32?h&15:w&15,dest=(w>>(i.mode==ARM_T32?8:12))&15;
+            const unsigned amount=i.mode==ARM_T32?((tail>>10)&28)|((tail>>6)&3):(w>>7)&31,field=i.mode==ARM_T32?tail&31:(w>>16)&31;
+            if(source==15||dest==15||(i.mode==ARM_T32&&(source==13||dest==13)))throw std::runtime_error("invalid saturate registers");
+            const auto high=std::to_string((1ull<<field)-1)+"ll",low=is_unsigned?std::string("0"):"(-"+high+"-1)";
+            const auto operand_value=arithmetic?"int64_t(int32_t("+R(source)+"))>>"+lit(amount?amount:32):"int64_t(int32_t("+R(source)+"<<"+lit(amount)+"))";
+            return "{int64_t t="+operand_value+";if(t>"+high+"){t="+high+";c.cpsr|=0x08000000u;}else if(t<"+low+"){t="+low+";c.cpsr|=0x08000000u;}"+D(dest,"uint32_t(t)")+"}";
+        }
         // Advanced SIMD VNEG (integer), A1/T1. Unsigned subtraction
         // wraps independently in each lane, including the signed minimum.
         if((w&0xffb30f90u)==(thumb?0xffb10380u:0xf3b10380u)){
@@ -652,6 +835,96 @@ static std::string emit(const arm_insn& i) {
             return "{for(unsigned j=0;j<"+lit(words)+";j++){uint32_t x=c.v["+lit(source*2)+"+j],out=0;"
                 "for(unsigned b=0;b<32;b+="+lit(width)+")out|=((0u-(x>>b))&"+mask+")<<b;"
                 "c.v["+lit(dest*2)+"+j]=out;}}";
+        }
+        if((w&(thumb?0xefb80090u:0xfeb80090u))==(thumb?0xef800010u:0xf2800010u)){
+            unsigned first=(((w>>12)&15)|(((w>>22)&1)<<4))*2,words=(w&64)?4:2;
+            if(first+words>64||(words==4&&(first&3)))throw std::runtime_error("invalid NEON register group");
+            unsigned imm=(((w>>(thumb?28:24))&1)<<7)|(((w>>16)&7)<<4)|(w&15),cmode=(w>>8)&15,op=(w>>5)&1;
+            uint32_t value=0;uint64_t wide=0;
+            if(cmode<8&&!(cmode&1)){value=imm<<((cmode/2)*8);if(op)value=~value;}
+            else if((cmode==8||cmode==10)&&!op){value=imm<<((cmode-8)*4);value|=value<<16;}
+            else if(cmode==12&&!op)value=(imm<<8)|255;
+            else if(cmode==13&&!op)value=(imm<<16)|65535;
+            else if(cmode==14&&!op)value=imm*0x01010101u;
+            else if(cmode==14&&op){for(unsigned j=0;j<8;j++)if(imm&(1u<<j))wide|=uint64_t(255)<<(j*8);}
+            else if(cmode==15&&!op)value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);
+            else throw std::runtime_error("NEON modified-immediate operation unsupported");
+            if(cmode!=14||!op)wide=(uint64_t(value)<<32)|value;
+            std::string s;for(unsigned j=0;j<words;j++)s+="c.v["+std::to_string(first+j)+"]="+lit(uint32_t(wide>>((j%2)*32)))+";";return s;
+        }
+        const auto pairs=[&](const char* name,unsigned first,unsigned count){
+            std::string s="const uint64_t "+std::string(name)+"["+std::to_string(count)+"]={";
+            for(unsigned j=0;j<count;j++)s+="uint64_t(c.v["+lit(2*(first+j))+"])|(uint64_t(c.v["+lit(2*(first+j)+1)+"])<<32),";
+            return s+"};";
+        };
+        const auto ones=[](unsigned width){return std::to_string(width==64?~0ull:(1ull<<width)-1)+"ull";};
+        const unsigned banks=lanes/2;
+        // VREV, VSWP, VTRN, VUZP and VZIP (two-register miscellaneous, A=x0 and A=10): pure byte movements.
+        if((w&0xffb00810u)==(thumb?0xffb00000u:0xf3b00000u)&&!(w&(3u<<16))&&((w>>7)&15)<3){
+            const unsigned size=(w>>18)&3,kind=(w>>7)&15,group=8u>>kind,element=1u<<size;
+            if(element>=group||(banks==2&&((d|m)&1)))throw std::runtime_error("invalid VREV operands");
+            std::vector<uint8_t> from(8*banks);
+            for(unsigned j=0;j<from.size();j++)from[j]=uint8_t(j/group*group+(group/element-1-j%group/element)*element+j%element);
+            return "{uint8_t in["+std::to_string(8*banks)+"],out["+std::to_string(8*banks)+"];std::memcpy(in,&c.v["+lit(2*m)+"],sizeof in);"+
+                byte_map(from)+"std::memcpy(&c.v["+lit(2*d)+"],out,sizeof out);}";
+        }
+        if((w&0xffb30c10u)==(thumb?0xffb20000u:0xf3b20000u)&&((w>>7)&7)<4){
+            const unsigned size=(w>>18)&3,kind=(w>>7)&7,bytes=8*banks,element=1u<<size;
+            if(d==m||size==3||(kind==0&&size)||(kind>1&&size==2&&banks==1)||(banks==2&&((d|m)&1)))throw std::runtime_error("invalid NEON permutation operands");
+            // Bytes 0..bytes-1 are Vd and the rest Vm, on both sides.
+            std::vector<uint8_t> from(2*bytes);const unsigned count=bytes/element;
+            for(unsigned j=0;j<2*count;j++){
+                const unsigned half=j/count,lane=j%count;
+                const unsigned source=kind==0?(1-half)*count+lane:kind==1?(lane&1)*count+(lane&~1u)+half:
+                    kind==2?2*lane+half:(j&1)*count+j/2;
+                for(unsigned k=0;k<element;k++)from[j*element+k]=uint8_t(source*element+k);
+            }
+            const auto n8=std::to_string(bytes),n16=std::to_string(2*bytes);
+            return "{uint8_t in["+n16+"],out["+n16+"];std::memcpy(in,&c.v["+lit(2*d)+"],"+n8+");std::memcpy(in+"+n8+",&c.v["+lit(2*m)+"],"+n8+");"+
+                byte_map(from)+"std::memcpy(&c.v["+lit(2*d)+"],out,"+n8+");std::memcpy(&c.v["+lit(2*m)+"],out+"+n8+","+n8+");}";
+        }
+        // VTBL and VTBX: indexes past the table give 0 or keep the destination byte.
+        if((w&0xffb00c10u)==(thumb?0xffb00800u:0xf3b00800u)){
+            const unsigned length=((w>>8)&3)+1;
+            if(n+length>32)throw std::runtime_error("invalid VTBL register list");
+            return "{uint8_t table["+std::to_string(8*length)+"],index[8],out[8];std::memcpy(table,&c.v["+lit(2*n)+"],sizeof table);"
+                "std::memcpy(index,&c.v["+lit(2*m)+"],8);std::memcpy(out,&c.v["+lit(2*d)+"],8);"
+                "for(unsigned j=0;j<8;j++)"+(w&64?"if(index[j]<sizeof table)out[j]=table[index[j]];":"out[j]=index[j]<sizeof table?table[index[j]]:uint8_t(0);")+
+                "std::memcpy(&c.v["+lit(2*d)+"],out,8);}";
+        }
+        // VABS.S8/S16/S32: the signed minimum wraps to itself.
+        const bool integer_abs=(w&0xffb30f90u)==(thumb?0xffb10300u:0xf3b10300u);
+        // Three registers of one length: VCGT, VCGE, VMAX, VMIN, VADD, VSUB, VTST, VCEQ, VMLA, VMLS and VMUL (integer).
+        const bool u=w&(thumb?1u<<28:1u<<24);const unsigned form=(w>>8)&15,b4=(w>>4)&1,element=8u<<((w>>20)&3);
+        const bool same=(w&(thumb?0xef800000u:0xfe800000u))==(thumb?0xef000000u:0xf2000000u)&&
+            (form==3||form==6||form==8||(form==9&&!(b4&&u)))&&(element!=64||(form==8&&!b4));
+        if(integer_abs||same){
+            const unsigned width=integer_abs?8u<<((w>>18)&3):element;
+            if(width>(same?64u:32u)||(banks==2&&((d|m|(same?n:0))&1)))throw std::runtime_error("invalid NEON integer operands");
+            const auto top=lit(64-width),all=ones(width);
+            const auto key=[&](const char* x){return (u?"(":"int64_t(")+std::string(x)+"<<"+top+")";};
+            const std::string value=integer_abs?"y>>"+lit(width-1)+"?0-y:y":
+                form==3?key("x")+(b4?">=":">")+key("y")+"?"+all+":0ull":
+                form==6?key("x")+(b4?"<":">")+key("y")+"?x:y":
+                form==8?(b4?(u?"x==y":"(x&y)!=0")+("?"+all)+":0ull":u?"x-y":"x+y"):b4?"x*y":u?"z-x*y":"z+x*y";
+            const auto lane=[&](const char* name,const char* from){return "const uint64_t "+std::string(name)+"=("+from+"[bank]>>lane)&"+all+";";};
+            return "{"+pairs("b",m,banks)+(same?pairs("a",n,banks):"")+(form==9&&same&&!b4?pairs("e",d,banks):"")+
+                "for(unsigned bank=0;bank<"+lit(banks)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(width)+"){"+
+                lane("y","b")+(same?lane("x","a"):"")+(form==9&&same&&!b4?lane("z","e"):"")+
+                "out|=(("+value+")&"+all+")<<lane;}c.v["+lit(2*d)+"+2*bank]=uint32_t(out);c.v["+lit(2*d+1)+"+2*bank]=uint32_t(out>>32);}}";
+        }
+        // VADDL, VADDW, VSUBL and VSUBW: Dm, and Dn in the long forms, widen before the modular operation.
+        if((w&(thumb?0xef800c50u:0xfe800c50u))==(thumb?0xef800000u:0xf2800000u)&&element!=64){
+            const bool wide=form&1,subtract_wide=form&2;const unsigned width=2*element;
+            if((d&1)||(wide&&(n&1)))throw std::runtime_error("invalid NEON widening group");
+            const auto extend=[&](const std::string& x){
+                const auto bits="(("+x+">>(j*"+lit(element)+"))&"+ones(element)+")",top=lit(64-element);
+                return u?bits:"uint64_t(int64_t("+bits+"<<"+top+")>>"+top+")";
+            };
+            const auto at="[j*"+lit(width)+"/64]",shift="(j*"+lit(width)+"%64)";
+            return "{"+pairs("b",m,1)+pairs("a",n,wide?2:1)+"uint64_t out[2]={};for(unsigned j=0;j<"+lit(64/element)+";j++){"
+                "const uint64_t y="+extend("b[0]")+",x="+(wide?"a"+at+">>"+shift:extend("a[0]"))+";out"+at+"|=((x"+(subtract_wide?"-":"+")+"y)&"+ones(width)+")<<"+shift+";}"
+                "for(unsigned j=0;j<4;j++)c.v["+lit(2*d)+"+j]=uint32_t(out[j/2]>>(j%2*32));}";
         }
         bool logical=i.mode==ARM_T32?(w&0xef800f10u)==0xef000110u:(w&0xfe800f10u)==0xf2000110u;
         if(logical){
@@ -699,6 +972,106 @@ static std::string emit(const arm_insn& i) {
             s+="};for(unsigned bank=0;bank<"+lit(count)+";bank++){uint64_t value=0;for(unsigned lane=0;lane<64;lane+="+lit(width)+"){uint64_t element=(input[bank]>>lane)&"+mask+";value|=("+shifted+")<<lane;}c.v["+lit(dest*2)+"+bank*2]=uint32_t(value);c.v["+lit(dest*2+1)+"+bank*2]=uint32_t(value>>32);}}";
             return s;
         }
+        // The remaining integer lane operations. Every form reads its operands into 64-bit words first and computes one
+        // lane r at a time from x (Vn), y (Vm) and z (the previous Vd); X and Y are the lanes as signed or unsigned
+        // values. Saturation records FPSCR.QC.
+        const auto quad_check=[&](unsigned registers){if(banks==2&&(registers&1))throw std::runtime_error("invalid NEON quad group");};
+        const auto value_of=[&](const char* name,unsigned bits,bool is_unsigned){
+            return is_unsigned?"int64_t("+std::string(name)+")":"(int64_t("+std::string(name)+"<<"+lit(64-bits)+")>>"+lit(64-bits)+")";};
+        const auto clamp=[&](unsigned bits,bool is_unsigned){
+            const auto high=std::to_string(is_unsigned?(1ull<<bits)-1:(1ull<<(bits-1))-1)+"ll",low=is_unsigned?std::string("0"):"(-"+high+"-1)";
+            return "if(t>"+high+"){t="+high+";c.fpscr|=0x08000000u;}else if(t<"+low+"){t="+low+";c.fpscr|=0x08000000u;}r=uint64_t(t);";};
+        const auto lane_loop=[&](unsigned bits,const std::string& body){
+            return "{"+pairs("a",n,banks)+pairs("b",m,banks)+pairs("e",d,banks)+
+                "for(unsigned bank=0;bank<"+lit(banks)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(bits)+"){"
+                "const uint64_t x=(a[bank]>>lane)&"+ones(bits)+",y=(b[bank]>>lane)&"+ones(bits)+",z=(e[bank]>>lane)&"+ones(bits)+
+                ";uint64_t r=0;(void)x;(void)y;(void)z;"+body+"out|=(r&"+ones(bits)+")<<lane;}"
+                "c.v["+lit(2*d)+"+2*bank]=uint32_t(out);c.v["+lit(2*d+1)+"+2*bank]=uint32_t(out>>32);}}";};
+        const auto doubling=[&](unsigned bits,bool round){
+            return "int64_t t=("+value_of("x",bits,false)+"*"+value_of("y",bits,false)+(round?"+"+std::to_string(1ull<<(bits-2))+"ll":"")+")>>"+lit(bits-1)+";"+clamp(bits,false);};
+        const uint32_t top_bits=w&(thumb?0xef800000u:0xfe800000u);
+        if(top_bits==(thumb?0xef000000u:0xf2000000u)){
+            const auto X=value_of("x",element,u),Y=value_of("y",element,u);std::string body;
+            if(form==0&&b4&&element==64){
+                body=u?"r=x+y;if(r<x){r=~0ull;c.fpscr|=0x08000000u;}":
+                    "r=x+y;if(int64_t(~(x^y)&(x^r))<0){r=int64_t(x)<0?1ull<<63:~0ull>>1;c.fpscr|=0x08000000u;}";
+            }else if(form==2&&b4&&element==64){
+                body=u?"r=x-y;if(x<y){r=0;c.fpscr|=0x08000000u;}":
+                    "r=x-y;if(int64_t((x^y)&(x^r))<0){r=int64_t(x)<0?1ull<<63:~0ull>>1;c.fpscr|=0x08000000u;}";
+            }else if(element!=64){
+                if((form==0||form==2)&&b4)body="int64_t t="+X+(form?"-":"+")+Y+";"+clamp(element,u);      // VQADD, VQSUB
+                else if((form==0||form==2)&&!b4)body="r=uint64_t(("+X+(form?"-":"+")+Y+")>>1);";            // VHADD, VHSUB
+                else if(form==1&&!b4)body="r=uint64_t(("+X+"+"+Y+"+1)>>1);";                                // VRHADD
+                else if(form==7)body="const int64_t t="+X+"-"+Y+";r=uint64_t(t<0?-t:t)"+(b4?"+z;":";");    // VABD, VABA
+                else if(form==9&&b4&&u&&element==8)body="for(unsigned k=0;k<8;k++)if((y>>k)&1)r^=x<<k;";  // VMUL.P8
+                else if(form==11&&!b4&&element!=8)body=doubling(element,u);                               // VQDMULH, VQRDMULH
+            }
+            if(!body.empty()){quad_check(d|n|m);return lane_loop(element,body);}
+            // VPMAX.F32 and VPMIN.F32 reduce neighbouring lanes of Dn, then of Dm.
+            if(form==15&&u&&!b4&&!(w&(1u<<20))){
+                if(banks==2)throw std::runtime_error("invalid NEON pairwise group");
+                const auto op=lit(w&(1u<<21)?13:14);
+                return "{const uint32_t in[4]={c.v["+lit(2*n)+"],c.v["+lit(2*n+1)+"],c.v["+lit(2*m)+"],c.v["+lit(2*m+1)+"]};uint32_t out[2];"
+                    "for(unsigned j=0;j<2;j++){c.v["+lit(2*d)+"]=in[2*j];c.v["+lit(2*d+1)+"]=in[2*j+1];c.fp_binary("+op+",false,"+lit(2*d)+","+lit(2*d)+","+lit(2*d+1)+");out[j]=c.v["+lit(2*d)+"];}"
+                    "c.v["+lit(2*d)+"]=out[0];c.v["+lit(2*d+1)+"]=out[1];}";
+            }
+        }
+        // VQDMULH and VQRDMULH by a scalar of D0-D7 (16 bits) or D0-D15 (32 bits); the U position holds Q.
+        if(top_bits==(thumb?0xef800000u:0xf2800000u)&&(form==12||form==13)&&(w&0x50)==0x40&&(element==16||element==32)){
+            const unsigned q=u?2:1,scalar=element==16?(w&7)*64+16*(((w>>4)&2)|((w>>3)&1)):(w&15)*64+32*((w>>5)&1);
+            if(q==2&&((d|n)&1))throw std::runtime_error("invalid NEON quad group");
+            const auto body=doubling(element,form==13);
+            return "{"+pairs("a",n,q)+pairs("b",scalar/64,1)+"for(unsigned bank=0;bank<"+lit(q)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(element)+"){"
+                "const uint64_t x=(a[bank]>>lane)&"+ones(element)+",y=(b[0]>>"+lit(scalar%64)+")&"+ones(element)+";uint64_t r=0;"+body+"out|=(r&"+ones(element)+")<<lane;}"
+                "c.v["+lit(2*d)+"+2*bank]=uint32_t(out);c.v["+lit(2*d+1)+"+2*bank]=uint32_t(out>>32);}}";
+        }
+        // Three registers of different lengths.
+        if(top_bits==(thumb?0xef800000u:0xf2800000u)&&!(w&0x50)&&element!=64){
+            const unsigned width=2*element;const auto at="[j*"+lit(width)+"/64]",shift="(j*"+lit(width)+"%64)";
+            if(form==4||form==6){
+                // VADDHN, VRADDHN, VSUBHN and VRSUBHN keep the high half of each modular sum.
+                if((n|m)&1)throw std::runtime_error("invalid odd NEON narrowing source");
+                return "{"+pairs("a",n,2)+pairs("b",m,2)+"uint64_t out=0;for(unsigned j=0;j<"+lit(64/element)+";j++){"
+                    "const uint64_t x=a"+at+">>"+shift+",y=b"+at+">>"+shift+",r=((x"+(form==4?"+":"-")+"y"+(u?"+"+std::to_string(1ull<<(element-1))+"ull":"")+")>>"+lit(element)+")&"+ones(element)+";"
+                    "out|=r<<(j*"+lit(element)+");}c.v["+lit(2*d)+"]=uint32_t(out);c.v["+lit(2*d+1)+"]=uint32_t(out>>32);}";
+            }
+            if(form==5||form==7||form==8||form==10||form==12){
+                // VABAL, VABDL, VMLAL, VMLSL and VMULL.
+                if(d&1)throw std::runtime_error("invalid NEON widening group");
+                const auto X=value_of("x",element,u),Y=value_of("y",element,u);
+                const std::string term=form<8?"uint64_t("+X+"<"+Y+"?"+Y+"-"+X+":"+X+"-"+Y+")":"uint64_t("+X+")*uint64_t("+Y+")";
+                return "{"+pairs("a",n,1)+pairs("b",m,1)+pairs("e",d,2)+"uint64_t out[2]={};for(unsigned j=0;j<"+lit(64/element)+";j++){"
+                    "const uint64_t x=(a[0]>>(j*"+lit(element)+"))&"+ones(element)+",y=(b[0]>>(j*"+lit(element)+"))&"+ones(element)+",z=e"+at+">>"+shift+";(void)z;"
+                    "const uint64_t r="+(form==5||form==8?"z+":form==10?"z-":"")+term+";out"+at+"|=(r&"+ones(width)+")<<"+shift+";}"
+                    "for(unsigned j=0;j<4;j++)c.v["+lit(2*d)+"+j]=uint32_t(out[j/2]>>(j%2*32));}";
+            }
+        }
+        // VSRA, VRSHR, VRSRA, VSRI and VSLI (immediate) in every lane width.
+        if(top_bits==(thumb?0xef800000u:0xf2800000u)&&b4&&immediate>=8&&(form<4||((form==4||form==5)&&u))){
+            const unsigned width=1u<<(31-std::countl_zero(immediate)),shift=form==5?immediate-width:2*width-immediate;
+            quad_check(d|m);std::string body;
+            const auto shifted=shift==64?(u?std::string("0ull"):std::string("(int64_t(y)<0?~0ull:0ull)")):"uint64_t("+(u&&width==64?std::string("y"):value_of("y",width,u))+">>"+lit(shift)+")";
+            if(form<4)body="r="+shifted+(form&2?"+((y>>"+lit(shift-1)+")&1)":"")+(form&1?"+z;":";");
+            else if(form==4)body=shift==width?"r=z;":"r=(y>>"+lit(shift)+")|(z&~("+ones(width)+">>"+lit(shift)+"));";
+            else body="r=(y<<"+lit(shift)+")|(z&((1ull<<"+lit(shift)+")-1));";
+            return lane_loop(width,body);
+        }
+        // VCLZ, VCNT and VMVN (two-register miscellaneous).
+        if((w&0xffb30c10u)==(thumb?0xffb00400u:0xf3b00400u)){
+            const unsigned kind=(w>>7)&7,width=8u<<((w>>18)&3);quad_check(d|m);
+            if(kind==1&&width<64)return lane_loop(width,"r=uint64_t(std::countl_zero(y))-"+lit(64-width)+";");
+            if(kind==2&&width==8)return lane_loop(8,"r=uint64_t(std::popcount(y));");
+            if(kind==3&&width==8)return lane_loop(32,"r=~y;");
+        }
+        // VMOV between a core register and an 8- or 16-bit lane; without either opcode bit the lane has 32 bits.
+        if((w&0x0f000f1fu)==0x0e000b10u&&(i.mode==ARM_A32?(w>>28)!=15:(w>>28)==14)&&(w&0x00400020u)&&(w&0x00900000u)!=0x00800000u){
+            const unsigned rt=(w>>12)&15,lane_d=((w>>16)&15)|((w>>3)&16),low=(w>>5)&3,high=(w>>21)&3;const bool to_core=w&(1u<<20),zero=w&(1u<<23);
+            const unsigned bits=high&2?8:16,offset=bits==8?8*((high&1)*4+low):16*((high&1)*2+(low>>1));
+            if(rt==15||(thumb&&rt==13))throw std::runtime_error("invalid NEON core lane transfer");
+            const auto slot="c.v["+std::to_string(2*lane_d+offset/32)+"]",part=lit(offset%32);const uint32_t mask=(1u<<bits)-1;
+            if(!to_core)return slot+"=("+slot+"&"+lit(~(mask<<(offset%32)))+")|(("+R(rt)+"&"+lit(mask)+")<<"+part+");";
+            return D(rt,zero?"("+slot+">>"+part+")&"+lit(mask):"uint32_t(int32_t("+slot+"<<"+lit(32-bits-offset%32)+")>>"+lit(32-bits)+")");
+        }
         if((i.mode==ARM_T32&&(h&0xfff0)==0xfac0&&(tail&0xf0f0)==0xf050)||
            (i.mode==ARM_A32&&(w>>28)!=15&&(w&0x0ff00ff0u)==0x06600ff0u)){
             unsigned left=i.mode==ARM_T32?h&15:(w>>16)&15,right=w&15,out=(w>>(i.mode==ARM_T32?8:12))&15;
@@ -709,8 +1082,8 @@ static std::string emit(const arm_insn& i) {
             // SMMUL/SMMLA{R}: most significant word of Ra:0 + Rn*Rm, optionally rounded; flags unchanged.
             bool t=i.mode==ARM_T32;unsigned rn=t?h&15:w&15,rm=t?w&15:(w>>8)&15,rd=t?(tail>>8)&15:(w>>16)&15,ra=t?tail>>12:(w>>12)&15;
             if(rn==15||rm==15||rd==15||(t&&(rn==13||rm==13||rd==13||ra==13)))throw std::runtime_error("invalid SMMUL/SMMLA register");
-            std::string sum="(int64_t(int32_t("+R(rn)+"))*int64_t(int32_t("+R(rm)+"))"+(ra==15?"":"+(int64_t(uint64_t("+R(ra)+")<<32))")+((w&(t?16u:32u))?"+0x80000000ll":"")+")";
-            return D(rd,"uint32_t(uint64_t"+sum+">>32)");
+            std::string sum="(uint64_t(int64_t(int32_t("+R(rn)+"))*int64_t(int32_t("+R(rm)+")))"+(ra==15?"":"+(uint64_t("+R(ra)+")<<32)")+((w&(t?16u:32u))?"+0x80000000ull":"")+")";
+            return D(rd,"uint32_t("+sum+">>32)");
         }
         if((i.mode==ARM_T32&&w==0xf3bf8f2fu)||(i.mode==ARM_A32&&w==0xf57ff01fu))return "c.exclusive=false;";
         bool barrier=(i.mode==ARM_T32&&(w&0xffffff00u)==0xf3bf8f00u)||(i.mode==ARM_A32&&(w&0xffffff00u)==0xf57ff000u);
@@ -763,6 +1136,30 @@ static std::string emit(const arm_insn& i) {
             for(unsigned j=0;j<(quad?4u:2u);j++)s+="c.v["+std::to_string(d*2+j)+"]=scalar;";
             return s+"}";
         }
+        const unsigned h=w>>16,tail=w&65535;
+        if((w&0x0fb00000u)==0x0eb00000u&&(i.mode==ARM_A32||(w>>28)==14)&&!(tail&0xf0)&&(((tail>>8)&15)==10||((tail>>8)&15)==11)){
+            unsigned imm=((h&15)<<4)|(tail&15),d=((tail>>12)&15),extra=(h>>6)&1;
+            if(((tail>>8)&15)==10){d=d*2+extra;uint32_t value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);return "c.v["+std::to_string(d)+"]="+lit(value)+";";}
+            d=(d|(extra<<4))*2;uint64_t value=(uint64_t(imm&128)<<56)|((imm&64)?0x3fc0000000000000ull:0x4000000000000000ull)|(uint64_t(imm&63)<<48);
+            return "c.v["+std::to_string(d)+"]="+lit(uint32_t(value))+";c.v["+std::to_string(d+1)+"]="+lit(uint32_t(value>>32))+";";
+        }
+        if((w&0x0fb00000u)==0x0eb00000u&&(i.mode==ARM_A32||(w>>28)==14)&&((tail>>8)&14)==10){
+            unsigned opc=h&15,dp=(tail>>8)&1,d=(tail>>12)&15,D=(h>>6)&1,vm=tail&15,M=(tail>>5)&1;
+            // VCVTB and VCVTT.F32.F16 read the low or high half of Sm.
+            if(opc==2&&!dp&&(tail&64))return "c.neon_convert("+lit(tail&128?6:5)+","+lit(d*2+D)+","+lit(vm*2+M)+");";
+            if(opc==8&&(tail&64))return "c.fp_from_int("+lit(dp)+","+((tail&128)?"false":"true")+","+lit(dp?(d|(D<<4)):(d*2+D))+","+lit(vm*2+M)+");";
+            if(opc>=10&&(opc&2)&&(tail&64)&&(tail&128)){
+                // VCVT between F32 and 32-bit fixed point, in place. From fixed point rounds to nearest whatever
+                // FPSCR selects and the scale is exact; to fixed point truncates the scaled value and saturates.
+                if(dp)throw std::runtime_error("double precision fixed-point conversion unsupported");
+                const unsigned reg=d*2+D,fraction=32-(vm*2+M);const auto value="c.v["+lit(reg)+"]",scale=lit(fraction<<23);
+                if(!(opc&4))return "c.neon_convert("+lit(opc&1)+","+lit(reg)+","+lit(reg)+");if("+value+")"+value+"-="+scale+";";
+                return "{const uint32_t e=("+value+">>23)&255u;if(e&&e!=255u)"+value+"=e+"+lit(fraction)+">=255u?("+value+"&0x80000000u)|0x7f7fffffu:"+value+"+"+scale+";"
+                    "c.fp_to_int(false,"+(opc&1?"true":"false")+",true,"+lit(reg)+","+lit(reg)+");}";
+            }
+            if((opc==12||opc==13)&&(tail&64))return "c.fp_to_int("+lit(dp)+","+(opc==12?"true":"false")+","+((tail&128)?"true":"false")+","+lit(d*2+D)+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
+            if(opc==7&&(tail&0xc0)==0xc0)return "c.fp_convert("+std::string(dp?"false":"true")+","+lit(dp?(d*2+D):(d|(D<<4)))+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
+        }
         if((w&0x0fe00fd0u)==0x0c400b10u){
             unsigned d=((w&15)|(((w>>5)&1)<<4))*2,rt=(w>>12)&15,rt2=(w>>16)&15;bool to_core=w&(1u<<20);
             if(rt==15||rt2==15||(to_core&&rt==rt2))throw std::runtime_error("invalid VFP double/core transfer");
@@ -789,8 +1186,15 @@ static std::string emit(const arm_insn& i) {
         if(i.op==OP_SBFX&&i.bf_width<32)value="uint32_t(int32_t("+value+"<<"+lit(32-i.bf_width)+")>>"+lit(32-i.bf_width)+")";
         return D(i.rd,value);
     }
-    if(i.mode==ARM_A32)return emit_arm(i);
+    const bool arithmetic=(i.op>=OP_VADD&&i.op<=OP_VMOV)||i.op==OP_VCMP||(i.op>=OP_VMLA&&i.op<=OP_VNMUL);
+    // Bit 4 marks a core register transfer; the decoder does not look at it.
+    if(arithmetic&&(i.raw&16))throw std::runtime_error("unsupported VFP core transfer");
+    if(i.mode==ARM_A32&&!arithmetic&&i.op!=OP_VLDR&&i.op!=OP_VSTR&&i.op!=OP_VMOV_TO_C&&i.op!=OP_VMOV_TO_V)return emit_arm(i);
     auto flags=i.sets_flags?"flags":"false";
+    if(i.width==2&&(i.raw&0xffc0)==0xba40){
+        auto source=R((i.raw>>3)&7);
+        return D(i.raw&7,"(("+source+"&0x00ff00ffu)<<8)|(("+source+">>8)&0x00ff00ffu)");
+    }
     if(i.width==2&&(i.raw&0xf000)==0xc000){
         unsigned base=(i.raw>>8)&7,list=i.raw&255,at=0;bool load=i.raw&0x800;
         auto s="{uint32_t a="+R(base)+";";
@@ -815,8 +1219,8 @@ static std::string emit(const arm_insn& i) {
             return "if(c.cond("+lit(condition)+"))r[15]="+lit((i.addr+4+delta)|1)+";";
         }
         if((h&0xfe00)==0xea00&&((h>>5)&15)==3){
-            unsigned kind=(tail>>4)&3,amount=((tail>>12)&7)*4+((tail>>6)&3),base=h&15,target=(tail>>8)&15;
-            auto b="c.shift("+R(tail&15)+","+lit(kind)+","+lit(!amount&&(kind==1||kind==2)?32:amount)+","+((h&16)?"true":"false")+")";
+            const unsigned base=h&15,target=(tail>>8)&15;
+            auto b=operand(i,(h&16)?"true":"false");
             auto s=D(target,(base==15?"~("+b+")":"("+R(base)+"|~("+b+"))"));
             if(h&16)s+="c.nz("+R(target)+");";return s;
         }
@@ -825,6 +1229,8 @@ static std::string emit(const arm_insn& i) {
         // Thumb PLD [Rn, Rm, LSL #imm2]. Rn=PC selects the literal form.
         if((h&0xfff0)==0xf810&&(h&15)!=15&&(tail&0xffc0)==0xf000&&
            (tail&15)!=13&&(tail&15)!=15)return "";
+        // Thumb PLD [Rn, #-imm8].
+        if((h&0xfff0)==0xf810&&(h&15)!=15&&(tail&0xff00)==0xfc00)return "";
         if((h&0xfe00)==0xf800&&(!(h&256)||(h&16))){
             unsigned size=(h>>5)&3,base=h&15,target=tail>>12;bool load=h&16,sign=h&256,pre=true,wb=false,up=true;
             if(size>2||(!load&&target==15)||(target==15&&size!=2))throw std::runtime_error("unsupported load/store or hint form");
@@ -850,6 +1256,13 @@ static std::string emit(const arm_insn& i) {
         if((h&0xfff0)==0xfaa0&&(tail&0xf0f0)==0xf080){
             auto out=(tail>>8)&15,left=h&15,right=tail&15;
             return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t mask=255u<<(j*8);v|=((c.cpsr&(1u<<(16+j)))?a:b)&mask;}"+D(out,"v")+"}";
+        }
+        if((h&0xfff0)==0xfa90&&((tail&0xf0f0)==0xf080||(tail&0xf0f0)==0xf090)){
+            // REV and REV16. Rm is encoded twice.
+            const unsigned source=tail&15,target=(tail>>8)&15;
+            if((h&15)!=source||source==13||source==15||target==13||target==15)throw std::runtime_error("unpredictable Thumb byte reversal");
+            auto halves="(("+R(source)+"&0x00ff00ffu)<<8)|(("+R(source)+">>8)&0x00ff00ffu)";
+            return D(target,tail&16?halves:"std::rotr("+halves+",16)");
         }
         if((h&0xfff0)==0xfab0&&(tail&0xf0f0)==0xf080)
             return D((tail>>8)&15,"uint32_t(std::countl_zero("+R(tail&15)+"))");
@@ -881,43 +1294,7 @@ static std::string emit(const arm_insn& i) {
             auto out=(tail>>8)&15,source=h&15,amount=tail&15,kind=(h>>5)&3;
             return D(out,"c.shift("+R(source)+","+lit(kind)+","+R(amount)+"&255u,"+((h&16)?"true":"false")+")")+((h&16)?"c.nz("+R(out)+");":"");
         }
-        if((i.raw&0xefb80090u)==0xef800010u){
-            unsigned first=(((i.raw>>12)&15)|(((i.raw>>22)&1)<<4))*2,words=(i.raw&64)?4:2;
-            if(first+words>64||(words==4&&(first&3)))throw std::runtime_error("invalid NEON register group");
-            unsigned imm=(((i.raw>>28)&1)<<7)|(((i.raw>>16)&7)<<4)|(i.raw&15),cmode=(i.raw>>8)&15,op=(i.raw>>5)&1;
-            uint32_t value=0;uint64_t wide=0;
-            if(cmode<8&&!(cmode&1)){value=imm<<((cmode/2)*8);if(op)value=~value;}
-            else if((cmode==8||cmode==10)&&!op){value=imm<<((cmode-8)*4);value|=value<<16;}
-            else if(cmode==12&&!op)value=(imm<<8)|255;
-            else if(cmode==13&&!op)value=(imm<<16)|65535;
-            else if(cmode==14&&!op)value=imm*0x01010101u;
-            else if(cmode==14&&op){for(unsigned j=0;j<8;j++)if(imm&(1u<<j))wide|=uint64_t(255)<<(j*8);}
-            else if(cmode==15&&!op)value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);
-            else throw std::runtime_error("NEON modified-immediate operation unsupported");
-            if(cmode!=14||!op)wide=(uint64_t(value)<<32)|value;
-            std::string s;for(unsigned j=0;j<words;j++)s+="c.v["+std::to_string(first+j)+"]="+lit(uint32_t(wide>>((j%2)*32)))+";";return s;
-        }
-        if((h&0xffb0)==0xeeb0&&!(tail&0xf0)&&(((tail>>8)&15)==10||((tail>>8)&15)==11)){
-            unsigned imm=((h&15)<<4)|(tail&15),d=((tail>>12)&15),extra=(h>>6)&1;
-            if(((tail>>8)&15)==10){d=d*2+extra;uint32_t value=((imm&128)<<24)|((imm&64)?0x3e000000u:0x40000000u)|((imm&63)<<19);return "c.v["+std::to_string(d)+"]="+lit(value)+";";}
-            d=(d|(extra<<4))*2;uint64_t value=(uint64_t(imm&128)<<56)|((imm&64)?0x3fc0000000000000ull:0x4000000000000000ull)|(uint64_t(imm&63)<<48);
-            return "c.v["+std::to_string(d)+"]="+lit(uint32_t(value))+";c.v["+std::to_string(d+1)+"]="+lit(uint32_t(value>>32))+";";
-        }
-        if((h&0xffb0)==0xeeb0&&((tail>>8)&14)==10){
-            unsigned opc=h&15,dp=(tail>>8)&1,d=(tail>>12)&15,D=(h>>6)&1,vm=tail&15,M=(tail>>5)&1;
-            if(opc==8&&(tail&64))return "c.fp_from_int("+lit(dp)+","+((tail&128)?"false":"true")+","+lit(dp?(d|(D<<4)):(d*2+D))+","+lit(vm*2+M)+");";
-            if((opc==12||opc==13)&&(tail&64))return "c.fp_to_int("+lit(dp)+","+(opc==12?"true":"false")+","+((tail&128)?"true":"false")+","+lit(d*2+D)+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
-            if(opc==7&&(tail&0xc0)==0xc0)return "c.fp_convert("+std::string(dp?"false":"true")+","+lit(dp?(d*2+D):(d|(D<<4)))+","+lit(dp?(vm|(M<<4)):(vm*2+M))+");";
-        }
-        if((i.raw&0xff800000u)==0xf9000000u){
-            unsigned type=(i.raw>>8)&15,count=type==7?1:type==10?2:type==6?3:type==2?4:0;
-            unsigned first=(((i.raw>>12)&15)|(((i.raw>>22)&1)<<4))*2,base=h&15,offset=tail&15;
-            bool load=i.raw&(1u<<21);
-            if(!count||base==15||first+count*2>64)throw std::runtime_error("unsupported NEON structure transfer");
-            auto s="{uint32_t a="+R(base)+";";
-            for(unsigned j=0;j<count*2;j++)s+=load?"c.v["+std::to_string(first+j)+"]=m.read(a+"+lit(j*4)+",4);":"m.write(a+"+lit(j*4)+",c.v["+std::to_string(first+j)+"],4);";
-            if(offset!=15)s+=D(base,"a+"+(offset==13?lit(count*8):R(offset)));return s+"}";
-        }
+        if((i.raw&0xff800000u)==0xf9000000u)throw std::runtime_error("unsupported Thumb signed load");
         if(form==0xe880||form==0xe890||form==0xe900||form==0xe910){
             bool load=h&16,down=h&256,wb=h&32;unsigned base=h&15,list=i.raw&65535,n=std::popcount(list),at=0;
             if(base==15||n<2||(load&&wb&&(list&(1u<<base))))throw std::runtime_error("unpredictable Thumb block transfer");
@@ -929,15 +1306,16 @@ static std::string emit(const arm_insn& i) {
         }
     }
     auto mem=[&]() {
-        auto a=i.rn==15?lit((i.addr+4)&~3u):R(i.rn);
+        auto a=i.rn==15&&i.mode==ARM_T32?lit((i.addr+4)&~3u):R(i.rn);
         if(i.has_imm) a+=" "+std::string(i.mem_add?"+":"-")+" "+lit(i.imm);
         else if(i.rm>=0) a+=" "+std::string(i.mem_add?"+":"-")+" ("+R(i.rm)+" << "+lit(i.shift_amt)+")";
         return a;
     };
     switch(i.op) {
-    case OP_MOV:return D(i.rd,operand(i))+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    case OP_MOV:return D(i.rd,operand(i,flags))+(i.sets_flags?"if(flags){"+logical_flags(i,R(i.rd))+"}":"");
     case OP_MOVT:return D(i.rd,"("+R(i.rd)+"&65535u)|"+lit(i.imm<<16));
-    case OP_MVN:return D(i.rd,"~("+operand(i)+")")+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+    case OP_MVN: // The pinned decoder also reports ORN as MVN; only ORN keeps Rn.
+        return D(i.rd,(i.width==4&&i.rn>=0&&i.rn<15?R(i.rn)+"|":"")+"~("+operand(i,flags)+")")+(i.sets_flags?"if(flags){"+logical_flags(i,R(i.rd))+"}":"");
     case OP_ADD:case OP_SUB:case OP_ADC:case OP_SBC:case OP_CMP:case OP_CMN: {
         // ARMv7 Thumb ADDW/SUBW (T4/T2 forms 0xf200/0xf2a0) with Rn = PC are ADR T3/T2: the base is Align(PC,4). The
         // decoder reports them as ADD/SUB of r15, whose ordinary read is the unaligned PC.
@@ -958,9 +1336,9 @@ static std::string emit(const arm_insn& i) {
         // The upstream decoder labels Thumb TEQ as TST; preserve XOR semantics.
         bool teq=i.op==OP_TST&&i.width==4&&((i.raw>>21)&15)==4;
         auto op=i.op==OP_ORR?"|":(i.op==OP_EOR||teq)?"^":"&";
-        auto b=operand(i);if(i.op==OP_BIC)b="~("+b+")";
+        auto b=operand(i,i.op==OP_TST?"true":flags);if(i.op==OP_BIC)b="~("+b+")";
         auto expr="("+R(i.rn)+op+b+")";
-        return i.op==OP_TST ? "c.nz("+expr+");":D(i.rd,expr)+(i.sets_flags?"if(flags)c.nz("+R(i.rd)+");":"");
+        return i.op==OP_TST ? logical_flags(i,expr):D(i.rd,expr)+(i.sets_flags?"if(flags){"+logical_flags(i,R(i.rd))+"}":"");
     }
     case OP_LSL:case OP_LSR:case OP_ASR:case OP_ROR: {
         unsigned kind=i.op==OP_LSL?0:i.op==OP_LSR?1:i.op==OP_ASR?2:3;
@@ -1026,7 +1404,8 @@ static std::string emit(const arm_insn& i) {
         unsigned op=i.op==OP_VADD?0:i.op==OP_VSUB?1:i.op==OP_VMUL?2:i.op==OP_VDIV?3:i.op==OP_VSQRT?4:i.op==OP_VMLA?5:i.op==OP_VMLS?6:7;
         return "c.fp_binary("+lit(op)+","+lit(i.vfp_dp)+","+lit(i.vd)+","+lit(i.op==OP_VSQRT?i.vm:i.vn)+","+lit(i.vm)+");";
     }
-    case OP_VCMP:return "c.fp_compare("+lit(i.vfp_dp)+","+lit(i.vd)+","+std::to_string(i.vm)+");";
+    case OP_VCMP: // bit 7 selects VCMPE, which signals quiet NaNs too
+        return "c.fp_compare("+lit(i.vfp_dp)+","+lit(i.vd)+","+std::to_string(!(i.raw&0x80)?i.vm:i.vm<0?-2:i.vm+64)+");";
     case OP_VABS:case OP_VNEG:{
         unsigned from=i.vm*(i.vfp_dp?2:1),to=i.vd*(i.vfp_dp?2:1);std::string s;
         if(i.vfp_dp)s+="c.v["+std::to_string(to)+"]=c.v["+std::to_string(from)+"];";
@@ -1381,7 +1760,22 @@ int main(int argc,char** argv) {
         }
         if(std::string(argv[3])=="--scan"){if(argc<7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<reached.sites<<"\n";return 0;}
         std::ofstream main_out(argv[3]);if(!main_out)throw std::runtime_error("cannot create AOT output");
-        main_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";
+        const std::string prologue="#include <psvn/native.hpp>\nusing namespace psvn;\n";
+        main_out<<prologue;
+        const auto prepared=[&](uint32_t pc,arm_insn& i){
+            const uint32_t at=(pc&~1u)-base;const auto mode=pc&1?ARM_T32:ARM_A32;
+            return at<bytes.size()&&(mode==ARM_T32||!(at&3))&&(argc<6||reached.decoded(pc-base))&&decode_instruction(bytes,base,pc&~1u,mode,i);
+        };
+        // ITSTATE is non-zero only at the one to four instructions after an IT, so every other site drops the check.
+        std::vector<bool> conditional(bytes.size());
+        for(size_t off=0;off<bytes.size();off+=2){
+            arm_insn i;if(!prepared(uint32_t(base+off)|1u,i)||i.op!=OP_IT||!i.it_mask)continue;
+            uint32_t pc=uint32_t(base+off+i.width)|1u;
+            for(unsigned left=4-unsigned(std::countr_zero(unsigned(i.it_mask)));left;left--){
+                arm_insn next;if(!prepared(pc,next))break;
+                conditional[(pc&~1u)-base]=true;pc+=next.width;
+            }
+        }
         bool split=bytes.size()>262144;std::ofstream part_out;
         unsigned translated=0,traps=0;
         for(unsigned chunk=0;chunk*1024<bytes.size();chunk++) {
@@ -1389,35 +1783,91 @@ int main(int argc,char** argv) {
             if(split){
                 if(chunk%256==0){if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
                     auto path=std::filesystem::path(argv[3]);path.replace_filename(path.stem().string()+"_part"+std::to_string(chunk/256)+".cpp");
-                    part_out.open(path);if(!part_out)throw std::runtime_error("cannot create AOT part");part_out<<"#include <psvn/runtime.hpp>\nusing namespace psvn;\n";}
-                main_out<<"void "<<name<<"(Machine&,Cpu&);\n";
+                    part_out.open(path);if(!part_out)throw std::runtime_error("cannot create AOT part");part_out<<prologue;}
+                main_out<<"void "<<name<<"(NativeMachine&,Cpu&,uint64_t);\n";
             }
             auto& out=split?part_out:main_out;
-            out<<(split?"void ":"static void ")<<name<<"(Machine&m,Cpu&c){auto&r=c.r;switch(r[15]){\n";
-            for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(auto mode:{ARM_T32,ARM_A32}) {
-                if(mode==ARM_A32&&(off&3))continue;
-                if(argc>=6&&!reached.decoded(((base+off)|(mode==ARM_T32?1u:0u))-base))continue;
-                arm_insn i;
-                if(!decode_instruction(bytes,base,base+off,mode,i))continue;
-                out<<"case "<<lit((base+off)|(mode==ARM_T32?1:0))<<": {";
-                out<<"auto oldit=c.it;bool flags="<<(mode==ARM_T32&&i.width==2?"oldit==0":"true")<<";";
-                out<<"r[15]="<<lit((i.addr+i.width)|(mode==ARM_T32?1:0))<<";";
-                if(mode==ARM_T32)out<<"if(oldit)c.it=(oldit&7)?((oldit&224)|((oldit<<1)&31)):0;";
-                out<<"if("<<(mode==ARM_T32?"!oldit||c.cond(oldit>>4)":(i.raw>>28)==15?"true":"c.cond("+lit(i.raw>>28)+")")<<"){";
-                try {out<<emit(i);translated++;}
-                catch(const std::runtime_error&){out<<"m.fault("<<lit(i.addr|(mode==ARM_T32?1:0))<<","<<lit(i.raw)<<",\"untranslated ARM/Thumb instruction\");";traps++;}
-                out<<"}break;}\n";
+            struct Site {uint32_t pc;arm_insn insn;uint32_t next=0;std::string body{};bool leaves=false,conditional=false,always=true;};
+            std::vector<Site> sites;std::map<uint32_t,size_t> present;
+            for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(uint32_t thumb:{1u,0u}){
+                arm_insn i;if(!prepared((base+off)|thumb,i))continue;
+                Site site{(base+off)|thumb,i};site.next=(i.addr+i.width)|thumb;
+                site.conditional=thumb&&conditional[off];site.always=thumb?!site.conditional:(i.raw>>28)>=14;
+                try{site.body=emit(i);translated++;}
+                catch(const std::runtime_error&){site.body="c.instructions=end-left;m.fault("+lit(site.pc)+","+lit(i.raw)+",\"untranslated ARM/Thumb instruction\");";traps++;}
+                site.leaves=site.body.find("r[15]=")!=std::string::npos;
+                present.emplace(site.pc,sites.size());sites.push_back(std::move(site));
+            }
+            // A block runs until it leaves its 1 KiB of code or completes instruction number `end`. Straight-line code
+            // and direct branches inside the block continue in place. `left` counts down in a register; c.instructions
+            // is written on return, so a stop inside a block reports the count of the block's entry. r[15] is current
+            // whenever something outside the block can see it: before a call and on return.
+            out<<(split?"void ":"static void ")<<name<<"(NativeMachine&m,Cpu&c,uint64_t end){auto&r=c.r;uint64_t left=end-c.instructions;switch(r[15]){\n";
+            const auto label=[&](uint32_t pc){return "L"+std::to_string(pc);};
+            static const std::string leave="{c.instructions=end-left;return;}";
+            // Only arithmetic on registers and flags: nothing in it can stop, call out or look at the PC.
+            const auto plain=[](const std::string& body){
+                static const std::set<std::string> known{"if","uint8_t","uint16_t","uint32_t","uint64_t","int8_t","int16_t","int32_t","int64_t","add","shift","nz","cond"};
+                for(size_t at=body.find('(');at!=std::string::npos;at=body.find('(',at+1)){
+                    size_t from=at;while(from&&(std::isalnum(static_cast<unsigned char>(body[from-1]))||body[from-1]=='_'))from--;
+                    if(from!=at&&!known.contains(body.substr(from,at-from)))return false;
+                }
+                return body.find("r[15]")==std::string::npos&&body.find("m.")==std::string::npos&&body.find("throw")==std::string::npos;
+            };
+            // Whether the straight-line code after `site` replaces N, Z, C and V before anything can read them.
+            const auto flags_dead=[&](const Site& site){
+                const Site* at=&site;
+                for(unsigned steps=0;steps<16;steps++){
+                    const auto found=present.find(at->next);if(found==present.end())return false;
+                    at=&sites[found->second];const auto& body=at->body;
+                    if(!at->always||at->conditional||at->leaves||body.find("cpsr")!=std::string::npos||body.find("cond(")!=std::string::npos||
+                       body.find("fault")!=std::string::npos||body.find("c.it")!=std::string::npos)return false;
+                    if(body.find("c.add(")!=std::string::npos&&(body.find(",flags)")!=std::string::npos||body.find(",true)")!=std::string::npos)&&
+                       body.find("c.shift(")==std::string::npos)return true;
+                }
+                return false;
+            };
+            for(size_t s=0;s<sites.size();s++){
+                auto& site=sites[s];const auto& i=site.insn;const uint32_t pc=site.pc,next=site.next;
+                const bool thumb=pc&1,it=site.conditional,leaves=site.leaves,always=site.always;
+                std::string body=site.body;
+                std::set<uint32_t> targets;
+                static const std::string assign="r[15]=";
+                for(size_t at=body.find(assign);at!=std::string::npos;at=body.find(assign,at+1)){
+                    const size_t first=at+assign.size(),last=body.find_first_not_of("0123456789",first);
+                    if(last!=first&&body.compare(last,2,"u;")==0)targets.insert(uint32_t(std::stoul(body.substr(first,last-first))));
+                }
+                if(it&&leaves)body+="if(c.it)m.fault("+lit(pc)+","+lit(i.raw)+",\"branch before the end of an IT block\");";
+                const bool hidden=present.contains(next)&&plain(body);
+                out<<"case "<<lit(pc)<<":"<<label(pc)<<":{";
+                if(body.find("flags")!=std::string::npos)out<<"const bool flags="<<(it&&i.width==2?"c.it==0":!it&&always&&flags_dead(site)?"false":"true")<<";";
+                if(it)out<<"const auto oldit=c.it;";
+                if(!hidden)out<<"r[15]="<<lit(next)<<";";
+                if(it)out<<"if(oldit)c.it=(oldit&7)?((oldit&224)|((oldit<<1)&31)):0;";
+                if(!always)out<<"if("<<(thumb?"!oldit||c.cond(oldit>>4)":"c.cond("+lit(i.raw>>28)+")")<<")";
+                out<<"{"<<body<<"}}if(!--left){"<<(hidden?"r[15]="+lit(next)+";":"")<<"c.instructions=end;return;}";
+                for(auto target:targets)if(present.contains(target))out<<"if(r[15]=="<<lit(target)<<")goto "<<label(target)<<";";
+                if(leaves&&always&&body.find("if(")==std::string::npos)out<<leave;
+                else{
+                    if(leaves)out<<"if(r[15]!="<<lit(next)<<")"<<leave;
+                    if(!present.contains(next))out<<leave;
+                    else if(s+1==sites.size()||sites[s+1].pc!=next)out<<"goto "<<label(next)<<";";
+                }
+                out<<"\n";
             }
             out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}}\n";
         }
         if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
         auto& out=main_out;
-        out<<"void "<<symbol<<"(Machine&m,Cpu&c,unsigned budget){for(unsigned n=0;n<budget&&m.running;n++){";
-        out<<"if(m.service(c))return;auto pc=c.r[15]&~1u;if(pc<"<<lit(base)<<"||pc>="<<lit(base+uint32_t(bytes.size()))<<")";
+        out<<"void "<<symbol<<"(Machine&machine,Cpu&c,unsigned budget){auto&m=native_machine(machine);const uint64_t end=c.instructions+budget;while(c.instructions<end&&m.running){";
+        out<<"const uint32_t pc=c.r[15]&~1u,block=(pc-"<<lit(base)<<")/1024u;const bool inside=pc-"<<lit(base)<<"<"<<lit(uint32_t(bytes.size()))<<";";
+        // Outside this module the PC may still be a service; its single page then stands for the block.
+        out<<"const uint32_t first=inside?"<<lit(base)<<"+block*1024u:pc,last=inside?first+1023u:pc;";
+        out<<"const uint64_t stop=m.enter(c,first,last,end);if(!stop)return;if(!inside)";
         out<<(argc>=5?"return;":"m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");");
-        out<<"switch((pc-"<<lit(base)<<")/1024u){";
-        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":"<<symbol<<"_part"<<k<<"(m,c);break;";
-        out<<"}c.instructions++;}}\n";
+        out<<"switch(block){";
+        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":"<<symbol<<"_part"<<k<<"(m,c,stop);break;";
+        out<<"}}}\n";
         if(!out)throw std::runtime_error("AOT output write failed");
         std::cout<<"native sites="<<translated<<" explicit unsupported sites="<<traps<<"\n";
         return 0;

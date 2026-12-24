@@ -26,15 +26,16 @@ uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
         const uint32_t type=(format>>4)&15u;
         // libgxm 3.74 0x8101c560: F16 converts each value with VCVTB.F16.F32 under the
         // caller's FPSCR. One component keeps a 32-bit slot per value (low half,
-        // 0x8101c580); four components pack halves tightly (0x8101d9cc).
-        if(type==1&&(components==1||components==4)){
+        // 0x8101c580); two use the first word of each two-word element (0x8101cb8c); three
+        // skip every fourth half (0x8101d7fc); four pack halves tightly (0x8101d9cc).
+        if(type==1&&components>=1&&components<=4){
             if(!count)return 0;
-            const uint32_t stride=components==1?4:2;
-            const uint64_t first=p+4*uint64_t(index)+uint64_t(stride)*offset,end=first+uint64_t(count-1)*stride+2;
+            auto half=[&](uint64_t k){return p+4*uint64_t(index)+2*(components==1?2*k:components==2?k+(k&~1ull):components==3?k+k/3:k);};
+            const uint64_t first=half(offset),end=half(uint64_t(offset)+count-1)+2;
             if(end>0x100000000ull||uint64_t(source)+4ull*count>0x100000000ull)fail("GXM uniform address overflow");
             if(uint64_t(source)<end&&first<uint64_t(source)+4ull*count)fail("overlapping GXM uniform source and destination");
             m.ptr(source,4*count);m.ptr(uint32_t(first),uint32_t(end-first),true);
-            for(uint32_t i=0;i<count;i++)m.write(uint32_t(first)+stride*i,c.fp_to_half(m.read(source+4*i,4)),2);
+            for(uint32_t i=0;i<count;i++)m.write(uint32_t(half(uint64_t(offset)+i)),c.fp_to_half(m.read(source+4*i,4)),2);
             return 0;
         }
         // libgxm 3.74 0x8101d694: F32 vec3 elements occupy four words, so flat value k

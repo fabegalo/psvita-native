@@ -1,10 +1,13 @@
 """Offline USSE lowering contracts that stop before any C++ is generated."""
 from pathlib import Path
+import re
+import struct
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_shader_fixture as fx
+import spirv
 import usse
 
 PHASE = fx.PHASE
@@ -20,6 +23,35 @@ def sample(dest, drc=0, f16_coordinates=False):
 def fragment(words):
     data = fx.fixture(0x181001, 2, 6, 0, words)
     return fx.tables(data, 2, units=2, containers=[(14, 0, 0, 2), (19, 0, 2, 4)])
+
+
+class VulkanForm(unittest.TestCase):
+    """The SPIR-V form of the same lowered program (D49)."""
+
+    def program(self, words):
+        data = fragment(words)
+        return spirv.program(data, *usse.primary_program(data))
+
+    def test_program_expands_to_a_spirv_module(self):
+        use = fx.vnmad(False, (2, 0), (0, 0), (0, 0), 0b1111)
+        packed = self.program([PHASE, sample(0), WDF, use])
+        words = struct.unpack(f'<{len(spirv.expand(packed)) // 4}I', spirv.expand(packed))
+        self.assertEqual(words[0], 0x07230203)
+        opcodes, at = [], 5
+        while at < len(words):
+            self.assertGreater(words[at] >> 16, 0)
+            opcodes.append(words[at] & 0xffff)
+            at += words[at] >> 16
+        self.assertEqual(at, len(words))
+        self.assertEqual((opcodes.count(15), opcodes.count(54), opcodes.count(56)), (1, 1, 1))  # entry point, one function
+        self.assertIn(87, opcodes)  # OpImageSampleImplicitLod
+        self.assertEqual(packed, self.program([PHASE, sample(0), WDF, use]))
+
+    def test_unknown_operations_have_no_vulkan_form(self):
+        data = fragment([PHASE, sample(0), WDF])
+        registers, lines = usse.primary_program(data)
+        with self.assertRaises(spirv.Unsupported):
+            spirv.program(data, registers, [*lines, 'pa[0]=psvn::usse_not_an_operation(pa[1]);'])
 
 
 class SampleWaits(unittest.TestCase):
@@ -43,7 +75,10 @@ class SampleWaits(unittest.TestCase):
         replaced = sample(0) & ~(1 << 48 | 3 << 28) | 2 << 40 | 124
         internal = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 1, op=1)
         _, source = usse.generate(fragment([PHASE, internal, replaced, WDF]))
-        self.assertIn('psvn::usse_sample_2d(0,pa[0],pa[1])', source)
+        self.assertIn('psvn::usse_sample_2d_replaced(0,pa[0],pa[1],fi[0])', source)
+        self.assertIn('usse_sample_2d_replaced(unsigned,uint32_t,uint32_t,uint32_t);}', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'replaced LOD with F16 coordinates'):
+            usse.generate(fragment([PHASE, internal, replaced | 1 << 35, WDF]))
         with self.assertRaisesRegex(usse.ShaderError, 'reads undefined internal register i0.x'):
             usse.generate(fragment([PHASE, replaced, WDF]))
 
@@ -87,15 +122,23 @@ class EndFlag(unittest.TestCase):
 
         source = program([internal, mad, cover])
         self.assertIn('pa[1]=(pa[1]&0xffff0000u)|v2', source)
-        self.assertIn(',0});', source)
+        self.assertIn(',0,vulkan});', source)
+        # The XYYZ swizzle of a pair at the end of the register file: only W reads past it.
+        past = fx.vmad2((2, 0), (1, 0), (3, 1), (2, 1), 0b0101, (4, 5, 4), d=1)
+        def generate(secondary, words):
+            return usse.generate(fx.fixture(0x180001, 4, secondary, 0, [PHASE, *words]))[1]
+        self.assertIn('pa[1]=(pa[1]&0xffff0000u)|v2', generate(3, [past, cover]))
+        # Color lanes that read past the file stay undefined, which the draw refuses.
+        self.assertRegex(generate(2, [past, cover]), r',3,vulkan\}\);')
         # A fragment result may keep the lane undefined: the draw checks the color mask.
-        self.assertIn(',8});', program([internal, mad]))
+        self.assertIn(',8,vulkan});', program([internal, mad]))
+        # A lane computed from an undefined one is undefined too; an F32 result of it stops.
+        self.assertIn(',8,vulkan});', program([internal, mad, read]))
         with self.assertRaisesRegex(usse.ShaderError, r'reads pa\[1\], computed from an undefined'):
-            program([internal, mad, read])
-        # Any other register left undefined at the end stops.
+            program([internal, mad, fx.vnmad(True, (0, 60), (2, 0), (2, 0), 0b0010, op=1)])
+        # Other registers do not outlive a fragment program.
         temp = fx.vmad2((0, 0), (1, 0), (3, 0), (0, 60), 0b0101, d=1)
-        with self.assertRaisesRegex(usse.ShaderError, 'ends with a half computed from an undefined'):
-            program([internal, temp])
+        self.assertIn(',0,vulkan});', program([internal, temp]))
 
     def test_vbw_end_flag_only_on_the_last_instruction(self):
         move = fx.vbw(2, (1, 0), (2, 0), 0, op2=1) | 1 << 50
@@ -129,6 +172,42 @@ class ProgramFlags(unittest.TestCase):
             usse.generate(fx.fixture(0x181003, 4, 0, 0, [phase, 0x40800d7ea0198002]))
 
 
+class NativeColor(unittest.TestCase):
+    # Paf's drop shadow: the constant color with a computed alpha, over the stored pixel.
+    COLOR = 0x91817000e0200180   # SOP2M R1.xyz = SA3
+    ALPHA = 0x40810a20a0240000   # VPCK R1.w = U8(PA0.x)
+    OVER = 0x80808add10000080    # SOP2 O0 = R1 over O0
+
+    def program(self, words, flags=0x1820c1):
+        data = bytearray(fx.fixture(flags, 2, 4, 0, [PHASE, *words]))
+        varying = 0x2c + int.from_bytes(data[0x2c:0x30], 'little')
+        data[varying + 10:varying + 12] = 7, 4
+        return bytes(data)
+
+    def test_programs_read_and_replace_the_stored_color(self):
+        registers, _ = usse.primary_program(self.program([self.COLOR, self.ALPHA, self.OVER]))
+        self.assertEqual(registers[2:], (1, 0))
+        _, source = usse.generate(self.program([self.COLOR, self.ALPHA, self.OVER]))
+        self.assertIn('r[1]=(r[1]&0xff000000u)|(psvn::usse_sop2<0,0,0,0,10>(v0,v1)&0x00ffffffu);', source)
+        self.assertIn('v0=psvn::usse_unorm8(psvn::usse_f16(uint16_t((pa[0]&0xffffu))));', source)
+        self.assertIn('const uint32_t v1=out[0];', source)
+        self.assertIn('out[0]=psvn::usse_sop2<3,3,0,1,28>(v0,v1);', source)
+
+    def test_byte_lanes_are_unreadable_until_written(self):
+        for words in ([self.COLOR, self.OVER], [self.ALPHA, self.OVER]):
+            with self.assertRaisesRegex(usse.ShaderError, 'undefined register'):
+                usse.generate(self.program(words))
+        with self.assertRaisesRegex(usse.ShaderError, 'other than single sums'):
+            usse.generate(self.program([self.COLOR, self.ALPHA, self.OVER | 1 << 18]))
+
+    def test_native_color_needs_its_color_input_and_a_u8x4_result(self):
+        for flags in (0x182041, 0x1800c1, 0x1822c1):
+            with self.assertRaisesRegex(usse.ShaderError, 'native color'):
+                usse.generate(self.program([self.COLOR, self.ALPHA, self.OVER], flags))
+        with self.assertRaisesRegex(usse.ShaderError, 'other than U8x4'):
+            usse.generate(fx.fixture(0x1820c1, 2, 4, 0, [PHASE, self.COLOR, self.ALPHA, self.OVER]))
+
+
 class ControlFlow(unittest.TestCase):
     def program(self, words, buffer_words=6):
         data = fx.fixture(0x190000, 4, 5, 4, [PHASE, *words, fx.EMIT])
@@ -143,6 +222,28 @@ class ControlFlow(unittest.TestCase):
             usse.generate(self.program([load ^ 1 << 14, WDF]))
         with self.assertRaisesRegex(usse.ShaderError, r'reads sa\[4\]'):
             usse.generate(self.program([fx.vnmad(True, (1, 0), (3, 2), (3, 0), 3)]))
+
+    def test_bone_rows_load_through_a_computed_address(self):
+        # PCSB00503: the first two of four bone rows, from float indices at pa8 to the loads of three vec4 each.
+        words = [0x40811d0ea1010400, 0xfa10000002010100, 0x50811031a01fc47f, 0xfa10000001010101, 0xd0838200af800180,
+                 0xd0928202810001fc, 0xa8820886b1020804, 0xe8c3b004a4820000, 0xf920080000000000]
+
+        def image(words, resources=1):
+            data = bytearray(fx.tables(fx.fixture(0x190000, 12, 5, 4, [PHASE, *words, fx.EMIT]), 4,
+                                       containers=[(14, 0, 0, 4), (19, 0, 4, resources)], buffer=(0, 0, 0xfffffffc)))
+            struct.pack_into('<I', data, 0x18, 0x10000002)
+            return bytes(data)
+
+        source = usse.generate(image(words))[1]
+        for expected in ('sx[4]=psvn::usse_uniform_buffer(0)+0xfffffffcu;', 'const uint32_t v0=psvn::usse_pack_s16(pa[10]);',
+                         'const uint32_t v0=pa[9]&(0x0000ffffu); out[2]=v0;', 'const uint32_t v0=out[0]*3u; fi[0]=v0;',
+                         'const uint32_t v0=uint32_t(int32_t(int16_t(pa[8]))*16)+sx[4]; pa[8]=v0;',
+                         'psvn::usse_load(pa[8]+4u,&r[36],12);'):
+            self.assertIn(expected, ' '.join(source.split()))
+        with self.assertRaisesRegex(usse.ShaderError, 'second step does not follow'):
+            usse.generate(image(words[:4] + words[5:]))
+        with self.assertRaisesRegex(usse.ShaderError, 'uniform buffer layout'):
+            usse.generate(image(words, 0))
 
     def test_branches_merge_definitions_and_go_forward_only(self):
         test = fx.encode(fx.VTST, s=1, d=1, e=1, a=1, i=2, z=2, m=1, b=1, k=2, f=1, u=14, q=12)
@@ -165,6 +266,16 @@ class ControlFlow(unittest.TestCase):
         self.assertIn('const uint32_t v1=0x3f800000u;', source)
         with self.assertRaisesRegex(usse.ShaderError, 'extended swizzle is undefined'):
             usse.generate(self.program([internal, rsq & ~(15 << 48) | 11 << 48 | 1 << 15]))
+
+    def test_vec4_dot_products_take_the_w_lane_without_bit_54(self):
+        # InitialSetup: VSSQ i1 into out5.x with VMOV sa76.xyz into i2. The program scales all four
+        # lanes of the quaternion in i1 by the reciprocal root of this sum.
+        word = 0x28845101e0a807a6
+        load = fx.vnmad(True, (0, 61), (2, 0), (2, 0), 15, op=1)
+        source = usse.generate(fx.fixture(0x190000, 4, 96, 8, [PHASE, load, word, fx.EMIT]))[1]
+        self.assertIn('psvn::usse_dot_f32(4,fi[4],fi[4],fi[5],fi[5],fi[6],fi[6],fi[7],fi[7])', source)
+        self.assertIn('out[5]=', source)
+        self.assertNotIn('fi[11]=', source)
 
     def test_vdual_flog_and_fexp_use_the_base_2_complex_unit(self):
         rsq = fx.encode(fx.VDUAL, k=1, u=4, a=6, r=1, m=1, f=2, e=1, b=2, o=5, h=1, y=7)
@@ -226,6 +337,86 @@ class HalfDual(unittest.TestCase):
             self.generate(f32)
 
 
+class RepeatedMove(unittest.TestCase):
+    # Paf's launch animation: attributes pa4-5 (uv) and pa8-11 (color) become outputs in color, uv order.
+    SELECT, MOVE, UNIT = 0xfa10000201010e01, 0x3880252183080080, 0xfa14000001010101
+
+    def generate(self, *words):
+        return usse.generate(fx.fixture(0x190000, 12, 0, 10, [PHASE, *words, fx.EMIT]))[1]
+
+    def copies(self, *words):
+        return [int(n) for n in re.findall(r'v[01]=pa\[(\d+)\];', self.generate(*words))]
+
+    def test_smlsi_steps_move_the_operands_of_each_iteration(self):
+        source = self.generate(self.SELECT, self.MOVE, self.UNIT)
+        self.assertEqual([int(n) for n in re.findall(r'out\[(\d+)\]=v', source)], [4, 5, 6, 7, 8, 9])
+        self.assertEqual(self.copies(self.SELECT, self.MOVE, self.UNIT), [8, 9, 10, 11, 4, 5])
+        # src1 increment -1 from pa8.
+        self.assertEqual(self.copies(0xfa1000000101ff01, self.MOVE & ~(63 << 6) | 4 << 6, self.UNIT),
+                         [8, 9, 6, 7, 4, 5])
+
+    def test_unit_steps_restore_the_plain_repeat(self):
+        def moves(*words):
+            return re.findall(r'out\[\d+\]=pa\[\d+\]', self.generate(*words))
+        self.assertEqual(moves(self.MOVE), [f'out[{i}]=pa[{i}]' for i in range(4, 10)])
+        self.assertEqual(moves(self.SELECT, self.UNIT, self.MOVE), moves(self.MOVE))
+
+    def test_unsupported_uses_stop(self):
+        # Steps left behind concern no unrepeated instruction.
+        self.generate(self.SELECT)
+        for words, reason in (((self.SELECT, 0x18b18181c0011100 | 1 << 44), 'VMAD repeat count 2'),
+                              ((self.SELECT | 1 << 40, self.MOVE), 'register limits'),
+                              ((0xfa1000000101ff01, self.MOVE & ~(63 << 6)), 'below register 0'),
+                              ((self.SELECT, self.MOVE | 1 << 18, self.UNIT), 'exceeds the declared')):
+            with self.subTest(reason), self.assertRaisesRegex(usse.ShaderError, reason):
+                self.generate(*words)
+
+
+class Discard(unittest.TestCase):
+    TEST = 0x48888905b0038080  # p1 = i.w - sa1.x >= 0 in PCSB00503's alpha test
+    KEEP, NOP, SECOND = 0xf9300406f0000000, 0xf804014000000000, 0xfa44070000000000
+
+    def generate(self, *words, flags=0x181009, phases=2):
+        load = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
+        color = fx.vnmad(False, (2, 0), (2, 0), (2, 0), 0b1111)
+        data = bytearray(fx.fixture(flags, 4, 4, 0, [0xfa44010000000000, load, *words, color]))
+        data[0x3a:0x3c] = phases.to_bytes(2, 'little')
+        return usse.generate(bytes(data))[1]
+
+    def test_the_first_phase_ends_with_the_depth_feedback(self):
+        words = int.from_bytes(fx.fixture(0x181009, 4, 4, 0, [PHASE])[0x64:0x68], 'little')
+        keep = self.KEEP | words << 7 | words
+        source = self.generate(self.TEST, keep, self.NOP, self.SECOND)
+        self.assertIn('    if(!p[1]&&psvn::usse_kill())return;', source)
+        self.assertIn('namespace psvn {bool usse_kill();}', source)
+        for sequence, reason in (((keep, self.NOP, self.SECOND), 'without its predicate'),
+                                 ((self.TEST, keep + 1, self.NOP, self.SECOND), 'unverified depth feedback'),
+                                 ((self.TEST, keep, self.SECOND, self.SECOND), 'unverified end'),
+                                 ((self.TEST,), 'lacks its two phases')):
+            with self.subTest(reason), self.assertRaisesRegex(usse.ShaderError, reason):
+                self.generate(*sequence)
+        with self.assertRaisesRegex(usse.ShaderError, 'USSE phases other'):
+            self.generate(self.TEST, keep, self.NOP, self.SECOND, phases=1)
+
+
+class RepeatedDot(unittest.TestCase):
+    def test_matrix_rows_and_clip_plane(self):
+        # PCSB00503: VDP4 of an internal vector with four consecutive SA rows into four consecutive outputs.
+        load = fx.vnmad(True, (0, 60), (2, 0), (2, 0), 15, op=1)
+        base = 0x18903881c011a200 & ~(63 << 22 | 63)
+
+        def generate(word):
+            return usse.generate(fx.fixture(0x190000, 4, 16, 8, [PHASE, load, word, fx.EMIT]))[1]
+        rows = re.findall(r'usse_dot_f32\(4,sa\[(\d+)\].*?;\n\s*out\[(\d+)\]=', generate(base), re.S)
+        self.assertEqual([(int(row), int(lane)) for row, lane in rows], [(0, 0), (4, 1), (8, 2), (12, 3)])
+        with self.assertRaisesRegex(usse.ShaderError, 'step mode'):
+            generate(base | 3 << 47)
+        with self.assertRaisesRegex(usse.ShaderError, 'clip plane number'):
+            generate(base | 1 << 34)
+        # The clip bit stores the same distance.
+        self.assertEqual(re.findall('usse_dot_f32.*', generate(base)), re.findall('usse_dot_f32.*', generate(base | 1 << 54)))
+
+
 class ConditionalMove(unittest.TestCase):
     def test_f32_vmovc_selects_by_the_src0_test(self):
         load = [fx.vnmad(True, (0, 0), (2, 0), (2, 0), 3), fx.vnmad(True, (1, 0), (2, 0), (2, 0), 3),
@@ -238,8 +429,12 @@ class ConditionalMove(unittest.TestCase):
         self.assertIn('v0=std::bit_cast<float>(psvn::usse_move_f32(r[0]))<0.0f?out[0]:out[6];', generate(word))
         for bits, compare in ((0, '=='), (1 << 39, '!='), (1 << 54 | 1 << 39, '<=')):
             self.assertIn(f'(r[0])){compare}0.0f?', generate(word & ~(1 << 54) | bits))
-        with self.assertRaisesRegex(usse.ShaderError, 'conditional VMOV.F16'):
-            generate(word & ~(1 << 40))
+        # The F16 form selects halves, a mask bit for each pair of lanes.
+        half = generate(word & ~(1 << 40) & ~(15 << 24) | 4 << 35 | 1 << 24)
+        self.assertIn('v1=psvn::usse_round_f16(psvn::usse_f16(uint16_t(((r[0]>>16)&0xffffu)))<0.0?'
+                      'psvn::usse_f16(uint16_t(((out[0]>>16)&0xffffu))):psvn::usse_f16(uint16_t(((out[6]>>16)&0xffffu))));', half)
+        with self.assertRaisesRegex(usse.ShaderError, 'mask bits 1 and 3'):
+            generate(word & ~(1 << 40) | 2 << 24)
         with self.assertRaisesRegex(usse.ShaderError, 'instruction form'):
             generate(word | 1 << 52)
 
@@ -269,6 +464,19 @@ class InternalPack(unittest.TestCase):
         with self.assertRaisesRegex(usse.ShaderError, 'internal-register sources'):
             usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, internal, vpck & ~(1 << 48), fx.EMIT]))
 
+    def test_repeated_packs_follow_the_smlsi_steps(self):
+        # PCSB00503 packs three vec4 uniforms in place: sources forwards by two pairs, the destination back by two.
+        steps, pack, move = 0xfa100000fe010202, 0x40802d7ea0818206, fx.vnmad(True, (1, 0), (2, 0), (2, 0), 1)
+
+        def generate(*words):
+            return usse.generate(fx.fixture(0x190000, 16, 0, 4, [PHASE, *words, move, fx.EMIT]))[1]
+        source = generate(steps, pack)
+        for source_register, target in ((4, 4), (8, 2), (12, 0)):
+            self.assertRegex(source, rf'v0=psvn::usse_pack_f16\(pa\[{source_register}\]\);(?:.*\n){{4}}\s*pa\[{target}\]=v0')
+        for words in ((pack,), (0xfa100000fc010202, pack)):  # without steps, and below register 0
+            with self.assertRaisesRegex(usse.ShaderError, 'VPCK repeat'):
+                generate(*words)
+
 
 class DependentSamplers(unittest.TestCase):
     def test_sampler_state_follows_the_table_offsets(self):
@@ -287,5 +495,8 @@ class ComplexUnit(unittest.TestCase):
         _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log, exp, fx.EMIT]))
         self.assertIn('psvn::usse_log_f32((pa[0]&0x7fffffffu))', source)
         self.assertIn('psvn::usse_exp_f32(((pa[2]&0x7fffffffu)^0x80000000u))', source)
-        with self.assertRaisesRegex(usse.ShaderError, 'non-F32 sources'):
-            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log | 1 << 39, fx.EMIT]))
+        # Source type 1 takes one half of the pair: lane Y is the high half of its first register.
+        _, source = usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log | 1 << 39 | 1 << 35, fx.EMIT]))
+        self.assertIn('psvn::usse_log_f32((psvn::usse_unpack_f16(((pa[0]>>16)&0xffffu))&0x7fffffffu))', source)
+        with self.assertRaisesRegex(usse.ShaderError, 'C10 sources'):
+            usse.generate(fx.fixture(0x190000, 4, 0, 4, [PHASE, log | 1 << 40, fx.EMIT]))

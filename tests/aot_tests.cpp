@@ -31,6 +31,44 @@ int main(){try{
     if(!stopped)throw Fault("WFI must not silently execute as NOP");
     c.r[15]=0x10e0;native_code(m,c,5);
     if(c.r[12]!=c.tpidruro||c.r[1]!=0||c.exclusive)throw Fault("A32 TPIDRURO/exclusive transfer mismatch");
+    {
+        // A dispatch slice must not be observable: one instruction at a time ends in the same state as one long slice.
+        const auto run=[](Machine& g,unsigned slice){
+            g.map(0x3000,4096,6);g.threads.emplace(1,Thread{});
+            auto& cpu=g.threads.at(1).cpu;cpu.r[15]=0x1001;cpu.r[13]=0x4000;cpu.r[7]=0x3100;cpu.tpidruro=0x90001800;
+            while(cpu.instructions<60){
+                const auto before=cpu.instructions;native_code(g,cpu,slice);
+                if(cpu.instructions!=before+slice)throw Fault("native slice length mismatch");
+            }
+            return cpu;
+        };
+        Machine whole,stepped,thirds;const auto a=run(whole,60),b=run(stepped,1),d=run(thirds,3);
+        for(const auto& other:{b,d})if(a.r!=other.r||a.v!=other.v||a.cpsr!=other.cpsr||a.it!=other.it||a.fpscr!=other.fpscr)throw Fault("native slicing changed the result");
+        for(uint32_t at=0x3000;at<0x4000;at+=4)if(whole.read(at,4)!=stepped.read(at,4)||whole.read(at,4)!=thirds.read(at,4))throw Fault("native slicing changed memory");
+        // Straight-line code that reaches an import stub in its own block still calls the service first.
+        Machine hooked;hooked.map(0x3000,4096,6);hooked.imports.emplace(0x1010,Import{0x1010,1,2,"unprepared contract service"});
+        Cpu cpu;cpu.r[15]=0x1001;cpu.r[13]=0x4000;stopped=false;
+        try{native_code(hooked,cpu,10);}catch(const Fault&){stopped=true;}
+        if(!stopped||cpu.instructions!=4||cpu.r[15]!=0x1011||cpu.r[5]!=0x89abcdef||hooked.read(0x3ff8,4))throw Fault("native block ran past an import stub");
+    }
+    {
+        // The page cache of translated code follows unmapping, and its stores still clear other threads' monitors.
+        Machine g;for(int id:{1,2})g.threads.emplace(id,Thread{});
+        auto& cpu=g.threads.at(1).cpu;auto& other=g.threads.at(2).cpu;
+        const auto store=[&](uint32_t value){cpu.r[15]=0x1175;cpu.r[1]=0x90000000;cpu.v[40]=value;cpu.v[41]=~value;reachable_code(g,cpu,1);};
+        const auto block=[&](int uid){g.map(0x90000000,4096,6);g.blocks.emplace(uid,std::pair{0x90000000u,4096u});};
+        block(100);store(1);store(2);
+        if(g.read(0x90000004,4)!=2||g.read(0x90000008,4)!=~2u)throw Fault("cached native store lost its value");
+        g.current=2;g.load_exclusive(other,0x90000004,4);g.current=1;store(3);
+        if(other.exclusive||g.read(0x90000004,4)!=3)throw Fault("cached native store kept another thread's monitor");
+        g.current=2;if(g.store_exclusive(other,0x90000004,4,9)!=1)throw Fault("cleared monitor accepted a store");g.current=1;
+        g.imports.emplace(0x5000,Import{0x5000,1,2,"sceKernelFreeMemBlock"});cpu.r[0]=100;cpu.r[14]=0x5005;cpu.r[15]=0x5000;
+        if(!g.service(cpu)||cpu.r[0])throw Fault("contract block was not freed");
+        stopped=false;try{store(4);}catch(const Fault&){stopped=true;}
+        if(!stopped)throw Fault("native store reached an unmapped page");
+        block(101);store(5);
+        if(g.read(0x90000004,4)!=5||g.read(0x90000008,4)!=~5u)throw Fault("native store used the page of a freed mapping");
+    }
     std::ifstream binary("contract.bin",std::ios::binary);if(!binary)throw Fault("contract input missing");
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(binary)),std::istreambuf_iterator<char>());
     Machine reached;reached.map(0x1000,uint32_t(bytes.size()),5,bytes.data(),uint32_t(bytes.size()));reached.map(0x3000,4096,6);Cpu discovered;
@@ -588,6 +626,319 @@ int main(){try{
     compare.r[15]=0x1909;stopped=false;
     try{reachable_code(reached,compare,1);}catch(const Fault&){stopped=true;}
     if(!stopped)throw Fault("invalid odd VCGE.F32 destination executed");
+    // Value and carry after each shifter-operand form, for two inputs and both initial carries.
+    struct Shifted {uint32_t input,carry;std::array<std::pair<uint32_t,uint32_t>,13> expected;};
+    constexpr std::array<unsigned,13> destinations{1,2,3,4,16,5,6,7,16,9,8,10,11};
+    for(const auto& test:{Shifted{0x81000081u,0,{{{0,1},{0,1},{0xc0800040u,1},{0,0},{0,1},{0xbf7fffbfu,1},{0xfffffff1u,1},
+                                                   {0x8100007eu,1},{0,1},{0xfffffeffu,0},{0x81000082u,0},{0xc18000c1u,0},{0x40800040u,1}}}},
+                          Shifted{0x17c,1,{{{0x17c,0},{0,0},{0xbe,0},{0x140,0},{0,1},{0x7fffff7du,0},{0xfffffffcu,0},
+                                            {0x183,0},{0,0},{0xfffffeffu,0},{0x17c,0},{0x23a,0},{0xbe,0}}}}}){
+        Cpu cpu;cpu.r[15]=0x190d;cpu.r[0]=test.input;cpu.cpsr=test.carry<<29;
+        for(size_t k=0;k<destinations.size();k++){
+            if(k+1==destinations.size())cpu.r[15]=0x1940;
+            reachable_code(reached,cpu,1);
+            if((destinations[k]<16&&cpu.r[destinations[k]]!=test.expected[k].first)||((cpu.cpsr>>29)&1)!=test.expected[k].second)
+                throw Fault("shifter operand "+std::to_string(k)+" value or carry");
+        }
+    }
+    // Byte movements, lane arithmetic, interleaved transfers and fixed point, against a byte model of the register file.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);g.map(0x3000,4096,6);
+        Cpu c;c.r[15]=arm?0x19dcu:0x1949u;c.r[13]=0x3800;c.fpscr=0;
+        std::array<uint8_t,256> f{};uint32_t seed=0x2545f491;
+        const auto random=[&]{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed;};
+        for(auto& x:f)x=uint8_t(random()>>11);
+        // Lane values that the comparisons and saturating edges depend on.
+        const uint16_t edges[]={0x8000,0x7fff,0,0x00ff};
+        const auto commit=[&]{std::memcpy(c.v.data(),f.data(),256);};
+        commit();
+        const auto step=[&](const char* name){
+            reachable_code(g,c,1);
+            if(std::memcmp(c.v.data(),f.data(),256))throw Fault(std::string(arm?"ARM ":"Thumb ")+name);
+        };
+        using Bytes=std::vector<uint8_t>;
+        const auto get=[&](unsigned d,unsigned n){return Bytes(f.begin()+8*d,f.begin()+8*d+n);};
+        const auto put=[&](unsigned d,const Bytes& x){std::copy(x.begin(),x.end(),f.begin()+8*d);};
+        const auto element=[](const Bytes& x,unsigned size,unsigned k){uint64_t v=0;for(unsigned j=0;j<size;j++)v|=uint64_t(x[k*size+j])<<(8*j);return v;};
+        const auto append=[](Bytes& x,unsigned size,uint64_t v){for(unsigned j=0;j<size;j++)x.push_back(uint8_t(v>>(8*j)));};
+        const auto sign=[](uint64_t v,unsigned size){return int64_t(v<<(64-8*size))>>(64-8*size);};
+        {auto x=get(0,8),y=get(1,8);put(0,y);put(1,x);}step("VSWP");
+        {auto x=get(2,16),y=get(4,16);Bytes p,q;
+         for(unsigned k=0;k<8;k+=2){append(p,2,element(x,2,k));append(p,2,element(y,2,k));append(q,2,element(x,2,k+1));append(q,2,element(y,2,k+1));}
+         put(2,p);put(4,q);}step("VTRN.16");
+        const auto zip=[&](unsigned d,unsigned m,unsigned n,unsigned size){auto x=get(d,n),y=get(m,n);Bytes p;
+            for(unsigned k=0;k<n/size;k++){append(p,size,element(x,size,k));append(p,size,element(y,size,k));}
+            put(d,Bytes(p.begin(),p.begin()+n));put(m,Bytes(p.begin()+n,p.end()));};
+        zip(6,7,8,1);step("VZIP.8");zip(8,10,16,4);step("VZIP.32");
+        {auto x=get(12,16),y=get(14,16);Bytes p,q;
+         for(const auto* z:{&x,&y})for(unsigned k=0;k<4;k++)append(k&1?q:p,4,element(*z,4,k));
+         put(12,p);put(14,q);}step("VUZP.32");
+        {auto x=get(17,8);std::reverse(x.begin(),x.end());put(16,x);}step("VREV64.8");
+        {auto x=get(18,16);for(unsigned k=0;k<16;k+=4)std::reverse(x.begin()+k,x.begin()+k+4);put(18,x);}step("VREV32.8");
+        const Bytes index{0,15,16,7,255,8,9,1};put(23,index);commit();
+        for(const bool extend:{false,true}){
+            auto table=get(21,16),out=get(extend?24:20,8);
+            for(unsigned k=0;k<8;k++)out[k]=index[k]<16?table[index[k]]:extend?out[k]:uint8_t(0);
+            put(extend?24:20,out);step(extend?"VTBX":"VTBL");
+        }
+        {Bytes x,y;for(unsigned k=0;k<4;k++){append(x,2,edges[k]);append(y,2,edges[k==3?0:k==0?1:k]);}
+         x[4]=0x80;x[5]=0x01;put(2,x);put(4,y);commit();}
+        // One operation on each lane of d2 (or q1) and d4 (or q2) with the previous destination lane.
+        const auto lanes=[&](const char* name,unsigned d,unsigned bytes,unsigned size,auto operation){
+            auto x=get(2,bytes),y=get(4,bytes),z=get(d,bytes);Bytes out;
+            for(unsigned k=0;k<bytes/size;k++)append(out,size,uint64_t(operation(element(x,size,k),element(y,size,k),element(z,size,k))));
+            put(d,out);step(name);
+        };
+        using U=uint64_t;
+        lanes("VSUB.I8",0,16,1,[](U x,U y,U){return x-y;});
+        lanes("VADD.I16",0,8,2,[](U x,U y,U){return x+y;});
+        lanes("VMUL.I16",1,8,2,[](U x,U y,U){return x*y;});
+        lanes("VMIN.S16",6,8,2,[&](U x,U y,U){return std::min(sign(x,2),sign(y,2));});
+        lanes("VMAX.U8",7,8,1,[](U x,U y,U){return std::max(x,y);});
+        lanes("VCEQ.I16",8,8,2,[](U x,U y,U){return x==y?~U(0):0;});
+        lanes("VTST.8",9,8,1,[](U x,U y,U){return x&y?~U(0):0;});
+        lanes("VCGT.S8",10,8,1,[&](U x,U y,U){return sign(x,1)>sign(y,1)?~U(0):0;});
+        lanes("VCGE.U16",11,8,2,[](U x,U y,U){return x>=y?~U(0):0;});
+        lanes("VMLA.I32",12,8,4,[](U x,U y,U z){return z+x*y;});
+        lanes("VMLS.I8",13,8,1,[](U x,U y,U z){return z-x*y;});
+        lanes("VABS.S16",14,8,2,[&](U x,U,U){return std::abs(sign(x,2));});
+        {auto x=get(2,8),y=get(4,8);Bytes out;for(unsigned k=0;k<8;k++)append(out,2,U(x[k])-U(y[k]));put(16,out);}step("VSUBL.U8");
+        {auto x=get(20,16),y=get(2,8);Bytes out;for(unsigned k=0;k<4;k++)append(out,4,element(x,4,k)+U(sign(element(y,2,k),2)));put(18,out);}step("VADDW.S16");
+        lanes("VSUB.I64",15,8,8,[](U x,U y,U){return x-y;});
+        {Bytes out;for(unsigned k=0;k<4;k++)append(out,4,0x3f000000);put(30,out);}step("VMOV.F32 Q");
+        Bytes memory(64);for(unsigned k=0;k<64;k++){memory[k]=uint8_t(random()>>7);g.write(0x3000+k,memory[k],1);}
+        const auto load=[&](unsigned at,unsigned n,unsigned size,std::initializer_list<unsigned> registers){
+            unsigned slot=0;for(auto d:registers){Bytes out;for(unsigned k=0;k<8/size;k++)
+                for(unsigned j=0;j<size;j++)out.push_back(memory[at+(k*n+slot)*size+j]);put(d,out);slot++;}
+        };
+        c.r[0]=0x3000;c.r[1]=0x24;c.r[2]=0x3100;
+        load(0,4,4,{0,2,4,6});step("VLD4.32 with spacing");
+        if(c.r[0]!=0x3020)throw Fault("VLD4 writeback");
+        Cpu misaligned=c;misaligned.r[0]=0x3008;bool faulted=false;
+        try{reachable_code(g,misaligned,1);}catch(const Fault&){faulted=true;}
+        if(!faulted||misaligned.v!=c.v)throw Fault("VLD2 ignored its stated alignment");
+        load(0x20,2,4,{16,17});step("VLD2.32");load(0x20,3,1,{20,21,22});step("VLD3.8");
+        if(c.r[0]!=0x3044)throw Fault("VLD3 register writeback");
+        step("VST4.16");
+        for(unsigned slot=0;slot<4;slot++)for(unsigned k=0;k<4;k++)if(g.read(0x3100+2*(4*k+slot),2)!=element(get(slot,8),2,k))throw Fault("VST4.16 memory");
+        if(c.r[2]!=0x3120)throw Fault("VST4 writeback");
+        const auto scalar=[&](unsigned s,uint32_t value){std::memcpy(f.data()+4*s,&value,4);};
+        const auto convert=[&](const char* name,unsigned s,std::initializer_list<std::array<uint32_t,3>> cases){
+            const Cpu before=c;const auto file=f;
+            for(const auto& x:cases){c=before;f=file;c.fpscr=0x00c00000;scalar(s,x[0]);commit();scalar(s,x[1]);step(name);
+                if(c.fpscr!=(0x00c00000|x[2]))throw Fault(std::string(name)+" flags");}
+        };
+        // FPSCR selects truncation: conversions from fixed point still round to nearest.
+        convert("VCVT.F32.S32 #2",14,{{0xfffffff9u,0xbfe00000u,0},{0,0,0},{0x7fffffffu,0x4e000000u,16}});
+        convert("VCVT.F32.U32 #10",15,{{1,0x3a800000u,0},{0xffffffffu,0x4a800000u,16}});
+        convert("VCVT.S32.F32 #16",16,{{0x80000000u,0,0},{0x7f000000u,0x7fffffffu,1},{0xff7fffffu,0x80000000u,1},{0x35800000u,0,16},{0xbfc00000u,0xfffe8000u,0}});
+        scalar(18,0x3e000000);step("VMOV.F32 S");
+        c.r[4]=0x00345678;c.r[7]=0xffffffff;c.r[8]=1;c.r[9]=0xfffffffe;c.r[2]=0x3104;c.cpsr=0x80000000;
+        if(!arm){
+            step("REV.W");step("REV16.W");step("REV16");step("PLD");
+            if(c.r[3]!=0x78563400||c.r[5]!=0x34007856||c.r[6]!=0x34007856||c.r[15]!=0x19db)throw Fault("Thumb byte reversal");
+            continue;
+        }
+        step("CLZ");step("UMULL");
+        if(c.r[3]!=10||(uint64_t(c.r[6])<<32|c.r[5])!=uint64_t(0x345678)*0x345678)throw Fault("ARM CLZ or UMULL");
+        step("SMLAL");uint64_t sum=0x1ffffffffull-2*0x345678ull;
+        if((uint64_t(c.r[8])<<32|c.r[7])!=sum||c.cpsr!=0x80000000)throw Fault("ARM SMLAL");
+        step("UMLALS");sum+=uint64_t(0x345678)*0x345678;
+        if((uint64_t(c.r[8])<<32|c.r[7])!=sum||c.cpsr)throw Fault("ARM UMLALS");
+        step("VPUSH");
+        if(c.r[13]!=0x37f0||g.read(0x37f0,4)!=c.v[16]||g.read(0x37fc,4)!=c.v[19])throw Fault("ARM VPUSH");
+        scalar(25,g.read(0x3100,4));step("VLDMDB");if(c.r[2]!=0x3100)throw Fault("ARM VLDMDB writeback");
+        scalar(26,g.read(0x3100,4));step("VLDMIA");if(c.r[2]!=0x3104)throw Fault("ARM VLDMIA writeback");
+        step("VSTR");if(g.read(0x37f4,4)!=c.v[0])throw Fault("ARM VSTR");
+        g.write(0x1a84,0x13579bdf,4);scalar(28,0x13579bdf);step("VLDR literal");
+        scalar(30,g.read(0x37f0,4));scalar(31,g.read(0x37f4,4));step("VLDR double");
+    }
+    // One element per vector, to one lane or to every lane, against the same byte model.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);g.map(0x3000,4096,6);
+        Cpu c;c.r[15]=arm?0x1ad0u:0x1a8du;c.r[0]=0x3000;c.r[1]=0x17;c.r[2]=0x3100;
+        std::array<uint8_t,256> f;
+        for(unsigned k=0;k<256;k++){f[k]=uint8_t(k*37+11);g.write(0x3000+k,uint8_t(k*91+5),1);}
+        std::memcpy(c.v.data(),f.data(),256);
+        const auto step=[&](const char* name,uint32_t base,uint32_t destination=0x3100){
+            reachable_code(g,c,1);
+            if(std::memcmp(c.v.data(),f.data(),256)||c.r[0]!=base||c.r[2]!=destination)throw Fault(std::string(arm?"ARM ":"Thumb ")+name);
+        };
+        const auto load=[&](uint32_t at,unsigned size,std::initializer_list<unsigned> registers,int lane){
+            unsigned slot=0;
+            for(auto d:registers){for(unsigned k=0;k<8/size;k++)if(lane<0||unsigned(lane)==k)
+                for(unsigned j=0;j<size;j++)f[8*d+k*size+j]=uint8_t(g.read(at+slot*size+j,1));slot++;}
+        };
+        load(0x3000,4,{24},-1);load(0x3000,4,{25},-1);step("VLD1.32 all lanes of two registers",0x3000);
+        load(0x3000,1,{0},-1);step("VLD1.8 all lanes",0x3001);
+        load(0x3001,2,{3,4},-1);step("VLD2.16 all lanes",0x3018);
+        load(0x3018,1,{1,3,5},-1);step("VLD3.8 all lanes",0x3018);
+        Cpu misaligned=c;misaligned.r[0]=0x3014;bool faulted=false;
+        try{reachable_code(g,misaligned,1);}catch(const Fault&){faulted=true;}
+        if(!faulted||misaligned.v!=c.v)throw Fault("VLD4 to all lanes ignored its stated alignment");
+        load(0x3018,2,{19,21,23,25},-1);step("VLD4.16 all lanes",0x3018);
+        c.r[0]=0x3020;load(0x3020,4,{26,27,28,29},-1);step("VLD4.32 all lanes",0x3030);
+        load(0x3030,1,{0},4);step("VLD1.8 lane",0x3047);
+        c.r[0]=0x3044;load(0x3044,4,{7},1);step("VLD1.32 lane",0x3048);
+        load(0x3048,4,{8,10},1);step("VLD2.32 lane",0x3048);
+        load(0x3048,2,{11,13,15},3);step("VLD3.16 lane",0x304e);
+        load(0x304e,2,{4,5,6,7},2);step("VLD4.16 lane",0x304e);
+        for(unsigned j=0;j<16;j++)f[240+j]=uint8_t(g.read(0x304e+j,1));
+        step("VLD1.32 multiple",0x304e);
+        const auto stored=[&](uint32_t at,unsigned size,std::initializer_list<unsigned> registers,unsigned lane){
+            unsigned slot=0;
+            for(auto d:registers){for(unsigned j=0;j<size;j++)if(g.read(at+slot*size+j,1)!=f[8*d+lane*size+j])throw Fault("NEON lane store memory");slot++;}
+            if(g.read(at+slot*size,1)!=uint8_t((at+slot*size-0x3000)*91+5)&&at+slot*size<0x3100)throw Fault("NEON lane store ran past its elements");
+        };
+        step("VST1.16 lane",0x304e,0x3102);stored(0x3100,2,{2},3);
+        step("VST2.8 lane",0x304e,0x3102);stored(0x3102,1,{16,17},5);
+        step("VST3.8 lane",0x304e,0x3119);stored(0x3102,1,{4,5,6},7);
+        c.r[2]=0x3080;step("VST4.32 lane",0x304e,0x3080);stored(0x3080,4,{18,20,22,24},0);
+        faulted=false;try{reachable_code(g,c,1);}catch(const Fault&){faulted=true;}
+        if(!faulted||c.r[15]!=(arm?0x1b10u:0x1acdu)&&c.r[15]!=(arm?0x1b14u:0x1ad1u))throw Fault("an undefined NEON element transfer executed");
+    }
+    // NEON fixed point, 256-bit aligned structures, and the scalar VFP and signed or double loads of ARM code.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);g.map(0x3000,4096,6);for(unsigned k=0;k<256;k++)g.write(0x3000+k,uint8_t(k*91+5),1);
+        Cpu c;c.r[15]=arm?0x1b28u:0x1b15u;c.r[0]=0x3020;c.fpscr=0x00400000;
+        const auto expect=[&](const char* name,std::initializer_list<std::pair<unsigned,uint32_t>> values){
+            reachable_code(g,c,1);
+            for(const auto& [s,value]:values)if(c.v[s]!=value)throw Fault(std::string(arm?"ARM ":"Thumb ")+name);
+        };
+        // 1.75 and -1.75 truncate to 3 and -3 halves; what does not fit saturates and NaN is zero.
+        c.v[0]=0x3fe00000;c.v[1]=0xbfe00000;c.v[2]=0x7f000000;c.v[3]=0x7fc00000;
+        expect("VCVT.S32.F32 Q #1",{{0,3},{1,0xfffffffdu},{2,0x7fffffff},{3,0}});
+        if((c.fpscr&0x11)!=0x11)throw Fault("NEON fixed-point flags");
+        c.v[6]=0x3f000000;c.v[7]=0xbf800000;expect("VCVT.U32.F32 D #32",{{4,0x80000000u},{5,0}});
+        c.v[12]=24;c.v[13]=0xffffffff;c.v[14]=0;c.v[15]=0x7fffffff;
+        expect("VCVT.F32.S32 Q #4",{{8,0x3fc00000},{9,0xbd800000u},{10,0},{11,0x4d000000}});
+        c.r[0]=0x3010;bool faulted=false;Cpu misaligned=c;try{reachable_code(g,misaligned,1);}catch(const Fault&){faulted=true;}
+        if(!faulted)throw Fault("VLD4 ignored its 256-bit alignment");
+        c.r[0]=0x3020;expect("VLD4.32 @256",{{32,g.read(0x3020,4)},{33,g.read(0x3030,4)},{36,g.read(0x3024,4)},{44,g.read(0x302c,4)}});
+        if(!arm)continue;
+        c.v[15]=0x3f800000;c.r[3]=0x40000000;c.v[14]=0x40400000;c.v[17]=0xc0a00000u;
+        expect("VCMP zero and VMRS",{});expect("VMRS",{});expect("VMOVGT",{{13,0x40000000}});expect("VMOVLE skipped",{});
+        if(c.r[3]!=0x40000000||(c.cpsr>>28)!=2)throw Fault("ARM VFP comparison flags");
+        expect("VMOV.F32",{{12,0x40400000}});expect("VMUL.F32",{{14,0x40c00000}});
+        c.v[18]=0;c.v[19]=0x3ff00000;c.v[20]=0;c.v[21]=0x40000000;expect("VADD.F64",{{16,0},{17,0x40080000}});
+        c.v[17]=0xc0a00000u;expect("VNEG.F32",{{16,0x40a00000}});
+        c.r[0]=0x3000;c.r[1]=0x10;c.r[2]=0x3100;for(auto at:{0x3010u,0x302eu,0x3002u})g.write(at,0x8001,2);
+        for(unsigned k=0;k<4;k++)expect("ARM signed load",{});
+        if(c.r[4]!=0xffff8001u||c.r[5]!=0xffff8001u||c.r[6]!=0xffff8001u||c.r[7]!=1||c.r[0]!=0x3001)throw Fault("ARM LDRSH or LDRSB");
+        c.r[4]=0x11223344;c.r[5]=0x55667788;c.r[1]=0xfffffff8u;expect("STRD",{});
+        if(c.r[2]!=0x3108||g.read(0x3108,4)!=0x11223344||g.read(0x310c,4)!=0x55667788)throw Fault("ARM STRD");
+        expect("LDRD",{});if(c.r[8]!=0x11223344||c.r[9]!=0x55667788||c.r[2]!=0x3100)throw Fault("ARM LDRD");
+    }
+    // Saturating narrowing shifts against a wide-integer model; QC is set only when a lane saturates.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);Cpu c;c.r[15]=arm?0x1b88u:0x1b75u;c.fpscr=0;
+        const std::array<uint32_t,20> input{0x0000fffd,0xffff0001u,0x00010000,0x7fffffff, 0x7f80ff80u,0x00800001,0x7fff8000,0x0100007f, 0,0,0,0,
+            0x9abcdef0u,0x12345678,0,0x80000000u, 0x00fe00ff,0xff00fefeu,0x7fff8000,0x0003fffdu};
+        std::copy(input.begin(),input.end(),c.v.begin());auto expected=c.v;
+        const auto lane=[&](unsigned s,unsigned bytes,unsigned k){uint64_t x=0;std::memcpy(&x,reinterpret_cast<const uint8_t*>(expected.data()+s)+bytes*k,bytes);return x;};
+        const auto step=[&](const char* name,unsigned d,unsigned q,unsigned bytes,bool from_signed,bool to_signed,bool round,unsigned shift,bool saturates){
+            uint8_t out[8];const unsigned half=bytes/2;bool saturated=false;
+            for(unsigned k=0;k<16/bytes;k++){
+                // The 64-bit lanes of this contract are unsigned and lose their low half first.
+                int64_t x=int64_t(bytes==8?lane(q,8,k)>>32:lane(q,bytes,k));const unsigned rest=bytes==8?shift-32:shift;
+                if(from_signed&&(x>>(8*bytes-1)))x-=int64_t(1)<<(8*bytes);
+                x=(x+(round?int64_t(1)<<(rest-1):0))>>rest;
+                const int64_t high=(int64_t(1)<<(8*half-(to_signed?1:0)))-1,low=to_signed?-high-1:0;
+                if(x>high){x=high;saturated=true;}if(x<low){x=low;saturated=true;}
+                const uint64_t bits=uint64_t(x);std::memcpy(out+k*half,&bits,half);
+            }
+            std::memcpy(expected.data()+d,out,8);c.fpscr=0;reachable_code(g,c,1);
+            if(c.v!=expected||saturated!=saturates||c.fpscr!=(saturated?0x08000000u:0u))throw Fault(std::string(arm?"ARM ":"Thumb ")+name);
+        };
+        step("VQRSHRN.S32 #1",0,0,4,true,true,true,1,true);
+        step("VQRSHRUN.S16 #8",8,4,2,true,false,true,8,true);
+        step("VQSHRN.U64 #32",10,12,8,false,false,false,32,false);
+        step("VQSHRN.S16 #1",12,16,2,true,true,false,1,true);
+    }
+    // SSAT and USAT set only CPSR.Q; VCVTB/VCVTT.F32.F16 widen exactly.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);Cpu c;const auto step=[&](unsigned r,uint32_t value,bool q){
+            c.cpsr&=~0x08000000u;const auto flags=c.cpsr;reachable_code(g,c,1);
+            if(c.r[r]!=value||c.cpsr!=(flags|(q?0x08000000u:0u)))throw Fault(arm?"ARM saturation":"Thumb saturation");};
+        for(const auto& [r3,r5]:{std::pair{0x3ffu,0x7fu},{0x400u,0x80u},{0xffffffffu,0x80000001u},{5u,0xffffff80u}}){
+            c.r[15]=arm?0x1d20u:0x1d05u;c.r[3]=r3;c.r[5]=r5;const int32_t s=int32_t(r5);
+            step(3,r3==0x400?0x3ffu:r3==0xffffffffu?0u:r3,r3==0x400||r3==0xffffffffu);
+            const int32_t shifted=s>>3,narrow=std::clamp(shifted,-16,15);
+            step(4,uint32_t(narrow),narrow!=shifted);step(6,r5<<4,false);step(2,0,s<0);
+            c.v[20]=0x7c0103ffu;reachable_code(g,c,2);
+            if(c.v[0]!=0x387fc000u||c.v[3]!=0x7fc02000u||!(c.fpscr&1))throw Fault("VCVTB or VCVTT.F32.F16");
+            if(arm)step(1,0,s<0);
+        }
+        c.r[15]=arm?0x1d30u:0x1d15u;c.v[20]=0xfc00bc00u;c.fpscr=0;reachable_code(g,c,2);
+        if(c.v[0]!=0xbf800000u||c.v[3]!=0xff800000u||c.fpscr)throw Fault("VCVTB or VCVTT.F32.F16 normal and infinity");
+    }
+    // The other integer lane families, one instruction at a time on random and extreme lanes, against scalar models.
+    for(const bool arm:{false,true}){
+        Machine g;g.map(0x1000,4096,6);Cpu c;uint32_t seed=0x9e3779b9;
+        const auto random=[&]{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed;};
+        for(unsigned round=0;round<64;round++){
+            c.r[15]=arm?0x1c50u:0x1b9du;c.r[7]=random();c.fpscr=0;
+            for(auto& x:c.v){x=random();if(random()&1)x=(x&0xffff0000u)|std::array{0u,0xffffu,0x8000u,0x7fffu}[x&3];if(random()&1)x=(x&0xffffu)|std::array{0u,0xffff0000u,0x80000000u,0x7fff0000u}[(x>>16)&3];}
+            auto before=c.v;bool saturated=false;
+            const auto U=[&](unsigned d,unsigned bits,unsigned k){uint64_t x=0;std::memcpy(&x,reinterpret_cast<const uint8_t*>(before.data()+2*d)+k*bits/8,bits/8);return x;};
+            const auto I=[&](unsigned d,unsigned bits,unsigned k){return int64_t(U(d,bits,k)<<(64-bits))>>(64-bits);};
+            const auto S=[&](int64_t x,unsigned bits){const int64_t high=int64_t((uint64_t(1)<<(bits-1))-1);const int64_t y=std::clamp(x,-high-1,high);saturated|=x!=y;return y;};
+            const auto N=[&](int64_t x,unsigned bits){const int64_t y=std::clamp(x,int64_t(0),int64_t((uint64_t(1)<<bits)-1));saturated|=x!=y;return y;};
+            // Runs one instruction whose results are `total` bits of `bits`-wide lanes from Dd.
+            const auto step=[&](const char* name,unsigned d,unsigned bits,unsigned total,auto lane){
+                before=c.v;saturated=false;auto expected=c.v;
+                for(unsigned k=0;k<total/bits;k++){const uint64_t x=uint64_t(lane(k));std::memcpy(reinterpret_cast<uint8_t*>(expected.data()+2*d)+k*bits/8,&x,bits/8);}
+                c.fpscr=0;reachable_code(g,c,1);
+                if(c.v!=expected||c.fpscr!=(saturated?0x08000000u:0u))throw Fault(std::string(arm?"ARM ":"Thumb ")+name);
+            };
+            using K=unsigned;constexpr int64_t least=std::numeric_limits<int64_t>::min();
+            step("VQADD.S16",16,16,64,[&](K k){return S(I(17,16,k)+I(21,16,k),16);});
+            step("VQADD.U64",18,64,128,[&](K k){const auto x=U(20,64,k),y=U(22,64,k);if(x>~y){saturated=true;return ~uint64_t(0);}return x+y;});
+            step("VQADD.S64",18,64,64,[&](K k){const auto x=I(20,64,k),y=I(22,64,k);if(y>0&&x>~least-y){saturated=true;return ~least;}if(y<0&&x<least-y){saturated=true;return least;}return x+y;});
+            step("VQSUB.U8",24,8,128,[&](K k){return N(int64_t(U(26,8,k))-int64_t(U(28,8,k)),8);});
+            step("VQSUB.S32",24,32,64,[&](K k){return S(I(25,32,k)-I(26,32,k),32);});
+            step("VQSUB.S64",24,64,64,[&](K k){const auto x=I(25,64,k),y=I(26,64,k);if(y<0&&x>~least+y){saturated=true;return ~least;}if(y>0&&x<least+y){saturated=true;return least;}return x-y;});
+            step("VHADD.S8",0,8,64,[&](K k){return int64_t(std::floor(double(I(1,8,k)+I(2,8,k))/2));});
+            step("VHSUB.U16",0,16,128,[&](K k){return int64_t(std::floor((double(U(2,16,k))-double(U(4,16,k)))/2));});
+            step("VRHADD.U8",16,8,64,[&](K k){return (U(16,8,k)+U(17,8,k)+1)/2;});
+            step("VRHADD.U16",14,16,64,[&](K k){return (U(14,16,k)+U(31,16,k)+1)/2;});
+            step("VABD.S16",3,16,64,[&](K k){return std::abs(I(4,16,k)-I(5,16,k));});
+            step("VABA.U32",6,32,128,[&](K k){return int64_t(U(6,32,k))+std::abs(int64_t(U(8,32,k))-int64_t(U(10,32,k)));});
+            step("VMUL.P8",0,8,64,[&](K k){uint64_t x=0;for(unsigned b=0;b<8;b++)if(U(4,8,k)>>b&1)x^=U(0,8,k)<<b;return x;});
+            step("VQRDMULH.S16",18,16,64,[&](K k){return S((2*I(18,16,k)*I(20,16,k)+0x8000)>>16,16);});
+            step("VQDMULH.S32",4,32,128,[&](K k){return S((I(6,32,k)*I(8,32,k))>>31,32);});
+            step("VQRDMULH.S16 scalar",3,16,64,[&](K k){return S((2*I(16,16,k)*I(0,16,2)+0x8000)>>16,16);});
+            step("VQDMULH.S32 scalar",16,32,128,[&](K k){return S((I(18,32,k)*I(3,32,1))>>31,32);});
+            step("VADDHN.I32",26,16,64,[&](K k){return uint32_t(U(26,32,k)+U(22,32,k))>>16;});
+            step("VRSUBHN.I16",1,8,64,[&](K k){return uint16_t(U(2,16,k)-U(4,16,k)+128)>>8;});
+            step("VMLAL.S16",12,32,128,[&](K k){return I(12,32,k)+I(17,16,k)*I(16,16,k);});
+            step("VMLAL.U8",30,16,128,[&](K k){return U(30,16,k)+U(20,8,k)*U(25,8,k);});
+            step("VMLSL.S32",10,64,128,[&](K k){return U(10,64,k)-uint64_t(I(10,32,k)*I(3,32,k));});
+            step("VMULL.U16",26,32,128,[&](K k){return U(30,16,k)*U(16,16,k);});
+            step("VABAL.U8",0,16,128,[&](K k){return int64_t(U(0,16,k))+std::abs(int64_t(U(1,8,k))-int64_t(U(2,8,k)));});
+            step("VABDL.S16",2,32,128,[&](K k){return std::abs(I(2,16,k)-I(7,16,k));});
+            step("VRSHR.U16 #2",18,16,64,[&](K k){return (U(18,16,k)+2)/4;});
+            step("VRSHR.S64 #64",18,64,64,[&](K){return 0;});
+            step("VRSRA.S8 #8",4,8,128,[&](K k){return I(4,8,k)+((I(6,8,k)+128)>>8);});
+            step("VSRA.S32 #3",5,32,64,[&](K k){return I(5,32,k)+(I(6,32,k)>>3);});
+            step("VSRA.U64 #64",5,64,64,[&](K k){return U(5,64,k);});
+            step("VSRI.32 #17",28,32,64,[&](K k){return U(7,32,k)>>17|(U(28,32,k)&0xffff8000u);});
+            step("VSRI.16 #16",8,16,128,[&](K k){return U(8,16,k);});
+            step("VSLI.16 #5",9,16,64,[&](K k){return U(8,16,k)<<5|(U(9,16,k)&31);});
+            step("VSLI.8 #0",9,8,64,[&](K k){return U(8,8,k);});
+            step("VCNT.8",18,8,64,[&](K k){unsigned n=0;for(unsigned b=0;b<8;b++)n+=U(16,8,k)>>b&1;return n;});
+            step("VCLZ.I16",18,16,128,[&](K k){unsigned n=0;while(n<16&&!(U(16,16,k)>>(15-n)&1))n++;return n;});
+            step("VMVN",23,64,64,[&](K k){return ~U(22,64,k);});
+            step("VMOV.16 from core",8,16,64,[&](K k){return k==1?uint64_t(c.r[7]&0xffff):U(8,16,k);});
+            step("VMOV.8 from core",8,8,64,[&](K k){return k==5?uint64_t(c.r[7]&0xff):U(8,8,k);});
+            const auto keep=[&](K k){return U(8,64,k);};
+            step("VMOV.S16 to core",8,64,64,keep);step("VMOV.U8 to core",8,64,64,keep);step("VMOV.S8 to core",8,64,64,keep);
+            if(c.r[3]!=uint32_t(I(8,16,3))||c.r[4]!=U(8,8,6)||c.r[5]!=uint32_t(I(8,8,1)))throw Fault("NEON lane to core register");
+            const std::array<float,8> pairs{1.5f,-2.f,-0.5f,-3.f,8.f,4.f,-7.f,0.25f};std::memcpy(c.v.data(),pairs.data(),32);
+            step("VPMAX.F32",15,32,64,[&](K k){return std::bit_cast<uint32_t>(k?1.5f:-0.5f);});
+            step("VPMIN.F32",2,32,64,[&](K k){return std::bit_cast<uint32_t>(k?-7.f:4.f);});
+        }
+    }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
     try{reachable_code(reached,short_pair,1);}catch(const Fault&){stopped=true;}
     if(!stopped||short_pair.r[0]!=0x3fe1)throw Fault("VLD2 must check the last byte before writeback");

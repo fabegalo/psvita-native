@@ -12,7 +12,7 @@ psvita-native compiles PlayStation Vita ARM and Thumb code ahead of time to run 
 
 ## What runs today
 
-The original Vita shell reaches the boot logo through direct entry. The project still needs to reach **LiveArea**, launch a game and return to the shell with the PS button. A full power-on sequence and commercial gameplay remain unverified.
+The original Vita shell reaches the home screen and **LiveArea** through direct entry and answers to touch. Start on a LiveArea opens the original Settings application. The PS button suspends it and returns to the shell, where it can be resumed or closed. A full power-on sequence and commercial gameplay remain unverified.
 
 On Windows x64, two VitaSDK homebrews exercise controller input, framebuffer output and PCM audio. Both exit cleanly. A separate GXM sample draws a triangle through its original shaders. See [tested software and current limits](docs/compatibility.md).
 
@@ -40,7 +40,7 @@ python scripts/psvn.py run content/homebrew/example.self --seconds 10
 <details>
 <summary>Controls and local files</summary>
 
-With the window focused, use arrows for the D-pad, Z/X/C/V for Cross/Circle/Square/Triangle, Enter for Start, Space for Select and Q/E for L/R. The optional `--input-replay file` accepts ordered `milliseconds button_mask` pairs.
+With the window focused, use arrows for the D-pad, Z/X/C/V for Cross/Circle/Square/Triangle, Enter for Start, Space for Select, Q/E for L/R and Home for the PS button. The optional `--input-replay file` accepts ordered `milliseconds button_mask` pairs; an optional `@x,y` after a pair touches that point of the 960x544 screen until the next pair.
 
 Keep your authorized inputs and state in `content/`, `firmware/`, `keys/` and `saves/`. The repository excludes firmware, games, keys, personal data and generated translations.
 
@@ -50,4 +50,4 @@ Keep your authorized inputs and state in `content/`, `firmware/`, `keys/` and `s
 
 [Architecture](docs/architecture.md) · [Testing](docs/testing.md) · [Reference audit](docs/reference-audit.md) · [Contributing](CONTRIBUTING.md)
 
-Thanks to VitaSDK for its samples and headers, and to vitarecomp for the MIT-licensed offline decoder. Original project code and documentation use [BSD-3-Clause](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md). This project is independent of Sony.
+Thanks to VitaSDK for its samples and headers, to vitarecomp for the MIT-licensed offline decoder to LibAtrac9 for the MIT-licensed ATRAC9 decoder, to Cisco's OpenH264 for the BSD-licensed H.264 decoder and to Ittiam's libxaac for the Apache-licensed AAC decoder. Original project code and documentation use [BSD-3-Clause](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md). This project is independent of Sony.

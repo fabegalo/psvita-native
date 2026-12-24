@@ -47,6 +47,24 @@ class Ur0VolumeTests(unittest.TestCase):
             (Path(directory)/'ur0.journal').write_bytes(b'x')
             with self.assertRaisesRegex(volume.VolumeError,'interrupted'):volume.migrate(root,0x8000,0x400000)
 
+    def test_installation_shares_the_files_in_one_transaction(self):
+        volume.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=volume.LOCAL) as directory:
+            base=Path(directory);tree=base/'tree';app=tree/'app/OWNG00001'
+            (app/'sce_sys').mkdir(parents=True);(app/'sce_sys/param.sfo').write_bytes(b'sfo');(app/'eboot.bin').write_bytes(b'x'*40000);(app/'sce_sys/icon0.png').write_bytes(b'png')
+            (tree/'license/app/OWNG00001').mkdir(parents=True);(tree/'license/app/OWNG00001/own.rif').write_bytes(b'r')
+            card=base/'ux0'
+            self.assertEqual(volume.install(card,tree,'OWNG00001'),6)
+            lines=(base/'ux0.entries').read_text().split('\n')
+            self.assertEqual((lines[2],lines[3]),('root 1 12','next 7'))
+            self.assertEqual([line.rpartition(' ')[2] for line in lines[4:] if line],['app','app/OWNG00001','app/OWNG00001/eboot.bin','app/OWNG00001/sce_sys',
+                'app/OWNG00001/sce_sys/icon0.png','app/OWNG00001/sce_sys/param.sfo','appmeta','appmeta/OWNG00001','appmeta/OWNG00001/icon0.png','appmeta/OWNG00001/param.sfo','license','license/app','license/app/OWNG00001','license/app/OWNG00001/own.rif'])
+            self.assertTrue((card/'0000000000000001').samefile(app/'eboot.bin'));self.assertFalse((base/'ux0.journal').exists())
+            self.assertIn('used 19 clusters',volume.describe(card)) # 3 system, 1 root, 8 directories and 7 for the files
+            with self.assertRaisesRegex(volume.VolumeError,'already on the card'):volume.install(card,tree,'OWNG00001')
+            (app/'eboot.bin').write_bytes(bytes(1<<20))
+            with self.assertRaisesRegex(volume.VolumeError,'does not fit'):volume.install(base/'small',tree,'OWNG00001',0,2112)
+
 
 if __name__=='__main__':
     unittest.main()

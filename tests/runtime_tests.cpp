@@ -13,9 +13,10 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);}
+namespace psvn {void latch_overlays(Machine&);void finish_frame_captures(Machine&);bool compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_console_id(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void expire_audio_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);void finish_process_end(Machine&);void advance_process_transitions(Machine&);void load_application(Machine&,const std::filesystem::path&);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
+namespace psvn {void initialize_process_tls(Machine&,uint32_t,uint32_t,uint32_t);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
 static void check_client_callbacks(Machine& m,Cpu& child){
     auto& k=*m.kernel_objects;
@@ -46,6 +47,32 @@ static void check_client_callbacks(Machine& m,Cpu& child){
     const int foreign=m.next_id++;
     k.callbacks.emplace(foreign,KernelObjects::Callback{"other",0x3001,0,1});
     check(release(foreign)==0xc00280a1u&&k.callbacks.contains(foreign),"child cannot delete Shell callback");
+    const auto notify=[&](int uid){child.r[1]=7;return invoke(0x3700,0x859a24b1,0xa4683592,"sceKernelNotifyCallback",uint32_t(uid));};
+    check(notify(foreign)==0xc00280a1u&&!k.callbacks.at(foreign).notify_count&&!notify(id)&&k.callbacks.at(id).notify_count==1&&
+          k.callbacks.at(id).notify_argument==7,"a program notifies its own callbacks only");
+    k.callbacks.at(id).notify_count=0;
+    // RegMgr accepts the child's own callback and notifies it of a console-wide change.
+    const auto watch=[&](uint32_t address,uint32_t nid,const char* name,int uid){return invoke(address,0xc436f916,nid,name,uint32_t(uid));};
+    auto& permission=k.processes.at(k.memory_process).capability->at(0);const auto granted=permission;permission=0x40;
+    bool refused=false;try{watch(0x36e8,0x82a4464d,"sceRegMgrRegisterCallback",foreign);}catch(const Fault&){refused=true;}
+    const uint32_t slot=watch(0x36e8,0x82a4464d,"sceRegMgrRegisterCallback",id);
+    std::memcpy(m.ptr(0x19d0,15),"/CONFIG/SYSTEM",15);child.r[1]=0x19d0;
+    check(refused&&slot<16&&watch(0x36ec,0xa86f0a71,"sceRegMgrAddRegistryCallback",id)<16&&
+          watch(0x36f0,0xce84fe2f,"sceRegMgrStartCallback",id)==slot&&k.registry_callbacks[slot]->started&&
+          k.registry_callbacks[slot]->categories==std::vector<std::string>{"/CONFIG/SYSTEM"},"child watches the registry with its own callback only");
+    k.registry_callbacks[slot].reset();permission=granted;
+    // Cond UIDs are private: the Shell's stays invisible.
+    const int own=m.next_id++,other=m.next_id++;
+    k.conds[own]={"own",0,0,uint32_t(k.memory_process)};k.conds[other]={"other",0,0,1};
+    check(invoke(0x36f4,0x859a24b1,0x6ed2e2dc,"sceKernelSignalCond",uint32_t(other))==0xc00281a1u&&
+          !invoke(0x36f4,0x859a24b1,0x6ed2e2dc,"sceKernelSignalCond",uint32_t(own))&&
+          invoke(0x36f8,0x859a24b1,0x879e6ebd,"sceKernelDeleteCond",uint32_t(other))==0xc00281a1u&&
+          !invoke(0x36f8,0x859a24b1,0x879e6ebd,"sceKernelDeleteCond",uint32_t(own))&&
+          !k.conds.contains(own)&&k.conds.contains(other),"child signals and deletes its own conds only");
+    k.conds.erase(other);
+    const auto base=std::exchange(k.rtc_base_tick,uint64_t(63'072'000)*1'000'000);
+    check(!invoke(0x36fc,0x3503487e,0x41a6c861,"_sceRtcGetCurrentClockLocalTime",0x19e0)&&m.read(0x19e0,2)==3,"child reads the console's local clock");
+    k.rtc_base_tick=base;
     k.callbacks.erase(foreign);
     check(!subscribe()&&k.callbacks.at(id).notify_count==1&&!release(id)&&!k.callbacks.contains(id)&&
           release(id)==0xc00280a1u,"callback deletion discards pending notifications and invalidates the UID");
@@ -62,9 +89,14 @@ static void check_audio_ports(Machine& m,int pid){
     };
     auto open=[&](uint32_t type,uint32_t frames,uint32_t rate,uint32_t mode){return call(0x3690,0x5bc341e4,"sceAudioOutOpenPort",type,frames,rate,mode);};
     auto close=[&](uint32_t port){check(!call(0x3694,0x69e2e6b5,"sceAudioOutReleasePort",port),"audio port release");};
+    auto effect=[&](uint32_t type){return call(0x3688,0xb41facce,"sceAudioOutSetEffectType",type);};
+    auto level=[&](uint32_t mode){return call(0x368c,0x940ce469,"sceAudioOutSetAlcMode",mode);};
+    int refused=0;try{effect(1);}catch(const Fault&){refused++;}try{level(1);}catch(const Fault&){refused++;}
+    check(!effect(0)&&effect(5)==0x80260200u&&!level(0)&&level(2)==0x80260200u&&refused==2,"only the unprocessed BGM port is modeled");
     auto output=[&](uint32_t port){
         // Send only silence from the mapped page. The ports use different block sizes.
         check(!call(0x3698,0x02db3f5f,"sceAudioOutOutput",port,0x50000),"audio output");
+        while(m.threads.at(m.current).state==Thread::waiting)expire_audio_waits(m);
     };
     // SceAudio 3.74 0x81000fb0 rejects arguments before opening a host device.
     check(open(0,1000,48000,1)==0x80260006u&&open(0,0,48000,1)==0x80260006u&&open(0,0x10000,48000,1)==0x80260006u,
@@ -72,6 +104,8 @@ static void check_audio_ports(Machine& m,int pid){
     check(open(4,1024,48000,1)==0xc026000au&&open(0,1024,44100,1)==0x80260008u&&
           open(1,1024,47000,1)==0x80260008u&&open(0,1024,48000,2)==0x80260007u&&open(2,1024,48000,0x102)==0x80260007u,
           "type, rate and mode are checked");
+    auto extended=[&](uint32_t frames,uint32_t mode){return call(0x369c,0x6184b939,"sceAudioOutOpenExtPort",frames,mode);};
+    check(extended(1000,1)==0x80260006u&&extended(0,1)==0x80260006u&&extended(1024,2)==0x80260007u,"the extended port checks its frames and mode");
     for(uint32_t type:{1u,3u}){bool stopped=false;try{open(type,1024,type==1?44184:48000,1);}catch(const Fault&){stopped=true;}
         check(stopped,"AcMgr-dependent rates and port types stop");}
     const auto frames=m.pcm_frames;
@@ -87,6 +121,14 @@ static void check_audio_ports(Machine& m,int pid){
         m.map(0x50000,4096,6);
         check(open(0,1024,48000,1)==7,"the first MAIN port takes the highest slot");
         output(7);
+        // A second block blocks its caller, not the session, until the first has played.
+        call(0x3698,0x02db3f5f,"sceAudioOutOutput",7,0x50000);
+        auto& caller=m.threads.at(m.current);
+        check(caller.state==Thread::waiting&&!caller.wake&&m.pcm_frames==frames+1024,"output waits for the previous block");
+        const auto blocked=caller.cpu;bool refused_close=false;try{close(7);}catch(const Fault&){refused_close=true;}
+        check(refused_close,"a port with a blocked output is not released");caller.cpu=blocked;
+        while(caller.state==Thread::waiting)expire_audio_waits(m);
+        check(!caller.cpu.r[0]&&m.pcm_frames==frames+1024*2,"the blocked output resumes with success");
     }
     m.current=main;
     {
@@ -107,7 +149,7 @@ static void check_audio_ports(Machine& m,int pid){
     m.current=1;
     if(device){
         output(7);close(7);
-        check(m.pcm_frames==frames+1024*2+512+512+256,"Shell queue persists after child output and release");
+        check(m.pcm_frames==frames+1024*3+512+512+256,"Shell queue persists after child output and release");
     }
 }
 #endif
@@ -132,6 +174,13 @@ static void check_simple_event(Machine& m,int pid){
               "the application main thread uses normal full-game priority translation");
         child.r[15]=0x36bc;child.r[0]=0;child.r[1]=uint32_t(priority);
         check(m.service(child)&&!child.r[0],"restore main priority");
+        m.imports.emplace(0x36c8,Import{0x36c8,0x859a24b1,0x15129174,"sceKernelChangeThreadCpuAffinityMask"});
+        auto affinity=[&](uint32_t thread,uint32_t mask){child.r[15]=0x36c8;child.r[0]=thread;child.r[1]=mask;check(m.service(child),"affinity change");return child.r[0];};
+        const auto cores=m.threads.at(m.current).cores;const auto word=m.read(child.tls+36,4);
+        check(affinity(0,0x20000)==word&&m.threads.at(m.current).cores==2&&m.read(child.tls+36,4)==0x20000&&affinity(uint32_t(m.current),0)==0x20000&&
+              m.threads.at(m.current).cores==7,"an affinity change returns the previous mask");
+        check(affinity(0,0x80000)==0x80028025u&&affinity(0,1)==0x80028025u&&affinity(1,0x10000)==0xc0028021u,"a game has cores 0-2 and only its own threads");
+        m.threads.at(m.current).cores=cores;m.write(child.tls+36,word,4);
         m.imports.emplace(0x36c0,Import{0x36c0,0x859a24b1,0x9c187fad,"_sceKernelCreateSimpleEvent"});
         auto create=[&](uint32_t name,uint32_t attr,uint32_t initial,uint32_t option=0){
             child.r[15]=0x36c0;child.r[0]=name;child.r[1]=attr;child.r[2]=initial;child.r[3]=option;
@@ -236,9 +285,23 @@ static void check_child_panel(Machine& m,int pid){
           !process.submitted_framebuffer[0][1],"the two base planes are pending independently");
     m.microseconds=k.pending_base[0]->latch-1;latch_overlays(m);
     check(!m.framebuffer,"no premature base flip");
-    m.microseconds++;latch_overlays(m);compose_panel(m);
+    m.microseconds++;latch_overlays(m);
+    check(compose_panel(m)&&!compose_panel(m),"an unchanged panel is not composed again");
     check(m.scanout==std::vector<uint8_t>{1,2,3,239,205,171}&&k.memory_process==1&&m.read(address,4)==0xffccbb28,
           "panel reads the child mapping at the correct pitch without switching the Shell");
+    // While the Shell hands the panel over, its opaque overlay covers the child's base plane.
+    const auto overlay_owner=std::exchange(k.display_owner[0][1],1);
+    m.write(0x18c0,0xff060504,4);m.write(0x18c4,0xff090807,4);
+    k.pending_overlay[0]=KernelObjects::Overlay{1,0x18c0,1,1,2,m.microseconds};
+    latch_overlays(m);compose_panel(m);
+    check(m.framebuffer==0x18c0&&m.scanout==std::vector<uint8_t>{4,5,6,7,8,9},"an opaque overlay covers the base plane");
+    m.write(0x18c4,0,4);
+    check(compose_panel(m)&&m.scanout==std::vector<uint8_t>{4,5,6,239,205,171},"a cleared overlay pixel shows the base plane");
+    m.write(0x18c4,0x99090807,4);
+    check(compose_panel(m)&&m.scanout==std::vector<uint8_t>{4,5,6,103,90,77},"a translucent overlay adds its premultiplied color to the attenuated base");
+    k.pending_overlay[0]=KernelObjects::Overlay{1,0,0,0,0,m.microseconds};
+    latch_overlays(m);compose_panel(m);k.display_owner[0][1]=overlay_owner;
+    check(m.framebuffer==address&&m.scanout==std::vector<uint8_t>{1,2,3,239,205,171},"disabling the overlay shows the base again");
     submit(0,0,0);submit(1,0,0);
     check(query(0,0,0,28,0)==address,"disabling scanout retains the last descriptor");
     m.current=1;
@@ -285,6 +348,12 @@ static void check_gxm_switch(Machine& m,int pid){
         ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
         check(!sampling(child,1)&&sampling(child,4)==0x80340001u&&sampling(child,1)==1,
               "the new child receives a private controller mode and rejects invalid modes");
+        {
+            m.imports.emplace(0x3a40,Import{0x3a40,0xd197e3c7,0xb1dc4378,"sceCtrlSetSamplingModeExt"});m.imports.emplace(0x3a44,Import{0x3a44,0xd197e3c7,0xbd27f830,"sceCtrlGetSamplingModeExt"});
+            auto extended=[&](uint32_t stub,uint32_t argument){child.r[15]=stub;child.r[0]=argument;check(m.service(child),"extended controller mode");return child.r[0];};
+            check(!extended(0x3a40,2)&&extended(0x3a40,4)==0x80340001u&&extended(0x3a44,0)==0x80340001u&&!extended(0x3a44,0x18f0)&&m.read(0x18f0,4)==2&&
+                  extended(0x3a40,1)==2&&sampling(child,1)==1&&!k.processes.at(1).extended_sampling_mode,"the extended controller mode is separate and private");
+        }
         m.imports.emplace(0x362c,Import{0x362c,0x3e4f4a81,0x1b9c5d14,"sceTouchSetSamplingState"});
         child.r[15]=0x362c;child.r[0]=0;child.r[1]=1;
         check(m.service(child)&&!child.r[0]&&process.touch_sampling_mask==1&&!k.processes.at(1).touch_sampling_mask,
@@ -305,6 +374,7 @@ static void check_gxm_switch(Machine& m,int pid){
         const auto saved_orientation=k.applications[0]->shell_orientation;
         check(request()==0x8080201fu,"client request requires system authority");
         permission=0x40;
+        check(k.applications[k.path_launch->slot]->parameters==std::deque<std::string>{""},"a launch queues its string, empty when there is none");
         check(!request()&&!request()&&k.applications[k.path_launch->slot]->shell_orientation==4&&
               k.applications[0]->shell_orientation==saved_orientation&&
               std::count_if(k.shell_events.begin(),k.shell_events.end(),[](const auto& e){return e[0]==0x11;})==1,
@@ -334,8 +404,10 @@ static void check_gxm_switch(Machine& m,int pid){
         check(registry(0x36d8)==0x80010058u&&m.read(0x1980,4)==42,"client does not inherit Shell registry rights");
         permission=0x40;
         check(!registry(0x36d8)&&m.read(0x1980,4)==7,"system client reads console setting into its own image");
-        bool rejected=false;try{registry(0x36dc);}catch(const Fault&){rejected=true;}
-        check(rejected&&k.registry.at("/CONFIG/SYSTEM/initialize")==7,"registry reads do not grant writes");
+        // Class 0x1000 keys live in RegMgr memory only, so this write needs no store file.
+        k.registry_attributes["/CONFIG/SYSTEM/initialize"]={0x1000,1};
+        permission=0;check(registry(0x36dc)==0x80010058u&&k.registry.at("/CONFIG/SYSTEM/initialize")==7,"client does not inherit Shell registry writes");
+        permission=0x40;check(!registry(0x36dc)&&k.registry.at("/CONFIG/SYSTEM/initialize")==0x1980,"system client writes the common console store");
         m.imports.emplace(0x36e0,Import{0x36e0,0x8af17416,0xf42e27ad,"_sceAppMgrSendNotificationRequest"});
         k.registry["/CONFIG/SHELL/trc_check_notify"]=1;
         m.write(0x1990,0,4);m.write(0x19cc,0x31415926,4);
@@ -345,10 +417,28 @@ static void check_gxm_switch(Machine& m,int pid){
         permission=previous;
         m.imports.emplace(0x3634,Import{0x3634,0xd197e3c7,0x15f81e8c,"sceCtrlPeekBufferPositive2"});
         child.r[15]=0x3634;child.r[0]=0;child.r[1]=0x18c0;child.r[2]=1;
-        k.foreground[1]=-1;
-        bool intercepted=false;try{m.service(child);}catch(const Fault&){intercepted=true;}
-        check(intercepted,"controller samples cannot reach a background child");k.foreground[1]=pid;
-        check(m.service(child)&&child.r[0]==1&&m.read(0x18cc,4)==0x80808080,"foreground child reads the handheld");
+        k.foreground[3]=1;m.input_replay={{0,0x4000}};
+        check(m.service(child)&&child.r[0]==1&&m.read(0x18c8,4)==0x10000,"a background child only learns that its keys were intercepted");
+        k.foreground[3]=pid;child.r[15]=0x3634;child.r[0]=0;
+        check(m.service(child)&&child.r[0]==1&&m.read(0x18c8,4)==0x4000&&m.read(0x18cc,4)==0x80808080,"foreground child reads the handheld");
+        {
+            // A button intercept by the process with the input starts once no button is held; from then on only the
+            // extended reads see its keys.
+            m.imports.emplace(0x37a0,Import{0x37a0,0xd197e3c7,0x433d71f4,"sceCtrlSetButtonIntercept"});
+            m.imports.emplace(0x37a4,Import{0x37a4,0xd197e3c7,0x6fafad05,"sceCtrlGetButtonIntercept"});
+            m.imports.emplace(0x37a8,Import{0x37a8,0xd197e3c7,0x860bf292,"sceCtrlPeekBufferPositiveExt2"});
+            auto intercept=[&](uint32_t pc,uint32_t value){child.r[15]=pc;child.r[0]=value;m.service(child);return child.r[0];};
+            auto keys=[&](uint32_t pc,uint32_t held){
+                m.input_replay={{0,held}};child.r[15]=pc;child.r[0]=0;child.r[1]=0x18c0;child.r[2]=1;
+                check(m.service(child)&&child.r[0]==1,"controller read");return m.read(0x18c8,4);};
+            const auto& client_process=k.processes.at(pid);
+            check(intercept(0x37a0,2)==0x80340001u&&!intercept(0x37a0,1)&&!client_process.button_intercept&&
+                  keys(0x3634,0x4000)==0x14000u&&keys(0x3634,0)==0x10000u&&client_process.button_intercept&&
+                  keys(0x3634,0x4000)==0x10000u&&keys(0x37a8,0x4000)==0x4000u,"an intercept waits for released buttons, then hides the keys");
+            check(!intercept(0x37a4,0x18c0)&&m.read(0x18c0,4)==1&&!intercept(0x37a0,0)&&!keys(0x37a8,0)&&
+                  keys(0x3634,0x4000)==0x4000u,"the intercept is reported and withdrawn");
+        }
+        m.input_replay.clear();
         check_client_callbacks(m,child);
         check(!m.gxm.initialized&&m.gxm.blocked.size()==1&&m.gxm.shaders.size()==1&&m.gxm.draws==5,
               "GXP catalog and device counters survive an image change");
@@ -417,7 +507,7 @@ static void check_gxm_switch(Machine& m,int pid){
               client(child,0x3644,0x8734ff4e,"sceGxmBeginScene",ctx,0,m.read(0x43414,4))==0x805b0007u&&m.gxm.scenes==1,
               "child scene begin keeps the four scene flags and checks nesting");
         child.r[3]=0x43540;
-        check(client(child,0x3648,0xbc059afc,"sceGxmDraw",ctx)==0x805b0008u&&
+        check(client(child,0x3648,0xbc059afc,"sceGxmDraw",ctx)==0x805b0008u&&client(child,0x3648,0x14c4e7d3,"sceGxmDrawInstanced",ctx)==0x805b0008u&&
               !client(child,0x364c,0x895df2e9,"sceGxmSetVertexStream",ctx,1,0x43500)&&m.read(ctx+644,4)==0x43500&&
               !client(child,0x3650,0x29c34df5,"sceGxmSetFragmentTexture",ctx,0,0x43360)&&m.read(ctx+168,4)==0x46000,
               "child draw requires programs and binds its own stream and color texture");
@@ -495,7 +585,229 @@ static void check_gxm_switch(Machine& m,int pid){
     m.current=1;
     check(m.gxm.displayed==1&&!m.gxm.display_busy,"shared display counter, separate queues");
 }
+// The slots and files of a game's own save data. `invoke` calls one import; savedata0: is mounted with four free slots.
+static void check_save_data(Machine& m,Cpu& cpu,const auto& invoke){
+    auto& objects=*m.kernel_objects;auto& card=*objects.ux0;
+    const std::vector<std::string> root{"user","03","savedata","OWNG00001"};
+    const auto saved=[&](std::initializer_list<const char*> names){auto path=root;path.insert(path.end(),names.begin(),names.end());return card.find(path);};
+    const auto stops=[](const auto& action){try{action();}catch(const Fault&){return true;}return false;};
+    const auto text=[&](uint32_t at,const std::string& value){std::memcpy(m.ptr(at,uint32_t(value.size()+1),true),value.c_str(),value.size()+1);};
+    constexpr uint32_t param=0x5000,size=0x5780;
+    const auto slot=[&](const char* operation,uint32_t bytes,uint32_t index,uint32_t copied=0,const char* mount="savedata0:"){
+        m.write(param,bytes,4);m.write(param+4,index,4);text(param+bytes-0x10,mount);
+        m.write(size,copied?copied:bytes,4);m.write(size+4,0,4);
+        return invoke(cpu,0x8af17416,0,operation,{param,size,0,0});
+    };
+    const auto describe=[&](const char* title,uint32_t status=0){std::memset(m.ptr(param,0x418,true),0,0x418);m.write(param+8,status,4);text(param+0xc,title);};
+    const auto status=[&](uint32_t index){std::memset(m.ptr(param,0x1c,true),0,0x1c);return slot("_sceAppMgrSaveDataSlotGetStatus",0x1c,index)?~0u:m.read(param+8,4);};
+    describe("one",5);
+    check(slot("_sceAppMgrSaveDataSlotCreate",0x414,0)==0x80800001u&&slot("_sceAppMgrSaveDataSlotCreate",0x418,0,0,"savedata2:")==0x80800001u,"slot parameter size and mount are checked");
+    describe("one",5);check(slot("_sceAppMgrSaveDataSlotCreate",0x418,0,0x419)==0x8002710bu&&slot("_sceAppMgrSaveDataSlotCreate",0x418,4)==0x80801084u,"a slot number stays below the count");
+    check(slot("_sceAppMgrSaveDataSlotSetParam",0x418,0)==0x8080108bu,"a free slot has no parameter");
+    check(!slot("_sceAppMgrSaveDataSlotCreate",0x418,0)&&slot("_sceAppMgrSaveDataSlotCreate",0x418,0)==0x8080108au&&status(0)==5,"a slot is created once with its status");
+    std::memset(m.ptr(param,0x418,true),0,0x418);
+    check(!slot("_sceAppMgrSaveDataSlotGetParam",0x418,0)&&m.string(param+0xc)=="one"&&m.read(param+8,4)==5,"a slot parameter reads back");
+    describe("one");text(param+8+0x2c4,"savedata0:../icon.png");check(slot("_sceAppMgrSaveDataSlotSetParam",0x418,0)==0x80800001u,"an icon path does not leave the save data");
+    describe("one");m.write(param+8+0x31c,1,1);check(slot("_sceAppMgrSaveDataSlotSetParam",0x418,0)==0x80800001u,"the reserved area is clear");
+    describe("two",7);check(!slot("_sceAppMgrSaveDataSlotSetParam",0x418,0)&&status(0)==7,"a slot parameter is replaced");
+    m.write(param+8,9,4);check(!slot("_sceAppMgrSaveDataSlotSetStatus",0x1c,0)&&status(0)==9,"a slot status is replaced alone");
+    check(!slot("_sceAppMgrSaveDataSlotDelete",0x18,0)&&slot("_sceAppMgrSaveDataSlotDelete",0x18,0)==0x8080108bu&&status(0)==~0u,"a slot is deleted once");
+    // SAVEDATA_MAX_SIZE of 4 MiB is the quota.
+    std::vector<uint8_t> sfo(64+4);const auto put=[&](std::size_t at,uint32_t value){std::memcpy(sfo.data()+at,&value,4);};
+    put(0,0x46535000);put(4,0x101);put(8,36);put(12,60);put(16,1);put(20,0x04040000);put(24,4);put(28,4);put(32,0);std::memcpy(sfo.data()+36,"SAVEDATA_MAX_SIZE",18);put(60,4096);
+    auto& info=*objects.processes.at(1).application_info;const auto original=info.sfo;info.sfo.assign(sfo.begin(),sfo.end());
+    struct Item {const char* name;uint32_t bytes,offset,mode;};
+    const auto save=[&](std::initializer_list<Item> items,uint32_t index,uint32_t slot_param){
+        constexpr uint32_t call=0x5500,rows=0x5580,names=0x5700,data=0x5790;
+        std::memset(m.ptr(call,0x4c,true),0,0x4c);std::memset(m.ptr(rows,0x100,true),0,0x100);text(data,"0123456789abcdef");
+        uint32_t at=rows,name=names;
+        for(const auto& item:items){text(name,item.name);m.write(at,name,4);m.write(at+4,data,4);m.write(at+8,item.bytes,4);m.write(at+0x10,item.offset,4);m.write(at+0x18,item.mode,4);at+=0x40;name+=0x20;}
+        m.write(call,0x4c,4);m.write(call+4,index,4);m.write(call+8,slot_param,4);m.write(call+0x2c,rows,4);m.write(call+0x30,uint32_t(items.size()),4);
+        text(call+0x34,"savedata0:");m.write(call+0x48,0x99,4);m.write(size,0x4c,4);m.write(size+4,0,4);
+        const auto result=invoke(cpu,0x8af17416,0,"_sceAppMgrSaveDataDataSave",{call,size,0,0});
+        check(!m.read(call+0x48,4),"a save that fits misses no space");return result;
+    };
+    const auto content=[&](const WritableMount::Entry* file){std::string bytes(file?std::size_t(file->size):0,'\0');if(file)card.read(*file,0,bytes.data(),bytes.size());return bytes;};
+    check(save({{"a.bin",8,0,3}},~0u,0)==0x80800001u&&save({{"../a.bin",8,0,0}},~0u,0)==0x80800001u&&save({{"sce_sys/a.bin",8,0,0}},~0u,0)==0x80800001u&&!saved({"a.bin"}),"save data items are checked");
+    check(save({{"a.bin",8,0,0}},1,0)==0x8080108eu&&!saved({"a.bin"}),"a save into a new slot needs its parameter");
+    describe("three",3);
+    check(!save({{"a.bin",8,0,0},{"dir/b.bin",4,2,0},{"empty",0,0,2}},1,param+8)&&content(saved({"a.bin"}))=="01234567"&&content(saved({"dir","b.bin"}))==std::string("\0\0""0123",6)&&
+          saved({"empty"})&&saved({"empty"})->directory&&!status(1),"a save writes its files and directories and leaves a good slot");
+    check(!save({{"a.bin",2,4,0}},1,0)&&content(saved({"a.bin"}))=="01230167"&&!save({{"a.bin",3,0,1}},~0u,0)&&content(saved({"a.bin"}))=="012","mode 1 ends a file after its data");
+    describe("four",6);check(!save({{"a.bin",1,0,0}},1,param+8)&&status(1)==6,"a save into a used slot replaces its parameter");
+    check(stops([&]{sfo.resize(68);const uint32_t small=64;std::memcpy(info.sfo.data()+60,&small,4);save({{"c.bin",8,0,0}},~0u,0);})&&!saved({"c.bin"}),"a save near its quota stops");
+    info.sfo=original;
+    // The license terms of the game: a flags word and the SKU, both zero without a license.
+    const auto term=[&](uint32_t selector){m.write(param,0xdead,4);return invoke(cpu,0x8af17416,0xdc7f8de5,"_sceAppMgrAppParamGetInt",{0,selector,param,0})?~0u:m.read(param,4);};
+    check(!term(1)&&!term(2),"an application without a license has no terms");
+    std::vector<std::string> folder;for(const char* part:{"license","app","OWNG00001"}){folder.push_back(part);card.make_directory(folder,6,1);}
+    std::string rif(0x200,'\0');rif[5]=1;rif[6]=char(0x25);rif[0x9f]=1;rif[0xff]=3;folder.push_back("own.rif");
+    card.write(card.create_file(folder,6,1),0,rif.data(),rif.size(),nullptr);
+    check(term(1)==0x30003u&&term(2)==3,"the license flags and SKU come from the license file");
+    objects.registry["/CONFIG/NP/debug_upgradable"]=2;check(term(1)==0x30002u&&term(2)==2,"the debug setting replaces the SKU");objects.registry.erase("/CONFIG/NP/debug_upgradable");
+    auto& authority=objects.processes.at(1).auth_id;const auto kept=authority;
+    const auto streaming=[&]{return invoke(cpu,0x8af17416,0x972ea7ba,"sceAppMgrIsPsNowClient",{0,0,0,0});};
+    check(!streaming(),"a game is not the streaming client");authority=0x001022001cd2000cull;check(streaming()==1,"the streaming client has two program authorities");authority=kept;
+    auto& own_title=objects.processes.at(1).sysroot_title_id;const auto kept_title=own_title;own_title="OWNG00001";
+    const auto title=[&](uint32_t at,uint32_t size){return invoke(cpu,0x2dd91812,0x03a48771,"sceKernelGetProcessTitleId",{at,size,0,0});};
+    m.write(param+8,0xffffffff,4);
+    check(title(0,32)==0x80020005u&&title(param,33)==0x80020005u&&title(param,12)==9&&m.string(param)=="OWNG00001"&&m.read(param+8,4)==0x31&&title(param,4)==4,
+          "a process reads its own title ID");
+    own_title=kept_title;
+}
+// Direct entry of an installed game: main thread description, AppMgr record, module queries and thread end handlers.
+static void check_direct_application(){
+    namespace fs=std::filesystem;
+    const uint8_t sfo[]={0,'P','S','F',1,2,3,4};
+    const auto base=fs::temp_directory_path()/("psvn-direct-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(base/"sce_sys");
+    std::ofstream(base/"sce_sys"/"param.sfo",std::ios::binary).write(reinterpret_cast<const char*>(sfo),sizeof sfo);
+    std::ofstream(base/"eboot.bin",std::ios::binary)<<std::string("SCE\0rest",8);
+    Machine m(StartupContext::direct_entry);m.process_budget=ProcessBudget::full_game;
+    initialize_process_auth(m,0x2f00000000000001ull);
+    std::array<uint8_t,32> capability{};initialize_process_capability(m,capability);
+    initialize_application_info(m,"OWNG00001","gd",0,0,0,sfo,sizeof sfo);
+    // D45: a card with what an interrupted save data creation left.
+    std::ofstream(base/"sce_sys"/"keystone",std::ios::binary)<<std::string(0x60,'k');
+    const auto card=fs::path(base.string()+"-card");fs::create_directories(card/"ux0");
+    std::ofstream(card/"ux0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
+    auto& objects=*m.kernel_objects;objects.ux0=WritableMount::open(card/"ux0",fold_ascii);
+    objects.registry["/CONFIG/NP2/current_account2"]=3;objects.rtc_base_tick=0x100000000ull;
+    {std::vector<std::string> left;for(const char* part:{"user","03","savedata","OWNG00001_TMP","sce_sys"}){left.push_back(part);objects.ux0->make_directory(left,6,1);}}
+    load_application(m,base);
+    m.map(0x5000,0x1000,6);m.map(0x1000,0x1000,5);
+    m.modules.push_back(Module{"own-game",0x1001,{}});
+    auto& main=m.modules.back();main.code_base=0x1000;main.code_size=0x1000;main.execute=[](Machine&,Cpu&,unsigned){};
+    main.info=Module::Info{"OwnGame",0,0x0101,0x1001,0,0,{0x10,0x20,0x30,0x40},{},{{0x1000,0x1000,0x800,5},{0x5000,0x1000,0x20,6}}};
+    // Process parameter with a thread name, attributes and core 0 affinity.
+    m.process_param=0x5800;
+    m.write(0x5800,0x34,4);m.write(0x5804,0x32505350,4);m.write(0x580c,0x03000000,4);
+    m.write(0x5810,0x5880,4);std::memcpy(m.ptr(0x5880,9,true),"own_main",9);
+    m.write(0x581c,0x5890,4);m.write(0x5890,0x00002000,4);
+    m.write(0x5828,0x5894,4);m.write(0x5894,1,4);
+    uint32_t next=0x3000;
+    auto invoke=[&](Cpu& cpu,uint32_t library,uint32_t nid,const char* name,std::array<uint32_t,4> arguments){
+        const auto address=next;next+=16;m.imports.emplace(address,Import{address,library,nid,name});
+        std::copy(arguments.begin(),arguments.end(),cpu.r.begin());cpu.r[15]=address;m.service(cpu);return cpu.r[0];
+    };
+    const auto refused=[](const auto& action){try{action();}catch(const Fault&){return true;}return false;};
+    std::vector<uint32_t> ended;uint32_t handler=0,once=0;bool queried=false;
+    int vblank_callback=0;uint32_t vblanks=0,vblank_calls=0;uint64_t delay_start=0;
+    m.native=[&](Machine& m,Cpu& cpu,unsigned){
+        const uint32_t pc=cpu.r[15];
+        if(pc==Machine::guest_return_address||pc==0xfffffffdu){m.dispatch(cpu,1);return;}
+        if(m.imports.contains(pc)){m.service(cpu);return;}
+        if(pc==0x1001){
+            const std::vector<std::string> save{"user","03","savedata","OWNG00001"};
+            auto saved=[&](std::initializer_list<const char*> names){auto path=save;path.insert(path.end(),names.begin(),names.end());return objects.ux0->find(path);};
+            check(saved({"sce_sys","keystone"})&&saved({"sce_sys","keystone"})->size==0x60&&!objects.ux0->find({"user","03","savedata","OWNG00001_TMP"})&&
+                  std::any_of(objects.app_mounts.begin(),objects.app_mounts.end(),[](const auto& mount){return mount.pid==1&&mount.name=="savedata0:";}),
+                  "a game start commits its save data to the card and mounts it");
+            const auto slots=[&](uint32_t size,uint32_t count,uint32_t flags,const char* mount="savedata0:"){
+                std::memset(m.ptr(0x5000,0x40,true),0,0x40);m.write(0x5000,size,4);m.write(0x5004,count,4);m.write(0x5008,flags,4);
+                std::memcpy(m.ptr(0x502c,std::strlen(mount),true),mount,std::strlen(mount));m.write(0x5100,0x3c,4);m.write(0x5104,0,4);
+                return invoke(cpu,0x8af17416,0,"_sceAppMgrSaveDataSlotInit",{0x5000,0x5100,0,0});
+            };
+            check(slots(0x38,8,0)==0x80800001u&&slots(0x3c,8,0,"app0:")==0x80800001u&&!saved({"sce_sys","sdslot.dat"}),"slot parameters are checked");
+            check(!slots(0x3c,8,0)&&saved({"sce_sys","sdslot.dat"})->size==0x2400&&!slots(0x3c,8,0)&&slots(0x3c,4,0)==0x80801085u&&
+                  !slots(0x3c,4,1)&&saved({"sce_sys","sdslot.dat"})->size==0x1400,"slots are created, checked against their count and recreated on request");
+            check_save_data(m,cpu,invoke);
+            // CDRAM takes an explicit alignment above its 256 KiB granule, and a power mode replaces the process's clock requests.
+            m.write(0x5500,0x14,4);m.write(0x5504,4,4);for(uint32_t at=0x5508;at<0x5514;at+=4)m.write(at,0,4);m.write(0x5508,0x100000,4);
+            const auto block=[&](uint32_t size,uint32_t option){return int(invoke(cpu,0x37fe725a,0xb9d5ebde,"sceKernelAllocMemBlock",{0x5880,0x09408060,size,option}));};
+            const int small=block(0x40000,0),aligned=block(0x40000,0x5500);
+            check(m.blocks.contains(small)&&m.blocks.contains(aligned)&&!(m.blocks.at(aligned).first&0xfffff),"an aligned CDRAM block");
+            check(!invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x800,0,0,0})&&invoke(cpu,1,6,"scePowerGetArmClockFrequency",{0,0,0,0})==333&&
+                  invoke(cpu,1,7,"scePowerGetGpuClockFrequency",{0,0,0,0})==166&&invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x81,0,0,0})==0x802b0000u&&
+                  refused([&]{invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x10080,0,0,0});}),"power configuration modes");
+            // Kernel libc time: seconds since 1970, and mktime carries out-of-range fields.
+            const int zone=objects.rtc_time_zone_minutes;objects.rtc_time_zone_minutes=120;
+            m.write(0x5200,951782400,4); // 2000-02-29 00:00:00 UTC, a Tuesday
+            invoke(cpu,0x2dd91812,0,"sceKernelLibcGmtime_r",{0x5200,0x5300,0,0});
+            const std::array<uint32_t,9> leap{0,0,0,29,1,2000,2,59,0};
+            check(!std::memcmp(m.ptr(0x5300,36),leap.data(),36),"gmtime fills the calendar of a leap day");
+            invoke(cpu,0x2dd91812,0,"sceKernelLibcLocaltime_r",{0x5200,0x5300,0,0});check(m.read(0x5308,4)==2,"localtime adds the console zone");
+            const std::array<int32_t,9> odd{60,59,23,31,13,1999,0,0,0}; // month 13 of 1999 is February 2000; its 31st is March 2nd
+            std::memcpy(m.ptr(0x5300,36,true),odd.data(),36);
+            check(!invoke(cpu,0x2dd91812,0,"sceKernelLibcMktime",{0x5300,0x5204,0x5208,0})&&m.read(0x530c,4)==3&&m.read(0x5310,4)==2&&m.read(0x5314,4)==2000&&
+                  m.read(0x5204,4)==951782400+3*86400-7200&&int32_t(m.read(0x5208,4))==-120,"mktime normalises local time");
+            m.write(0x5314,0,4);check(invoke(cpu,0x2dd91812,0,"sceKernelLibcMktime",{0x5300,0x5204,0,0})==0x80251000u,"mktime rejects a year outside the calendar");
+            objects.rtc_time_zone_minutes=zone;
+            m.write(0x5000,0x80,4);m.write(0x5100,0x80,4);m.write(0x5104,0,4);
+            check(!invoke(cpu,0x859a24b1,0xb373d8a1,"_sceKernelGetThreadInfo",{0,0x5000,0x5100,0})&&m.string(0x5008)=="own_main"&&
+                  m.read(0x5028,4)==0x80002000u&&m.read(0x5044,4)==0x10000&&m.threads.at(1).cores==1,
+                  "the main thread takes its name, attributes and cores from the process parameter");
+            m.write(0x5100,16,4);
+            check(!invoke(cpu,0x8af17416,0xef34ca42,"_sceAppMgrAppParamGetString",{0,12,0x5200,0x5100})&&m.string(0x5200)=="OWNG00001",
+                  "a direct entry reads its own title ID");
+            std::memset(m.ptr(0x5200,0x30,true),0xee,0x30);m.write(0x5100,0x2c,4);m.write(0x5104,0,4);
+            check(!invoke(cpu,0x8af17416,0xeefbc756,"_sceAppMgrGetBootParam",{1,0x5200,0x5100,0})&&m.read(0x5200,4)==0xeeeeeeeeu&&
+                  !m.read(0x5204,4)&&!m.read(0x5208,4)&&m.read(0x520c,4)==0xeeeeeeeeu,"boot parameters clear only their two words");
+            m.write(0x5100,0x2d,4);
+            check(invoke(cpu,0x8af17416,0xeefbc756,"_sceAppMgrGetBootParam",{1,0x5200,0x5100,0})==0x8002710bu&&
+                  invoke(cpu,0x8af17416,0xeefbc756,"_sceAppMgrGetBootParam",{1,0,0x5100,0})==0x80801001u,"boot parameter size and pointer are checked");
+            const auto uid=uint32_t(m.modules[0].uid);
+            check(invoke(cpu,1,1,"sceKernelGetModuleIdByAddr",{0x5010,0,0,0})==uid&&
+                  invoke(cpu,1,1,"sceKernelGetModuleIdByAddr",{0x9000,0,0,0})==0x8002d082u,"data segments identify their module too");
+            check(!invoke(cpu,1,2,"sceKernelGetModuleInfo",{uid,0x5200,0,0})&&m.read(0x5200,4)==0x1b8&&m.read(0x5204,4)==uid&&
+                  m.string(0x520c)=="OwnGame"&&m.read(0x5238,4)==0x10&&m.string(0x5254)=="ux0:app/OWNG00001/eboot.bin","module info describes the installed program");
+            // No overlay of this program is visible below the system order, and an ID buffer needs its capacity.
+            m.write(0x5100,0,4);m.write(0x5104,1,4);m.write(0x5108,0x5110,4);m.write(0x510c,0,4);
+            check(invoke(cpu,1,3,"sceFiosKernelOverlayGetList02",{1,0,0xff,0x5100})==0x80820006u,"an overlay list needs a buffer");
+            m.write(0x5104,0,4);
+            check(!invoke(cpu,1,3,"sceFiosKernelOverlayGetList02",{1,0,0xff,0x5100})&&!m.read(0x5110,4),"a game does not see system overlays");
+            // A game may not set the attribute bits reserved for system programs.
+            m.write(0x5400,0x18,4);m.write(0x5404,0x2000,4);m.write(0x5408,0x4000,4);
+            for(uint32_t offset=12;offset<24;offset+=4)m.write(0x5400+offset,0,4);
+            check(invoke(cpu,0x859a24b1,0xc0faf6a3,"sceKernelCreateThreadForUser",{0x5880,0x1801,0x10000100,0x5400})==0x8002000eu,
+                  "a game cannot set system thread attributes");
+            m.write(0x5408,0,4);
+            const auto worker=int(invoke(cpu,0x859a24b1,0xc0faf6a3,"sceKernelCreateThreadForUser",{0x5880,0x1821,0x10000100,0x5400}));
+            check(m.threads.contains(worker)&&m.threads.at(worker).creation->attributes==0x80000000u,"a game creates an ordinary worker");
+            m.write(0x5000,0x80,4);m.write(0x5100,0x80,4);m.write(0x5104,0,4);
+            check(!invoke(cpu,0x859a24b1,0xb373d8a1,"_sceKernelGetThreadInfo",{uint32_t(worker),0x5000,0x5100,0})&&m.string(0x5008)=="own_main"&&
+                  m.read(0x502c,4)==0x10,"a thread that never started is dormant");
+            vblank_callback=int(invoke(cpu,0x859a24b1,0xb19cf7e9,"sceKernelCreateCallback",{0x5880,0,0x1831,0x99}));
+            check(invoke(cpu,0x5ed8f994,0,"sceDisplayRegisterVblankStartCallback",{0x7ffffff,0,0,0})==0xc00280a1u&&
+                  !invoke(cpu,0x5ed8f994,0,"sceDisplayRegisterVblankStartCallback",{uint32_t(vblank_callback),0,0,0}),"a vblank callback must exist");
+            // End handlers: one for every user thread, one for the caller alone.
+            std::memcpy(m.ptr(0x5300,4,true),"own",4);m.write(0x5310,0x1801,4);m.write(0x5314,0x77,4);m.write(0x5318,0,4);m.write(0x531c,0,4);
+            const auto add=[&](uint32_t target,uint32_t mask){return invoke(cpu,0x859a24b1,0xce6b49d8,"_sceKernelRegisterThreadEventHandler",{0x5300,target,mask,0x5310});};
+            const auto remove=[&](uint32_t id){return invoke(cpu,0x859a24b1,0x2c8ed6f0,"sceKernelUnregisterThreadEventHandler",{id,0,0,0});};
+            check(add(0x10027,0x10)==0x80020005u&&add(0,4)==0x80020005u&&refused([&]{add(0x10027,4);})&&refused([&]{add(1,8);}),
+                  "thread event masks are checked and start handlers stay explicit");
+            const auto gone=add(0x10027,8);check(!remove(gone)&&remove(gone)==0x80028061u,"a removed handler is unknown");
+            handler=add(0x10027,8);m.write(0x5310,0x1811,4);once=add(0x10027,8);
+            check(!invoke(cpu,0x859a24b1,0,"_sceKernelStartThread",{uint32_t(worker),0,0,0}),"the worker starts");
+            queried=true;cpu.r[15]=0x1003;
+        }else if(pc==0x1003){
+            m.poll();delay_start=m.microseconds;cpu.r[14]=0x1005;
+            invoke(cpu,0x859a24b1,0x9c0180e1,"sceKernelDelayThreadCB",{60000,0,0,0});
+        }else if(pc==0x1831){
+            check(cpu.r[0]==0xffffffffu&&cpu.r[1]&&!cpu.r[2]&&cpu.r[3]==0x99,"a vblank callback receives the pulse count and its argument");
+            vblanks+=cpu.r[1];vblank_calls++;cpu.r[0]=0;cpu.r[15]=cpu.r[14];
+        }else if(pc==0x1005){
+            check(!cpu.r[0]&&m.microseconds>=delay_start+60000&&vblanks>=2&&vblanks<=(m.microseconds-delay_start)/16667+2&&vblank_calls,"a delay runs vblank callbacks and keeps its deadline");
+            const auto unregister=[&]{return invoke(cpu,0x5ed8f994,0,"sceDisplayUnregisterVblankStartCallback",{uint32_t(vblank_callback),0,0,0});};
+            check(!unregister()&&unregister()==0x800280a3u,"a vblank callback is removed once");
+            invoke(cpu,1,4,"sceKernelExitThread",{9,0,0,0});
+        }
+        else if(pc==0x1821){cpu.r[0]=5;cpu.r[15]=cpu.r[14];} // ends by returning
+        else if(pc==0x1801||pc==0x1811){
+            check(cpu.r[0]==8&&cpu.r[1]==uint32_t(m.current)&&!cpu.r[2]&&cpu.r[3]==0x77&&m.threads.at(m.current).state!=Thread::exited,"an end handler runs in the ending thread");
+            ended.push_back(pc);cpu.r[0]=pc==0x1811;cpu.r[15]=cpu.r[14];
+        }else throw Fault("unexpected direct application PC");
+    };
+    m.run(0x1001,10); // ends with its last thread; the limit only leaves room for a loaded host
+    const auto returned=std::count_if(m.threads.begin(),m.threads.end(),[](const auto& item){return item.second.exit_status==5;});
+    // Both threads may already be inside the second handler when its result removes it, as in the original.
+    check(queried&&returned==1&&std::count(ended.begin(),ended.end(),0x1801u)==2&&std::count(ended.begin(),ended.end(),0x1811u)>=1&&m.threads.at(1).exit_status==9&&
+          m.kernel_objects->thread_event_handlers.contains(int(handler))&&!m.kernel_objects->thread_event_handlers.contains(int(once)),
+          "end handlers run for exits and returns, and a nonzero result removes one");
+    std::error_code error;fs::remove_all(base,error);fs::remove_all(card,error);
+}
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
+    check_direct_application();
     {
         Machine m;auto& k=*m.kernel_objects;
         m.threads.try_emplace(1);k.processes.try_emplace(2);
@@ -604,7 +916,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto root=m.modules[0].execute;
         m.native=[](Machine& guest,Cpu& c,unsigned n){guest.dispatch(c,n);};
         m.modules[0].state=ModuleState::started;
-        cpu.r[15]=0x3005;check(m.service(cpu)&&cpu.r[15]==0x1101,"root stub resolves before staging");
+        cpu.r[15]=0x3005;check(m.service(cpu)&&cpu.r[15]==0x1101,"root stub resolves before staging");m.imports.at(0x3000).calls=1;
         auto* pages=m.service_pages.data();
         k.module_loader_process.emplace(1,1);
         bool rejected=false;
@@ -633,13 +945,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             ProcessMemoryScope child(m,2);
             check(m.modules.size()==2&&m.modules[0].execute!=root&&!m.native&&m.modules[0].state==ModuleState::mapped&&
                   k.module_paths.at(1).path=="vs0:child"&&k.system_modules.at(10).flags==2&&k.module_loader_process.empty()&&
-                  m.process_param==2&&m.libkernel_addresses[0]==0x8000&&m.imports.at(0x8000).nid==2&&m.service_host_time.empty(),
+                  m.process_param==2&&m.libkernel_addresses[0]==0x8000&&m.imports.at(0x8000).nid==2&&!m.imports.at(0x8000).calls,
                   "same virtual addresses select independent executable metadata");
             cpu.r[15]=0x3005;check(!m.service(cpu),"root page is absent in equal-sized child tables");
             cpu.r[15]=0x8005;rejected=false;try{m.service(cpu);}catch(const Fault&){rejected=true;}
             check(rejected&&cpu.r[15]==0x8005,"child page is recognized but cannot execute a service during staging");
         }
-        check(m.service_pages.data()==pages&&m.service_host_time.at(0x3004).second==1&&m.process_param==1&&
+        check(m.service_pages.data()==pages&&m.imports.at(0x3000).calls==1&&m.process_param==1&&
               m.libkernel_addresses[0]==0x3000&&k.module_paths.at(1).path=="vs0:root"&&k.system_modules.at(10).flags==1&&
               k.module_loader_process.at(1)==1&&!m.service(cpu),"root linkage, filter and counters restored");
         cpu.r[15]=0x1001;m.native(m,cpu,1);
@@ -647,8 +959,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
-    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision,preload,debug,services};
-    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::existing,LaunchCase::collision,LaunchCase::preload,LaunchCase::debug,LaunchCase::services}){
+    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision,preload,debug,services,system};
+    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::system,LaunchCase::existing,LaunchCase::collision,LaunchCase::preload,LaunchCase::debug,LaunchCase::services}){
         Machine m;auto& k=*m.kernel_objects;
         m.process_budget=ProcessBudget::other;
         m.map(0x1000,4096,6);
@@ -661,9 +973,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.vs0["vsh/example/sce_sys/param.sfo"].bytes={1,2,3};
         if(scenario==LaunchCase::changed)k.vs0["vsh/example/sce_sys/param.sfo"].bytes.back()=4;
         k.processes.at(1).auth_id=0x2800000000000001ull;
-        Cpu c;
+        Cpu c;uint32_t type=0;
         auto invoke=[&](uint32_t address=0x1100){
-            c.r[15]=0x3001;c.r[0]=address;c.r[1]=0x1300;c.r[2]=0;c.r[3]=0x1400;
+            c.r[15]=0x3001;c.r[0]=address;c.r[1]=0x1300;c.r[2]=type;c.r[3]=0x1400;
             check(m.service(c),"Path4 import handled");return c.r[0];
         };
         std::memset(m.ptr(0x1600,0x124,true),'X',0x124);
@@ -674,7 +986,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-path4-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         const bool preload=scenario==LaunchCase::preload||scenario==LaunchCase::debug||scenario==LaunchCase::services;
-        const bool adopt=preload||scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
+        const bool system=scenario==LaunchCase::system,adopt=preload||system||scenario==LaunchCase::adopt||scenario==LaunchCase::existing;
         if(preload){
             k.registry["/DEVENV/TOOL/use_default_lib"]=scenario==LaunchCase::debug?0:1;
             k.display_owner.fill({-1,1});
@@ -713,7 +1025,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         m.write(0x1404,8,4);check(invoke()==0x80802002u,"Path4 rejects unknown flag bits");
         m.write(0x1404,0,4);m.write(0x1408,0x1500,4);m.write(0x1568,0x6e,4);
         check(invoke()==0x80802002u,"Path4 bounds the copied option");
-        m.write(0x1408,0,4);
+        m.write(0x1568,0,4);m.write(0x1408,0,4);
+        if(system){
+            // Shell 3.74 passes these for its LiveArea Start button.
+            type=0x2000000;m.write(0x1408,0x1500,4);
+            m.write(0x1500,0x80,4);m.write(0x1528,0x1a00,4);m.write(0x1530,1,4);m.write(0x1534,1,4);
+            m.write(0x1540,1,4);
+            bool other=false;try{invoke();}catch(const Fault&){other=true;}
+            check(other&&!k.path_launch,"other launch options are not accepted silently");
+            m.write(0x1540,0,4);
+        }
         bool stopped=false;
         try{invoke();}catch(const Fault&){stopped=true;}
         check(stopped&&!k.path_launch&&k.processes.size()==1&&!k.applications[1]&&!k.application_generation,
@@ -760,6 +1081,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     auto loaded=[&](uint32_t id){cpu.r[0]=id;cpu.r[15]=0x3440;check(machine.service(cpu),"system module query");return cpu.r[0];};
                     check(loaded(4)==0x805a1001u&&loaded(0x56)==0xc05a1000u&&loaded(0xffff)==0xc05a1000u,
                           "an unloaded public ID is 0x805a1001 and IDs above 0x55 are 0xc05a1000");
+                    machine.imports.insert_or_assign(0x3444,Import{0x3444,0x03fcf19d,0x09a4af1d,"sceSysmoduleIsLoadedInternal"});
+                    auto internal=[&](uint32_t id){cpu.r[0]=id;cpu.r[15]=0x3444;check(machine.service(cpu),"internal module query");return cpu.r[0];};
+                    check(!internal(0x80000008u)&&!internal(0xc0000008u)&&internal(4)==0x805a1001u&&internal(0x8000002au)==0xc05a1000u&&internal(0x56)==0xc05a1000u,
+                          "the internal query reaches both tables with their own limits");
                     bool unknown=false;try{loaded(5);}catch(const Fault&){unknown=true;}
                     check(unknown,"an ID without a prepared provider stops");
                     cpu.r[0]=4;cpu.r[15]=0x3458;
@@ -796,6 +1121,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 machine.write(0x1a00,0x6543210,4);machine.write(0x1a14,0x1234567,4);
                 machine.write(0x1a24,0x1a30,4);machine.write(0x1a30,0xffffffffu,4);
                 cpu.r[0]=0x80000008;cpu.r[1]=24;cpu.r[2]=0x1a00;cpu.r[3]=0x1a20;cpu.r[14]=0x3003;cpu.r[15]=0x3404;
+                machine.write(0x1a20,0x11,4);
+                check(machine.service(cpu)&&cpu.r[0]==0xc05a10feu,"module start flags other than 0x10 are refused");
+                machine.write(0x1a20,0x10,4);cpu.r[0]=0x80000008;cpu.r[1]=24;cpu.r[2]=0x1a00;cpu.r[3]=0x1a20;cpu.r[15]=0x3404;
                 check(machine.service(cpu)&&machine.threads.at(machine.current).state==Thread::waiting&&
                       machine.read(0x1a30,4)==0xffffffffu,"the requester waits with no early status write");
                 cpu.instructions++;
@@ -858,7 +1186,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     cpu.r[15]=0x3290;cpu.r[0]=0x1920;cpu.r[1]=0x1924;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.read(0x1920,4)==960&&machine.read(0x1924,4)==544&&
                           proc.sysroot_title_id=="TEST00001"&&proc.display_flags==0,"Path4 metadata supplies the display query");
-                    cpu.r[15]=0x3294;cpu.r[0]=0;cpu.r[1]=0x0e20d060u;cpu.r[2]=0x20000;cpu.r[3]=0;
+                    cpu.r[15]=0x3294;cpu.r[0]=0;cpu.r[1]=0x0e208060u;cpu.r[2]=0x20000;cpu.r[3]=0;
                     check(machine.service(cpu)&&proc.dialog_blocks.at(int(cpu.r[0]))==0x20000&&
                           machine.blocks.at(int(cpu.r[0])).second==0x20000,"dialog block is local and charged to the partition");
                     cpu.r[15]=0x3298;cpu.r[0]=1;
@@ -946,6 +1274,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     auto& demand=g.modules.back();demand.dependency=true;demand.code_base=0x3400;demand.code_size=4;
                     demand.execute=[](Machine& machine,Cpu& cpu,unsigned){
                         const auto& k=*machine.kernel_objects;
+                        if(cpu.r[15]==0x3401){
+                            check(k.processes.at(k.memory_process).dialog_threads.contains(machine.current),
+                                  "start flag 0x10 runs the initializer on a common dialog thread");
+                            // A dialog thread takes the game priority base, or the system one when it may run on core 3.
+                            machine.imports.emplace(0x35f4,Import{0x35f4,0x859a24b1,0xbd0139f2,"sceKernelChangeThreadPriority"});
+                            auto& thread=machine.threads.at(machine.current);const auto saved=cpu;const int initial=thread.priority;
+                            const uint32_t core=cpu.tls+36,cores=machine.read(core,4);
+                            const auto change=[&]{cpu.r[15]=0x35f4;cpu.r[0]=0;cpu.r[1]=0x100000f6;check(machine.service(cpu)&&!cpu.r[0],"change dialog thread priority");return thread.priority;};
+                            machine.write(core,cores&~0x80000u,4);const bool game=change()==0x96;
+                            machine.write(core,cores|0x80000u,4);thread.priority=0x5c;const bool system=change()==0x56;
+                            check(game&&system,"a dialog thread's relative priority follows its cores");
+                            machine.write(core,cores,4);machine.write(cpu.tls+32,uint32_t(initial),4);thread.priority=initial;cpu=saved;
+                        }
                         if(cpu.r[15]==0x3403){
                             check(k.processes.at(k.memory_process).ordinary_threads.contains(machine.current)&&
                                   machine.threads.at(machine.current).stack_size==4096&&!cpu.r[0]&&!cpu.r[1],
@@ -963,6 +1304,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                                   "ordinary full-game workers use the game priority base for explicit and current UID");
                             cpu.r[0]=0x1400;cpu.r[1]=1;cpu.r[2]=0;cpu.r[15]=0x3434;
                             check(machine.service(cpu)&&!cpu.r[0],"user thread locks child work area");
+                            // A stray work area is an error for the caller, found by the UID at +16 and then by its address.
+                            const auto stray=[&](uint32_t work,uint32_t uid,uint32_t count){
+                                if(work!=0x1400)machine.write(0x1450,uid,4);
+                                cpu.r[0]=work;cpu.r[1]=count;cpu.r[2]=0;cpu.r[15]=0x3434;check(machine.service(cpu),"lock a stray work area");return cpu.r[0];
+                            };
+                            const uint32_t before=machine.read(0x1450,4),uid=machine.read(0x1410,4);
+                            check(stray(0,before,1)==0x80020006u&&stray(0x1440,0,1)==0xc0028181u&&stray(0x1440,0x3f800000,1)==0xc0028181u&&
+                                  stray(0x1440,uid,1)==0xc0020006u&&stray(0x1400,0,0)==0x8002000fu&&machine.read(0x1410,4)==uid,"invalid lwmutex work areas return the kernel errors");
+                            machine.write(0x1450,before,4);
                             cpu.r[0]=0x1c00;cpu.r[1]=0;cpu.r[15]=0x3438;
                             check(machine.service(cpu)&&!cpu.r[0],"user thread waits on local condition");
                             cpu.instructions++;return;
@@ -1186,7 +1536,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 g.running=false;return;
             }
             cpu.r[14]=0x3003;
-            cpu.r[0]=0x1100;cpu.r[1]=0x1300;cpu.r[2]=0;cpu.r[3]=0x1400;
+            cpu.r[0]=0x1100;cpu.r[1]=0x1300;cpu.r[2]=g.read(0x1408,4)?0x2000000:0;cpu.r[3]=0x1400;
             check(g.service(cpu)&&g.kernel_objects->processes.size()==1,"no image swap within native batch");
             g.write(0x1100,'X',1);
         };
@@ -1533,13 +1883,143 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         worker.r[15]=0x35bc;worker.r[0]=uint32_t(font);
                         check(m.service(worker)&&!worker.r[0]&&!k.asset_handles.contains(font),
                               "the child releases the asset before unmount");
+                        // InitialSetup plays pd0:data/systembgm/initialsetup.at9 from the read-only pd0 mount.
+                        constexpr char music[]="pd0:data/systembgm/sample.at9",writable[]="vd0:sample.at9";
+                        k.pd0_data["systembgm/sample.at9"].bytes={0x44,0x55};
+                        std::memcpy(m.ptr(0x1800,sizeof music,true),music,sizeof music);
+                        worker.r[15]=0x35b4;worker.r[0]=0x1800;worker.r[1]=1;
+                        check(m.service(worker)&&k.asset_handles.contains(int(worker.r[0])),"the child opens installed pd0 data");
+                        font=int(worker.r[0]);worker.r[15]=0x35b8;worker.r[1]=0x1880;worker.r[2]=2;
+                        check(m.service(worker)&&worker.r[0]==2&&m.read(0x1880,2)==0x5544,"pd0 data copied to the child");
+                        worker.r[15]=0x35bc;worker.r[0]=uint32_t(font);
+                        check(m.service(worker)&&!worker.r[0]&&!k.asset_handles.contains(font),"the child closes pd0 data");
+                        k.pd0_data.clear();
+                        std::memcpy(m.ptr(0x1800,sizeof writable,true),writable,sizeof writable);
+                        worker.r[15]=0x35b4;worker.r[0]=0x1800;worker.r[1]=1;
+                        bool refused=false;try{m.service(worker);}catch(const Fault&){refused=true;}
+                        check(refused,"other devices stay outside the audited child asset path");
                     }
                     m.current=1;
                 }
                 m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0x3f7b9bb5,"SceAppMgr"});
                 c.r[15]=0x3081;c.r[0]=0x1500;
-                check(m.service(c)&&!c.r[0]&&m.read(0x1500,4)==0xffffffffu&&m.read(0x150c,4)==0xffffffffu,
-                      "first activation without a BGM request leaves ownership empty");
+                check(m.service(c)&&!c.r[0]&&m.read(0x1500,4)==uint32_t(pid)&&!m.read(0x1504,4)&&m.read(0x150c,4)==0x1004,
+                      "first activation hands BGM to the foreground application");
+            }
+            if(scenario==LaunchCase::services){
+                // AppMgr 3.74 0x8100e5e0/0x8100e764 around the ProcessMgr worker: the Shell suspends the application and resumes it.
+                auto& app=*k.applications[1];
+                m.current=1;
+                m.imports.insert_or_assign(0x35d0,Import{0x35d0,0x8af17416,0xffa093d9,"sceAppMgrDeactivateApp"});
+                m.imports.insert_or_assign(0x35d4,Import{0x35d4,0x8af17416,0x43631508,"sceAppMgrActivateApp"});
+                m.imports.insert_or_assign(0x35d8,Import{0x35d8,0x8af17416,0xe8357021,"_sceAppMgrSetBackRenderPortOwner"});
+                const auto ask=[&](uint32_t address,uint32_t id){Cpu q;q.r[15]=address;q.r[14]=0x3003;q.r[0]=id;check(m.service(q),"application switch");return q.r[0];};
+                m.current=process.main_thread;
+                check(ask(0x35d0,0x1004)==0x8080201fu&&ask(0x35d8,0x1004)==0x8080201cu,"only the Shell switches applications");
+                m.current=1;
+                check(ask(0x35d0,0x2004)==0x80802012u&&ask(0x35d8,0x2004)==0x80802012u,"stale application IDs are refused");
+                k.shell_events.clear();
+                k.shared_fb[1].emplace(KernelObjects::SharedFb{1,1,0});
+                auto& client=k.shared_fb[1]->clients[0];using Turn=KernelObjects::SharedFb::Turn;
+                client.emplace(KernelObjects::SharedFb::Client{pid,0,1,Turn::drawing});
+                auto& worker_thread=m.threads.at(process.main_thread);
+                auto& clock_word=k.processes.at(pid).address_space.libkernel_addresses[4];const auto clock_base=clock_word;
+                const auto clock=[&]{uint64_t value=0;std::memcpy(&value,process.address_space.memory.front().data.data()+0xb00,8);return value;};
+                clock_word=0x1b00;
+                check(process.address_space.memory.front().base==0x1000,"the child's first region holds the clock base");
+                const uint64_t clock_before=clock(),counted_before=process.suspended_time;
+                check(!ask(0x35d0,0x1004)&&app.type==0x21&&k.foreground==std::array<int32_t,7>{1,pid,-1,1,0,-1,0}&&
+                      k.display_owner[0]==std::array<int,2>{pid,1}&&k.shell_events.empty()&&ask(0x35d0,0x1004)==0x80802013u,
+                      "deactivation returns the input to the Shell at once and publishes nothing");
+                {
+                    Cpu q;m.imports.insert_or_assign(0x30f4,Import{0x30f4,0x8af17416,0xda66ae0e,"_sceAppMgrGetRunningAppIdListForShell"});
+                    m.write(0x1bf0,80,4);q.r[0]=0x1b00;q.r[1]=20;q.r[2]=0x1bf0;q.r[15]=0x30f4;
+                    check(m.service(q)&&!q.r[0],"a suspended application is not listed as running");
+                }
+                check(!ask(0x35d8,~0u)&&k.foreground[1]==-1&&k.display_owner[0]==std::array<int,2>{-1,1},"the Shell takes the back render port away");
+                const uint64_t asked=m.microseconds;
+                advance_process_transitions(m);m.microseconds=asked+4999;advance_process_transitions(m);
+                m.microseconds=asked+5000;advance_process_transitions(m);
+                check(!worker_thread.suspended&&k.process_transitions.size()==1,"a client that is drawing postpones the suspension");
+                client->state=Turn::offered;m.microseconds=asked+10000;advance_process_transitions(m);
+                check(worker_thread.suspended&&!m.threads.at(1).suspended&&k.process_transitions.empty()&&client->state==Turn::suspended&&
+                      !client->opaque&&k.shared_fb[1]->done==1,"the drivers answer, the owner gets its turn back and every thread stops");
+                k.shared_fb[1]->done=0;app.pending_events[2]=0;
+                check(!ask(0x35d4,0x1004)&&app.type==0x12&&k.foreground==std::array<int32_t,7>{1,pid,pid,pid,0,-1,0}&&
+                      k.display_owner[0]==std::array<int,2>{pid,1}&&k.shell_events.size()==1&&k.shell_events[0][0]==0x12&&worker_thread.suspended,
+                      "activation selects the application before its process resumes");
+                m.microseconds=asked+60000;advance_process_transitions(m);m.microseconds=asked+65000;advance_process_transitions(m);
+                check(!worker_thread.suspended&&client->state==Turn::idle&&app.pending_events[2]==1&&clock()==clock_before+55000&&
+                      process.suspended_time==counted_before+55000&&k.memory_process==1&&m.current==1,
+                      "the process resumes with its event and a clock that did not count the pause");
+                {
+                    const auto simulated=m.microseconds;
+                    Cpu q;m.imports.insert_or_assign(0x30f4,Import{0x30f4,0x2da79ea3,0xe6e9fca3,"sceKernelGetRemoteProcessTime"});
+                    q.r[0]=uint32_t(pid);q.r[1]=0x1b10;q.r[15]=0x30f4;check(m.service(q)&&!q.r[0],"process time query");
+                    const uint64_t counted=m.read(0x1b10,4)|uint64_t(m.read(0x1b14,4))<<32;
+                    check(counted==m.microseconds-process.suspended_time,"the time of another process leaves its pause out");m.microseconds=simulated;
+                }
+                client->state=Turn::suspended;
+                clock_word=clock_base;app.pending_events[2]=0;
+                // AppMgr 3.74 0x8100fdd0: the client destroys itself by name; ProcessMgr ends it later.
+                k.shell_events.clear();
+                const auto opens=m.semaphores.at(43).opens;
+                m.current=process.main_thread;
+                {
+                    ProcessMemoryScope scope(m,pid,ProcessMemoryScope::Access::preload);
+                    auto& child=m.threads.at(process.main_thread).cpu;
+                    std::memcpy(m.ptr(0x1800,10,true),"published",10);
+                    child.r[15]=0x3224;child.r[0]=0x1800;
+                    check(m.service(child)&&m.semaphores.at(43).opens==opens+1,"the client leaves a shared semaphore open");
+                    m.imports.insert_or_assign(0x35c0,Import{0x35c0,0x8af17416,0xeb318002,"_sceAppMgrDestroyAppByName"});
+                    auto destroy=[&](uint32_t name){
+                        child.r[15]=0x35c0;child.r[14]=0x3003;child.r[0]=name;child.r[1]=0x1880;
+                        check(m.service(child),"destroy request");return child.r[0];
+                    };
+                    std::memset(m.ptr(0x1800,33,true),'A',33);
+                    check(destroy(0x1800)==0x8002710bu,"an unterminated application name is refused");
+                    m.write(0x1801,0,1);
+                    check(destroy(0x1800)==0x80802012u&&k.shell_events.empty()&&!k.process_end,"an unknown name destroys nothing");
+                    destroy(0);
+                    check(child.r[15]==0x35c0&&m.threads.at(process.main_thread).state==Thread::waiting&&k.process_end&&
+                          k.process_end->pid==pid&&!k.process_end->caller,"the request parks the caller until the process ends");
+                }
+                m.current=1;
+                check(k.processes.contains(pid)&&k.shell_events.size()==2&&k.shell_events[0]==
+                      std::array<uint32_t,16>{3,uint32_t(pid),2,~0u,1,0x1004,~0u,0,k.shell_events[0][8],k.shell_events[0][9],k.shell_events[0][10]}&&
+                      !std::memcmp(k.shell_events[0].data()+8,"TEST00001",10)&&k.shell_events[1][0]==0x12&&
+                      k.display_owner[0]==std::array<int,2>{pid,1}&&k.display_owner[1]==k.display_owner[0]&&
+                      k.foreground==std::array<int32_t,7>{1,pid,-1,1,0,-1,0},
+                      "the Shell learns of the request and takes the input; the back render port stays with the process");
+                k.processes.at(1).power_suspend_locks=1;{auto& ending=k.processes.at(pid);ending.power_locks=ending.power_suspend_locks=2;}k.power_locks=3;
+                const int kept=m.next_id++,shell_handle=m.next_id++;
+                m.semaphores.emplace(kept,Machine::Semaphore{"kept",0x80,1,1,1});m.semaphores.at(kept).opens=1;
+                k.processes.at(pid).address_space.semaphore_creators.insert(kept);k.semaphore_handles.emplace(shell_handle,kept);
+                k.callbacks[900]={"ended",0x3101,0,1};k.processes.at(pid).termination_callbacks={901,900};
+                finish_process_end(m);
+                check(k.callbacks.at(900).notify_count==1&&k.callbacks.at(900).notify_argument==uint32_t(pid),
+                      "the Shell's termination callback receives the pid; a deleted one is skipped");
+                k.callbacks.erase(900);
+                check(m.semaphores.contains(kept)&&k.orphaned_objects.contains(kept),"a semaphore the Shell opened outlives its creator");
+                m.imports.insert_or_assign(0x35d0,Import{0x35d0,0x859a24b1,0xa2d81f9e,"sceKernelCloseSema"});
+                auto& shell=m.threads.at(m.current).cpu;const Cpu before=shell;shell.r[15]=0x35d0;shell.r[14]=0x3003;shell.r[0]=uint32_t(shell_handle);
+                check(m.service(shell)&&!shell.r[0]&&!m.semaphores.contains(kept)&&k.orphaned_objects.empty(),"its last close destroys it");
+                shell=before;m.imports.erase(0x35d0);
+                check(!k.shared_fb[1]->clients[0]&&!k.shared_fb[1]->done,"a suspended framebuffer client leaves no turn behind (0x81036c38)");
+                k.shared_fb[1].reset();
+                check(k.power_locks==1,"the ended process gives back only its own power locks");
+                k.processes.at(1).power_suspend_locks=k.power_locks=0;
+                check(k.processes.size()==1&&!k.path_launch&&!k.process_end&&!k.applications[1]&&!k.running_applications[1]&&
+                      k.applications[0]&&m.current==1&&k.shell_events.size()==3&&k.shell_events[2][0]==4&&
+                      k.shell_events[2][1]==uint32_t(pid)&&k.shell_events[2][2]==2&&!k.shell_events[2][4]&&
+                      k.display_owner[0]==std::array<int,2>{-1,1}&&k.foreground[1]==-1,
+                      "the ended process frees its slot and publishes the final event");
+                const auto child_thread=[&](const auto& item){return item.second!=1;};
+                check(std::none_of(k.thread_process.begin(),k.thread_process.end(),child_thread)&&m.threads.size()==k.thread_process.size()&&
+                      m.semaphores.at(43).opens==opens&&m.semaphores.size()==1&&m.mutexes.empty()&&k.event_flags.empty()&&
+                      k.message_pipes.empty()&&!k.pipe_bytes&&k.app_mounts.empty()&&m.read(0x1100,1)=='X',
+                      "nothing the process owned stays behind and Shell memory is untouched");
+                k.ur0.reset();fs::remove_all(base);continue;
             }
             app_mount_teardown(m,c,0,pid);
             k.ur0.reset();fs::remove_all(base);continue;
@@ -1553,8 +2033,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         const auto& child=k.processes.at(pid);
         const auto& thread=m.threads.at(child.main_thread);
         check(k.thread_process.at(thread.id)==pid&&thread.state==Thread::dormant&&!thread.cpu.instructions&&
-              thread.cpu.r[15]==0x3001&&child.address_space.process_budget==ProcessBudget::full_game&&
-              thread.priority==(defaults?160:147)&&thread.stack_size==k.path_launch->startup->stack,
+              thread.cpu.r[15]==0x3001&&child.address_space.process_budget==(system?ProcessBudget::other:ProcessBudget::full_game)&&
+              thread.priority==(defaults?160:system?83:147)&&thread.stack_size==k.path_launch->startup->stack,
               "dormant main thread belongs to the new process and uses its budget");
         check(thread.stack_base==m.threads.at(1).stack_base&&thread.cpu.r[13]==thread.stack_base+thread.stack_size-16,
               "private stacks may use identical virtual addresses");
@@ -1583,24 +2063,48 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             m.imports.emplace(0x3070,Import{0x3070,1,1,"_sceAppMgrGetStatusByAppId"});
             auto status=[&](uint32_t id){c.r[15]=0x3071;c.r[0]=id;c.r[1]=0x1500;m.service(c);return c.r[0];};
             check(status(4)==0x80802012u&&!m.read(0x1530,4),"reservation ID is stale after promotion");
+            m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0xef34ca42,"_sceAppMgrAppParamGetString"});
+            m.write(0x1500,10,4);m.write(0x1510,0xffffffff,4);
+            c.r[15]=0x3081;c.r[0]=uint32_t(pid);c.r[1]=12;c.r[2]=0x1510;c.r[3]=0x1500;
+            check(m.service(c)&&!c.r[0]&&m.string(0x1510)=="TEST00001","the Shell reads the title of the process that it launched");
+            m.write(0x1500,4,4);c.r[15]=0x3081;c.r[0]=uint32_t(pid);c.r[1]=8;c.r[2]=0x1510;c.r[3]=0x1500;
+            check(m.service(c)&&!c.r[0]&&m.string(0x1510)=="gda"&&(m.write(0x1500,3,4),c.r[15]=0x3081,c.r[0]=uint32_t(pid),
+                  m.service(c))&&c.r[0]==0x80801000u,"and its category, which needs four bytes");
+            {
+                // Titles follow the console language and fall back to the common one; each needs its whole field.
+                auto& info=*k.processes.at(pid).application_info;const auto metadata=info.sfo;
+                const std::string keys("STITLE\0TITLE\0TITLE_09\0",22);std::string values(52+128+128,'\0');
+                values.replace(0,5,"Short");values.replace(52,6,"Common");values.replace(180,5,"Local");
+                std::array<uint32_t,17> head{0x46535000u,0x101,68,68+uint32_t(keys.size()),3,0x02040000u,6,52,0,0x02040007u,7,128,52,0x0204000du,6,128,180};
+                std::string blob(reinterpret_cast<const char*>(head.data()),68);blob+=keys+values;info.sfo.assign(blob.begin(),blob.end());
+                k.registry["/CONFIG/SYSTEM/language"]=9;
+                auto text=[&](uint32_t selector,uint32_t capacity){m.write(0x1a80,capacity,4);c.r[15]=0x3081;c.r[0]=uint32_t(pid);c.r[1]=selector;c.r[2]=0x1a90;c.r[3]=0x1a80;m.service(c);return c.r[0];};
+                check(!text(9,128)&&m.string(0x1a90)=="Local"&&!text(10,52)&&m.string(0x1a90)=="Short"&&!text(6,48)&&m.string(0x1a90).empty()&&text(9,127)==0x80801000u,
+                      "titles use the console language before the common text");
+                k.registry["/CONFIG/SYSTEM/language"]=1;check(!text(9,128)&&m.string(0x1a90)=="Common","a language without its own title uses the common one");
+                k.registry.erase("/CONFIG/SYSTEM/language");info.sfo=metadata;
+            }
             std::array<uint32_t,32> expected{};
             expected[0]=1;std::memcpy(expected.data()+3,"TEST00001",9);
             expected[12]=0x1004;expected[13]=uint32_t(pid);expected[17]=0x1002;
-            expected[19]=1;expected[28]=0x100;expected[30]=1;
-            for(auto id:{0x1004u,0xfffffffdu})
+            expected[18]=system;expected[19]=1;expected[28]=system?0:0x100;expected[30]=1;
+            if(system)check(!std::memcmp(expected.data(),m.ptr(0x1a00,128),128)&&status(0xfffffffdu)==0x80802012u,
+                            "a system application returns its status and is not the game selector");
+            for(auto id:system?std::vector<uint32_t>{0x1004u}:std::vector<uint32_t>{0x1004u,0xfffffffdu})
                 check(!status(id)&&!std::memcmp(expected.data(),m.ptr(0x1500,128),128),
                       "adopted process status includes its parent, class and no-option Path4 descriptor");
+            m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,0x211d9558,"_sceAppMgrGetStatusById"});
+            auto by_pid=[&](uint32_t id){c.r[15]=0x3081;c.r[0]=id;c.r[1]=0x1500;m.service(c);return c.r[0];};
+            check(!by_pid(uint32_t(pid))&&!std::memcmp(expected.data(),m.ptr(0x1500,128),128)&&by_pid(0x1004)==0x80802012u,"the status is also found by process ID, not by application ID");
             auto audio=[&](uint32_t nid){
                 m.imports.insert_or_assign(0x3080,Import{0x3080,0x8af17416,nid,"SceAppMgr"});
                 c.r[15]=0x3081;c.r[0]=0x1500;m.service(c);return c.r[0];
             };
-            check(!audio(0x3f7b9bb5)&&m.read(0x1500,4)==0xffffffffu&&m.read(0x150c,4)==0xffffffffu&&
+            check(!audio(0x3f7b9bb5)&&m.read(0x1500,4)==uint32_t(*k.shell_pid)&&m.read(0x150c,4)==0x1002&&
                   !audio(0x55c60d20)&&m.read(0x1508,4)==0xffffffffu,"dormant child does not adopt BGM or change routing");
             k.running_applications[1]->flags=1;
-            for(uint32_t nid:{0x3f7b9bb5u,0x55c60d20u}){
-                bool denied=false;try{audio(nid);}catch(const Fault&){denied=true;}
-                check(denied,"activation cannot inherit dormant routing");
-            }
+            bool denied=false;try{audio(0x55c60d20u);}catch(const Fault&){denied=true;}
+            check(denied,"activation cannot inherit dormant routing");
             k.running_applications[1]->flags=0;
         }
         check(k.path_launch->slot==1&&k.applications[1]&&k.applications[1]->id==0x1004&&k.applications[1]->pid==(adopt?pid:4)&&
@@ -1688,6 +2192,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(again.find({"con"})&&again.find({"name. "})&&again.find({"\xc3\xa9t\xc3\xa9"})&&contents(again,{"SHELL","R.DAT"})==std::string("hello\0\0\0tail",12),
                   "names the host could not hold and file contents persist");
             check(WritableMount::open(second,fold_ascii).entries.empty()&&fs::is_empty(second),"consoles do not share ur0 data");
+        }
+        {
+            // D46: an object linked into an installation tree becomes the partition's own before it changes.
+            const auto linked=base/"linked.bin";
+            {auto mount=WritableMount::open(second,fold_ascii);mount.write(mount.create_file({"game.bin"},6,1),0,"original",8,nullptr);}
+            fs::create_hard_link(second/"0000000000000001",linked);
+            auto source=[&]{std::ifstream input(linked,std::ios::binary);return std::string(std::istreambuf_iterator<char>(input),{});};
+            {auto mount=WritableMount::open(second,fold_ascii);mount.write(*mount.find({"game.bin"}),0,"CHANGED",7,nullptr);
+             check(contents(mount,{"game.bin"})=="CHANGEDl"&&source()=="original"&&fs::hard_link_count(linked)==1,"writing an installed file leaves its source alone");}
+            fs::remove(second/"0000000000000001");fs::rename(linked,second/"0000000000000001");fs::remove(second/"0000000000000001");
+            std::ofstream(second.parent_path()/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
         }
         // Abrupt termination at each transaction stage rolls back to the state before it.
         for(int stage=1;stage<=3;stage++){
@@ -1887,7 +2402,30 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(c.v[2]==0xff800000&&c.fpscr==18,"infinity plus finite remains infinite");
     c.fp_binary(2,false,2,2,1);
     check(c.v[2]==0x7fc00000&&c.fpscr==19,"infinity times zero yields default NaN and sets IOC");
-    c.v[0]=0x7fc00000u;bool blocked=false;try{c.fp_binary(0,false,2,0,1);}catch(const Fault&){blocked=true;}check(blocked,"unimplemented NaN path must stop");
+    bool blocked=false;
+    // op, n, m, d, result, FPSCR: NaN operand order and payload, gradual underflow and tininess before rounding.
+    for(auto test:std::array<std::array<uint32_t,6>,13>{{
+        {0,0x7fc12345,0x3f800000,0,0x7fc12345,0},{0,0x3f800000,0x7f800001,0,0x7fc00001,1},{1,0x7fc00001,0xff800002,0,0xffc00002,1},
+        {1,0xffc00003,0x7fc00004,0,0xffc00003,0},{4,0xbf800000,0xbf800000,0,0x7fc00000,1},{4,0x7fc00009,0x7f800001,0,0x7fc00009,0},
+        {0,1,1,0,2,0},{2,0x00800000,0x3f000000,0,0x00400000,0},{2,0x00800001,0x3f000000,0,0x00400000,0x18},
+        {2,0x3f7ffffe,0x00800001,0,0x00800000,0x18},{6,0x7f800000,0,0x3f800000,0xffc00000,1},{7,0x7f800000,0,0,0xffc00000,1},
+        {25,0x3f800000,0x3f800000,0x7fc00005,0xffc00005,0}}}){
+        Cpu ieee;ieee.v[0]=test[1];ieee.v[1]=test[2];ieee.v[2]=test[3];ieee.fp_binary(test[0],false,2,0,1);
+        check(ieee.v[2]==test[4]&&ieee.fpscr==test[5],"VFP NaN propagation and subnormal results");
+    }
+    {
+        Cpu ieee;ieee.v[0]=0x7fc00000;ieee.v[1]=1;
+        ieee.fp_compare(false,0,1);check(ieee.fpscr==0x30000000,"VCMP leaves a quiet NaN unordered without IOC");
+        ieee.fp_compare(false,1,-1);check(ieee.fpscr==0x20000000,"a subnormal is greater than zero");
+        ieee.fp_compare(false,0,64+1);check(ieee.fpscr==0x30000001,"VCMPE signals a quiet NaN");
+        ieee.fpscr=0;ieee.fp_compare(false,1,-2);check(ieee.fpscr==0x20000000,"VCMPE with zero");
+        ieee.fp_to_int(false,false,true,3,0);check(!ieee.v[3]&&(ieee.fpscr&1),"NaN converts to zero");
+        ieee.fpscr=0;ieee.v[4]=0x20000000;ieee.v[5]=0x7ff80000;ieee.fp_convert(false,6,2);check(ieee.v[6]==0x7fc00001&&!ieee.fpscr,"narrowing keeps the top of a NaN payload");
+        ieee.df(2,-0x1.8p-149);ieee.fp_convert(false,6,2);check(ieee.v[6]==0x80000002&&ieee.fpscr==0x18,"narrowing underflows gradually");
+        ieee.fpscr=0;ieee.df(2,-0x1.fffffffffffffp-127);ieee.fp_convert(false,6,2);check(ieee.v[6]==0x80800000&&ieee.fpscr==0x18,"narrowing up to the smallest normal is still tiny");
+        ieee.fpscr=0;check(ieee.fp_to_half(0x7f802001)==0x7e01&&ieee.fpscr==1,"half precision NaN");
+        ieee.fpscr=0;check(ieee.fp_to_half(0x80000001)==0x8000&&ieee.fpscr==0x18,"a subnormal single underflows to a half zero");
+    }
     for(auto test:std::array<std::array<uint32_t,4>,18>{{
         {0x3fc00000,0x40000000,0x40400000,0},{0x80000000,0xc0000000,0,0},
         {0,0xc0000000,0x80000000,0},{0x7f800000,0xbf800000,0xff800000,0},
@@ -2196,6 +2734,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         *k.power_state=*PowerState::initial(0x10100);k.power_callback_enable=~0u;
         capability[0]=0x40;
         check(!call(false,12)&&!call(true,12)&&cb.notify_argument==0x100&&cb.power_mask==0xfcf71f80&&cb.notify_count==4,"system power mask");
+        {
+            // One clock and pad sample per step; the callback consumes its notification between steps.
+            auto step=[&](uint64_t at,uint32_t buttons){
+                cb.notify_count=0;cb.notify_argument=0;power.microseconds=at;power.buttons=buttons;expire_timers(power);
+                return cb.notify_count?cb.notify_argument&~0x100u:0u;
+            };
+            check(!step(1000,0x10000)&&step(999999,0)==0x20000000&&!step(1000000,0),"a PS button released within one second is a press");
+            check(!step(2000000,0x10000)&&!step(2999999,0x10000)&&step(3000000,0x10000)==0x10000000&&
+                  !step(4500000,0x10000)&&!step(4600000,0),"a PS button held one second is one hold without a press");
+            check(!step(5000000,0x10000)&&k.ps_button.start_hidden&&step(5100000,0x10008)==0x04000000&&
+                  !step(5200000,8)&&!k.ps_button.start_hidden&&!step(5300000,0),"PS with START is its own event and hides START from applications");
+            check(!step(6000000,0x4000)&&!step(6100000,0),"other buttons raise no power event");
+            check(!step(7000000,0x10000)&&step(7100000,0)==0x20000000,"the next press is reported again");
+            cb.notify_count=1;power.buttons=0x10000;power.microseconds=8000000;expire_timers(power);
+            power.microseconds=9000000;expire_timers(power);
+            check(cb.notify_count==2&&cb.notify_argument==0x30000100,"an event not yet consumed stays in the next argument");
+            power.buttons=0;expire_timers(power);
+        }
         k.callbacks.emplace(13,KernelObjects::Callback{"unprofiled",0x3001,0,power.current});
         k.power_state.reset();
         bool unprofiled=false;try{call(true,13);}catch(const Fault& error){unprofiled=std::string(error.what()).find("D29")!=std::string::npos;}
@@ -2248,14 +2804,33 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             cpu.r[15]=0x2008;cpu.r[0]=port;cpu.r[1]=region;cpu.r[2]=enable;touch.service(cpu);return cpu.r[0];
         };
         auto& k=*touch.kernel_objects;
-        auto& mask=k.processes.at(1).active_touch_regions;
+        auto& regions=k.processes.at(1).touch_regions;
         check(activate(2,0,1)==0x80350001&&activate(0,8,1)==0x80350001&&activate(0,0,2)==0x80350001&&
-              mask==std::array<uint8_t,2>{1,1},"invalid region arguments preserve initial state");
-        check(!activate(1,0,0)&&mask[0]==1&&!mask[1],"independent rear region");
+              regions[0][0].active&&regions[1][0].active&&!regions[0][1].active,"invalid region arguments preserve initial state");
+        check(!activate(1,0,0)&&regions[0][0].active&&!regions[1][0].active,"independent rear region");
         k.processes.emplace(2,KernelObjects::Process{});k.thread_process[touch.current]=2;
-        check(k.processes.at(2).active_touch_regions[1]&&!activate(0,0,0)&&mask[0],"touch enable masks are process-local");
+        check(k.processes.at(2).touch_regions[1][0].active&&!activate(0,0,0)&&regions[0][0].active,"touch regions are process-local");
+        k.processes.at(2).touch_regions[0][0].active=true;
         k.thread_process[touch.current]=1;
-        check(!activate(1,0,1)&&!activate(1,0,1)&&mask[1]==1,"default region activation is idempotent");
+        check(!activate(1,0,1)&&!activate(1,0,1)&&regions[1][0].active,"default region activation is idempotent");
+        for(const auto& [address,nid,name]:std::initializer_list<std::tuple<uint32_t,uint32_t,const char*>>{
+                {0x2020,0x6134dfbe,"sceTouchSetRegion"},{0x2024,0x2d94eaea,"sceTouchClearRegion"},{0x2028,0x08dd4c7c,"sceTouchSetRegionAttr"}})
+            touch.imports.emplace(address,Import{address,0x3e4f4a81,nid,name});
+        auto region_call=[&](uint32_t address,uint32_t port,uint32_t region,uint32_t value=0,uint32_t attribute=0){
+            cpu.r[15]=address;cpu.r[0]=port;cpu.r[1]=region;cpu.r[2]=value;cpu.r[3]=attribute;touch.service(cpu);return cpu.r[0];
+        };
+        auto set_region=[&](uint32_t port,uint32_t region,std::array<int16_t,4> rect,uint32_t attribute=0){
+            std::memcpy(touch.ptr(0x1140,8,true),rect.data(),8);return region_call(0x2020,port,region,0x1140,attribute);
+        };
+        for(const auto& rect:{std::array<int16_t,4>{-1,0,8,8},{0,-1,8,8},{0,0,0,8},{0,0,8,0},{1913,0,8,8},{0,1081,8,8}})
+            check(set_region(0,1,rect)==0x80350001,"a region lies inside the panel");
+        check(region_call(0x2020,0,1)==0x80350001&&set_region(2,1,{0,0,8,8})==0x80350001&&set_region(0,8,{0,0,8,8})==0x80350001&&
+              set_region(1,1,{0,107,8,8})==0x80350001&&!regions[0][1].active,"region setup rejects bad arguments");
+        check(!set_region(0,1,{1912,1080,8,8},3)&&regions[0][1].active&&regions[0][1].attribute==3&&!region_call(0x2028,0,1,1)&&
+              regions[0][1].attribute==1&&!activate(0,1,0)&&!regions[0][1].active&&!activate(0,1,1)&&regions[0][1].active,
+              "a region is set active and keeps its rectangle while inactive");
+        check(!region_call(0x2024,0,1)&&!regions[0][1].active&&!regions[0][1].attribute&&!activate(0,1,1)&&regions[0][1].active&&
+              activate(1,1,1)==0x80350001&&!region_call(0x2024,0,1),"a cleared region is empty at the panel origin");
         touch.imports.emplace(0x200c,Import{0x200c,0x3e4f4a81,0x1b9c5d14,"sceTouchSetSamplingState"});
         touch.imports.emplace(0x2010,Import{0x2010,0x3e4f4a81,0x26531526,"sceTouchGetSamplingState"});
         auto sampling=[&](bool set,uint32_t port,uint32_t arg){
@@ -2302,43 +2877,110 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.touch_data_buffer[0x20]=0x55;
         check(peek(0,0x4000,1,0)==1&&touch.read(0x4020,1)==0x55,"unwritten report bytes come from the shared buffer");
         k.touch_data_buffer[0x20]=0;
+        // One frame per vblank from here on: time is written in vblank periods.
+        front=KernelObjects::Process::TouchRing{};
+        const uint64_t vblank=16667;
+        auto at=[&](uint64_t frame){touch.microseconds=frame*vblank;return touch.microseconds;};
         FrontPointer pointer;
-        pointer.update(k,250,true,9,1,10,10);
-        check(front.next==2,"no host contact while sampling is off");
+        at(3);
+        check(peek(0,0x4000,4,1)==4&&zero(0x4000,0x90)&&record(1)[0]==vblank&&record(2)[0]==2*vblank&&record(3)==std::array<uint32_t,4>{uint32_t(3*vblank),0,0,0},
+              "every vblank stores a sample without a finger");
+        check(peek(1,0x4000,1,1)==1&&record(0)[0]==3*vblank&&k.processes.at(2).touch_rings[0].next==3&&front.next==3,"both panels of every process advance once");
         sampling(true,0,1);
-        pointer.update(k,300,true,959,0,960,544);
-        pointer.update(k,400,false,0,543,960,544);
-        pointer.release(k,500);
-        check(peek(0,0x4000,3,1)==3&&record(0)[3]==1&&record(1)[3]==1&&record(2)[3]==0&&
-              record(0)[0]==300&&record(1)[0]==400&&record(2)[0]==500&&
-              touch.read(0x4010,1)==touch.read(0x40a0,1)&&touch.read(0x4011,1)==0&&
-              touch.read(0x4012,2)==1919&&touch.read(0x4014,2)==0&&zero(0x4016,10)&&
-              touch.read(0x40a2,2)==0&&touch.read(0x40a4,2)==1087,"front drag, report layout and release");
-        check(peek(0,0x4000,3,2)==3&&!record(0)[3]&&!record(1)[3],"unselected region hides contacts");
-        check(peek(0,0x4000,3,1)==3&&record(0)[3]==1,"repeated peek preserves contact history");
+        pointer.update(k,at(3)+5,true,959,0,960,544);
+        check(peek(0,0x4000,1,1)==1&&!record(0)[3],"a press shows up in the next panel frame");
+        at(5);
+        {
+            // The extended calls read the same samples through a sampling bit of their own.
+            touch.imports.emplace(0x2030,Import{0x2030,0x3e4f4a81,0x13cdfc43,"sceTouchSetSamplingStateExt"});touch.imports.emplace(0x2034,Import{0x2034,0x3e4f4a81,0xdc8671ea,"sceTouchGetSamplingStateExt"});
+            touch.imports.emplace(0x2038,Import{0x2038,0x3e4f4a81,0x2cf6d7e2,"sceTouchPeekRegionExt"});
+            auto extended=[&](uint32_t stub,uint32_t a,uint32_t b=0,uint32_t c=0){cpu.r[15]=stub;cpu.r[0]=0;cpu.r[1]=a;cpu.r[2]=b;cpu.r[3]=c;touch.service(cpu);return cpu.r[0];};
+            check(!extended(0x2034,0x1100)&&!touch.read(0x1100,4)&&extended(0x2038,0x4000,1,1)==1&&!record(0)[3],"extended sampling starts disabled");
+            check(!extended(0x2030,1)&&!extended(0x2034,0x1100)&&touch.read(0x1100,4)==1&&extended(0x2038,0x4000,1,1)==1&&record(0)[3]==1&&
+                  extended(0x2030,2)==0x80350001u&&extended(0x2030,0)==1&&sampling(true,0,1)==1,"extended sampling reports contacts and keeps the ordinary bit");
+        }
+        peek(0,0x4000,1,1);
+        pointer.update(k,at(5)+5,false,0,543,960,544);
+        at(6);peek(0,0x4000,1,1);
+        pointer.release(k,at(6)+5);at(7);
+        check(peek(0,0x4000,4,1)==4&&record(0)[3]==1&&record(1)[3]==1&&record(2)[3]==1&&record(3)[3]==0&&
+              record(0)[0]==4*vblank&&record(1)[0]==5*vblank&&record(2)[0]==6*vblank&&
+              touch.read(0x4010,1)==touch.read(0x4130,1)&&touch.read(0x4011,1)==0&&
+              touch.read(0x4012,2)==1919&&touch.read(0x4014,2)==0&&zero(0x4016,10)&&touch.read(0x40a2,2)==1919&&
+              touch.read(0x4132,2)==0&&touch.read(0x4134,2)==1087,"a held finger repeats, then drag, report layout and release");
+        const auto& foreign=k.processes.at(2).touch_rings[0].samples[4];
+        check(foreign.contact&&foreign.owner==1&&!foreign.region&&front.samples[4].owner==1,"a contact is stored with its owner");
+        touch.imports.emplace(0x2018,Import{0x2018,0x3e4f4a81,0x609ea489,"sceTouchSetProcessPrivilege"});
+        auto privilege=[&](uint32_t value){cpu.r[15]=0x2018;cpu.r[0]=value;touch.service(cpu);return cpu.r[0];};
+        k.processes.at(1).capability.emplace();k.processes.at(2).capability.emplace();
+        k.processes.at(2).capability->at(0)=0x40;
+        check(privilege(1)==0x80350002&&!k.processes.at(1).touch_privilege,"touch privilege needs a system program");
+        k.thread_process[touch.current]=2;sampling(true,0,1);
+        check(peek(0,0x4000,4,1)==4&&!record(0)[3],"an ordinary process does not see contacts of other owners");
+        check(!privilege(5)&&k.processes.at(2).touch_privilege==5&&peek(0,0x4000,4,0)==4&&record(0)[3]==1&&!record(3)[3]&&
+              touch.read(0x4012,2)==1919,"a privileged process sees contacts of other owners in any region");
+        check(!privilege(0)&&peek(0,0x4000,4,1)==4&&!record(0)[3],"clearing the privilege hides them again");
+        sampling(true,0,0);k.thread_process[touch.current]=1;
+        check(peek(0,0x4000,4,2)==4&&!record(0)[3]&&!record(1)[3],"unselected region hides contacts");
+        check(peek(0,0x4000,4,1)==4&&record(0)[3]==1,"repeated peek preserves contact history");
         sampling(true,0,0);
-        check(peek(0,0x4000,3,1)==3&&!record(0)[3],"reports are withheld while sampling is off");
+        check(peek(0,0x4000,4,1)==4&&!record(0)[3],"reports are withheld while sampling is off");
         sampling(true,0,1);
+        pointer.update(k,at(7)+1,true,0,0,2,2);pointer.release(k,at(7)+2);at(9);
+        check(peek(0,0x4000,3,1)==3&&!record(0)[3]&&record(1)[3]==1&&!record(2)[3]&&!k.front_contact,"a click between two vblanks lasts one frame");
         activate(0,0,0);
-        pointer.update(k,510,true,1,1,2,2);
-        check(front.next==5,"disabled region rejects new presses");
+        pointer.update(k,at(9)+1,true,1,1,2,2);
+        check(k.front_contact&&k.front_contact->owner==-1,"a press outside every active region has no owner");
         activate(0,0,1);
-        pointer.update(k,520,true,0,0,2,2);
-        pointer.update(k,530,false,-1,0,2,2);
-        check(pointer.owner==-1&&front.next==7&&!front.samples[6].contact,"leaving panel ends capture");
-        front.next=63;
-        pointer.update(k,540,true,0,0,2,2);
-        k.foreground[1]=2;
-        pointer.update(k,550,false,1,1,2,2);
-        check(front.next==1&&front.samples[63].contact&&!front.samples[0].contact&&
-              !k.processes.at(2).touch_rings[0].next&&pointer.owner==-1,"ring wraps and drag stays local");
-        k.foreground[1]=-1;
+        pointer.update(k,at(9)+2,true,0,0,2,2);at(10);peek(0,0x4000,1,1);
+        pointer.update(k,at(10)+1,false,-1,0,2,2);
+        check(!pointer.down&&!k.front_contact,"leaving panel ends capture");
+        // The Shell keeps a strip above an application: the region under the press keeps the contact.
+        k.foreground={1,2,2,2,0,-1,0};activate(0,0,0);check(!set_region(0,1,{0,0,1920,64},1),"the Shell's strip");
+        pointer.update(k,at(10)+2,true,0,0,1920,1088);at(11);
+        check(peek(0,0x4000,1,1)==1&&!record(0)[3]&&peek(0,0x4000,1,2)==1&&record(0)[3]==1&&!touch.read(0x401e,2),"the first process in the order takes the press");
+        k.thread_process[touch.current]=2;sampling(true,0,1);k.processes.at(2).touch_privilege=1;
+        check(peek(0,0x4000,1,1)==1&&!record(0)[3],"a region can hide its contacts from privileged processes");
+        k.processes.at(2).touch_privilege=0;k.thread_process[touch.current]=1;
+        pointer.update(k,at(11)+1,false,0,64,1920,1088);at(12);
+        check(peek(0,0x4000,1,2)==1&&record(0)[3]==1&&touch.read(0x401e,2)==0x100&&k.front_contact->owner==1,"a drag stays with its region above a lower layer");
+        pointer.update(k,at(12)+1,true,0,64,1920,1088);at(13);
+        k.thread_process[touch.current]=2;
+        check(peek(0,0x4000,1,1)==1&&record(0)[3]==1&&!touch.read(0x401e,2)&&touch.read(0x4014,2)==64,"below the strip the application takes the press");
+        pointer.update(k,at(13)+1,false,0,0,1920,1088);at(14);
+        check(peek(0,0x4000,1,1)==1&&record(0)[3]==1&&touch.read(0x401e,2)==1,"a drag under a higher layer is marked");
+        k.foreground[4]=1;pointer.update(k,at(14)+1,true,0,64,1920,1088);
+        check(k.front_contact&&k.front_contact->owner==-1,"the impose screen removes the application from the order");
+        pointer.release(k,at(14)+2);k.front_contact.reset();sampling(true,0,0);k.thread_process[touch.current]=1;
+        region_call(0x2024,0,1);activate(0,0,1);
+        at(1000);
+        check(peek(0,0x4000,64,1)==64&&record(0)[0]==937*vblank&&record(63)[0]==1000*vblank&&zero(0x4008,8),"a long gap keeps the newest 64 frames");
+        touch.microseconds=0;
+        k.foreground={-1,-1,-1,-1,0,-1,0};
         k.touch_data_buffer={};
-        sampling(true,0,0);front=KernelObjects::Process::TouchRing{};
+        sampling(true,0,0);front=KernelObjects::Process::TouchRing{};k.processes.at(2).touch_rings[0]={};
         k.thread_process[touch.current]=2;
         k.processes.at(1).touch_rings[0].samples[63]={5,1,0};
         check(peek(0,0x4000,1,0)==1&&zero(0x4000,0x90),"touch rings are process-local");
         k.thread_process[touch.current]=1;
+        {
+            // A read returns only new frames and waits for the next one; force is a fixed value without a measuring panel.
+            auto touch_call=[&](uint32_t nid,uint32_t port,uint32_t buffer,uint32_t count){
+                touch.imports.insert_or_assign(0x2018,Import{0x2018,0x3e4f4a81,nid,"SceTouch"});
+                cpu.r[15]=0x2018;cpu.r[0]=port;cpu.r[1]=buffer;cpu.r[2]=count;touch.service(cpu);return cpu.r[0];
+            };
+            k.touch_frame=0;front=KernelObjects::Process::TouchRing{};at(3);
+            check(touch_call(0x169a1d58,0,0x4000,2)==2&&record(0)[0]==2*vblank&&record(1)[0]==3*vblank,"a read returns the newest of the new frames");
+            auto& reader=touch.threads[touch.current];touch_call(0x169a1d58,0,0x4000,2);
+            check(cpu.r[15]==0x2018&&reader.state==Thread::waiting&&reader.wake==4*vblank,"a read without new frames waits for the panel");
+            reader.state=Thread::ready;at(4);check(touch_call(0x169a1d58,0,0x4000,8)==1&&record(0)[0]==4*vblank,"the next frame completes it");
+            const auto sdk=k.processes.at(1).compiled_sdk;k.processes.at(1).compiled_sdk=0x03000011;sampling(true,0,1);
+            auto& held=front.samples[3];held.contact=true;held.owner=1;held.region=0;
+            check(!touch_call(0xb18370c2,0,0,0)&&touch_call(0xff082df0,0,0x4000,1)==1&&touch.read(0x4000+17,1)==0x80&&
+                  !touch_call(0x41194411,0,0,0)&&touch_call(0xff082df0,0,0x4000,1)==1&&!touch.read(0x4000+17,1)&&touch_call(0xb18370c2,2,0,0)==0x80350001u,
+                  "enabled force reads 0x80 from a panel that does not measure it");
+            sampling(true,0,0);k.processes.at(1).compiled_sdk=sdk;
+        }
         touch.kernel_objects->panel_hardware_flags=1;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
         check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");
@@ -2403,6 +3045,99 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call(render_port,0)==0x80010058u,"render port requires a system program");
     }
     {
+        // AppMgr 3.74 0x81036fd8..0x81038b1a: a client process maps the shared framebuffer and draws in the turns that the owner gives it.
+        Machine peer;auto& pk=*peer.kernel_objects;using Turn=KernelObjects::SharedFb::Turn;
+        constexpr int owner=11,client=12;
+        constexpr uint32_t create=0xd6c643b5,remove=0xbe5a1a81,begin_update=0xf9754ad9,turn=0x3889acf8,end_update=0x565a9ab6,
+            rendering=0x61feedfa,open=0xb358e1b6,begin=0x72067c6b,end=0xfc5a62b6,close=0x33da3428;
+        peer.map(0x1000,4096,6);pk.processes.at(1).capability.emplace();(*pk.processes.at(1).capability)[0]=0x40;
+        pk.processes[3].capability=pk.processes.at(1).capability;
+        peer.threads.emplace(owner,Thread{owner,64});peer.threads.emplace(client,Thread{client,64});
+        pk.thread_process[owner]=1;pk.thread_process[client]=3;peer.next_id=500;
+        auto resume=[&](int thread,uint32_t nid){
+            peer.imports.insert_or_assign(0x2000,Import{0x2000,0x32a0442e,nid,"SceSharedFb"});
+            peer.current=thread;auto& cpu=peer.threads.at(thread).cpu;peer.service(cpu);return cpu.r[0];
+        };
+        auto ask=[&](int thread,uint32_t nid,uint32_t a,uint32_t b=0,uint32_t d=0){
+            auto& cpu=peer.threads.at(thread).cpu;cpu.r[15]=0x2000;cpu.r[14]=0x3000;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=d;
+            return resume(thread,nid);
+        };
+        auto waits=[&](int thread){return peer.threads.at(thread).state==Thread::waiting&&peer.threads.at(thread).cpu.r[15]==0x2000;};
+        auto stops=[&](auto&& action){try{action();return false;}catch(const Fault&){return true;}};
+        pk.processes.at(3).main_thread=client;
+        pk.applications[1]=KernelObjects::Application{1,0,3,"client",{}};pk.applications[1]->main_started=true;
+        pk.path_launch=KernelObjects::PathLaunch{owner,0,0,"client","client"};
+        pk.path_launch->staged_pid=3;pk.path_launch->slot=1;pk.path_launch->activation_caller=owner;pk.path_launch->preload_thread=client;
+        struct ClientSpace {
+            ProcessMemoryScope scope;
+            explicit ClientSpace(Machine& p):scope((p.current=12,p),3,ProcessMemoryScope::Access::preload){}
+        };
+        peer.write(0x1000,0x40000,4);
+        const auto fb=ask(owner,create,1,0x1000);const auto address=peer.blocks.at(int(fb)).first;uint32_t handle=0;
+        peer.write(address+16,0x12345678,4);for(uint32_t i=0;i<0x40;i+=4)peer.write(0x1200+i,0x700+i,4);
+        check(ask(owner,rendering,3)==0x80200004u&&ask(owner,rendering,~0u)==0x80200004u,"a process without a handle is not a client");
+        {
+            ClientSpace scope(peer);peer.map(0x1000,4096,6);
+            check(ask(client,open,1,0x00ff0000)==0x80200007u&&ask(client,open,1,0x03750000)==0x80200007u&&
+                  ask(client,open,7,0x03740011)==0x80200004u,"open checks the SDK version, then the index");
+            const auto used=peer.allocate_cdram(0x40000);
+            check(used==address&&stops([&]{ask(client,open,1,0x03740011);})&&!pk.shared_fb[0]->clients[0],
+                  "a view never replaces memory that the client already uses at that address");
+            peer.unmap(used);handle=ask(client,open,1,0x03740011);
+            check(int(handle)>0&&peer.blocks.at(int(handle)).first==address&&peer.read(address+16,4)==0x12345678,
+                  "the client sees the owner's bytes at the owner's address");
+            peer.write(address+20,0xcafe,4);
+            const auto own=peer.allocate_cdram(0x40000);check(own!=address,"the client's own CDRAM avoids the view");peer.unmap(own);
+        }
+        check(peer.read(address+20,4)==0xcafe,"the owner sees what the client wrote");
+        check(ask(owner,rendering,3)==0x80200005u,"an opened client has not drawn yet");
+        pk.foreground[2]=3;
+        check(!ask(owner,begin_update,fb,0x1200,0x1300)&&peer.read(0x1300,4)==1,"the foreground application is the client to serve");
+        {
+            ClientSpace scope(peer);std::memset(peer.ptr(0x1700,0x58,true),0xaa,0x58);peer.write(0x1748,1,1);
+            ask(client,begin,handle,0x1700);check(waits(client)&&!peer.read(0x1700,4),"begin clears its output and waits for the turn");
+        }
+        ask(owner,turn,0);
+        check(waits(owner)&&peer.threads.at(client).state==Thread::ready&&pk.shared_fb[0]->clients[0]->state==Turn::offered,
+              "the owner offers the turn and waits for the client");
+        {
+            ClientSpace scope(peer);
+            check(!resume(client,begin)&&peer.read(0x1700,4)==address&&peer.read(0x1704,4)==0x40000&&peer.read(0x1708,4)==0x700&&
+                  pk.shared_fb[0]->clients[0]->state==Turn::drawing,"the client draws with the owner's render information");
+            check(!ask(client,end,handle)&&ask(client,end,handle)==~0u,"end hands the turn back once");
+        }
+        check(peer.threads.at(owner).state==Thread::ready&&!resume(owner,turn),"no frame was opaque before this turn");
+        check(ask(owner,turn,0)==0x80200004u,"only one client is in the rendering list");
+        check(!ask(owner,end_update,0)&&!ask(owner,rendering,3),"the client now draws opaque frames");
+        pk.foreground[2]=-1;
+        {ClientSpace scope(peer);ask(client,begin,handle,0x1700);check(waits(client),"the client waits again");}
+        check(!ask(owner,begin_update,fb,0x1200,0x1300)&&!peer.read(0x1300,4)&&!ask(owner,end_update,0),"an application in the background is not served");
+        {
+            ClientSpace scope(peer);
+            check(resume(client,begin)==0x80200008u,"the end of the update releases a client that is not in the list");
+            ask(client,begin,handle,0x1700);peer.threads.at(client).state=Thread::ready;
+            check(resume(client,begin)==0x80200008u&&pk.shared_fb_waits.empty(),"so does the check every 160 ms");
+            pk.foreground[2]=3;pk.shared_fb[0]->rendering=3;
+            peer.write(0x1748,1,1);ask(client,begin,handle,0x1700);peer.threads.at(client).state=Thread::ready;resume(client,begin);
+            check(waits(client),"a client in the list keeps waiting after 160 ms");
+            pk.shared_fb_waits.clear();peer.threads.at(client).state=Thread::ready;
+        }
+        ask(owner,begin_update,fb,0x1200,0x1300);ask(owner,turn,0);peer.threads.at(owner).state=Thread::ready;
+        check(stops([&]{resume(owner,turn);}),"a client that never answers stops explicitly");
+        pk.shared_fb[0]->clients[0]->state=Turn::idle;pk.shared_fb_waits.clear();
+        ask(owner,begin_update,fb,0x1200,0x1300);ask(owner,turn,0);
+        check(waits(owner)&&stops([&]{Cpu q;q.r[0]=fb;q.r[15]=0x2000;
+            peer.imports.insert_or_assign(0x2000,Import{0x2000,0x32a0442e,remove,"SceSharedFb"});peer.service(q);}),
+              "a framebuffer that a client maps cannot be deleted");
+        {
+            ClientSpace scope(peer);
+            check(!ask(client,close,handle)&&!peer.blocks.contains(int(handle)),"close removes the client's view");
+        }
+        check(peer.threads.at(owner).state==Thread::ready&&resume(owner,turn)==1&&ask(owner,rendering,3)==0x80200004u,
+              "closing during a turn returns it with the opacity of the previous frame");
+        check(!ask(owner,remove,fb),"the framebuffer can be deleted after its last client");
+    }
+    {
         Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
         sys.map(0x1000,4096,6);
         std::memcpy(sys.ptr(0x1000,7,true),"shared",7);
@@ -2421,9 +3156,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto sized=[&](uint32_t size){return call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c20d060,size,0);};
             const auto small=sized(0x3000),middle=sized(0x6000),large=sized(0x300000);
             check(!(base(small)&0x1fff)&&!(base(middle)&0x3fff)&&!(base(large)&0xfffff),"blocks align to the largest power of two up to the size, at most 1 MiB");
+            auto find=[&](uint32_t address,uint32_t size){return call("sceKernelFindMemBlockByAddr",0xa33b99d1,address,size);};
+            check(find(base(middle),0)==middle&&find(base(middle)+0x5fff,1)==middle&&find(base(large)+4,0x1000)==large,"an address names its block");
+            bool outside=false;try{find(base(middle)+0x5fff,2);}catch(const Fault&){outside=true;}
+            check(outside,"a range past its block stops");
+            std::map<uint32_t,uint32_t> pages;unsigned touching=0;
+            for(unsigned i=0;i<8;i++){const auto page=sized(0x1000);pages[base(page)]=page;}
+            for(const auto& [address,page]:pages){touching+=pages.contains(address-0x1000);check(find(address,0)==page,"an empty range at the end of a block names the next one");}
+            check(touching,"some pages touch");
+            for(const auto& [address,page]:pages)close(page);
             for(auto id:{small,middle,large})close(id);
         }
         check(open(0x10)==0x8002450a&&!close(local),"a private label does not publish a named block");
+        {
+            const auto budget=sys.process_budget;sys.process_budget=ProcessBudget::full_game;
+            auto contiguous=[&](uint32_t size){return call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0d808060,size,0);};
+            check(contiguous(0x1800)==0x80024b05u&&contiguous(0)==0x80020005u&&contiguous(0x180000)==0x80020005u,"contiguous blocks are whole MiB");
+            const auto first=contiguous(0x200000),second=contiguous(0x1800000);
+            bool exhausted=false;try{contiguous(0x100000);}catch(const Fault&){exhausted=true;}
+            check(int(first)>0&&int(second)>0&&!((base(first)|base(second))&0xfffff)&&exhausted,"contiguous blocks share a 26 MiB partition");
+            close(second);const auto again=contiguous(0x1800000);
+            check(int(again)>0&&!close(again)&&!close(first)&&k.processes.at(k.memory_process).contiguous_blocks.empty(),"freed contiguous memory returns to its partition");
+            sys.process_budget=budget;
+        }
         // SceShell's SceScreenShotBuffer: a 0x14-byte option with PHYCONT 0x200000 is a private block, nothing published.
         sys.write(0x1300,0x14,4);sys.write(0x1304,0x200000,4);sys.write(0x1308,0,4);sys.write(0x130c,0,4);sys.write(0x1310,0,4);
         auto contiguous=call("sceKernelAllocMemBlock",0xb9d5ebde,0x1000,0x0c208060,0x1fe000,0x1300);
@@ -2506,6 +3261,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(call.r[0]==0x80020008&&kernel.read(0x1180,4)==0xdeadbeef,"retail backtrace permission denial does not invent frames");
     kernel.development_mode=true;call.r[15]=0x3020;blocked=false;try{kernel.service(call);}catch(const Fault&){blocked=true;}check(blocked,"unimplemented development unwind must stop");
     {
+        Machine m;m.map(0x1000,4096,4);const uint32_t word=0x11223344;std::memcpy(m.memory.back().data.data()+0x20,&word,4);
+        auto rejected=[&](uint32_t count,uint32_t size){try{initialize_process_tls(m,0x1020,count,size);}catch(const Fault&){return true;}return false;};
+        check(rejected(4,0)&&rejected(8,4)&&rejected(4,0x100001),"TLS template bounds");
+        initialize_process_tls(m,0x1020,4,0x900);check(rejected(4,8),"one TLS template per process");
+        const int first=m.create_thread(0x2001,4096,80),second=m.create_thread(0x2001,4096,80);
+        const auto a=m.threads.at(first).cpu.tpidruro,b=m.threads.at(second).cpu.tpidruro;
+        m.write(a,1,4);
+        check(m.read(b,4)==0x11223344&&!m.read(b+4,4)&&!m.read(b+0x8fc,4)&&m.read(0x1020,4)==0x11223344,
+              "each thread gets its own copy of the main module TLS template and zeroed tail");
+        check(rejected(4,8),"the TLS template is fixed once threads exist");
+    }
+    {
+        Machine m;for(int i=0;i<3;i++){m.modules.push_back(Module{"module",0x1001,{}});m.modules.back().dependency=i>0;}
+        register_module_path(m,1,"app0:sce_module/own.suprx",true);
+        bool collision=false;try{register_module_path(m,2,"app0:/sce_module/own.suprx",true);}catch(const Fault&){collision=true;}
+        check(collision,"an application path ignores the optional root separator");
+    }
+    {
         Machine join;join.map(0x1000,4096,6);
         const int target=join.create_thread(0x2001,4096,80),a=join.create_thread(0x2001,4096,80),b=join.create_thread(0x2001,4096,80);
         join.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0xea5c52f5,"_sceKernelWaitThreadEnd"});
@@ -2524,6 +3297,46 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(join.threads.at(a).state==Thread::ready&&join.threads.at(b).state==Thread::ready&&join.threads.at(a).cpu.r[15]==0x2201&&
               join.read(0x1000,4)==0x81230017&&join.kernel_objects->thread_end_waits.empty(),"thread exit releases every waiter with the original exit word");
         check(!wait(b,target,0x1004)&&join.read(0x1004,4)==0x81230017,"joining an exited thread returns immediately");
+        // _sceKernelWaitThreadEndCB (0x81004c9c) runs what is notified and waits again; the end of the thread runs nothing more.
+        join.imports.at(0x3000)=Import{0x3000,0x859a24b1,0xfa3d4491,"_sceKernelWaitThreadEndCB"};
+        check(!wait(b,target,0x1008)&&join.read(0x1008,4)==0x81230017&&join.threads.at(b).cpu.r[15]==0x2201,"a callback wait finds an exited thread too");
+        auto& ends=join.kernel_objects->thread_end_waits;auto& waiter=join.threads.at(a);
+        const int next=join.create_thread(0x2001,4096,80),id=join.next_id++;
+        wait(a,next,0x100c);
+        check(waiter.state==Thread::waiting&&waiter.cpu.r[15]==0x3000&&ends.at(a).target==next,"a callback wait blocks on the import stub");
+        auto& callback=join.kernel_objects->callbacks.emplace(id,KernelObjects::Callback{"end",0x2301,0x55,a}).first->second;
+        notify_callback(join,callback,7,0xffffffffu,1);
+        check(waiter.state==Thread::ready&&ends.empty(),"a notification wakes the wait");
+        wait(a,next,0x100c);
+        check(waiter.cpu.r[15]==0x2301&&waiter.cpu.r[1]==1&&waiter.cpu.r[2]==7&&waiter.cpu.r[3]==0x55&&!callback.notify_count,"the woken thread runs its callback first");
+        join.kernel_objects->callbacks.clear();
+        wait(a,next,0x100c);
+        join.current=next;auto& last=join.threads.at(next).cpu;last.r[15]=0x3010;last.r[0]=0x42;join.service(last);
+        check(waiter.state==Thread::ready&&join.read(0x100c,4)==0x42&&!wait(a,next,0x100c)&&waiter.cpu.r[15]==0x2201&&ends.empty(),"the end of the thread completes the wait");
+    }
+    {
+        // Only threads of the target's own process can wait for it, so the status goes to the image that is selected at exit.
+        Machine join;join.map(0x1000,4096,6);join.write(0x1000,123,4);
+        auto& k=*join.kernel_objects;auto& process=k.processes[2];
+        k.applications[1]=KernelObjects::Application{0x2002,0,2,"child",{}};
+        k.path_launch.emplace(KernelObjects::PathLaunch{1,0,0,"",""});k.path_launch->staged_pid=2;k.path_launch->slot=1;
+        const int target=join.create_thread(0x2001,4096,80),waiter=join.create_thread(0x2001,4096,80);
+        k.path_launch->preload_thread=waiter;
+        {
+            ProcessMemoryScope child(join,2);
+            join.map(0x1000,4096,6);
+            for(int id:{target,waiter}){k.thread_process[id]=2;process.ordinary_threads.insert(id);}
+            join.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0xea5c52f5,"_sceKernelWaitThreadEnd"});
+            join.imports.emplace(0x3010,Import{0x3010,0x5e8d0e22,0x0c8a38e1,"sceKernelExitThread"});
+            auto call=[&](int id,uint32_t pc,uint32_t a,uint32_t b){
+                join.current=id;auto& cpu=join.threads.at(id).cpu;cpu.r[15]=pc;cpu.r[0]=a;cpu.r[1]=b;cpu.r[2]=0;join.service(cpu);
+            };
+            call(waiter,0x3000,uint32_t(target),0x1000);call(target,0x3010,0x17,0);
+            check(join.threads.at(waiter).state==Thread::ready&&join.read(0x1000,4)==0x17&&k.thread_end_waits.empty(),
+                  "a child process worker releases its waiter");
+            join.current=1;
+        }
+        check(join.read(0x1000,4)==123,"a child thread exit leaves the Shell image unchanged");
     }
     auto first=kernel.create_thread(0x2001,4096,0x10000100),second=kernel.create_thread(0x2001,4096,0x10000100);
     auto& first_cpu=kernel.threads.at(first).cpu;auto& second_cpu=kernel.threads.at(second).cpu;
@@ -2598,6 +3411,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(lw(0x30a0,0x12a0)==0,"a signal without waiters succeeds");
         check(lw(0x30b0,0x1280,1)==0&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&!kernel.read(0x1284,4)&&kernel.kernel_objects->lw_waiters.empty(),
             "unlock hands the lwmutex and the saved count to the woken waiter");
+        {
+            // A broadcast moves every waiter to the lwmutex queue; the unlocks then hand it over one at a time.
+            kernel.imports.insert_or_assign(0x30b8,Import{0x30b8,1,0x30b8,"_sceKernelSignalLwCondAll"});
+            kernel.current=second;check(!lw(0x3090,0x12a0),"first waiter");
+            kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);check(!lw(0x3090,0x12a0),"second waiter");
+            kernel.current=1;kernel.write(0x1280,1,4);kernel.write(0x1288,1,4);
+            check(lw(0x30b8,0)==0x80020006u&&lw(0x30b8,0x1300)==0xc00281c1u,"broadcast checks its work area and UID");
+            check(!lw(0x30b8,0x12a0)&&kernel.read(0x1284,4)==2&&kernel.threads.at(second).state==Thread::waiting&&
+                  kernel.threads.at(third).state==Thread::waiting,"a broadcast wakes nobody while the caller holds the lwmutex");
+            check(!lw(0x30b0,0x1280,1)&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.threads.at(third).state==Thread::waiting,"arrival order");
+            kernel.current=second;
+            check(!lw(0x30b0,0x1280,2)&&kernel.read(0x1280,4)==uint32_t(third)&&kernel.kernel_objects->lw_waiters.empty()&&!lw(0x30b8,0x12a0),
+                  "every waiter reacquires the lwmutex and an empty broadcast succeeds");
+            kernel.write(0x1280,uint32_t(second),4);kernel.write(0x1288,2,4);
+        }
         const auto original_time=kernel.microseconds;
         for(bool timeout:{true,false}){
             kernel.current=second;kernel.microseconds=1000;kernel.write(0x1350,500,4);
@@ -2934,6 +3762,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.write(0x1400,56,4);check(flag_call(3,0x1400)==0&&ipc.read(0x1404,4)==flag_uid&&ipc.read(0x1428,4)==0x1080&&ipc.read(0x142c,4)==0xf0&&ipc.read(0x1430,4)==0xf1&&!ipc.read(0x1434,4),"event info preserves initial bits and reports current bits with no invented waiters");
     check(flag_call(2,0)==0&&flag_call(3,0x1400)==0&&!ipc.read(0x1430,4),"zero clear mask clears every event bit");
     {
+        // SceShell creates an unpublished flag with an empty name (0x811c74e6); rejected arguments follow the core's order.
+        auto create=[&](uint32_t name,uint32_t attributes,uint32_t options){endpoint.r[15]=0x3100;endpoint.r[0]=name;endpoint.r[1]=attributes;endpoint.r[2]=0;endpoint.r[3]=options;ipc.service(endpoint);return endpoint.r[0];};
+        ipc.write(0x1500,0,4);ipc.write(0x1504,8,4);
+        const auto unnamed=create(0x1500,0x1000,0);
+        check(ipc.kernel_objects->event_flags.at(int(unnamed)).name.empty(),"an unpublished event flag may have an empty name");
+        ipc.kernel_objects->event_flags.erase(int(unnamed));
+        check(create(0,0x4000,0)==0x80020006u&&create(0x1500,0x4000,0x1504)==0x8002000eu&&create(0x1500,0x1000,0x1504)==0x8002000bu,"event flag creation checks the name, attributes and option size");
+    }
+    {
         // ThreadMgr 3.74 sceKernelOpenEventFlag 0x8102d1a8 / sceKernelCloseEventFlag 0x8102c228 follow the semaphore shape.
         ipc.imports.emplace(0x3e80,Import{0x3e80,0x859a24b1,0xbc19f8a1,"sceKernelOpenEventFlag"});ipc.imports.emplace(0x3e90,Import{0x3e90,0x859a24b1,0x9a68f547,"sceKernelCloseEventFlag"});
         ipc.imports.emplace(0x3ea0,Import{0x3ea0,0x859a24b1,0xcbe235c7,"sceKernelOpenSema"});
@@ -3009,6 +3846,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   "expiry returns 0x80028005 with no time left and the pattern at expiry");
             ipc.write(0x1604,0,4);check(!flag_call(2,0),"clear the pattern");
         }
+        {
+            // The CB wait 0x8102a448 blocks on its import stub and runs notified callbacks before each pattern test.
+            ipc.imports.emplace(0x3164,Import{0x3164,0x859a24b1,0x401e0c68,"_sceKernelWaitEventFlagCB"});
+            auto& objects=*ipc.kernel_objects;auto& c=worker.cpu;
+            auto resume=[&]{ipc.current=id;ipc.service(c);ipc.current=1;return c.r[0];};
+            auto wait_cb=[&](uint32_t bits){c.r[15]=0x3164;c.r[0]=flag_uid;c.r[1]=bits;c.r[2]=5;c.r[3]=0x1600;c.r[14]=0x1001;return resume();};
+            wait_cb(2);
+            check(worker.state==Thread::waiting&&c.r[15]==0x3164,"a CB event wait blocks on its import stub");
+            check(!flag_call(1,2)&&worker.state==Thread::ready&&!resume()&&c.r[15]==0x1001&&ipc.read(0x1620,4)==2&&objects.event_ended.empty(),
+                  "a set completes the CB event wait");
+            objects.callbacks.emplace(950,KernelObjects::Callback{"flag",0x8001,0x77,id});
+            ipc.write(0x1604,0x1630,4);ipc.write(0x1630,500,4);ipc.microseconds=3000;wait_cb(2);
+            ipc.microseconds=3100;notify_callback(ipc,objects.callbacks.at(950),9,0xffffffffu,1);
+            check(worker.state==Thread::ready&&ipc.read(0x1630,4)==400&&!flag_call(3,0x1400)&&!ipc.read(0x1434,4),"a notification takes the waiter off the flag");
+            resume();check(c.r[15]==0x8001&&c.r[2]==9&&c.r[3]==0x77,"the notified callback runs in the wait");
+            ipc.current=id;c.r[0]=0;c.r[15]=Machine::guest_return_address;ipc.dispatch(c,1);ipc.current=1;
+            check(worker.state==Thread::waiting&&worker.wake==3500&&!flag_call(3,0x1400)&&ipc.read(0x1434,4)==1,"the wait goes on to the same deadline");
+            ipc.microseconds=3500;expire_event_flag_waits(ipc);
+            check(worker.state==Thread::ready&&resume()==0x80028005u&&c.r[15]==0x1001,"the CB event wait expires");
+            objects.callbacks.erase(950);ipc.write(0x1604,0,4);
+        }
         check(!await_flag(1,0)&&!flag_call(4,0)&&worker.cpu.r[0]==0x80028006&&worker.state==Thread::ready,
               "deleting an event releases a blocked thread");
     }
@@ -3054,6 +3912,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "the shell slot reports its status and other ids do not match it");
         check(!by_id(uint32_t(-2),0x1500)&&ipc.read(0x1530,4)==0x1002&&by_id(uint32_t(-4),0x1500)==0x80802012u&&
               !ipc.read(0x1530,4),"status resolves the caller and clears output when the non-shell slot is absent");
+        // _sceAppMgrGetAppParam 0x810351e4 -> 0x81012324.
+        ipc.imports.emplace(0x3ee4,Import{0x3ee4,0x8af17416,0x258c3e3c,"_sceAppMgrGetAppParam"});
+        auto parameter=[&](uint32_t out){std::memset(ipc.ptr(0x1500,0x400,true),0xaa,0x400);endpoint.r[15]=0x3ee4;endpoint.r[0]=out;endpoint.r[1]=0x1000;ipc.service(endpoint);return endpoint.r[0];};
+        k.applications[0]->parameters={"first",""};
+        check(parameter(0)==0x80802016u&&!parameter(0x1500)&&ipc.string(0x1500)=="first"&&!ipc.read(0x18fc,4)&&!parameter(0x1500)&&!ipc.read(0x1500,4)&&
+              parameter(0x1500)==0x80802015u&&!ipc.read(0x1500,4),"queued launch strings are taken in order, even an empty one");
+        // __sceAppMgrGetAppState 0x81032f00 -> 0x81011508.
+        ipc.imports.emplace(0x3ee8,Import{0x3ee8,0x8af17416,0x210c0046,"__sceAppMgrGetAppState"});
+        auto state=[&](uint32_t out,uint32_t size=128,uint32_t sdk=0x03740011){std::memset(ipc.ptr(0x1500,128,true),0xaa,128);endpoint.r[15]=0x3ee8;endpoint.r[0]=out;endpoint.r[1]=size;endpoint.r[2]=sdk;ipc.service(endpoint);return endpoint.r[0];};
+        k.applications[0]->parameters={"","next"};k.applications[0]->pending_events={0,0,1,0,1,0,0};k.impose_input=1;
+        check(state(0x1500,64)==0x8080201au&&!ipc.read(0x1500,4)&&state(0x1500,128,0x03740012)==0x8080201au&&state(0)==0x80802016u,"application state argument order");
+        check(!state(0x1500)&&ipc.read(0x1500,4)==1&&ipc.read(0x1504,4)==1&&ipc.read(0x1508,4)==1&&!ipc.read(0x150c,4)&&
+              k.applications[0]->parameters.size()==1,"application state counts events and launch strings and drops empty strings");
+        k.applications[0]->parameters.clear();k.applications[0]->pending_events={};k.impose_input=0;
+        check(!state(0x1500)&&!ipc.read(0x1500,4)&&!ipc.read(0x1504,4)&&!ipc.read(0x1508,4),"an idle application has an empty state");
+        k.applications[0]->pid=7;check(parameter(0x1500)==0x80802012u&&state(0x1500)==0x80802012u,"a process outside AppMgr's entries has no parameter queue");
         k.applications[0].reset();k.shell_pid.reset();owner.capability=saved;
     }
     {
@@ -3073,7 +3947,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(mkdir("ur0:",6)==0&&mkdir("ur0:a/..",6)==0&&k.ur0->entries.size()==1,"a path without components succeeds without creating anything");
         check(mkdir("ur0:missing/child",6)==0x80010002u,"a missing parent is ENOENT");
         k.media_empty=std::set<std::string>{"mcd","gcd"};
-        check(mkdir("ux0:data",6)==0x80010013u&&mkdir("gro0:",6)==0x80010013u,"an empty card slot leaves ux0 and gro0 unmounted");
+        check(mkdir("ux0:data",6)==0x80010013u&&mkdir("gro0:",6)==0x80010013u&&mkdir("grw0:temp",6)==0x80010013u,"an empty card slot leaves ux0, gro0 and grw0 unmounted");
         k.media_empty.reset();
         auto& capability=k.processes.at(1).capability;const auto saved=capability;
         capability.emplace();(*capability)[0]=0x40;
@@ -3129,7 +4003,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 std::memset(ipc.ptr(0x30000,0x130,true),'a',0x130);
                 endpoint.r[15]=0x3f48;endpoint.r[0]=0x30000;endpoint.r[1]=0x30100;endpoint.r[2]=0x101;endpoint.r[3]=0x30200;ipc.service(endpoint);
                 check(endpoint.r[0]==0x8002710bu,"an unterminated path fails its 0x124-byte copy");
-                for(const char* path:{"ur0:a/./b","ur0:.x","app","ur0:","ur0:/","host0:x"}){
+                check(!raw("ur0:",0x30100,0x101)&&ipc.string(0x30100)=="ur0:/"&&!raw("ur0:/",0x30100,0x101)&&ipc.string(0x30100)=="ur0:/","a device root keeps one separator");
+                for(const char* path:{"ur0:a/./b","ur0:.x","app","host0:x"}){
                     bool stopped=false;try{raw(path,0x30100,0x101);}catch(const Fault&){stopped=true;}
                     check(stopped,"untraced FIOS normalisation stops");
                 }
@@ -3198,6 +4073,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(ioctl(fd,0x1000)==0x80010016u,"a unit above the mount limit is EINVAL while the file is open for writing");
             const uint32_t record[3]{0x20,0,0};std::memcpy(ipc.ptr(0x30a40,12,true),record,12);
             check(call("_sceIoIoctl",{fd,0x1001,0,0x30a40})==0x80010016u,"a null argument is EINVAL");
+            const uint32_t empty[3]{};std::memcpy(ipc.ptr(0x30a40,12,true),empty,12);
+            check(!call("_sceIoIoctl",{fd,0x1801,0,0x30a40})&&!call("_sceIoIoctl",{fd,0x1802,0,0x30a40})&&call("_sceIoIoctl",{0x7777,0x1801,0,0x30a40})==0x80010009u,
+                  "a system program sets and clears the suspend flag of its own descriptor");
             for(uint32_t mask:{1u,0xfu}){bool stopped=false;try{ioctl(fd,0x200,mask);}catch(const Fault&){stopped=true;}check(stopped,"other geometry fields stop");}
         }
         {
@@ -3212,24 +4090,51 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(grown==std::string("\0\0ab",4),"the pwrite gap reads as zeroes");
             const auto reader=open("ur0:shell/r.dat",0x1);
             check(call("_sceIoPwrite",{reader,0x30800,data("z"),at(0)})==0x8001000du&&call("_sceIoPwrite",{reader,0x30800,0,at(-1)})==0,"pwrite needs write access unless no byte is written");
+            // SQLite truncates its database by descriptor: only st_size (mask 4) changes, and the position stays.
+            auto truncate=[&](uint32_t descriptor,int64_t size,uint32_t mask=4){
+                std::memset(ipc.ptr(0x30b00,0x58,true),0,0x58);std::memcpy(ipc.ptr(0x30b08,8,true),&size,8);
+                return call("_sceIoChstatByFd",{descriptor,0x30b00,mask});};
+            check(truncate(reader,4)==0x8001000du&&created->size==14&&call("_sceIoChstatByFd",{fd,0,4})==0x80010016u,"a size change needs write access and a stat");
+            {bool stopped=false;try{truncate(fd,4,5);}catch(const Fault&){stopped=true;}check(stopped&&created->size==14,"other stat fields stop");}
+            check(!truncate(fd,20)&&created->size==20&&truncate(fd,int64_t(41)*512)==0x8001001cu&&!truncate(fd,14)&&created->size==14,"a larger size allocates clusters and is ENOSPC when they run out");
             call("sceIoClose",{reader});
             check(call("_sceIoPwrite",{fd,0x30800,data("x"),at(int64_t(41)*512)})==0x8001001cu&&created->size==14,"pwrite beyond the heap is ENOSPC before any change");
-            k.ur0->resize(*created,10,nullptr);
+            check(!truncate(fd,10)&&created->size==10&&call("sceIoLseek32",{fd,0,1})==position,"a size change frees the end of the file and keeps the position");
         }
         {
             // sceIoFlockForSystem 0x8101825d -> core 0x81003214: SQLite's levels for one owner process.
             auto flock=[&](uint32_t descriptor,uint32_t mode){return call("sceIoFlockForSystem",{descriptor,mode,0x12345678,0});};
-            check(flock(fd,0x110)==0x80010016u&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level==0&&k.writable_handles.at(int(fd)).registered,
+            check(flock(fd,0x110)==0x80010016u&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level(k.writable_handles.at(int(fd)).owner)==0&&k.writable_handles.at(int(fd)).registered,
                   "unlocking without a lock is EINVAL after the descriptor is registered");
             check(flock(fd,0x101)==0&&flock(fd,0x104)==0&&flock(fd,0x104)==0x80010010u&&flock(fd,0x102)==0&&flock(fd,0x101)==0&&flock(fd,0x110)==0,
                   "shared, reserved, exclusive and unlock succeed for one owner; reserved twice is EBUSY");
             check(flock(fd,0x103)==0x80010016u&&flock(fd,0x8)==0x80010016u,"other operations are EINVAL");
+            check(call("vshIoFlock",{fd,2,0,0})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level(k.writable_handles.at(int(fd)).owner)==3&&call("vshIoFlock",{fd,0x10,0,0})==0,"vshIoFlock reaches the same lock record");
+            (*capability)[0]=0x20;check(call("vshIoFlock",{fd,2,0,0})==0x80010058u,"vshIoFlock is for system programs");(*capability)[0]=0x40;
             const auto reader=open("ur0:shell/r.dat",0x1);
-            check(flock(reader,0x102)==0&&call("sceIoClose",{reader})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level==0,
+            check(flock(reader,0x102)==0&&call("sceIoClose",{reader})==0&&k.file_locks.at(k.writable_handles.at(int(fd)).identity()).level(k.writable_handles.at(int(fd)).owner)==0,
                   "closing a locking descriptor that is not the last releases the owner's lock, also on a read-only descriptor");
             bool stopped=false;try{flock(fd,0x102);flock(fd,0x104);}catch(const Fault&){stopped=true;}
             check(stopped,"reserved while exclusive stops");
             flock(fd,0x110);
+            {
+                // A second process shares the record; its descriptor belongs to it alone.
+                const uint32_t mine=k.writable_handles.at(int(fd)).owner,other=mine+0x1000;
+                const auto shared=open("ur0:shell/r.dat",0x3);
+                auto& foreign=k.writable_handles.at(int(shared));
+                foreign.owner=other;
+                check(call("sceIoRead",{shared,0x30900,1})==0x80010009u&&call("sceIoClose",{shared})==0x80010009u&&k.writable_handles.contains(int(shared)),
+                      "another process's descriptor is EBADF");
+                auto& lock=k.file_locks.at(foreign.identity());
+                lock.owners[other]=1;
+                check(flock(fd,0x101)==0&&flock(fd,0x102)==0x8002a005u&&lock.level(mine)==1&&flock(fd,0x104)==0&&lock.level(mine)==2,
+                      "shared locks coexist, and exclusive without waiting is refused while another process reads");
+                flock(fd,0x110);lock.owners[other]=2;
+                check(flock(fd,0x101)==0x8002a005u&&flock(fd,0x104)==0x80010010u&&!lock.level(mine),"another process's reserved lock refuses new locks");
+                stopped=false;try{flock(fd,0x1);}catch(const Fault&){stopped=true;}
+                check(stopped,"waiting for another process's lock stops");
+                lock.owners.erase(other);k.writable_handles.erase(int(shared));
+            }
             std::memcpy(ipc.ptr(0x30000,16,true),"ur0:shell/r.dat",16);std::memcpy(ipc.ptr(0x30100,16,true),"ur0:shell/q.dat",16);
             stopped=false;try{call("_sceIoRename",{0x30000,0x30100});}catch(const Fault&){stopped=true;}
             check(stopped&&k.ur0->find({"shell","r.dat"}),"renaming a file with a lock record stops");
@@ -3354,6 +4259,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 return call("_sceAppMgrUmount",{0x30b00});};
             auto put=[&](const std::string& path){std::memcpy(ipc.ptr(0x30000,uint32_t(path.size()+1),true),path.c_str(),path.size()+1);};
             auto getstat=[&](const std::string& path){put(path);std::memset(ipc.ptr(0x30300,0x58,true),0xaa,0x58);return call("_sceIoGetstat",{0x30000,0x30300});};
+            check(!getstat("ur0:")&&ipc.read(0x30300,4)==0x1106&&!ipc.read(0x30304,4)&&ipc.read(0x30308,4)==k.ur0->root_clusters*k.ur0->volume.cluster_bytes()&&
+                  ipc.read(0x30310,4)==0x000107d0&&ipc.read(0x30330,4)==0x000107d0,"a volume root reports its chain and a fixed date");
             auto raw=[&](const std::string& path){put(path);std::memset(ipc.ptr(0x30100,0x130,true),'x',0x130);
                 endpoint.r[15]=0x3f48;endpoint.r[0]=0x30000;endpoint.r[1]=0x30100;endpoint.r[2]=0x101;endpoint.r[3]=0x30200;ipc.service(endpoint);return endpoint.r[0];};
             check(work(0xc8,0x30a00)==0x80801002u&&!ipc.read(0x30a00,4)&&!k.ur0->find({"temp"}),"a process without an application slot is 0x80801002 with a zeroed name");
@@ -3384,8 +4291,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(call("sceIoRead",{direct,0x30900,3})==3&&std::memcmp(ipc.ptr(0x30900,3),"sql",3)==0,"data written through the mount reads back through ur0");
             for(auto descriptor:{fd,alias,direct})call("sceIoClose",{descriptor});
             check(getstat(name+"/livearea.db")==0&&ipc.read(0x30308,4)==3&&getstat(drive+"0:")==0&&ipc.read(0x30300,4)==0x1006,"getstat resolves files and the drive root is the source directory");
-            stopped=false;try{getstat(name);}catch(const Fault&){stopped=true;}
-            check(stopped,"resolving a bare mount name is an untraced normalisation and stops");
+            check(getstat(name)==0&&ipc.read(0x30300,4)==0x1006,"a bare mount name is the source directory");
             check(!raw(name+"/x.db")&&ipc.string(0x30100)==drive+"0:/x.db"&&!raw(name.substr(0,14)+"z:x")&&ipc.string(0x30100)==name.substr(0,14)+"z:/x"&&
                   !raw("TD"+name.substr(2)+"/x")&&ipc.string(0x30100)=="TD"+name.substr(2,12)+":/x","GetRawPath substitutes the caller's overlay case-sensitively at a device boundary");
             std::string tmp=name+"/x.db-journal";
@@ -3396,6 +4302,152 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             put(name+"/y.db");check(call("_sceIoRemove",{0x30000})==0&&!k.ur0->find({"temp","sqlite","y.db"}),"remove resolves through the mount");
             check(mkdir((name+"/dir").c_str(),6)==0&&k.ur0->find({"temp","sqlite","dir"})&&[&]{put(name+"/dir");return call("_sceIoRmdir",{0x30000});}()==0&&!k.ur0->find({"temp","sqlite","dir"}),
                   "mkdir and rmdir resolve through the mount");
+            {
+                // AppDataMount 0x65..0x67 share the engine: "ad" names, PFS mode 0x16 and the account's ur0:user directory.
+                auto data_mount=[&](uint32_t id){std::memset(ipc.ptr(0x30a00,16,true),0xaa,16);return call("_sceAppMgrAppDataMount",{id,0x30a00});};
+                const auto digits=k.appmgr_user_digits;k.appmgr_user_digits="07";
+                const std::pair<uint32_t,std::vector<std::string>> sources[]{{0x65,{"user","07","psnfriend"}},{0x66,{"user","07","psnmsg"}},{0x67,{"user","07","near","data_sys"}}};
+                for(const auto& [id,directories]:sources){
+                    std::string source="ur0:";for(const auto& part:directories)source+="/"+part;
+                    check(data_mount(id)==0,"an application data directory mounts");
+                    const auto data_name=ipc.string(0x30a00),data_drive=k.app_mounts.back().drive;
+                    check(data_name.size()==15&&data_name.starts_with("ad")&&data_name.back()==':'&&k.pfs_drives.at(data_drive).source==source&&k.pfs_drives.at(data_drive).mode==0x16&&
+                          k.ur0->find(directories)&&k.ur0->find(directories)->attribute==6,"the mount name reaches the account directory created with mode 6");
+                    check(data_mount(id)==0x80800003u&&ipc.string(0x30a00)==data_name,"a repeated application data mount keeps its name");
+                    const auto created=open((data_name+"/x.db").c_str(),0x203);call("sceIoClose",{created});
+                    auto child=directories;child.push_back("x.db");
+                    check(int(created)>0&&k.ur0->find(child),"files reach the account directory");
+                    put(data_name+"/dir");call("_sceIoMkdir",{0x30000,6});call("sceIoClose",{open((data_name+"/dir/y.db").c_str(),0x203)});
+                    put(data_name+"/dir/");const auto listing=call("_sceIoDopen",{0x30000,0});std::memset(ipc.ptr(0x30400,0x160,true),0xaa,0x160);
+                    check(int(listing)>0&&call("_sceIoDread",{listing,0x30400})==1&&ipc.string(0x30458)=="y.db"&&call("_sceIoDread",{listing,0x30400})==0&&call("sceIoDclose",{listing})==0,
+                          "a directory opened through an OPAQUE overlay lists its source");
+                    {
+                        const auto written=open((data_name+"/x.db").c_str(),0x2);call("sceIoWrite",{written,0x30800,data("journal")});call("sceIoClose",{written});
+                        auto chstat=[&](const std::string& target,uint32_t size,bool with_stat=true){put(target);ipc.write(0x30508,size,4);ipc.write(0x3050c,0,4);return call("_sceIoChstat",{0x30000,with_stat?0x30500u:0u,4});};
+                        check(k.ur0->find(child)->size==7&&chstat(data_name+"/x.db",3)==0&&k.ur0->find(child)->size==3&&chstat(data_name+"/x.db",0)==0&&!k.ur0->find(child)->size,"chstat by path shrinks a file through the mount");
+                        check(chstat(data_name+"/dir",0)==0x80010015u&&chstat(data_name+"/none",0)==0x80010002u&&chstat(data_name+"/x.db/y",0)==0x80010014u&&chstat(data_name+"/x.db",0,false)==0x80010016u,"chstat by path reports directories, missing files and a null stat");
+                        std::array<uint8_t,4> grown{1,1,1,1};
+                        check(chstat(data_name+"/x.db",0x403)==0&&k.ur0->find(child)->size==0x403&&k.ur0->read(*k.ur0->find(child),0x3ff,grown.data(),4)==4&&grown==std::array<uint8_t,4>{},"growing a file by path extends it");
+                    }
+                    put(data_name+"/missing/");check(call("_sceIoDopen",{0x30000,0})==0x80010002u,"a missing directory below the overlay is ENOENT");
+                    k.fios_overlays.push_back({99,0,0x81,1,data_name+"/dir/inner",data_drive+"0:/"});
+                    put(data_name+"/dir/");stopped=false;try{call("_sceIoDopen",{0x30000,0});}catch(const Fault&){stopped=true;}k.fios_overlays.pop_back();
+                    check(stopped,"an overlay below the opened directory stops");
+                    (*capability)[0]=0x20;stopped=false;try{getstat(data_name+"/x.db");}catch(const Fault&){stopped=true;}(*capability)[0]=0x40;
+                    check(stopped,"application-level access to a mode 0x16 drive stops");
+                    check(umount(data_name)==0&&!k.pfs_drives.contains(data_drive),"unmounting the data directory releases its drive");
+                }
+                {
+                    // The trophy service of the Shell mounts the account's trophy data, one set's data and that set's backup in PFS mode 6.
+                    ipc.imports.emplace(0x3b1c,Import{0x3b1c,1,1,"_sceAppMgrTrophyMount"});ipc.imports.emplace(0x3b20,Import{0x3b20,1,2,"_sceAppMgrTrophyMountById"});
+                    auto trophy=[&](uint32_t stub,uint32_t id,uint32_t argument,uint32_t output=0x30a00){std::memset(ipc.ptr(0x30a00,16,true),0xaa,16);
+                        endpoint.r[15]=stub;endpoint.r[0]=id;endpoint.r[1]=argument;endpoint.r[2]=output;endpoint.r[3]=0x30500;ipc.service(endpoint);return endpoint.r[0];};
+                    auto set=[&](uint32_t id,const std::string& name){put(name);return trophy(0x3b20,id,0x30000);};
+                    check(trophy(0x3b1c,0x12d,0)==0x80800001u&&!ipc.read(0x30a00,4)&&trophy(0x3b1c,0x12e,0,0)==0x80800001u&&trophy(0x3b1c,0x12c,99)==0x80801002u,"trophy mount ids, output and application are checked");
+                    check(set(0x131,"NPWR00001_00")==0x80800001u&&set(0x12f,"NPWR00001-00")==0x80800001u&&set(0x12f,"NPWr00001_00")==0x80800001u&&set(0x12f,"NPWR0000A_00")==0x80800001u&&
+                          set(0x12f,"NPWR00001_000")==0x80800001u&&trophy(0x3b20,0x12f,0)==0x80800001u&&set(0x12f,std::string(64,'A'))==0x8002710bu&&!k.ur0->find({"user","07","trophy"}),"a trophy set ID has a fixed form");
+                    self.auth_id=0x2800000000000002ull;check(trophy(0x3b1c,0x12e,0)==0x80800009u&&set(0x12f,"NPWR00001_00")==0x80800009u,"only the Shell mounts trophy data");self.auth_id=0x2800000000000001ull;
+                    for(const auto& [id,fixed,directory]:std::initializer_list<std::tuple<uint32_t,std::string,std::string>>{{0x12e,"trophy_sys0:","sce_trop"},{0x12f,"trophy_dat0:","NPWR00001_00"},{0x130,"trophy_dbk0:","NPWR00001_00_BK"}}){
+                        const auto mount=[&]{return id==0x12e?trophy(0x3b1c,id,0):set(id,"NPWR00001_00");};
+                        check(!mount()&&ipc.string(0x30a00)==fixed&&k.ur0->find({"user","07","trophy","data",directory})&&k.pfs_drives.at(k.app_mounts.back().drive).mode==6&&
+                              k.pfs_drives.at(k.app_mounts.back().drive).source=="ur0:/user/07/trophy/data/"+directory&&mount()==0x80800003u,"trophy data mounts under a fixed name");
+                        const auto created=open((fixed+"/x.dat").c_str(),0x203);call("sceIoClose",{created});
+                        check(int(created)>0&&k.ur0->find({"user","07","trophy","data",directory,"x.dat"})&&umount(fixed)==0,"files reach the trophy directory");
+                        k.ur0->remove_file(*k.ur0->find({"user","07","trophy","data",directory,"x.dat"}));k.ur0->remove_directory({"user","07","trophy","data",directory}); // the test volume is small
+                    }
+                }
+                // The media ids reach the card (D45) under fixed names.
+                const auto card=std::filesystem::path(k.ur0->root).parent_path()/"media-card";
+                auto saved_card=std::move(k.ux0);std::filesystem::remove_all(card);std::filesystem::create_directories(card/"ux0");
+                std::ofstream(card/"ux0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
+                k.ux0=WritableMount::open(card/"ux0",fold_ascii);
+                for(const auto& [id,fixed,directory]:std::initializer_list<std::tuple<uint32_t,std::string,std::string>>{{0x64,"photo0:","picture"},{0x69,"music0:","music"},{0x6d,"video0:","video"}}){
+                    check(data_mount(id)==0&&ipc.string(0x30a00)==fixed&&k.ux0->find({directory})&&k.ux0->find({directory})->attribute==6&&k.pfs_drives.at(k.app_mounts.back().drive).source=="ux0:/"+directory,
+                          "a media id mounts its card directory under a fixed name");
+                    check(data_mount(id)==0x80800003u&&ipc.string(0x30a00)==fixed,"a repeated media mount keeps its name");
+                    const auto created=open((fixed+"/x.bin").c_str(),0x203);call("sceIoClose",{created});
+                    check(int(created)>0&&k.ux0->find({directory,"x.bin"}),"files reach the media directory of the card");
+                    const auto mounts=k.app_mounts.size();check(umount(fixed)==0&&k.app_mounts.size()==mounts-1,"a media mount is released");
+                }
+                check(work(0xca,0x30a00)==0&&ipc.string(0x30a00)=="ms0:"&&k.ux0->find({"pspemu"})&&k.pfs_drives.at(k.app_mounts.back().drive).mode==0x15&&umount("ms0:")==0,"the PSP directory of the card mounts as ms0");
+                self.auth_id=0x2800000000000002ull;check(work(0xca,0x30a00)==0x80800009u&&!ipc.read(0x30a00,4),"a program outside the list may not mount ms0");self.auth_id=0x2800000000000001ull;
+                {
+                    ipc.imports.emplace(0x3b10,Import{0x3b10,1,0xf4703412,"_sceAppMgrUpdateSaveDataParam"});
+                    auto update=[&](uint32_t path){endpoint.r[15]=0x3b10;endpoint.r[0]=path;endpoint.r[1]=0x30500;ipc.service(endpoint);return endpoint.r[0];};
+                    put("ux0:");check(update(0)==0x80800001u&&update(0x30000)==0,"a card without save data has nothing to update");
+                    std::vector<std::string> left;for(const char* part:{"user","07","savedata"}){left.push_back(part);k.ux0->make_directory(left,6,1);}
+                    check(update(0x30000)==0,"an empty save data directory has nothing to update");
+                    left.push_back("OWNG00001");k.ux0->make_directory(left,6,1);
+                    bool blocked=false;try{update(0x30000);}catch(const Fault&){blocked=true;}check(blocked,"an existing save stops before its parameters are rewritten");
+                }
+                {
+                    // D46: an imported game on the card: package drive, license header, save data query and its LiveArea folder.
+                    auto by_nid=[&](uint32_t library,uint32_t nid,std::initializer_list<uint32_t> args){
+                        ipc.imports.insert_or_assign(0x3b14,Import{0x3b14,library,nid,"SceAppMgr"});unsigned i=0;for(auto v:args)endpoint.r[i++]=v;
+                        endpoint.r[15]=0x3b14;ipc.service(endpoint);return endpoint.r[0];};
+                    auto directory=[&](std::initializer_list<const char*> names){std::vector<std::string> parts;for(const char* part:names){parts.push_back(part);if(!k.ux0->find(parts))k.ux0->make_directory(parts,6,1);}};
+                    auto add=[&](const std::vector<std::string>& parts,const std::string& bytes){k.ux0->write(k.ux0->create_file(parts,6,1),0,bytes.data(),bytes.size(),nullptr);};
+                    const auto stops=[&](auto&& action){try{action();}catch(const Fault&){return true;}return false;};
+                    directory({"app","GAME00001","sce_sys"});directory({"app","GAME00001","data"});directory({"license","app","GAME00001"});directory({"appmeta","GAME00001"});
+                    std::string sfo("\0PSF\1\1\0\0\x34\0\0\0\x48\0\0\0\2\0\0\0" "\0\0\4\2\3\0\0\0\4\0\0\0\0\0\0\0" "\x9\0\4\2\xa\0\0\0\xc\0\0\0\4\0\0\0"
+                                    "CATEGORY\0TITLE_ID\0\0\0" "gd\0\0GAME00001\0\0\0",88);
+                    ipc.imports.insert_or_assign(0x3b18,Import{0x3b18,1,0x454eb183,"_sceAppMgrGameDataMount"});
+                    auto mount_game=[&](uint32_t patch=0){put("ux0:/app/GAME00001");ipc.write(0x30500,0x30a00,4);std::memset(ipc.ptr(0x30a00,16,true),0xaa,16);
+                        endpoint.r[0]=0x30000;endpoint.r[1]=patch;endpoint.r[2]=0;endpoint.r[3]=0x30500;endpoint.r[15]=0x3b18;ipc.service(endpoint);return endpoint.r[0];};
+                    check(mount_game()==0x8080000du&&!ipc.read(0x30a00,4),"a folder without PARAM.SFO is not an application");
+                    add({"app","GAME00001","sce_sys","param.sfo"},sfo);
+                    check(stops([&]{mount_game();}),"a folder that no import produced stops");
+                    add({"app","GAME00001","sce_sys","clearsign"},"signed");add({"app","GAME00001","data","level.bin"},"level data");
+                    check(stops([&]{mount_game();}),"an application without a license stops");
+                    std::string rif(0x200,'\0');rif[1]=1;rif[5]=1;rif[7]=2;rif[8]=0x5a;rif.replace(0x10,36,"EP0000-GAME00001_00-0000000000000000");rif[0x50]=0x77;
+                    add({"license","app","GAME00001","owned.rif"},rif);
+                    check(stops([&]{mount_game(0x30000);}),"an explicit patch path is not audited");
+                    check(!mount_game()&&ipc.string(0x30a00).starts_with("gp")&&ipc.string(0x30a00).ends_with("d:"),"an imported game mounts under a random gp name");
+                    const auto game=ipc.string(0x30a00),drive=k.app_mounts.back().drive;
+                    check(k.pfs_drives.at(drive).mode==2&&k.pfs_drives.at(drive).source=="ux0:/app/GAME00001","its drive has PFS mode 2");
+                    // System programs also reach sce_sys; an application reads the data files and nothing changes them.
+                    check(!getstat(game+"/sce_sys/param.sfo")&&ipc.read(0x30308,4)==sfo.size(),"the Shell reads the package metadata");
+                    check(stops([&]{open((game+"/data/new.bin").c_str(),0x202);})&&stops([&]{put(game+"/data/level.bin");call("_sceIoRemove",{0x30000});}),"a package cannot be changed through its drive");
+                    (*capability)[0]=0x20;
+                    check(!getstat(game+"/data/level.bin")&&ipc.read(0x30300,4)==0x2106&&getstat(game+"/data/none.bin")==0x80010002u,"an application sees read-only data files");
+                    check(stops([&]{getstat(game+"/sce_sys/param.sfo");})&&stops([&]{getstat(game+"/data/LEVEL.bin");}),"package metadata and names that differ by case stop");
+                    const auto level=open((game+"/data/level.bin").c_str(),1);
+                    check(int(level)>0&&call("sceIoRead",{level,0x30900,5})==5&&!std::memcmp(ipc.ptr(0x30900,5),"level",5)&&call("sceIoWrite",{level,0x30900,1})!=1,"an application reads a package file");
+                    check(!call("_sceIoGetstatByFd",{level,0x30300})&&ipc.read(0x30300,4)==0x2106&&ipc.read(0x30308,4)==10,"a descriptor reports the same stat");
+                    // The asynchronous read finishes at once: its record, the event that names it, and the release.
+                    std::memset(ipc.ptr(0x30c00,24,true),0xaa,24);
+                    const auto request=call("sceIoReadAsync",{level,0x30900,32,0x30c00});
+                    check(int(request)>0&&ipc.read(0x30c00,4)==5&&!ipc.read(0x30c04,4)&&ipc.read(0x30c08,4)==0xaaaaaaaau&&!ipc.read(0x30c14,4)&&!std::memcmp(ipc.ptr(0x30900,5)," data",5),"an asynchronous read fills its record");
+                    check(call("sceIoComplete",{request})==0x80010010u,"a request whose event is still set is busy");
+                    check(!by_nid(0x859a24b1,0x21c7913e,{request,1,0x30c20,0x30c28})&&ipc.read(0x30c20,4)==1&&ipc.read(0x30c28,4)==0x30c00,"the event returns the record and clears");
+                    check(stops([&]{by_nid(0x859a24b1,0x21c7913e,{request,1,0x30c20,0x30c28});})&&!call("sceIoComplete",{request})&&!k.simple_events.contains(int(request)),"a completed request is released");
+                    check(call("sceIoReadAsync",{0x7fffffff,0x30900,1,0})==0x80010009u&&!call("sceIoClose",{level}),"an unknown descriptor is refused");
+                    (*capability)[0]=0x40;
+                    // AppDataMountById 0x6e: the application's folder in ux0:appmeta.
+                    std::memset(ipc.ptr(0x30a00,16,true),0xaa,16);put("GAME00001");
+                    check(!call("_sceAppMgrAppDataMountById",{0x6e,0x30000,0x30a00,0x30510})&&ipc.string(0x30a00).starts_with("ad")&&k.pfs_drives.at(k.app_mounts.back().drive).source=="ux0:/appmeta/GAME00001"&&
+                          k.pfs_drives.at(k.app_mounts.back().drive).mode==5&&!umount(ipc.string(0x30a00)),"the LiveArea folder of a title mounts from the card");
+                    // CheckRifGD reads only the plain header (D44); the key stays zero.
+                    put("ux0:app/GAME00001");std::memset(ipc.ptr(0x30c00,0x70,true),0xaa,0x70);ipc.write(0x30510,0,4);ipc.write(0x30514,0,4);
+                    check(!by_nid(0x8af17416,0x15d7ca34,{0x30000,0x30c00,0x30510})&&ipc.string(0x30c00)=="EP0000-GAME00001_00-0000000000000000"&&ipc.read(0x30c40,1)==0x5a&&!ipc.read(0x30c60,4),"an open license reports its header without a key");
+                    put("ux0:app/GAME00002");check(by_nid(0x8af17416,0x15d7ca34,{0x30000,0x30c00,0x30510})==0x80800004u,"a title without a license has no state");
+                    // GetSaveDataInfo before the first start: the card is named and the directory is missing.
+                    put("ux0:app/GAME00001");std::memset(ipc.ptr(0x30c00,0x10,true),0,0x10);std::memcpy(ipc.ptr(0x30c00,9,true),"GAME00001",9);ipc.write(0x30510,0x30d00,4);
+                    check(by_nid(0x8af17416,0x6c52a377,{0x30000,0x30c00,0,0x30510})==0x80010002u&&ipc.read(0x30d00,4)==4&&!ipc.read(0x30d18,4),"a game without save data names only its device");
+                    put("vs0:app/GAME00001");check(by_nid(0x8af17416,0x6c52a377,{0x30000,0x30c00,0,0x30510})==0x8080000bu&&!ipc.read(0x30d00,4),"a system application has no save data to report");
+                    check(!umount(game)&&!k.pfs_drives.contains(drive),"the game data mount is released");
+                    directory({"patch","GAME00001"});check(stops([&]{mount_game();}),"a patch stops until its overlay exists");
+                    while(!k.app_mounts.empty()&&k.app_mounts.back().name.starts_with("gp"))check(!umount(k.app_mounts.back().name),"the application mount below a patch is released");
+                }
+                k.ux0=std::move(saved_card);std::filesystem::remove_all(card);
+                k.appmgr_user_digits=digits;
+            }
+            {
+                const auto absent=k.emmc_absent;k.emmc_absent=std::set<std::string>{"userext"};
+                bool undeclared=false;try{getstat("ud0:/PSP2UPDATE");}catch(const Fault&){undeclared=true;}check(undeclared,"a console with neither a ud0 volume nor an absent updater stops");
+                k.emmc_absent->insert("updater");check(getstat("ud0:PSP2UPDATE/PSP2UPDAT.PUP")==0x80010013u,"an absent updater partition is not mounted");
+                k.emmc_absent=absent;
+            }
             // Isolation: another process has no overlay, so the mount name is an unknown device there.
             k.processes[2]=self;k.thread_process[ipc.current]=2;
             check(getstat(name+"/livearea.db")==0x80010013u&&!raw(name+"/x")&&ipc.string(0x30100)==name+"/x","another process does not see the overlay");
@@ -3463,14 +4515,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         }
         check((names==std::vector<std::string>{"zz","aa"}),"entries come in physical slot order without dot entries");
         check(call("_sceIoDread",{listing,dirent()})==0,"after the last entry the listing stays at its end");
-        std::memset(ipc.ptr(0x30400,0x160,true),0xaa,0x160);
-        check(stopped([&]{call("_sceIoDread",{listing,0x30400});}),"the end over a non-zero dirent depends on the FIOS gate and stops");
+        auto garbage=[&]{std::memset(ipc.ptr(0x30400,0x160,true),0xaa,0x160);return 0x30400u;};
+        auto zero=[&](unsigned from,unsigned to){return std::all_of(ipc.ptr(0x30400+from,to-from),ipc.ptr(0x30400+from,to-from)+(to-from),[](uint8_t b){return !b;});};
+        check(call("_sceIoDread",{listing,garbage()})==0&&zero(0,0x160),"the end clears the caller's dirent");
+        const auto reread=call("_sceIoDopen",{path("ur0:shell"),0});
+        check(call("_sceIoDread",{reread,garbage()})==1&&ipc.string(0x30458)=="zz"&&zero(0x40,0x58)&&zero(0x5b,0x160)&&call("sceIoDclose",{reread})==0,
+              "an entry clears the bytes it does not fill");
         const auto file=call("_sceIoOpen",{path("ur0:shell/aa"),1,6,0});
         check(call("_sceIoDread",{file,dirent()})==0x80010014u&&call("sceIoDclose",{file})==0x80010014u&&k.writable_handles.contains(int(file)),
               "a file descriptor is ENOTDIR for dread and dclose and stays open");
         call("sceIoClose",{file});
-        check(stopped([&]{call("_sceIoDopen",{path("ur0:shell/missing"),0});})&&stopped([&]{call("_sceIoDopen",{path("ur0:shell/aa"),0});}),
-              "open errors stop until the FIOS dir-open translation is audited");
+        const auto opened=k.directory_handles.size();
+        check(call("_sceIoDopen",{path("ur0:shell/missing"),0})==0x80010002u&&call("_sceIoDopen",{path("ur0:shell/missing/x"),0})==0x80010002u&&
+              call("_sceIoDopen",{path("ur0:shell/aa"),0})==0x80010014u&&call("_sceIoDopen",{path("ur0:shell/aa/x"),0})==0x80010014u&&
+              k.directory_handles.size()==opened,"FIOS returns the VFS open errors unchanged and leaves no descriptor");
         check(stopped([&]{call("_sceIoDopen",{path("ur0:"),0});}),"the mount root stops");
         k.directory_handles.at(int(listing)).owner=2;
         check(stopped([&]{call("sceIoDclose",{listing});}),"another process's directory descriptor stops");
@@ -3506,6 +4564,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call("_sceIoGetstat",{path("vd0:network/ifstat.bin"),0x30300})==0&&ipc.read(0x30300,4)==0x2006&&ipc.read(0x30308,4)==192
               &&ipc.read(0x30310,2)==2000&&ipc.read(0x30320,2)==2000&&!ipc.read(0x30326,4),"getstat reports the FAT16 file");
         check(call("_sceIoGetstat",{path("vd0:NETWORK"),0x30300})==0&&ipc.read(0x30300,4)==0x1006&&ipc.read(0x30308,4)==512,"a directory's size is its cluster chain");
+        // ud0 (sdstor0:int-lp-ign-updater) is a separate volume: SceShell creates PSP2UPDATE in an empty one.
+        k.ud0=WritableMount::open(make("updater"),fold_ascii);
+        check(call("_sceIoGetstat",{path("ud0:/PSP2UPDATE"),0x30300})==0x80010002u&&call("_sceIoMkdir",{path("ud0:/PSP2UPDATE"),6})==0
+              &&call("_sceIoGetstat",{path("ud0:/PSP2UPDATE"),0x30300})==0&&ipc.read(0x30300,4)==0x1006&&!k.vd0->find({"PSP2UPDATE"}),"ud0 keeps its own directories");
+        k.ud0.reset();
         // Reload on the next boot.
         k.vd0=WritableMount::open(base/"one"/"vd0",fold_ascii);
         const auto reader=open("vd0:network/ifstat.bin",1);
@@ -3521,6 +4584,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.write(0x30500,0,4);ipc.write(0x30504,0x30400,4);ipc.write(0x30508,0x18,4);
         check(call("_sceIoDevctl",{path("vd0:"),0x3001,0,0x30500})==0&&ipc.read(0x30400,4)==40*512&&ipc.read(0x30408,4)==38*512&&ipc.read(0x30410,4)==512,
               "devctl 0x3001 reports the FAT16 heap");
+        ipc.write(0x30400,0xaaaaaaaa,4);k.media_empty=std::set<std::string>{"mcd"};
+        check(call("_sceIoDevctl",{path("ux0:"),0x3001,0,0x30500})==0x80010013u&&ipc.read(0x30400,4)==0xaaaaaaaau,"devctl on an empty card slot is ENODEV and copies nothing");
         // D10 owns the registry: every spelling of vd0:registry stops, also as a rename target.
         for(const char* name:{"vd0:registry","vd0:REGISTRY/system.ireg","vd0:Registry/x","vd0:network/../registry"}){
             check(stopped([&]{open(name,1);})&&stopped([&]{call("_sceIoMkdir",{path(name),6});})&&stopped([&]{call("_sceIoGetstat",{path(name),0x30300});}),
@@ -3558,7 +4623,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(declare_shell()==0&&apps.shell_pid==1,"original shell declaration succeeds once");
     auto& shell=*apps.applications[0];auto& active=*apps.running_applications[0];
     check(shell.id==0x1002&&shell.type==0x12&&shell.pid==1&&shell.name=="NPXS19999"&&active.id==shell.id&&active.pid==1&&active.name==shell.name&&active.flags==1,"declaration fills the actual reserved application and running-list slots");
-    check(apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==1&&apps.foreground==std::array<int32_t,7>{1,-1,-1,-1,0,-1,0},"first foreground adopts both overlay planes, clears base owners and adopts audio for the sole shell");
+    check(apps.display_owner==std::array<std::array<int,2>,2>{{{-1,1},{-1,1}}}&&apps.audio_adopt_mode==1&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,0,-1,0},"first foreground adopts both overlay planes, clears base owners and adopts audio for the sole shell");
     check(apps.shell_render_port==1,"first foreground update sets render port 1");apps.shell_render_port=0;
     ipc.imports.emplace(0x3204,Import{0x3204,1,1,"sceAppMgrRestoreDisplaySettingForShell"});
     auto restore_display=[&](){endpoint.r[15]=0x3204;ipc.service(endpoint);return endpoint.r[0];};
@@ -3652,6 +4717,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         capability.emplace();
         check(!app_call(crashed,uint32_t(*apps.shell_pid))&&!app_call(crashed,77)&&!app_call(crashed,0xffffffffu),"a running shell and other pids are not a crashed shell");
         (*capability)[0]=0x40;
+        {
+            // _sceAppMgrSetBgmProxyApp 0x810358b4: title copy, then privilege, then the caller's running entry.
+            constexpr uint32_t title=0x1680;
+            auto proxy=[&](uint32_t name){endpoint.r[1]=0x1500;return app_call(0xf6b093bcu,name);};
+            auto& entry=apps.running_applications[0];
+            std::memset(ipc.ptr(title,32,true),'A',32);(*capability)[0]=0;
+            check(proxy(title)==0x8002710bu&&entry->bgm_proxy.empty(),"an unterminated proxy title fails before the privilege check");
+            std::memcpy(ipc.ptr(title,10,true),"NPXS19998",10);
+            check(proxy(title)==0x8080201fu&&entry->bgm_proxy.empty(),"only a system program names a BGM proxy");
+            (*capability)[0]=0x40;
+            check(!proxy(title)&&entry->bgm_proxy=="NPXS19998","the proxy title is kept on the caller's entry");
+            check(!proxy(0)&&entry->bgm_proxy.empty(),"a null title clears the proxy");
+            const auto removed=std::exchange(entry,std::nullopt);
+            check(proxy(title)==0x80802012u,"a caller without a running entry is not found");
+            entry=removed;
+        }
         auto resolve=[&](int id){return app_call(0x332c9d98u,uint32_t(id));};
         check(resolve(0x1002)==0x1002&&resolve(0x2002)==~0u&&resolve(0)==~0u&&resolve(42)==~0u,
               "direct lookup requires a matching full ID within the slot table");
@@ -3660,9 +4741,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         apps.applications[1]=KernelObjects::Application{0x1004,0x11,3,"other",{}};
         apps.applications[2]=KernelObjects::Application{0x1006,0x12,5,"target",{}};
         check(resolve(-4)==0x1006&&resolve(-6)==0x1006&&resolve(0x1004)==0x1004,"non-shell selectors scan by type in table order");
-        blocked=false;try{resolve(-5);}catch(const Fault&){blocked=true;}
-        check(blocked,"unknown application metadata cannot silently select the shell");
+        check(resolve(-3)==0x1004&&resolve(-5)==0x1006,"selectors -3 and -5 find applications of the game class");
+        apps.applications[1]->application_class=apps.applications[2]->application_class=0;
+        check(resolve(-3)==~0u&&resolve(-5)==0x1002&&resolve(-6)==0x1006,"a system application is skipped by -3 and leaves -5 to the shell");
         apps.applications[1].reset();apps.applications[2].reset();
+        {
+            // AppMgr 3.74 0x81020da0 and 0x81019b84: what the Shell asks before it starts an application.
+            auto ask=[&](uint32_t nid,uint32_t path,uint32_t a,uint32_t b,uint32_t option){
+                ipc.imports.insert_or_assign(0x3810,Import{0x3810,0x8af17416,nid,"SceAppMgr"});
+                Cpu q;q.r[0]=path;q.r[1]=a;q.r[2]=b;q.r[3]=option;q.r[15]=0x3811;ipc.service(q);return q.r[0];
+            };
+            constexpr uint32_t save=0x6c52a377,licence=0x15d7ca34;
+            auto text=[&](const char* value){std::memcpy(ipc.ptr(0x1500,uint32_t(std::strlen(value)+1),true),value,std::strlen(value)+1);};
+            text("vs0:app/NPXS10015");ipc.write(0x1700,0x1600,4);
+            std::memset(ipc.ptr(0x1600,0x74,true),0xaa,0x74);
+            check(ask(save,0x1500,0x1720,0,0x1700)==0x8080000bu&&!ipc.read(0x1618,4)&&ipc.read(0x161c,1)==0xaa,
+                  "a system application has no save data to report");
+            check(ask(save,0,0x1720,0,0x1700)==0x80800001u,"save data needs a path");
+            apps.vs0["app/npxs10015/eboot.bin"].executable=true;
+            std::memset(ipc.ptr(0x1600,0x74,true),0xaa,0x74);
+            check(ask(licence,0x1500,0x1600,0x1700,0)==0x80800004u&&!ipc.read(0x166c,4)&&ipc.read(0x1670,1)==0xaa,
+                  "a system application has no licence directory");
+            check(ask(licence,0x1500,0,0x1700,0)==0x80800001u,"the licence query needs an output");
+            text("NPXS10015");check(ask(licence,0x1500,0x1600,0x1700,0)==0x8080000cu,"the licence query needs a device");
+            text("ux0:app/TEST00001");
+            for(const uint32_t nid:{save,licence}){
+                blocked=false;try{ask(nid,0x1500,0x1600,nid==save?0:0x1700,0x1700);}catch(const Fault&){blocked=true;}
+                check(blocked,"installed games are not answered without their files");
+            }
+            apps.vs0.clear();
+            const auto auth=std::exchange(apps.processes.at(1).auth_id,0x2800000000008005ull);
+            check(ask(save,0x1500,0x1720,0,0x1700)==0x80800009u,"save data queries need one of three system programs");
+            apps.processes.at(1).auth_id=auth;
+        }
         constexpr uint32_t bgm=0x3f7b9bb5;
         std::memset(ipc.ptr(0x1500,33,true),0xaa,33);
         auto& auth=apps.processes.at(1).auth_id;
@@ -3674,9 +4785,36 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auth=0x2800000000000001ull;apps.shell_pid.reset();
         check(app_call(bgm,0x1500)==0x8080201fu,"BGM requires a registered shell even with its original authority");
         apps.shell_pid=1;std::memset(ipc.ptr(0x1500,32,true),0xaa,32);
-        check(!app_call(bgm,0x1500)&&ipc.read(0x1500,4)==~0u&&ipc.read(0x1504,4)==0xffff&&ipc.read(0x1508,4)==0xffff&&
-              ipc.read(0x150c,4)==~0u&&ipc.read(0x1510,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
-              "sole shell reports no BGM owner and preserves the byte past the state");
+        auto owner=[&](uint32_t pid,uint32_t priority,uint32_t id){
+            return !app_call(bgm,0x1500)&&ipc.read(0x1500,4)==pid&&ipc.read(0x1504,4)==priority&&!ipc.read(0x1508,4)&&ipc.read(0x150c,4)==id;};
+        check(owner(1,0,0x1002)&&ipc.read(0x1510,4)==0&&ipc.read(0x151c,4)==0&&ipc.read(0x1520,1)==0xaa,
+              "the sole shell owns BGM without a request and the byte past the state is preserved");
+        {
+            // AppMgr 0x81007154..0x81007450 store a request in the caller's running entry; 0x810064c4 picks the owner.
+            auto& entries=apps.running_applications;const auto saved=entries;const auto front=apps.foreground;
+            constexpr uint32_t acquire=0xafceab96,music=0x44ec36fa,chosen=0xaaed7419,release=0xf3717e37;
+            entries[1]=KernelObjects::RunningApplication{0x1004,3,"NPXS19997",1};
+            check(owner(1,0,0x1002),"an active background application does not take BGM by itself");
+            apps.foreground[2]=3;
+            check(owner(3,0,0x1004),"the foreground application owns BGM without a request");
+            check(!app_call(acquire,0)&&owner(1,0x100,0x1002)&&!app_call(music,0)&&owner(1,0x82,0x1002)&&
+                  !app_call(chosen,0x7fffffff)&&owner(1,0x7fffffff,0x1002),"a request outranks the foreground");
+            entries[1]->bgm_priority=0x7fffffff;check(owner(1,0x7fffffff,0x1002),"the first of two equal requests wins");
+            ipc.imports.insert_or_assign(0x3808,Import{0x3808,0x438bb957,0x12fb1767,"sceAudioOutGetAdopt"});
+            auto adopted=[&](uint32_t type){endpoint.r[0]=type;endpoint.r[15]=0x3808;ipc.service(endpoint);return endpoint.r[0];};
+            check(adopted(0)==1&&adopted(1)==1&&!adopted(2)&&!adopted(3)&&adopted(4)==0xc026000au,"the owner holds MAIN and BGM and no chat holds VOICE");
+            entries[0]->bgm_priority=0x81;check(adopted(0)==1&&!adopted(1),"a lower request loses BGM and keeps the Shell's MAIN ports");check(owner(3,0x7fffffff,0x1004),"the highest request wins");
+            entries[1]->flags=0;check(owner(1,0x81,0x1002),"an inactive entry has no request");
+            entries[1]->flags=1;entries[1]->bgm_proxy="shell-title";entries[0]->name="shell-title";
+            check(owner(1,0x81,0x1002),"a proxy hands the port and its own priority over");
+            entries[0]->bgm_proxy="NPXS19997";check(owner(3,0x7fffffff,0x1004),"a proxy cycle keeps the requesting entry");
+            entries[0]->bgm_proxy.clear();entries[1]->bgm_proxy="NPXS00000";check(owner(3,0x7fffffff,0x1004),"an absent proxy title is ignored");
+            check(app_call(chosen,0x80000000u)==0x8080201au&&!app_call(release,0)&&!entries[0]->bgm_priority,"negative priorities are refused and release clears the request");
+            const auto caps=(*capability)[0];(*capability)[0]=0;
+            check(app_call(chosen,1)==0x8080201fu&&app_call(music,0)==0x8080201fu&&!app_call(acquire,0)&&entries[0]->bgm_priority==0x100,
+                  "only the plain acquisition is open to every program");
+            (*capability)[0]=caps;entries=saved;apps.foreground=front;
+        }
         auto audio_in=[&](uint32_t arg){
             ipc.imports.insert_or_assign(0x3800,Import{0x3800,0xf8dc61a3,0x1dfe7698,"SceAudioIn"});
             endpoint.r[15]=0x3800;endpoint.r[0]=arg;ipc.service(endpoint);return endpoint.r[0];
@@ -3727,14 +4865,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         apps.recommended_orientation=2;
         check(!app_call(app_mgr_state,0x1500)&&ipc.read(0x1510,4)==2,"AppMgr state reads the shared recommended orientation");
         apps.recommended_orientation=1;
+        constexpr uint32_t impose=0x2163759a;
+        check(!app_call(impose,1)&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,1,-1,0}&&!app_call(app_mgr_state,0x1500)&&ipc.read(0x1504,4)==1&&!ipc.read(0x1514,4)&&
+              !app_call(impose,2)&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,0,-1,1}&&apps.input_owner()==1&&!app_call(app_mgr_state,0x1500)&&!ipc.read(0x1504,4)&&ipc.read(0x1514,4)==1&&
+              app_call(impose,3)==0x80802002u&&apps.impose_mute&&!app_call(impose,0)&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,0,-1,0},"the impose states steer the foreground's touch and controls");
+        check(!app_call(0xd16b91b5,5)&&apps.impose_input==5&&apps.foreground[4]==1&&!app_call(0xd16b91b5,0)&&!apps.impose_input,"the first impose service stores the raw word");
+        blocked=false;try{app_call(0xb0ecb9c2,1);}catch(const Fault&){blocked=true;}
+        check(!app_call(0xd9bcc50c,0)&&!app_call(0xb0ecb9c2,0)&&blocked,"power save mode 0 is the shell's initial mode and any other stops");
+        {const auto auth=apps.processes.at(1).auth_id;apps.processes.at(1).auth_id=0x2800000000000002ull;
+         check(app_call(0xb0ecb9c2,0)==0x8080201cu&&app_call(0xd9bcc50c,0)==0x8080201cu,"only the shell sets the power save mode");apps.processes.at(1).auth_id=auth;}
         apps.running_applications[1]=KernelObjects::RunningApplication{0x1003,2,"other",0};blocked=false;
         try{app_call(chat,1);}catch(const Fault&){blocked=true;}
         check(blocked&&!apps.prioritize_system_chat,"a second application stops before changing chat priority");
         blocked=false;
         try{app_call(app_mgr_state,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("audio routing")!=std::string::npos;}
         check(blocked,"AppMgr state with another application stops on unaudited routing");
-        blocked=false;try{app_call(bgm,0x1500);}catch(const Fault& e){blocked=std::string(e.what()).find("BGM ownership")!=std::string::npos;}
-        check(blocked,"a second running application cannot silently inherit an idle BGM state");
+        check(owner(1,0,0x1002),"an inactive second application does not change the BGM owner");
         apps.running_applications[1].reset();
         (*capability)[0]=0;std::memset(ipc.ptr(0x1500,0x80,true),0xaa,0x80);
         check(app_call(app_mgr_state,0x1500)==0x8080201f&&ipc.read(0x1508,4)==0&&ipc.read(0x157c,4)==0,"AppMgr state denial still copies the zeroed temporary");
@@ -3809,6 +4955,32 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!apps.active_overlay[0]&&!apps.pending_overlay[0]&&!ipc.framebuffer,"at vblank the plane is off and the panel shows nothing");
         ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);
         check(!submit(0,0x1900)&&(ipc.microseconds+=16667,latch_overlays(ipc),apps.active_overlay[0]&&ipc.framebuffer==0x1900),"a later descriptor turns the plane back on");
+        // AppMgr 3.74 0x81010ae0 -> Display 0x81004c00: the plane is read after the next vblank, alpha becomes 0xff.
+        const auto saved_app=apps.applications[0];const auto saved_shell=apps.shell_pid;
+        const int root=int(apps.thread_process.at(ipc.current));
+        apps.applications[0]=KernelObjects::Application{0x1002,0x12,root,"shell",{}};apps.shell_pid=root;
+        ipc.imports.emplace(0x32f4,Import{0x32f4,0x8af17416,0xf29e0732,"_sceAppMgrCaptureFrameBufIFTUByAppId"});
+        auto capture=[&](uint32_t id,uint32_t descriptor){endpoint.r[15]=0x32f4;endpoint.r[0]=id;endpoint.r[1]=descriptor;ipc.service(endpoint);return endpoint.r[0];};
+        const bool own_thread=ipc.threads.try_emplace(ipc.current).second;auto& ready=ipc.threads.at(ipc.current);ready.cpu.r[0]=7;
+        const std::array<uint32_t,6> destination{0x18,0x1a00,3,0,1,2};
+        for(unsigned i=0;i<6;i++)ipc.write(0x1880+4*i,destination[i],4);
+        display_cap->at(0)=0;
+        check(capture(0xfffffffbu,0x1880)==0x8080201fu,"framebuffer capture is limited to system programs");
+        display_cap->at(0)=0x40;
+        check(capture(0x7002,0x1880)==0x80802012u&&capture(0xfffffffbu,0)==0x80290002u,"capture needs a known application and a descriptor");
+        ipc.write(0x1880,28,4);check(capture(0xfffffffbu,0x1880)==0x80290001u,"capture descriptor size");ipc.write(0x1880,0x18,4);
+        ipc.write(0x1884,0x1a04,4);check(capture(0xfffffffbu,0x1880)==0x80290002u,"capture buffer alignment");ipc.write(0x1884,0x1a00,4);
+        ipc.write(0x188c,1,4);check(capture(0xfffffffbu,0x1880)==0x80290003u&&ready.state==Thread::ready,"capture pixel format");ipc.write(0x188c,0,4);
+        std::memset(ipc.ptr(0x1a00,24,true),0xaa,24);ipc.write(0x1900,0x00030201,4);
+        check(!capture(0xfffffffbu,0x1880)&&ready.state==Thread::waiting,"capture waits for the next vblank");
+        finish_frame_captures(ipc);
+        check(ready.state==Thread::waiting&&ipc.read(0x1a00,4)==0xaaaaaaaa,"nothing is copied before the vblank");
+        ipc.write(0x1900,0x00060504,4);ipc.microseconds=ready.wake;finish_frame_captures(ipc);
+        check(ready.state==Thread::ready&&!ready.cpu.r[0]&&ipc.read(0x1a00,4)==0xff060504&&ipc.read(0x1a04,4)==0xaaaaaaaa&&
+              ipc.read(0x1a0c,4)==(ipc.read(0x1908,4)|0xff000000u)&&ipc.read(0x1a10,4)==0xaaaaaaaa,"capture reads live pixels, keeps the pitch and writes opaque alpha");
+        ipc.write(0x1900,0xff030201,4);
+        if(own_thread)ipc.threads.erase(ipc.current);
+        apps.applications[0]=saved_app;apps.shell_pid=saved_shell;
     }
     check(frame_cb.notify_count==1&&!register_frame(first_listener)&&!apps.callbacks.at(int(first_listener)).notify_count,
           "disable and re-enable do not replay first submission, nor does late registration");
@@ -3915,11 +5087,16 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     lists.modules.push_back(Module{"own-image",0x1001,{}});
     for(uint32_t i=1;i<=3;i++){lists.modules.push_back(Module{"own-list-module",0x2001+0x100*i,{}});lists.modules.back().dependency=true;
         register_module_path(lists,i,("vs0:sys/external/own"+std::to_string(i)+".suprx").c_str(),true);}
-    {const uint32_t first[]={1,2},second[]={2,3,2};register_system_module(lists,1,1,first,2);register_system_module(lists,4,1,second,3);}
+    {const uint32_t first[]={1,2},second[]={2,3,2};register_system_module(lists,1,1,first,2);register_system_module(lists,4,1,second,3);
+     register_system_module(lists,0xf,1,nullptr,0);bool invalid=false;try{register_system_module(lists,0x80000001,0x42,nullptr,0);}catch(const Fault&){invalid=true;}check(invalid,"only public entries may have an empty module list");}
+    static const uint8_t list_image[]={7};std::vector<uint32_t> stopped;
+    lists.map(0x7000,3,6);for(uint32_t i=1;i<=3;i++){lists.modules[i].stop=0x3001+0x100*i;lists.modules[i].segments.push_back({0x7000+i-1,1,list_image,1});}
+    lists.imports.emplace(0x4010,Import{0x4010,1,2,"sceSysmoduleUnloadModuleInternal"});
     blocked=false;try{const uint32_t image[]={0};register_system_module(lists,5,1,image,1);}catch(const Fault&){blocked=true;}check(blocked,"system module lists name only demand-loaded modules");
     lists.imports.emplace(0x4000,Import{0x4000,1,1,"sceSysmoduleLoadModuleInternal"});
     lists.native=[&](Machine& m,Cpu& cpu,unsigned){
         if(cpu.r[15]==0x1001){cpu.r[0]=1;cpu.r[14]=0x1003;cpu.r[15]=0x4000;m.service(cpu);check(m.threads.at(1).state==Thread::waiting,"system load waits for the first module_start");}
+        else if((cpu.r[15]&0xff)==0x01&&cpu.r[15]>0x3000){stopped.push_back((cpu.r[15]-0x3001)/0x100);cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
         else if((cpu.r[15]&0xff)==0x01&&cpu.r[15]>0x2000){started.push_back((cpu.r[15]-0x2001)/0x100);check(cpu.r[0]==0,"argumentless system loads pass no start arguments");cpu.r[0]=0;cpu.r[15]=0xfffffffdu;}
         else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
         else if(cpu.r[15]==0x1003){
@@ -3930,6 +5107,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             cpu.r[0]=1;cpu.r[14]=0x1007;cpu.r[15]=0x4000;m.service(cpu);
             check(cpu.r[15]==0x1007&&cpu.r[0]==0&&started.size()==3&&m.modules[1].references==1&&m.kernel_objects->system_modules.at(1).references==2,"a loaded ID returns at once with another ID reference");
             Cpu other;other.r[0]=0x80000009;other.r[15]=0x4000;blocked=false;try{m.service(other);}catch(const Fault&){blocked=true;}check(blocked,"an ID without a prepared list stops");
+            cpu.r[0]=1;cpu.r[14]=0x1009;cpu.r[15]=0x4010;m.service(cpu);
+            check(cpu.r[15]==0x1009&&!cpu.r[0]&&stopped.empty()&&m.kernel_objects->system_modules.at(1).references==1,"an unload releases one ID reference first");
+            cpu.r[0]=1;cpu.r[14]=0x1009;cpu.r[15]=0x4010;m.service(cpu);
+            check(m.threads.at(1).state==Thread::waiting,"the last ID reference waits for module_stop");
+        }else if(cpu.r[15]==0x1009){
+            check(!cpu.r[0]&&stopped==std::vector<uint32_t>{1}&&m.modules[1].state==ModuleState::mapped&&m.modules[2].references==2&&m.read(0x7000,1)==7,
+                  "a module of another loaded ID keeps running");
+            cpu.r[0]=4;cpu.r[14]=0x100b;cpu.r[15]=0x4010;m.service(cpu);
+        }else if(cpu.r[15]==0x100b){
+            check(!cpu.r[0]&&stopped==std::vector<uint32_t>{1,3,2},"a list unloads in the reverse of its load order");
+            cpu.r[0]=4;cpu.r[14]=0x100d;cpu.r[15]=0x4010;m.service(cpu);
+            check(cpu.r[0]==0xc05a1001u,"an ID that is not loaded cannot unload");
+            cpu.r[0]=1;cpu.r[14]=0x100d;cpu.r[15]=0x4000;m.service(cpu);
+        }else if(cpu.r[15]==0x100d){
+            check(!cpu.r[0]&&started==std::vector<uint32_t>{1,2,3,1,2},"an unloaded list loads and starts again");
+            const auto& empty=m.kernel_objects->system_modules.at(0xf);
+            cpu.r[0]=0x4000000f;cpu.r[14]=0x100d;cpu.r[15]=0x4000;m.service(cpu);
+            check(!cpu.r[0]&&m.threads.at(1).state==Thread::ready&&empty.references==1&&started.size()==5,"an entry without modules loads at once");
+            cpu.r[0]=0xf;cpu.r[15]=0x4010;m.service(cpu);check(!cpu.r[0]&&!empty.references,"an entry without modules unloads at once");
             lists_checked=true;m.running=false;
         }else throw Fault("unexpected system-list PC");
     };
@@ -3976,16 +5172,26 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     }
     // LoadStartModule combines the ordinary loader and a waiting start. The
     // LibKernel argument block can omit the status pointer, even for a real entry.
-    for(uint32_t status:{0u,0x5300u}){
+    // `split` stops and unloads with the two separate services instead of the combined one.
+    for(auto [status,split]:{std::pair{0u,false},std::pair{0x5300u,false},std::pair{0x5300u,true}}){
         Machine combined;combined.map(0x5000,4096,6);
         combined.modules.push_back(Module{"own-image",0x1001,{}});
         combined.modules.push_back(Module{"own-library",0x2001,{}});combined.modules[1].dependency=true;
         register_module_path(combined,1,own_path,true);
         for(unsigned i=0;i<sizeof own_path;i++)combined.write(0x5100+i,uint8_t(own_path[i]),1);
         combined.imports.emplace(0x4000,Import{0x4000,0xeaed1616,0x60647592,"_sceKernelLoadStartModule"});
-        unsigned starts=0;bool resumed=false;
-        combined.native=[&](Machine& m,Cpu& cpu,unsigned){
+        combined.imports.emplace(0x4010,Import{0x4010,0xeaed1616,0x86eaea0a,"_sceKernelStopUnloadModule"});
+        combined.imports.emplace(0x4020,Import{0x4020,0xeaed1616,0x086867a8,"_sceKernelStopModule"});
+        combined.imports.emplace(0x4030,Import{0x4030,0xeaed1616,0x8e4a7716,"_sceKernelUnloadModule"});
+        static const uint8_t image[]={0x11,0x22,0x33,0x44};
+        combined.map(0x6000,8,6,image,4);combined.modules[1].stop=0x2101;combined.modules[1].segments.push_back({0x6000,8,image,4});
+        unsigned starts=0;bool resumed=false,unloaded=false;
+        combined.native=[&,status=status,split=split](Machine& m,Cpu& cpu,unsigned){
             auto& lib=m.modules[1];
+            auto simple=[&](uint32_t import,uint32_t flags){
+                Cpu call;call.r[0]=uint32_t(lib.uid);call.r[1]=import==0x4030?flags:0;call.r[3]=0x5200;call.r[15]=import;
+                m.service(call);return call.r[0];
+            };
             auto load_start=[&](uint32_t path,uint32_t flags,uint32_t option){
                 m.write(0x5200,flags,4);m.write(0x5204,option,4);m.write(0x5208,status,4);m.write(0x5300,0xdeadbeef,4);
                 cpu.r[0]=path;cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[14]=0x1003;cpu.r[15]=0x4000;
@@ -4004,17 +5210,47 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             }else if(cpu.r[15]==0xfffffffdu)m.dispatch(cpu,1);
             else if(cpu.r[15]==0x1003){
                 check(lib.initialized()&&lib.uid>0&&cpu.r[0]==uint32_t(lib.uid)&&m.read(0x5300,4)==(status?0u:0xdeadbeefu),"combined load returns UID and copies optional status");
-                resumed=true;m.running=false;
+                resumed=true;
+                // ModuleMgr 3.74 0x810083dc: module_stop runs on its own thread before the image is freed.
+                m.write(0x6000,0x99,4);m.write(0x6004,7,4);m.write(0x5000,0x5a,1);
+                m.write(0x5200,1,4);m.write(0x5204,0,4);m.write(0x5300,0xdeadbeef,4);
+                Cpu refused;refused.r[0]=uint32_t(lib.uid);refused.r[3]=0x5200;refused.r[15]=0x4010;m.service(refused);
+                check(refused.r[0]==0x8002000au&&lib.initialized(),"unload flags fail before the module stops");
+                m.write(0x5200,0,4);m.write(0x5300,0xdeadbeef,4);
+                cpu.r[0]=uint32_t(lib.uid);cpu.r[1]=1;cpu.r[2]=0x5000;cpu.r[3]=0x5200;cpu.r[14]=0x1005;cpu.r[15]=split?0x4020:0x4010;
+                if(split){
+                    check(simple(0x4030,0)==0x8002d016u&&simple(0x4030,1)==0x8002000au&&lib.initialized(),"a started module does not unload");
+                    m.write(0x5208,0,4);check(simple(0x4020,0)==0x80020005u&&lib.initialized(),"a stop without a status pointer is refused");
+                    m.write(0x5208,status,4);
+                }
+                m.service(cpu);
+                check(m.threads.at(1).state==Thread::waiting&&lib.state==ModuleState::stopping&&m.read(0x6000,4)==0x99,"the caller waits for module_stop");
+            }else if(cpu.r[15]==0x2101){
+                check(cpu.r[0]==1&&m.read(cpu.r[1],1)==0x5a,"module_stop receives its argument bytes");
+                cpu.r[0]=0x55;cpu.r[15]=0xfffffffdu;
+            }else if(cpu.r[15]==0x1005){
+                if(split){
+                    check(!cpu.r[0]&&lib.state==ModuleState::stopped&&lib.uid>0&&m.read(0x6000,4)==0x99,"a stopped module keeps its image");
+                    check(simple(0x4020,0)==0x8002d022u&&lib.state==ModuleState::stopped,"a second stop is refused");
+                    m.write(0x5300,0x55,4);check(!simple(0x4030,0),"a stopped module unloads");
+                }
+                check(!cpu.r[0]&&m.read(0x5300,4)==(status?0x55u:0xdeadbeefu)&&lib.state==ModuleState::mapped&&!lib.uid&&
+                      !m.kernel_objects->module_loader_process.contains(1)&&m.read(0x6000,4)==0x44332211&&!m.read(0x6004,4),
+                      "an unload reports module_stop and returns the image to its prepared bytes");
+                unloaded=true;m.running=false;
             }else throw Fault("unexpected combined module PC");
         };
-        combined.run(0x1001,1);check(resumed&&starts==1,"combined load starts exactly once");
+        combined.run(0x1001,1);check(resumed&&unloaded&&starts==1,"combined load starts exactly once");
     }
     // D33: a load by path gives a UID and a module-list entry without module_start or reachable
     // code (ModuleMgr 3.74 0x81007c78); the start that follows (0x81007cc8) runs module_start.
     Machine loading;loading.map(0x5000,4096,6);bool load_checked=false;unsigned load_starts=0;
     loading.modules.push_back(Module{"own-image",0x1001,{}});
     loading.modules.push_back(Module{"own-loaded",0x2001,{}});loading.modules.back().dependency=true;
+    loading.modules.push_back(Module{"own-dialog",0x2101,{}});loading.modules.back().dependency=true;
     register_module_path(loading,1,"vs0:vsh/shell/own_db.suprx",true);
+    register_module_path(loading,2,"vs0:vsh/common/own_dialog.suprx",true);
+    const char dialog_path[]="vs0:vsh/common/own_dialog.suprx";for(unsigned i=0;i<sizeof dialog_path;i++)loading.write(0x5140+i,uint8_t(dialog_path[i]),1);
     const char load_path[]="vs0:vsh/shell/own_db.suprx";for(unsigned i=0;i<sizeof load_path;i++)loading.write(0x5100+i,uint8_t(load_path[i]),1);
     const char host_path[]="host0:own_db.suprx";for(unsigned i=0;i<sizeof host_path;i++)loading.write(0x5180+i,uint8_t(host_path[i]),1);
     for(unsigned i=0;i<0x400;i++)loading.write(0x5600+i,'a',1);
@@ -4034,7 +5270,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(load(0x5600,0,0x5200)==0x8002d01fu,"a load path of 0x400 bytes fails");
             m.write(0x5200,8,4);check(load(0x5100,0,0x5200)==0x80020005u,"a load option size other than 4 fails");m.write(0x5200,4,4);
             check(load(0x5180,0,0x5200)==0x8002d01cu&&loaded_module.state==ModuleState::mapped,"a user load from host0 fails");
-            bool stopped=false;try{load(0x5100,0x10,0x5200);}catch(const Fault&){stopped=true;}check(stopped,"load flag 0x10 is not audited and stops");
+            bool stopped=false;
             const auto uid=load(0x5100,0,0x5200);
             check(uid==uint32_t(loaded_module.uid)&&loaded_module.state==ModuleState::loaded&&!loaded_module.initialized()&&listed()==2,"load returns the UID and lists the module without starting it");
             Cpu newest;newest.r[15]=0x4010;newest.r[0]=0;newest.r[1]=0x5500;newest.r[2]=0x5400;m.write(0x5400,4,4);m.service(newest);
@@ -4057,6 +5293,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         else if(cpu.r[15]==0x1003){
             check(cpu.r[0]==0&&m.read(0x5320,4)==0&&loaded_module.initialized(),"start returns 0 and stores module_start's return");
             check(start(uint32_t(loaded_module.uid),0,0,0x5320,0x1001)==0x8002d014u,"a started module cannot start again");
+            const auto dialog=load(0x5140,0x10,0x5200);
+            check(dialog==uint32_t(m.modules[2].uid)&&m.kernel_objects->dialog_modules==std::set<std::size_t>{2},"load flag 0x10 marks a module of the common dialogs");
             load_checked=true;m.running=false;
         }else throw Fault("unexpected module-load PC");
     };
@@ -4153,6 +5391,189 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(svc(a,0x3014,cv)==0&&!conds.kernel_objects->conds.contains(int(cv))&&svc(a,0x3014,cv)==0xc00281a1u,"an idle cond is deleted once");
     }
     {
+        Machine signals;signals.map(0x1000,4096,6);
+        signals.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0xd4c367b2,"sceKernelSendSignal"});
+        signals.imports.emplace(0x3004,Import{0x3004,0x859a24b1,0x50407bf4,"_sceKernelWaitSignal"});
+        signals.imports.emplace(0x3008,Import{0x3008,0x1,0x50f2f2aa,"_sceUlobjMgrRegisterLibultProtocolRevision"});
+        const int a=signals.create_thread(0x2001,4096,0x60),b=signals.create_thread(0x2001,4096,0x60);
+        Cpu call;
+        auto svc=[&](int thread,uint32_t at,uint32_t r0){
+            signals.current=thread;call.r[15]=at;call.r[14]=0x4000;call.r[0]=r0;call.r[1]=call.r[2]=0;signals.service(call);return call.r[0];};
+        check(svc(a,0x3000,0)==0x80028022u&&svc(a,0x3000,9999)==0xc0028021u,"a signal needs a thread");
+        check(!svc(a,0x3000,uint32_t(b))&&svc(a,0x3000,uint32_t(b))==0x80028121u&&!svc(b,0x3004,0)&&call.r[15]==0x4000,"one signal stays pending for the next wait");
+        svc(b,0x3004,0);check(call.r[15]==0x3004&&signals.threads.at(b).state==Thread::waiting,"a wait without a signal blocks");
+        check(!svc(a,0x3000,uint32_t(b))&&signals.threads.at(b).state==Thread::ready&&!svc(a,0x3000,uint32_t(b)),"a send ends the wait and the next one stays pending");
+        check(!svc(b,0x3004,0)&&!svc(b,0x3004,0)&&call.r[15]==0x4000,"both signals are consumed in order");
+        signals.imports.emplace(0x300c,Import{0x300c,0xa166c96e,0x780a3ed6,"_sceAudiodecInitLibrary"});
+        auto init=[&](uint32_t type,uint32_t size,uint32_t count){
+            signals.write(0x1000,size,4);signals.write(0x1004,count,4);
+            call.r[15]=0x300c;call.r[14]=0x4000;call.r[0]=type;call.r[1]=0x1000;signals.service(call);return call.r[0];};
+        check(!init(0x1003,4,1),"only games get the audio decoder library");
+        signals.process_budget=ProcessBudget::full_game;
+        check(init(0x1002,8,1)==0x807f0001u&&init(0x1007,8,1)==0x807f000eu&&init(0x1003,4,1)==0x807f000du&&init(0x1003,8,17)==0x807f0002u&&
+              !init(0x1003,8,3)&&init(0x1003,8,1)==0x807f0003u,"the ATRAC9 library takes up to 16 streams once");
+        {
+            // SceAvcodec 3.74 creates, decodes and deletes ATRAC9 decoders (0x8100100c, 0x8100221c, 0x81001a7c). The first
+            // frame is own test data for the 12 kHz mono configuration fe1002f0: 96-byte superframes of four frames.
+            const uint32_t ctrl=0x1100,info=0x1140,es=0x1200,pcm=0x1400;
+            auto audio=[&](uint32_t nid,uint32_t a0,uint32_t a1){
+                signals.imports[0x3010]=Import{0x3010,0xa166c96e,nid,"audiodec"};
+                call.r[15]=0x3010;call.r[14]=0x4000;call.r[0]=a0;call.r[1]=a1;signals.service(call);return call.r[0];};
+            auto create=[&](uint32_t type,uint32_t config){
+                const uint32_t words[]={40,0,es,0,0,pcm,0,0,16,info};
+                for(uint32_t i=0;i<10;i++)signals.write(ctrl+4*i,words[i],4);
+                for(uint32_t i=0;i<7;i++)signals.write(info+4*i,i?0:28,4);
+                for(uint32_t i=0;i<4;i++)signals.write(info+4+i,config>>(24-8*i)&255,1);
+                return audio(0x38fe5c91,ctrl,type);};
+            auto word=[&](uint32_t at){return signals.read(at,4);};
+            check(create(0x1007,0xfe1002f0)==0x807f000eu&&create(0x1002,0xfe1002f0)==0x807f0001u&&create(0x1003,0xfe1001f0)==0x807f2000u,
+                  "a decoder needs a known type and a configuration from the firmware's table");
+            check(!create(0x1003,0xfe1002f0)&&word(ctrl+4)==0x10030000u&&word(ctrl+16)==96&&word(ctrl+28)==128&&word(info+8)==1&&
+                  word(info+16)==12000&&word(info+20)==96&&word(info+24)==4,"a new decoder reports its superframe and the PCM of one frame");
+            const uint32_t handle=word(ctrl+4);
+            check(!create(0x1003,0xfe7207f0)&&word(ctrl+4)==0x10030001u&&create(0x1003,0xfe7207f0)==0x807f000bu,"stereo decoders count two channels of the library's streams");
+            const uint8_t first[]={0x09,0xf1,0xc8,0x14,0x18,0x25,0x6f,0x1e,0xa1,0x65,0xb5,0xc3,0x50,0x0c,0xbc,0x68,0x1a,0x28,0x61,0xbb,0x72,0x99,0xfe,0x5c};
+            const uint8_t next[]={0xd8,0xd4,0x43,0x90,0x49,0xba,0x78,0x0c,0xff,0xe2,0xfe,0x9d,0x41,0xe2,0x49,0xb8}; // three times
+            for(uint32_t i=0;i<96;i++)signals.write(es+i,i<24?first[i]:i<72?next[(i-24)%16]:0,1);
+            signals.write(ctrl+4,handle,4);
+            uint32_t at=0,peak=0;
+            for(uint32_t frame=0;frame<4;frame++){
+                signals.write(ctrl+8,es+at,4);
+                check(!audio(0x7f5dd597,ctrl,0)&&word(ctrl+24)==128&&word(ctrl+12)==(frame==0?24u:frame<3?16u:40u),"each call decodes one frame and the last one takes the padding");
+                at+=word(ctrl+12);
+                for(uint32_t i=0;i<64&&!frame;i++)peak=std::max(peak,uint32_t(std::abs(int(int16_t(signals.read(pcm+2*i,2))))));
+            }
+            check(at==96&&peak>2000&&peak<3000,"a superframe is consumed whole and its PCM is not silent");
+            signals.write(ctrl+20,pcm+1,4);
+            check(audio(0x7f5dd597,ctrl,0)==0x807f0008u&&audio(0x4a9cda20,0x1003,0)==0x807f0006u,"PCM is aligned and the library waits for its decoders");
+            check(!audio(0x914cc7a7,ctrl,0)&&!audio(0x5c548173,ctrl,0)&&audio(0x5c548173,ctrl,0)==0x807f000au,"a decoder is deleted once");
+            signals.write(ctrl+4,handle+1,4);
+            check(!audio(0x5c548173,ctrl,0)&&!audio(0x4a9cda20,0x1003,0)&&audio(0x4a9cda20,0x1003,0)==0x807f0005u,"the library ends after its last decoder");
+        }
+        {
+            // SceCodecEngine memory, then AAC and H.264 decoders in it (SceAvcodec 3.74 0x810162fc, 0x8100172c, 0x81018c54).
+            constexpr uint32_t base=0x60000000,size=0xc00000,out=0x1100,info=0x1140,ctrl=0x1180,unit=0x11c0,array=0x1200,picture=0x1240,data=0x68000000;
+            signals.map(base,size,6);signals.blocks[signals.next_id++]={base,size};signals.map(data,0x10000,6);
+            auto codec=[&](uint32_t library,uint32_t nid,uint32_t a0,uint32_t a1=0,uint32_t a2=0,uint32_t a3=0){
+                signals.imports[0x3014]=Import{0x3014,library,nid,"codec"};
+                call.r[15]=0x3014;call.r[14]=0x4000;call.r[0]=a0;call.r[1]=a1;call.r[2]=a2;call.r[3]=a3;signals.service(call);return call.r[0];};
+            auto engine=[&](uint32_t nid,uint32_t a0,uint32_t a1=0,uint32_t a2=0){return codec(0x5c9ee5b9,nid,a0,a1,a2);};
+            auto put=[&](uint32_t at,std::initializer_list<uint32_t> words){for(uint32_t word:words){signals.write(at,word,4);at+=4;}};
+            auto word=[&](uint32_t at){return signals.read(at,4);};
+            check(engine(0xb0e654ee,0,size)==0x80600000u&&engine(0xb0e654ee,base+4,256)==0x80600002u&&engine(0xb0e654ee,base,100)==0x80600001u&&
+                  engine(0xb0e654ee,base,size+256)==0x80600001u,"codec memory is an aligned part of one block");
+            const uint32_t memory=engine(0xb0e654ee,base,size);
+            check(int(memory)>0&&!engine(0x03dcbdca,memory,0,256)&&!engine(0x03dcbdca,memory,256,768)&&!engine(0x03dcbdca,memory,size,256),"refused codec allocations are null");
+            const uint32_t context=engine(0x03dcbdca,memory,0x18000,256),library=engine(0x03dcbdca,memory,0x240000,0x40000),frames=engine(0x03dcbdca,memory,0x100000,0x100000);
+            check(context>library&&library>frames&&frames>=base&&!(context&255)&&!(library&0x3ffff)&&!(frames&0xfffff)&&context+0x18000<base+size,"codec allocations are aligned and go down from the end");
+            check(engine(0x489ff965,memory,frames+256)==0x80600000u,"only an allocation is freed");
+
+            // One 48 kHz mono AAC frame, own test data: a long block with one line of the first scale factor band.
+            auto aac=[&](uint32_t length){put(out,{40,0,data,0,0,data+0x8000,0,0,16,info});put(info,{length,0,1,48000,0});};
+            aac(20);
+            check(codec(0xa166c96e,0x74a9fa86,out,0x1005)==0x18000&&codec(0xa166c96e,0x74a9fa86,out,0x1002)==0x807f0001u,"AAC contexts take 96 KiB");
+            check(codec(0xa166c96e,0x82710fae,out,0x1005,context,0x17000)==0x807f000du&&codec(0xa166c96e,0x82710fae,out,0x1005,0,0x18000)==0x807f0008u&&
+                  codec(0xa166c96e,0x82710fae,out,0x1005,0x1000,0x18000)==0x807f0008u,"an AAC context is the right size of codec memory");
+            aac(12);check(codec(0xa166c96e,0x82710fae,out,0x1005,context,0x18000)==0x807f000du,"the AAC description has at least four words");
+            aac(20);check(!codec(0xa166c96e,0x82710fae,out,0x1005,context,0x18000)&&word(out+4)==0x90050000u&&word(out+16)==1536&&word(out+28)==2048,"a new AAC decoder reports its buffer sizes");
+            struct Bits {
+                std::vector<uint8_t> bytes;unsigned used=0;
+                void put(uint32_t value,unsigned count){while(count--){if(!(used++&7))bytes.push_back(0);if(value>>count&1)bytes.back()|=uint8_t(0x80>>((used-1)&7));}}
+                void ue(uint32_t value){const unsigned width=unsigned(std::bit_width(value+1));put(0,width-1);put(value+1,width);}
+                void align(uint32_t first){put(first,1);while(used&7)put(0,1);}
+            };
+            {
+                Bits b;b.put(0,3);b.put(0,4);b.put(190,8);b.put(0,4);b.put(1,6);b.put(0,1); // mono, gain, one band
+                b.put(7,4);b.put(1,5);b.put(0,1);         // its codebook 7, scale factor equal to the gain
+                b.put(0,3);                               // no pulse, TNS or gain data
+                b.put(4,3);b.put(0,1);b.put(0,1);         // lines 1, 0 and 0, 0
+                b.put(7,3);                               // end
+                for(uint32_t i=0;i<b.bytes.size();i++)signals.write(data+i,b.bytes[i],1);
+                uint32_t peak=0;
+                for(unsigned frame=0;frame<3;frame++)
+                    check(!codec(0xa166c96e,0x7f5dd597,out)&&word(out+12)==b.bytes.size()&&word(out+24)==2048,"an AAC frame gives 1024 samples");
+                for(uint32_t i=0;i<1024;i++)peak=std::max(peak,uint32_t(std::abs(int(int16_t(signals.read(data+0x8000+2*i,2))))));
+                check(peak>4000&&peak<6000,"the line sounds at its scale factor");
+            }
+            signals.write(out+20,data+1,4);check(codec(0xa166c96e,0x7f5dd597,out)==0x807f0008u,"AAC PCM is aligned");
+            check(!codec(0xa166c96e,0x7aa7d478,out,unit)&&word(unit)==context&&codec(0xa166c96e,0x7aa7d478,out,unit)==0x807f000au&&!word(unit),"a deleted AAC decoder returns its context once");
+
+            auto video=[&](uint32_t nid,uint32_t a0,uint32_t a1=0,uint32_t a2=0){return codec(0xa166c96e,nid,a0,a1,a2);};
+            put(info,{20,72,64,1,1});
+            check(video(0xaf9bdda7,0x1001,info,out)==0x80620802u&&video(0xaf9bdda7,0x1003,info,out)==0x80620802u&&video(0xaf9bdda7,0x1001,0,out)==0x80620809u,"video sizes are whole macroblocks");
+            put(info,{24,64,64,1,1});check(video(0xaf9bdda7,0x1001,info,out)==0x8062080eu,"the video description has five words");
+            put(info,{20,64,64,1,1});
+            check(!video(0xaf9bdda7,0x1001,info,out)&&word(out)==0x240000,"a small stream needs 2.25 MiB of library memory");
+            put(ctrl,{0,0,0});put(unit,{64,64,1});
+            check(video(0x95ef1a0c,0x1001,ctrl,unit)==0x8062000cu,"video decoders need the library");
+            put(out,{20,0,0,library,0x230000});check(video(0x3a8f0e2b,0x1001,out,info)==0x80620802u,"library memory has the queried size");
+            put(out,{20,0,0,library+256,0x240000});check(video(0x3a8f0e2b,0x1001,out,info)==0x80620809u,"library memory is aligned to 256 KiB");
+            put(out,{20,0,0,library,0x240000});
+            check(!video(0x3a8f0e2b,0x1001,out,info)&&video(0x3a8f0e2b,0x1001,out,info)==0x80620808u&&video(0xaf9bdda7,0x1001,info,out)==0x80620808u,"a process has one video library");
+            check(!video(0x0b47ebc1,0x1001,unit,out)&&word(out)<=0x100000,"the frame memory of a small stream fits");
+            put(ctrl,{0,frames+256,0x100000});check(video(0x95ef1a0c,0x1001,ctrl,unit)==0x80620009u,"frame memory is aligned to 1 MiB");
+            put(ctrl,{0,frames,0x100000});put(unit,{128,64,1});check(video(0x95ef1a0c,0x1001,ctrl,unit)==0x80620002u,"a decoder fits its library");
+            put(unit,{64,64,1});
+            check(!video(0x95ef1a0c,0x1001,ctrl,unit)&&word(ctrl)==1&&video(0x95ef1a0c,0x1001,ctrl,unit)==0x80620008u,"the library has one decoder per stream");
+            check(video(0x9d576e7e,ctrl)==0x80000-1024,"an idle decoder takes a whole stream buffer");
+
+            // An H.264 stream, own test data: 64x64 I_PCM macroblocks cropped to 60x64, the luma counting them.
+            Bits stream;
+            auto unit_start=[&](uint32_t type){stream.put(1,32);stream.put(type,8);};
+            unit_start(0x67);stream.put(66,8);stream.put(0xc0,8);stream.put(30,8);stream.ue(0);stream.ue(0);stream.ue(2);stream.ue(1);stream.put(0,1);
+            stream.ue(3);stream.ue(3);stream.put(3,2);stream.put(1,1);stream.ue(0);stream.ue(2);stream.ue(0);stream.ue(0);stream.put(0,1);stream.align(1);
+            unit_start(0x68);stream.ue(0);stream.ue(0);stream.put(0,2);stream.ue(0);stream.ue(0);stream.ue(0);stream.put(0,3);stream.ue(0);stream.ue(0);stream.ue(0);stream.put(0,3);stream.align(1);
+            unit_start(0x65);stream.ue(0);stream.ue(7);stream.ue(0);stream.put(0,4);stream.ue(0);stream.put(0,2);stream.ue(0);
+            for(uint32_t block=0;block<16;block++){
+                stream.ue(25);while(stream.used&7)stream.put(0,1);
+                for(uint32_t i=0;i<384;i++)stream.put(i<256?16+8*block:i<320?100:200,8);
+            }
+            stream.align(1);
+            for(uint32_t i=0;i<stream.bytes.size();i++)signals.write(data+i,stream.bytes[i],1);
+            const uint32_t frame=data+0x8000;
+            auto describe=[&](uint32_t pitch,uint32_t target){
+                for(uint32_t i=0;i<25;i++)signals.write(picture+4*i,0,4);
+                put(picture,{100,32,pitch,64,64});signals.write(picture+60,target,4);
+                put(array,{7,1,array+12,picture});put(unit,{1,0x5f90,0,0,data,uint32_t(stream.bytes.size())});};
+            describe(80,frame);
+            check(video(0xcdb74e5d,ctrl,0,0)==0x80620009u&&video(0xcdb74e5d,0,unit,array)==0x80620009u,"decoding needs a decoder and a unit or a picture");
+            signals.write(array+4,2,4);check(video(0xcdb74e5d,ctrl,unit,array)==0x80620002u,"one picture is returned at a time");
+            describe(80,frame);
+            uint32_t decoded=video(0xcdb74e5d,ctrl,unit,array);
+            if(!decoded&&!word(array))decoded=video(0xd390d6e9,ctrl,array);
+            check(!decoded&&word(array)==1&&word(picture+20)==64&&word(picture+24)==64&&!word(picture+28)&&word(picture+32)==4&&!word(picture+40)&&
+                  word(picture+92)==1&&word(picture+96)==0x5f90,"the picture reports its coded size, cropping and time stamp");
+            check(signals.read(frame,1)==16&&signals.read(frame+16,1)==24&&signals.read(frame+80*16,1)==48&&signals.read(frame+80*63+63,1)==136&&
+                  signals.read(frame+80*64,1)==100&&signals.read(frame+80*64+1,1)==200&&signals.read(frame+80*95+63,1)==200,"luma and interleaved chroma use the frame's pitch");
+            check(!video(0xd390d6e9,ctrl,array)&&!word(array),"no picture is left");
+            describe(80,frame+4);
+            decoded=video(0xcdb74e5d,ctrl,unit,array);if(!decoded&&!word(array))decoded=video(0xd390d6e9,ctrl,array);
+            check(decoded==0x80620009u&&word(array)==1,"picture memory is aligned to 256 bytes");
+            describe(72,frame);
+            decoded=video(0xcdb74e5d,ctrl,unit,array);if(!decoded&&!word(array))decoded=video(0xd390d6e9,ctrl,array);
+            check(decoded==0x80620005u,"the picture's pitch is a multiple of 16");
+            check(!video(0x80c78430,ctrl)&&!video(0x1fad5c13,ctrl)&&video(0x1fad5c13,ctrl)==0x80620002u&&video(0x80c78430,0)==0x80620009u,"a video decoder is deleted once");
+            check(!video(0x07b26b00,0x1001)&&video(0x07b26b00,0x1001)==0x8062080cu,"the video library ends once");
+            check(!engine(0x489ff965,memory,frames)&&!engine(0x489ff965,memory,library)&&!engine(0x489ff965,memory,context)&&!engine(0xad30912d,memory),"empty codec memory is closed");
+        }
+        check(svc(a,0x3008,0x17fffff)==0x80020005u&&svc(a,0x3008,0x3740000)==0x80020005u&&!svc(a,0x3008,0x3740001),"the libult revision is validated");
+    }
+    {
+        // A timed wait ends as timed out however its deadline falls between two looks at the waiting threads.
+        Machine timed;timed.map(0x1000,4096,6);
+        timed.imports.emplace(0x3020,Import{0x3020,0x859a24b1,0x6d212bac,"_sceKernelWaitSema"});
+        timed.kernel_objects->semaphore_creators.insert(900);timed.semaphores[900]=Machine::Semaphore{"s",0,0,0,1};
+        const int waiter=timed.create_thread(0x2001,4096,20);timed.create_thread(0x3001,4096,20);unsigned expired=0;
+        timed.native=[&](Machine& m,Cpu& cpu,unsigned){
+            if(m.current==1){m.threads.at(1).state=Thread::exited;return;}
+            if(m.current!=waiter)return; // stays ready
+            if(cpu.r[15]==0x2003){check(cpu.r[0]==0x80028005u,"a semaphore wait past its deadline times out");if(++expired==40)m.running=false;}
+            if(cpu.r[15]!=0x3020){m.write(0x1100,150+7*expired,4);cpu.r[0]=900;cpu.r[1]=1;cpu.r[2]=0x1100;cpu.r[14]=0x2003;cpu.r[15]=0x3020;}
+            m.service(cpu);
+        };
+        timed.run(0x1001,10);check(expired==40,"timed waits expire while another thread stays ready");
+    }
+    {
         // Service dispatch contract (Machine::service_call over the eight service groups): bindings redirect the PC,
         // a normal completion writes r0 and returns to LR, a wait leaves PC and registers on the stub with no result,
         // and an import that no group handles stops without touching the registers.
@@ -4222,6 +5643,29 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(auto address:{0x1101u,0x1200u})
             check(!get(address)&&!std::memcmp(console.ptr(address,16,false),"0123456789abcdef",16),"repeatable OpenPSID copy");
         check(console.read(0x1111,1)==0xaa,"OpenPSID has no extra terminator");
+        // _vshSblAimgrGetConsoleId: a separate identity, for system programs only, which clears a refused caller's output.
+        console.imports.emplace(0x3010,Import{0x3010,0x35c5acd4,0xf183726e,"_vshSblAimgrGetConsoleId"});
+        auto id=[&](uint32_t out){cpu.r[15]=0x3010;cpu.r[0]=out;console.service(cpu);return cpu.r[0];};
+        auto& caps=console.kernel_objects->processes.at(1).capability.emplace();
+        check(id(0)==0x80010058u&&id(0x1101)==0x80010058u&&!console.read(0x1101,4)&&!console.read(0x110d,4),"ConsoleId needs a system program");
+        caps[0]=0x40;bool stopped=false;try{id(0x1101);}catch(const Fault&){stopped=true;}
+        check(stopped&&id(0)==0x800f0c16u,"unspecified ConsoleId stops");
+        std::ofstream(path,std::ios::binary).write("fedcba9876543210",16);load_console_id(console,path);std::remove(path.c_str());
+        check(!id(0x1101)&&!std::memcmp(console.ptr(0x1101,16,false),"fedcba9876543210",16),"ConsoleId is the console's own private value");
+        console.imports.emplace(0x3030,Import{0x3030,0x35c5acd4,0x71d9db5c,"vshKernelSendSysEvent"});
+        auto event=[&](uint32_t value){cpu.r[15]=0x3030;cpu.r[0]=value;console.service(cpu);return cpu.r[0];};
+        check(event(1)==0x80010016u&&!console.kernel_objects->shell_ready&&!event(0)&&!event(0)&&console.kernel_objects->shell_ready,"only the shell-ready event exists");
+        // _vshSblSsDecryptWithPortability: type 0 has no key; keyed types are refused, with the size and no data.
+        console.imports.emplace(0x3020,Import{0x3020,0x35c5acd4,0x99506729,"_vshSblSsDecryptWithPortability"});
+        auto decrypt=[&](uint32_t type,uint32_t size,uint32_t out){
+            console.write(0x1300,size,4);for(unsigned i=0;i<32;i+=4)console.write(0x1304+i,0x11111111,4);
+            if(out)for(unsigned i=0;i<0x28;i+=4)console.write(out+i,0xaaaaaaaa,4);
+            cpu.r[15]=0x3020;cpu.r[0]=type;cpu.r[1]=0x1200;cpu.r[2]=0x1300;cpu.r[3]=out;console.service(cpu);return cpu.r[0];
+        };
+        check(!decrypt(0,16,0x1400)&&console.read(0x1400,4)==16&&console.read(0x1410,4)==0x11111111&&!console.read(0x1414,4),"key type 0 copies the data");
+        check(decrypt(3,16,0x1400)==0x800f0016u&&console.read(0x1400,4)==16&&!console.read(0x1404,4)&&console.read(0x1424,4)==0xaaaaaaaa
+              &&console.kernel_objects->secure_key_refusals==1,"a hardware key is refused, never invented");
+        check(decrypt(3,17,0x1400)==0x800f1716u&&decrypt(21,16,0x1400)==0x800f0016u&&!console.read(0x1400,4)&&decrypt(3,16,0)==0x800f0016u&&console.kernel_objects->secure_key_refusals==1,"argument checks come first");
     }
     {
         Machine packages;packages.map(0x1000,4096,6);Cpu cpu;
@@ -4247,6 +5691,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(stops(0xd,0x1100)&&stops(0x17,0x1ffc)&&packages.read(0x1ffc,4)==0x12345678,"unsupported type or short output cannot partially write");
         check(!query(0x17,0x1100)&&packages.read(0x1100,4)==16&&packages.read(0x1104,4)==0x03730000u&&
               !packages.read(0x1108,4)&&!packages.read(0x110c,4)&&packages.read(0x1110,4)==0xaaaaaaaa,"SA0 info is exactly 16 bytes with zero status and reserved word");
+        check(stops(1,0x1100),"an os0 version without its PUP is not assumed");k.system_version_source="pup";
+        check(!query(1,0x1100)&&packages.read(0x1100,4)==16&&packages.read(0x1104,4)==0x03740000u&&!packages.read(0x1108,4),"the os0 package reports the installed system version");
     }
     {
         // D41: SceModulemgr 3.74 sceKernelGetSystemSwVersion (0x810086e4 / 0x81003d10) over the console's version record.
@@ -4441,6 +5887,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.thread_process[io.current]=1;
         check(read(asset,3)==2&&io.read(0x1300,2)==0x605&&k.vs0_bytes_read==4,"vs0 reads installed bytes");
         check(!call("sceIoClose",0xc70b8886,asset),"close vs0 resource");
+        {
+            namespace fs=std::filesystem;
+            const auto base=fs::temp_directory_path()/("psvn-app0-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            fs::create_directories(base/"Data");
+            std::ofstream(base/"Data"/"Level 1.bin",std::ios::binary)<<"abcdef";
+            std::ofstream(base/"eboot.bin",std::ios::binary)<<std::string("SCE\0rest",8);
+            load_application(io,base);
+            path("app0:/Data/Level 1.bin");
+            check(!stat()&&io.read(0x1108,4)==6,"app0 stat reports the installed size");
+            const auto level=open(1);
+            check(read(level,4)==4&&io.read(0x1300,4)==0x64636261&&read(level,4)==2&&io.read(0x1300,2)==0x6665&&!read(level,1),"app0 is read by range from the user's folder");
+            check(k.app0_bytes_read==6&&k.app0.at("Data/Level 1.bin").bytes.empty(),"app0 content is not held in memory");
+            check(!call("sceIoClose",0xc70b8886,level),"close an app0 file");
+            path("app0:Data");check(!stat()&&io.read(0x1100,4)&0x1000,"app0 lists its directories");
+            path("app0:Data/none.bin");check(stat()==0x80010002u&&open(1)==0x80010002u,"absent app0 file");
+            for(const char* stopped:{"app0:data/level 1.bin","app0:eboot.bin","app0:Data"}){
+                path(stopped);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"app0 names are exact and images or directories never open as data");
+            }
+            path("app0:Data/Level 1.bin");blocked=false;try{open(2);}catch(const Fault&){blocked=true;}check(blocked,"app0 write access stops");
+            fs::remove_all(base);
+        }
         path("vs0:vsh/absent.rco");
         check(open(1)==0x80010002u&&open(0x10001)==0x80010002u,"absent vs0 RCO");
         path("vs0:vsh/module.self");
@@ -4450,13 +5917,36 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(unsigned flags:{1u,0x10001u}){
             blocked=false;try{open(flags);}catch(const Fault&){blocked=true;}check(blocked,"opening a vs0 executable image stops");
         }
+        {
+            // The Shell parses the plain SELF header of the system applications it registers.
+            auto& image=k.vs0["vsh/image.self"];image.bytes={'S','C','E',0,3,0};image.stat[8]=9;
+            const auto self=open(1);
+            check(read(self,4)==4&&io.read(0x1300,4)==0x454353,"a SELF header is served");
+            auto seek=[&](uint32_t offset,uint32_t whence){
+                io.imports.insert_or_assign(0x2000,Import{0x2000,1,1,"sceIoLseek32"});
+                cpu.r[15]=0x2000;cpu.r[0]=self;cpu.r[1]=offset;cpu.r[2]=whence;io.service(cpu);return cpu.r[0];
+            };
+            check(seek(0,2)==9&&!read(self,4),"the end of a SELF is its installed size");
+            check(seek(4,0)==4,"a SELF seeks inside its installed size");
+            blocked=false;try{read(self,4);}catch(const Fault&){blocked=true;}check(blocked,"bytes past the SELF header stop");
+            check(!call("sceIoClose",0xc70b8886,self),"close the SELF header");
+        }
         k.vs0.erase("vsh/image.self");
+        {
+            // The recovery finds each system application by the stat of its installed directory.
+            auto& folder=k.asset_directories["vs0:app/own00001"];folder[0]=4;folder[1]=0x11;
+            path("vs0:app/OWN00001");
+            check(!call("_sceIoGetstat",0x8e7e11f2,0x1000,0x1100)&&io.read(0x1100,4)==0x1104,"an installed vs0 directory has a stat");
+            blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"opening an asset directory as a file stops");
+            path("vs0:app/OWN00002");
+            check(call("_sceIoGetstat",0x8e7e11f2,0x1000,0x1100)==0x80010002u&&!io.read(0x1100,4),"an absent vs0 directory is ENOENT");
+        }
         k.pd0_data["systembgm/test.at9"].bytes={9,8,7};
         k.pd0_data["systembgm/test.at9"].stat[8]=3;
         path("pd0:/DATA/SystemBGM/test.at9");
         check(!stat()&&io.read(0x1108,4)==3&&open(2)==0x8001001eu,"pd0 assets have read-only stat and open semantics");
         path("pd0:data/systembgm/test.at9");asset=open(1);
-        check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==4,"pd0 descriptors count only installed data bytes");
+        check(!fstat()&&read(asset,4)==3&&io.read(0x1300,2)==0x809&&k.pd0_bytes_read==3&&k.vs0_bytes_read==8,"pd0 descriptors count only installed data bytes");
         auto set_priority=[&](uint32_t fd,uint32_t priority){return call("sceIoSetPriorityForSystem",0x27373135,fd,priority);};
         auto get_priority=[&](uint32_t fd){return call("sceIoGetPriorityForSystem",0xef5432ed,fd);};
         auto& io_access=k.processes.at(1).capability;
@@ -4478,6 +5968,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             path(denied);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}
             check(blocked,"pd0 does not expose applications, licenses or traversal");
         }
+        // The database recovery asks whether the pre-install partition has applications.
+        path("pd0:app");
+        check(stat()==0x80010002u&&!io.read(0x1108,4),"an installation without applications has no pd0:app directory");
+        k.pd0_entries.insert("app/");blocked=false;try{stat();}catch(const Fault&){blocked=true;}
+        check(blocked,"an installed pd0:app directory stops until its tree is bound");
+        k.pd0_entries.clear();
         {
             // AppMgr 3.74 _sceAppMgrGameDataMount (0x8103406d -> 0x8101b4c0) when the title's PARAM.SFO is absent.
             io.map(0x4000,0x1000,6);
@@ -4569,7 +6065,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         av_query.service(av_cpu);return av_cpu.r[0];};
     constexpr uint32_t av_register=0xfb5e3e74u,av_unregister=0xdd78c3bau;
     constexpr uint32_t auto_suspend=0x764ca1b3u;
-    check(av_call(auto_suspend,600)==0x80010058u&&!av_query.kernel_objects->auto_suspend_interval,
+    check(av_call(auto_suspend,600)==0x80010058u&&!av_query.kernel_objects->idle_intervals,
           "auto-suspend requires system privilege before updating any timer");
     check(av_call(av_register,0)==0x80010058u&&av_call(av_unregister,0)==0x80010058u&&
           !av_query.kernel_objects->avconfig,"AVConfig registration checks caller privilege before UID translation");
@@ -4587,19 +6083,44 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(display_on()==0,"repeated display-on request retains the original successful behavior");
     auto& av_kernel=*av_query.kernel_objects;
     auto& av=*av_kernel.avconfig;
-    check(!av_call(auto_suspend,0xffffffffu)&&av_kernel.auto_suspend_interval==4294967295000000ull,
+    check(!av_call(auto_suspend,0xffffffffu)&&av_kernel.idle_intervals->at(2)==4294967295000000ull,
           "auto-suspend converts unsigned seconds without truncating microseconds");
     av_kernel.pending_idle_activity[0]=42;
     av_query.microseconds=42;
-    check(!av_call(auto_suspend,600)&&av_kernel.auto_suspend_interval==600000000,"PCH interval uses microseconds");
+    check(!av_call(auto_suspend,600)&&av_kernel.idle_intervals->at(0)==600000000,"PCH interval uses microseconds");
     expire_timers(av_query);
     check(av_kernel.idle_epoch==std::array<uint64_t,3>{42,0,0}&&!av_kernel.pending_idle_activity[0],
           "worker consumes activity for the suspend slot alone");
     av_query.microseconds=599999999;expire_timers(av_query);
     av_query.microseconds=600000000;blocked=false;try{expire_timers(av_query);}catch(const Fault&){blocked=true;}
     check(blocked,"a display deadline must not fabricate a successful power callback");
-    check(!av_call(auto_suspend,0)&&!av_kernel.auto_suspend_interval.value(),"zero disables all three intervals");
+    check(!av_call(auto_suspend,0)&&*av_kernel.idle_intervals==std::array<uint64_t,3>{},"zero disables all three intervals");
+    {
+        using Intervals=std::array<uint64_t,3>;const auto before=av_kernel.idle_epoch;
+        check(!av_call(0x5023700f,180)&&*av_kernel.idle_intervals==Intervals{195000000,60000000,180000000}&&!av_call(auto_suspend,15)&&
+              *av_kernel.idle_intervals==Intervals{15000000,15000000,15000000}&&!av_call(0xbd9c52b1,0)&&*av_kernel.idle_intervals==Intervals{195000000,60000000,180000000},
+              "clearing the temporary suspend interval returns to the stored setting");
+        expire_timers(av_query);const auto start=av_kernel.idle_epoch[0];
+        check(start>before[0]&&av_kernel.idle_epoch==Intervals{start,start,start},"changing the setting counts as activity");
+        av_query.microseconds=start+60000000;expire_timers(av_query);
+        check(av_kernel.idle_expired==std::array<bool,3>{false,true,false},"the panel dims first");
+        for(auto& slot:av_kernel.pending_idle_activity)slot=av_query.microseconds;
+        expire_timers(av_query);check(!av_kernel.idle_expired[1],"activity ends the dimming");
+        av_query.microseconds+=180000000;blocked=false;try{expire_timers(av_query);}catch(const Fault& e){blocked=std::string(e.what()).find("display off")!=std::string::npos;}
+        check(blocked,"turning the panel off stops");
+        check(!av_call(0x5023700f,60)&&*av_kernel.idle_intervals==Intervals{75000000,45000000,60000000}&&!av_call(0x5023700f,0)&&*av_kernel.idle_intervals==Intervals{},"one minute and never have their own intervals");
+        av_query.microseconds=start;av_kernel.idle_epoch=before;for(auto& slot:av_kernel.pending_idle_activity)slot.reset();av_kernel.idle_expired={};
+    }
     expire_timers(av_query);
+    {
+        auto idle=[&](uint32_t nid,std::array<uint32_t,4> args){av_query.imports.insert_or_assign(0x3f3c,Import{0x3f3c,0x35c5acd4,nid,""});
+            for(unsigned i=0;i<4;i++)av_cpu.r[i]=args[i];av_cpu.r[15]=0x3f3c;av_query.service(av_cpu);return av_cpu.r[0];};
+        auto active=[&](uint32_t buttons){++av_query.microseconds;av_query.buttons=buttons;expire_timers(av_query);return av_kernel.idle_epoch[1]==av_query.microseconds;};
+        check(!active(0)&&active(0x4000)&&active(0x4000)&&active(0)&&!active(0),"held and changed keys count as user activity");
+        check(!idle(0x8e7f67f1,{0x310000,0x310000,0,0})&&!active(0x4000)&&!active(0)&&!idle(0x8e7f67f1,{0x4000,0,0,0})&&active(0x4000)&&!active(0x4000)&&active(0),"the idle-cancel masks select changed and held keys");
+        check(!idle(0xaba88997,{0x80,0xffffffff,0,0})&&av_kernel.idle_cancel_threshold==std::array<uint32_t,2>{0x80,0x81}&&idle(0xaba88997,{0x81,0,0,0})==0x80340001u&&av_kernel.idle_cancel_threshold[0]==0x80,"stick distances are bounded");
+        av_query.imports.erase(0x3f3c);
+    }
     av_kernel.callbacks.emplace(11,KernelObjects::Callback{"av",0x3001,0,av_query.current});
     av_kernel.callbacks.emplace(13,KernelObjects::Callback{"other",0x3001,0,99});
     av_kernel.thread_process[99]=2;
@@ -4641,8 +6162,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(utility_get()==0x800d000eu&&utility.read(0x1000,4)==0xdeadbeef,"utility mode refusal preserves output");utility_attributes={0,1};
     check(utility_get()==0x800d0015u,"utility lookup retains named-key type/access validation");utility_attributes={32,1};
     check(utility_get(0)==0x800d0004u,"utility copy-out rejects a null output with the original error");
-    utility.kernel_objects->processes.at(1).capability->at(0)=0;blocked=false;try{utility_get();}catch(const Fault&){blocked=true;}
-    check(blocked,"unaudited non-system utility access cannot bypass RegMgr permissions");
+    utility.kernel_objects->processes.at(1).capability->at(0)=0;
+    check(utility_get()==0&&utility.read(0x1000,4)==8,"a game reads utility settings: RegMgr does not check the caller there");
     capability[0]=0;
     Machine io_priority;initialize_process_auth(io_priority,0x2800000000000001ull);capability[0]=0x40;initialize_process_capability(io_priority,capability);capability[0]=0;
     auto io_first=io_priority.create_thread(0x2001,4096,128,1),io_second=io_priority.create_thread(0x2001,4096,144);
@@ -4655,8 +6176,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(io_call(io_first,0x3000,16)==0x80010016u&&io_call(io_first,0x3010)==14,"invalid I/O priority preserves the last valid value");
     check(io_call(io_second,0x3000,7)==0&&io_call(io_first,0x3010)==14&&io_call(io_second,0x3010)==7,"threads have independent I/O priorities");
     io_call(io_second,0x3020);check(!io_priority.kernel_objects->io_thread_priorities.contains(io_second),"thread exit releases its I/O configuration");
-    io_priority.kernel_objects->processes.at(1).capability->at(0)=0x20;blocked=false;
-    try{io_call(io_first,0x3000,14);}catch(const Fault&){blocked=true;}check(blocked,"program-category priority translation cannot bypass unaudited thread flags");
+    io_priority.kernel_objects->processes.at(1).capability->at(0)=0x20;
+    check(io_call(io_first,0x3000,14)==0x80010001u&&io_call(io_first,0x3000,4)==0x80010016u&&!io_call(io_first,0x3000,11)&&io_call(io_first,0x3000,0)==0x80010016u&&
+          io_call(io_first,0x3010)==11,"a program has I/O priorities 1-3 and 6-11 on an ordinary thread");
+    io_priority.kernel_objects->processes.at(1).dialog_threads.insert(io_first);
+    check(!io_call(io_first,0x3000,14)&&io_call(io_first,0x3010)==14&&io_call(io_first,0x3000,15)==0x80010016u,"a dialog thread also has 12-14");
     Machine maximum_query(StartupContext::direct_entry);Cpu maximum_cpu;maximum_query.map(0x1000,32,6);
     maximum_query.imports.emplace(0x3000,Import{0x3000,1,1,"_sceDisplayGetMaximumFrameBufResolution"});
     auto maximum=[&](uint32_t width=0x1000,uint32_t height=0x1004){maximum_cpu.r[15]=0x3000;maximum_cpu.r[0]=width;maximum_cpu.r[1]=height;maximum_query.service(maximum_cpu);return maximum_cpu.r[0];};
@@ -4665,7 +6189,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto& display_process=maximum_query.kernel_objects->processes.at(1);display_process.display_flags=1;
     check(maximum()==0&&maximum_query.read(0x1000,4)==1280&&maximum_query.read(0x1004,4)==725,"original resolution flag 1 preserves the 725-line buffer limit");display_process.display_flags=2;
     check(maximum()==0&&maximum_query.read(0x1000,4)==1920&&maximum_query.read(0x1004,4)==1088,"original resolution flag 2 takes precedence and preserves the 1088-line limit");
-    display_process.sysroot_title_id="OWNED0001";blocked=false;try{maximum();}catch(const Fault&){blocked=true;}check(blocked,"unimplemented title resolution policy cannot be bypassed with the default limit");
+    display_process.display_flags=0;display_process.sysroot_title_id="OWNED0001";
+    check(maximum()==0&&maximum_query.read(0x1000,4)==960,"an ordinary title keeps the default limit");display_process.sysroot_title_id="PCSG00318";
+    check(maximum()==0&&maximum_query.read(0x1000,4)==1280&&maximum_query.read(0x1004,4)==725,"titles on the firmware's own list get the flag 1 limit");
     display_process.sysroot_title_id.reset();display_process.display_flags.reset();blocked=false;
     try{maximum();}catch(const Fault&){blocked=true;}check(blocked,"unknown process display flags are not silently initialized to zero");
     model_query.imports.emplace(0x3040,Import{0x3040,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
@@ -4725,6 +6251,43 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto idu=[&]{model_cpu.r[15]=0x3070;model_cpu.r[0]=0xdeadbeef;model_query.service(model_cpu);return model_cpu.r[0];};
     check(idu()==0,"retail consumer profile is not an IDU unit");
     model_query.kernel_objects->idu_mode=true;check(idu()==1,"IDU query reads the shared hardware-info bit");
+    model_query.imports.emplace(0x3078,Import{0x3078,0x35c5aced,0x0,"vshSysconIsMCEmuCapable"});
+    auto memory_card=[&]{model_cpu.r[15]=0x3078;model_query.service(model_cpu);return model_cpu.r[0];};
+    check(memory_card()==0,"PCH-1000 has no internal memory card, whatever the other hardware bits");
+    model_query.kernel_objects->internal_memory_card=true;check(memory_card()==1,"internal memory card query reads its own hardware-info bit");
+    model_query.kernel_objects->internal_memory_card=false;
+    {
+        auto& k=*model_query.kernel_objects;
+        model_query.imports.emplace(0x3ff4,Import{0x3ff4,0x35c5acd4,0xefcbc92c,"_vshAppMgrCloudDataGetMcId"});
+        model_query.imports.emplace(0x3ff8,Import{0x3ff8,0x35c5acd4,0xf34e028a,"_vshAppMgrCloudDataSetMcId"});
+        auto card_id=[&](uint32_t import,uint32_t type,uint32_t out){model_cpu.r[15]=import;model_cpu.r[0]=type;model_cpu.r[1]=out;model_query.service(model_cpu);return model_cpu.r[0];};
+        auto stops=[&](uint32_t type){try{card_id(0x3ff8,type,0);}catch(const Fault&){return true;}return false;};
+        check(stops(0)&&stops(1),"a console without declared storage has no memory card ID answer");
+        k.media_empty.emplace(std::set<std::string>{"mcd"});k.emmc_absent.emplace(std::set<std::string>{"userext"});
+        check(card_id(0x3ff8,0,0)==0x80800087u&&card_id(0x3ff8,1,0)==0x80800087u&&stops(2),"without a card its ID cannot be written");
+        check(card_id(0x3ff4,0,0)==0x80800001u,"the memory card ID needs an output");
+        model_query.imports.emplace(0x3ffc,Import{0x3ffc,0x35c5acd4,0xe842333e,"_vshAppMgrBgdlSetQueueStatus"});
+        model_query.map(0x5000000,0x1000,6);model_query.write(0x50006fc,0x12345678,4);
+        check(card_id(0x3ffc,0,0)==0x80801001u&&card_id(0x3ffc,0x5000000,0)==0&&!std::memcmp(k.download_queue.data()+0x6fc,"\x78\x56\x34\x12",4),"the Shell publishes its download queue");
+        {
+            const auto folder=std::filesystem::temp_directory_path()/("psvn-media-id-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(folder/"ux0");
+            std::ofstream(folder/"ux0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
+            k.ux0=WritableMount::open(folder/"ux0",fold_ascii);
+            auto id=[&]{return uint64_t(model_query.read(0x41c0,4))|uint64_t(model_query.read(0x41c4,4))<<32;};
+            model_query.write(0x41c0,1,4);
+            check(card_id(0x3ff4,0,0x41c0)==0x80800085u&&!id(),"a new card has no media ID");
+            check(card_id(0x3ff8,0,0)==0&&card_id(0x3ff4,1,0x41c0)==0&&id(),"the console gives the card a generated ID");
+            const auto given=id();k.memory_card_id={};
+            check(card_id(0x3ff4,0,0x41c0)==0&&id()==given,"the ID stays with the card");
+            model_query.write(0x41c0,0x11223344,4);model_query.write(0x41c4,0x55667788,4);
+            check(card_id(0x3ff8,1,0x41c0)==0,"a given ID is written");k.memory_card_id={};model_query.write(0x41c0,0,4);
+            check(card_id(0x3ff4,1,0x41c0)==0&&id()==0x5566778811223344ull,"a given ID reads back");
+            k.ux0.reset();k.memory_card_id={};std::filesystem::remove_all(folder);
+        }
+        k.internal_memory_card=true;check(stops(0),"an internal memory card leaves the selection open");k.internal_memory_card=false;
+        k.media_empty.reset();k.emmc_absent.reset();
+    }
     model_query.imports.emplace(0x3074,Import{0x3074,0x35c5acd4,0xcec8b917,"vshSysconHasWWAN"});
     auto wwan=[&]{model_cpu.r[15]=0x3074;model_query.service(model_cpu);return model_cpu.r[0];};
     check(!wwan(),"the PCH-1000 Wi-Fi profile has no WWAN modem even in kiosk mode");
@@ -4738,6 +6301,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     model_query.kernel_objects->idu_mode=false;model_query.kernel_objects->processes.at(1).capability->at(0)=0;
     check(wwan()==0x80010058u,"WWAN query requires the system capability");
     check(idu()==0x80010058u,"IDU query requires a system program");
+    check(memory_card()==0x80010058u,"internal memory card query requires a system program");
     model_query.imports.emplace(0x3080,Import{0x3080,0xc436f916,0x82a4464d,"sceRegMgrRegisterCallback"});
     auto register_callback=[&](uint32_t uid){model_cpu.r[15]=0x3080;model_cpu.r[0]=uid;model_query.service(model_cpu);return model_cpu.r[0];};
     for(int uid=100;uid<117;uid++)model_query.kernel_objects->callbacks.emplace(uid,KernelObjects::Callback{"cb",0x8001,0,1});
@@ -4780,11 +6344,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(!model_cpu.r[0]&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==63932416496789012ull,"current tick is the UTC console tick");
     model_query.kernel_objects->rtc_base_tick=63087465599000000ull-model_query.microseconds;model_query.kernel_objects->rtc_time_zone_minutes=-180;model_query.kernel_objects->rtc_dst_minutes=60;
     check(local_time(0x6200)==0&&date(0)==2000&&date(1)==2&&date(2)==29&&date(3)==21&&date(4)==59&&date(5)==59,"time zone and DST minutes shift local time across a leap day");
+    model_query.imports.emplace(0x3fec,Import{0x3fec,0x3503487e,0x24947354,"_sceRtcGetCurrentClock"});
+    auto clock_at=[&](int minutes){model_cpu.r[15]=0x3fec;model_cpu.r[0]=0x6200;model_cpu.r[1]=uint32_t(minutes);model_query.service(model_cpu);return model_cpu.r[0];};
+    check(!clock_at(0)&&date(1)==2&&date(2)==29&&date(3)==23&&date(4)==59&&!clock_at(1)&&date(1)==3&&date(2)==1&&!date(3)&&!clock_at(-60)&&date(3)==22,
+          "the plain clock adds only the caller's minutes");
+    {
+        model_query.imports.emplace(0x3fe8,Import{0x3fe8,0x3503487e,0x258be8ec,"sceRtcGetAccumulativeTime"});
+        auto accumulative=[&]{model_cpu.r[15]=0x3fe8;model_query.service(model_cpu);return uint64_t(model_cpu.r[0])|uint64_t(model_cpu.r[1])<<32;};
+        bool stopped=false;try{accumulative();}catch(const Fault&){stopped=true;}
+        model_query.kernel_objects->rtc_counter=5000000007ull;
+        check(stopped&&accumulative()==5000000007ull+model_query.microseconds,"the RTC counter runs on from its value at session start");
+    }
     model_query.imports.emplace(0x30ec,Import{0x30ec,0x3503487e,0x06f734fe,"_sceRtcGetCurrentNetworkTick"});
     model_cpu.r[15]=0x30ec;model_cpu.r[0]=0;model_query.service(model_cpu);check(model_cpu.r[0]==0x80251001u,"network tick rejects a null output");
     model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30ec;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
     check(model_cpu.r[0]==0x80251002u&&(uint64_t(model_query.read(0x6210,4))|uint64_t(model_query.read(0x6214,4))<<32)==62451129600000000ull,
           "without a network time update the kernel reports 0x80251002 and the 1980 tick");
+    model_query.imports.emplace(0x3fdc,Import{0x3fdc,0x3503487e,0x3ba820e5,"_sceRtcGetCurrentGpsTick"});
+    model_query.write(0x6210,0,4);model_cpu.r[15]=0x3fdc;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
+    check(model_cpu.r[0]==0x80251002u&&model_query.read(0x6210,4)==0xb3a14000u,"a console that never had a GPS fix has no GPS tick");
     model_query.imports.emplace(0x30f8,Import{0x30f8,0x3503487e,0xbf639b21,"_sceRtcGetCurrentDebugNetworkTick"});
     model_cpu.r[15]=0x30f8;model_cpu.r[0]=0;model_query.service(model_cpu);check(model_cpu.r[0]==0x80251001u,"debug network tick rejects a null output");
     model_query.write(0x6210,0,4);model_query.write(0x6214,0,4);model_cpu.r[15]=0x30f8;model_cpu.r[0]=0x6210;model_query.service(model_cpu);
@@ -4809,6 +6387,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     auto tick_at=[&](uint32_t at){return uint64_t(model_query.read(at,4))|uint64_t(model_query.read(at+4,4))<<32;};
     model_query.write(0x6220,0x89abcdefu,4);model_query.write(0x6224,0x00e32289u,4);model_query.write(0x6228,1,4);model_query.write(0x622c,1,4);
     check(to_utc(0x6220,0x6228)==0&&tick_at(0x6228)==0x00e3228989abcdefull+120ull*60000000ull,"local time converts to UTC by subtracting time zone and DST minutes");
+    model_query.imports.emplace(0x3fd8,Import{0x3fd8,0x3503487e,0x1e61dda4,"_sceRtcConvertUtcToLocalTime"});
+    model_cpu.r[15]=0x3fd8;model_cpu.r[0]=0x6228;model_cpu.r[1]=0x6228;model_query.service(model_cpu);
+    check(!model_cpu.r[0]&&tick_at(0x6228)==0x00e3228989abcdefull,"UTC converts back to the same local time");
+    {
+        model_query.imports.emplace(0x3f1c,Import{0x3f1c,0x1f766ac7,0xaab4b41f,"sceMotionDevGetCurrentMagnCalibData"});
+        auto calibration=[&](uint32_t out){model_cpu.r[15]=0x3f1c;model_cpu.r[0]=out;model_query.service(model_cpu);return model_cpu.r[0];};
+        check(calibration(0)==0x80360001u&&calibration(0x6240)==0x80360105u,"a motion device that never started has no magnetometer calibration");
+    }
+    {
+        model_query.imports.emplace(0x3f0c,Import{0x3f0c,0x3503487e,0x4c7ed349,"_sceRtcFormatRFC2822LocalTime"});
+        const auto tick=63932416496000000ull;model_query.write(0x6228,uint32_t(tick),4);model_query.write(0x622c,uint32_t(tick>>32),4);
+        auto format=[&](uint32_t out){model_cpu.r[15]=0x3f0c;model_cpu.r[0]=out;model_cpu.r[1]=0x6228;model_cpu.r[2]=0x6220;model_query.service(model_cpu);return model_cpu.r[0];};
+        check(!format(0x6240)&&model_query.string(0x6240)=="Wed, 09 Dec 2026 10:34:56 -0200"&&format(0)==0x80251001u,"RFC 2822 text carries the local time and its offset");
+        model_query.write(0x622c,0x80000010u,4);check(format(0x6240)==0x80251000u&&!model_query.read(0x6240,1),"a tick out of range leaves an empty string");
+    }
     model_query.write(0x6228,1,4);
     check(to_utc(0x6220,0)==0x80251001u&&to_utc(0,0x6228)==0x80251001u&&!tick_at(0x6228),"null conversion pointers fail and a null local tick copies out zero");
     {
@@ -4831,6 +6424,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.processes.at(1).capability->at(0)=0;
         check(rtc_conf(2,0,uint32_t(-300),0)==0x80010058u&&k.rtc_time_zone_minutes==tz,"RTC configuration requires a system program");
         k.processes.at(1).capability->at(0)=0x40;
+        {
+            // RTC 3.74 0x81000ed8: the new base is the tick minus the system time.
+            model_query.imports.emplace(0x3130,Import{0x3130,0x35c5acd4,0xc4ddac72,"_vshRtcSetCurrentTick"});
+            const auto base=k.rtc_base_tick;const auto change=k.rtc_change;const auto callback=k.rtc_callback;k.rtc_callback.reset();
+            auto set_tick=[&](uint32_t at){model_cpu.r[15]=0x3130;model_cpu.r[0]=at;model_query.service(model_cpu);return model_cpu.r[0];};
+            const uint64_t tick=63087465599000000ull;model_query.write(0x6300,uint32_t(tick),4);model_query.write(0x6304,uint32_t(tick>>32),4);
+            k.rtc_base_tick=1000;
+            check(set_tick(0)==0x80251001u&&k.rtc_base_tick==1000u,"a null RTC tick is refused");
+            check(set_tick(0x6300)==0&&*k.rtc_base_tick+model_query.microseconds==tick&&k.rtc_change-change==*k.rtc_base_tick-1000,"setting the RTC moves the base tick and records the change");
+            k.rtc_base_tick=base;k.rtc_change=change;k.rtc_callback=callback;model_query.imports.erase(0x3130);
+        }
         check(rtc_conf(2,1,uint32_t(-1439),1440)==0&&k.rtc_date_format==2&&k.rtc_time_format==1&&k.rtc_time_zone_minutes==-1439&&k.rtc_dst_minutes==1440,"RTC configuration boundaries are stored");
         k.rtc_base_tick=63087465599000000ull-model_query.microseconds;
         check(rtc_conf(2,0,uint32_t(-300),60)==0&&local_time(0x6200)==0&&date(2)==29&&date(3)==19&&date(4)==59,"configured zone and DST shift local time");
@@ -4843,7 +6447,52 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;
             auto owner=k.callbacks.at(116).thread;model_query.threads[owner].state=Thread::waiting;k.sema_waiters[owner]={1,1,true,false,0};
             check(rtc_callback(116)==0&&k.sema_waiters.empty()&&model_query.threads.at(owner).state==Thread::ready,"a notification wakes its owner from a CB wait");
-            k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;}
+            k.rtc_callback.reset();k.callbacks.at(116).notify_count=notified;
+            // The secure clock is never set: its alarm has a callback slot, and every tick service reports it invalid.
+            auto secure=[&](uint32_t nid,uint32_t value){model_query.imports.insert_or_assign(0x3f2c,Import{0x3f2c,0x35c5acd4,nid,""});model_cpu.r[15]=0x3f2c;model_cpu.r[0]=value;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(secure(0xab49f6e3,116)==0x80251004u&&!secure(0x70f1bd81,116)&&k.callbacks.at(116).notify_count==notified+1&&secure(0x70f1bd81,116)==0x80251003u&&
+                !secure(0xab49f6e3,116)&&secure(0xab49f6e3,116)==0x80251004u&&!k.rtc_callback,"the secure alarm keeps one callback of its own");
+            check(secure(0x8bf60888,0)==0x80251002u&&secure(0xc49d8699,0x6200)==0x80251002u&&secure(0xc49d8699,0)==0x80251002u&&secure(0xaf6a2745,0)==0x80251001u&&
+                secure(0xaf6a2745,0x6200)==0x80251002u&&(uint64_t(model_query.read(0x6204,4))<<32|model_query.read(0x6200,4))==62451129600000000ull&&
+                secure(0xfa280b0b,0x6200)==0x80251002u&&!model_query.read(0x6200,4)&&!model_query.read(0x6204,4),"an unset secure clock has no tick or alarm");
+            k.callbacks.at(116).notify_count=notified;model_query.imports.erase(0x3f2c);}
+        {   // Item 5 of the Syscon NVS names the memory card behind ux0:, and every other item has no source.
+            model_query.map(0xa000,4096,6);model_query.imports.emplace(0x3f4c,Import{0x3f4c,0x35c5acd4,0x9dfa6d33,"_vshSblSsGetNvsData"});
+            auto nvs=[&](uint32_t item,uint32_t unit,uint32_t size){model_query.write(0xa000,size,4);model_query.write(0xa010,0xaaaaaaaa,4);
+                model_cpu.r[15]=0x3f4c;model_cpu.r[0]=item;model_cpu.r[1]=0xa010;model_cpu.r[2]=unit;model_cpu.r[3]=0xa000;model_query.service(model_cpu);return model_cpu.r[0];};
+            const auto absent=k.emmc_absent;k.emmc_absent.emplace(std::set<std::string>{"userext"});
+            check(!nvs(5,1,1)&&model_query.read(0xa010,4)==0xaaaaaa01&&nvs(6,1,2)==0x800f0016u&&model_query.read(0xa010,4)==0xaaaa0000&&
+                nvs(5,3,1)==0x800f0016u&&nvs(5,1,0x21)==0x8002710bu&&model_query.read(0xa010,4)==0xaaaaaaaa,"NVS item 5 reports the removable card");
+            blocked=false;try{nvs(3,1,0x20);}catch(const Fault&){blocked=true;}check(blocked,"NVS items without a source stop");
+            k.emmc_absent=absent;
+            model_query.imports.insert_or_assign(0x3f4c,Import{0x3f4c,0x35c5acd4,0x04f5fc78,"_vshLedSetMode"});
+            auto led=[&](uint32_t id,uint32_t mode,uint32_t config,uint32_t size){model_query.write(0xa000,size,4);model_query.write(0xa010,8,4);model_query.write(0xa014,0x21,4);
+                model_cpu.r[15]=0x3f4c;model_cpu.r[0]=id;model_cpu.r[1]=mode;model_cpu.r[2]=config;model_cpu.r[3]=0xa000;model_query.service(model_cpu);return model_cpu.r[0];};
+            check(!led(2,4,0xa010,8)&&k.ps_led.mode==4&&k.ps_led.config==std::array<uint32_t,2>{8,0x21}&&led(2,4,0xa010,9)==0x8002710bu&&led(8,4,0,0)==0x803f0140u&&
+                led(2,5,0,0)==0x803f0141u&&k.ps_led.mode==4&&!led(2,0,0,0)&&k.ps_led.mode==1&&k.ps_led.config==std::array<uint32_t,2>{8,9},"the PS button LED keeps its mode and configuration");
+            model_query.imports.erase(0x3f4c);
+        }
+        {   // A multi-vblank wait counts from the thread's previous one and always takes the next vblank.
+            model_query.imports.emplace(0x3f5c,Import{0x3f5c,0x5ed8f994,0xdd0a13b8,"sceDisplayWaitVblankStartMulti"});
+            auto& thread=model_query.threads.at(model_query.current);const auto wake=thread.wake;const auto state=thread.state;
+            auto wait=[&](uint32_t count){model_cpu.r[15]=0x3f5c;model_cpu.r[0]=count;model_query.service(model_cpu);return model_cpu.r[0];};
+            k.vblank_seen.erase(model_query.current);
+            check(wait(0)==0x80290001u&&wait(0x10000)==0x80290001u&&thread.state==state,"the vblank count is 1 to 0xffff");
+            check(!wait(1)&&thread.state==Thread::waiting,"one vblank waits");const auto first=k.vblank_seen.at(model_query.current);
+            check(!wait(3)&&k.vblank_seen.at(model_query.current)==first+3&&thread.wake==(first+3)*16667,"later waits count from the last vblank seen");
+            // A frame wait counts from the vblank that shows the process's last frame.
+            const auto shown=k.processes.at(1).set_frame_vcount;
+            auto frame=[&](const char* name,uint32_t count,int delta){
+                model_query.imports.insert_or_assign(0x3f5c,Import{0x3f5c,0x5ed8f994,1,name});thread.wake=0;thread.state=Thread::ready;
+                uint64_t before;do{model_query.poll();before=model_query.microseconds/16667;k.processes.at(1).set_frame_vcount[0]=uint32_t(before+delta);
+                    model_cpu.r[0]=wait(count);}while(model_query.microseconds/16667!=before);
+                return thread.state==Thread::waiting?int(thread.wake/16667-before):model_cpu.r[0]?-1:0;};
+            check(!frame("sceDisplayWaitSetFrameBuf",7,0)&&frame("sceDisplayWaitSetFrameBuf",7,1)==1&&frame("sceDisplayWaitSetFrameBufMulti",3,1)==3&&
+                  frame("sceDisplayWaitSetFrameBufMulti",3,-1)==1&&!frame("sceDisplayWaitSetFrameBufMulti",3,-2)&&frame("sceDisplayWaitSetFrameBufMulti",0,0)==-1,
+                  "frame waits end the requested vblanks after the last frame shows");
+            k.processes.at(1).set_frame_vcount=shown;
+            thread.wake=wake;thread.state=state;model_query.imports.erase(0x3f5c);
+        }
         {   // IoFileMgr 0x810021d9 and SdStor vfs_devctl 0x810035d1 command 3 (D13 slot activation).
             model_query.map(0x9000,4096,6);model_query.imports.emplace(0x3ff0,Import{0x3ff0,0xf2ff276e,0x515ac017,"_sceIoDevctl"});
             for(unsigned i=0;i<9;i++)model_query.write(0x9000+i,"sdstor0:"[i],1);
@@ -5026,6 +6675,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     &&model_query.read(0x9844,1)==0x45&&report==decltype(k.net.control_report){},"exact report copy clears the console block");
                 check(!control(~0u,0x22,0x9800,0x44)&&!model_query.read(0x9800,1)&&!model_query.read(0x9843,1),"a second read sees the cleared block");
             }
+            // Global 0x20000017 stores a word in a process's record.
+            model_query.write(0x63a0,1,4);model_query.write(0x63a4,3,4);
+            check(control(0xffffffffu,0x20000017u,0x63a0,7)==uint32_t(-22)&&k.net.process_words.empty(),"fewer than 8 bytes is -22");
+            check(control(0xffffffffu,0x20000017u,0x63a0,8)==0&&k.net.process_words.at(1)==3,"the named process's record keeps the word");
+            model_query.write(0x63a0,0x7777,4);check(control(0xffffffffu,0x20000017u,0x63a0,8)==uint32_t(-22),"an unknown process has no record");
             // Global 0x20000019 sets the calling process's thread record flag (+0x50); nothing is copied out.
             for(auto [word,value]:{std::pair<uint32_t,uint32_t>{0x63a0,uint32_t(model_query.current)},{0x63a4,0},{0x63a8,1},{0x63ac,0xaaaaaaaau}})model_query.write(word,value,4);
             check(control(0xffffffffu,0x20000019u,0x63a0,11)==uint32_t(-22)&&!k.net.thread_flags.contains(model_query.current),"fewer than 12 bytes is -22");
@@ -5192,9 +6846,50 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "bit 25 keeps thread metadata and skips the module TLS template");
         check(bare_thread.cores==7&&model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x50000)))).cores==5&&
               model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0xa0000)))).cores==2,
-              "affinity zero allows every virtual core; bits 16-18 select cores 0-2 and core 3 is dropped");
-        blocked=false;try{timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x80000));}catch(const Fault&){blocked=true;}
-        check(blocked,"core 3 affinity alone stops");
+              "affinity zero allows every user core; bits 16-18 select cores 0-2, which core 3 beside them does not extend");
+        check(model_query.threads.at(int(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x80000)))).cores==8,
+              "a program outside the full-game budget may name core 3 alone");
+        model_query.process_budget=ProcessBudget::full_game;
+        check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0,0x80000))==0x80028025u,"a full game's thread may not");
+        model_query.process_budget=ProcessBudget::other;
+        {
+            // ThreadMgr 3.74 0x810059cc: an 0x80-byte record copied up to the caller's declared size.
+            model_query.imports.emplace(0x3190,Import{0x3190,0x859a24b1,0xb373d8a1,"_sceKernelGetThreadInfo"});
+            model_query.map(0x7e00,512,6);
+            const auto info=[&](uint32_t id,uint32_t declared,uint32_t output=0x7e00){
+                std::memset(model_query.ptr(0x7e00,0x84,true),0xee,0x84);
+                model_query.write(0x7e00,declared,4);model_query.write(0x63d0,declared,4);model_query.write(0x63d4,0,4);
+                return timer_call(0x3190,id,output,0x63d0);
+            };
+            const int previous=model_query.current;auto& own=model_query.threads.at(int(bare));
+            const auto state=own.state;
+            check(info(0x7fff,0x80)==0xc0028021u&&info(0,0x81)==0x8002710bu&&info(0,0x80,0)==0x80020006u,
+                  "thread information rejects unknown UIDs, oversize records and a null output");
+            own.state=Thread::waiting;
+            blocked=false;try{info(bare,0x80);}catch(const Fault&){blocked=true;}
+            own.state=state;
+            check(blocked&&model_query.read(0x7e04,4)==0xeeeeeeeeu,"another thread's wait state is not reported");
+            model_query.current=int(bare);own.state=Thread::ready;own.core=1;own.run_time=std::chrono::milliseconds(3);
+            check(!info(0,0x80)&&model_query.read(0x7e00,4)==0x80&&model_query.string(0x7e08)=="Timer"&&
+                  model_query.read(0x7e28,4)==0x82000000u&&model_query.read(0x7e2c,4)==1&&model_query.read(0x7e30,4)==0x1001&&
+                  model_query.read(0x7e34,4)==own.stack_base&&model_query.read(0x7e38,4)==0x2000&&
+                  model_query.read(0x7e3c,4)==0x47&&model_query.read(0x7e40,4)==0x47&&!model_query.read(0x7e44,4)&&
+                  model_query.read(0x7e4c,4)==1&&model_query.read(0x7e5c,4)==0x80028028u&&model_query.read(0x7e60,4)==3000&&
+                  model_query.read(0x7e80,4)==0xeeeeeeeeu,"a thread reads its own creation record and real run time");
+            check(!info(bare,0x10)&&model_query.read(0x7e00,4)==0x80&&model_query.read(0x7e0c,4)==0x72&&
+                  model_query.read(0x7e10,4)==0xeeeeeeeeu,"a short record receives only its declared bytes");
+            // 0x81000d78: a thread that never ran can be deleted; the running one cannot.
+            model_query.imports.insert_or_assign(0x3190,Import{0x3190,0x859a24b1,0x1bbde3d9,"sceKernelDeleteThread"});
+            check(timer_call(0x3190,0)==0x80028022u&&timer_call(0x3190,bare)==0x80028022u&&timer_call(0x3190,0x7fff)==0xc0028021u,
+                  "thread deletion refuses the caller and unknown UIDs");
+            const auto spare=timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0));
+            model_query.threads.at(int(spare)).state=Thread::waiting;
+            check(timer_call(0x3190,spare)==0x80028028u,"a waiting thread is not dormant");
+            model_query.threads.at(int(spare)).state=Thread::dormant;
+            check(!timer_call(0x3190,spare)&&timer_call(0x3190,spare)==0xc0028021u&&timer_call(0x3180,spare)==0xc0028021u,
+                  "a dormant thread is deleted once and cannot start again");
+            model_query.imports.erase(0x3190);model_query.current=previous;own.state=state;own.core=-1;own.run_time={};
+        }
         check(timer_call(0x3170,0x63f0,0x1001,0x100000e7,thread_params(0x2000,0x82004000))==0x8002000e,
               "bit 25 does not relax invalid attribute checks");
         const auto options=thread_params(0x1800,0);
@@ -5225,6 +6920,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               timer_call(0x3190,worker,0x60)==0&&model_query.threads.at(int(worker)).priority==0x60,"relative and absolute priorities are applied");
         blocked=false;try{timer_call(0x3190,worker,0x90);}catch(const Fault&){blocked=true;}
         check(blocked&&model_query.threads.at(int(worker)).priority==0x60,"moving into the 128-251 band stops");
+        {
+            // ThreadMgr 0x81001ca4: a thread that ended is dormant again and every start restores its creation state.
+            auto& ended=model_query.threads.at(int(worker));auto word=[&](uint32_t at){return model_query.read(ended.cpu.tls+at,4);};
+            check(word(8)==ended.stack_base+ended.stack_size&&word(12)==ended.stack_base&&word(32)==0x60&&!word(36),
+                  "LibKernel reads the stack bounds, current priority and default affinity from TLS");
+            check(timer_call(0x3180,worker)==0x80028028u,"a live thread cannot start again");
+            const auto uid=model_query.threads.size();
+            ended.state=Thread::exited;ended.cpu.r[4]=0x55;ended.cpu.r[13]-=64;ended.cpu.r[15]=0x2000;
+            model_query.write(ended.stack_base,0x1234,4);model_query.write(ended.cpu.tls+64,0x5678,4);
+            check(timer_call(0x3180,worker,0x2001,0x6380)==0x80020005u&&ended.state==Thread::exited,"arguments larger than the stack are refused");
+            check(!timer_call(0x3180,worker,4,0x6380)&&ended.state==Thread::ready&&model_query.threads.size()==uid&&
+                  ended.priority==0x6a&&word(32)==0x6a&&ended.cpu.r[15]==0x1001&&!ended.cpu.r[4]&&ended.cpu.r[0]==4&&
+                  ended.cpu.r[1]==ended.cpu.r[13]&&ended.cpu.r[13]==ended.stack_base+ended.stack_size-32&&
+                  model_query.read(ended.cpu.r[1],4)==0x11223344&&model_query.read(ended.stack_base,4)==0x1234&&word(64)==0x5678,
+                  "a restart restores the entry, stack top and priority and keeps the thread's memory");
+            ended.state=Thread::exited;
+            check(!timer_call(0x3180,worker,4,0)&&!ended.cpu.r[0]&&!ended.cpu.r[1],"a null argument block passes no arguments");
+        }
         model_query.process_budget=ProcessBudget::full_game;
         const uint32_t game_worker=timer_call(0x3170,0x63f0,0x1001,0x10000100,thread_params(0x1000,0));
         check(model_query.threads.at(int(game_worker)).priority==0xa0,"the full-game budget bases relative priorities on 160");
@@ -5362,10 +7075,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         bins.write(0x2100,0x11223344,4);
         check(batch(2)==0&&bins.read(0x2100,4)==0x11220000u&&bins.read(0x2104,4)==0x08070605u,
               "overlapping outputs follow descriptor order with all inputs captured first");
+        const auto trusted=by_id(17,8);
         bins.kernel_objects->processes.at(1).capability->at(0)=0;check(get(0x3000,0x1100,8)==0x80010058u,"only system programs read binary keys");
         check(batch(2)==0x80010058u,"binary batches keep the SDK caller check");
-        blocked=false;try{by_id(17,8);}catch(const Fault&){blocked=true;}
-        check(blocked,"binary utility access by an unaudited caller stops");
+        check(!trusted&&by_id(17,8)==trusted,"a game reads binary settings by ID, which has no caller check");
         std::remove(file.c_str());std::remove(attribute_file.c_str());
     }
     {
@@ -5421,6 +7134,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         call.r[15]=0x3010;call.r[0]=0x1100;call.r[1]=0x1200;call.r[2]=1;
         blocked=false;try{next.service(call);}catch(const Fault& e){blocked=std::string(e.what()).find("crosses the cache pool")!=std::string::npos;}
         check(blocked,"a valid batch size cannot authorize reading outside the cache");
+        // 0x8100475c/0x81004a32: a cached string is compared with its RAM slot, then written through to it.
+        next.imports.emplace(0x3014,Import{0x3014,0xc436f916,0x41d320c5,"sceRegMgrSetKeyStr"});
+        auto set_name=[&](const char* text,uint32_t size){
+            std::memset(next.ptr(0x1300,17,true),0x5a,17);std::memcpy(next.ptr(0x1300,17,true),text,std::strlen(text)+1);
+            call.r[15]=0x3014;call.r[0]=0x1100;call.r[1]=0x1120;call.r[2]=0x1300;call.r[3]=size;next.service(call);return call.r[0];};
+        const auto& cache=next.kernel_objects->registry_cache;
+        check(set_name("abc",4)==0&&!std::memcmp(cache.data(),"abc",4)&&cache[4]==uint8_t(name[4])&&cache[17]==0x11&&
+              next.kernel_objects->registry_strings.at("/CONFIG/X/generated")==std::string("abc",4)&&
+              readback().find("str /CONFIG/X/generated 61626300\n")!=std::string::npos,"a cached string write reaches the store and its RAM slot only");
+        const auto written=readback();std::filesystem::remove(file);
+        check(set_name("abc",4)==0&&!std::filesystem::exists(file),"bytes equal to the RAM slot are not written again");
+        save(file,written);
         std::remove(file.c_str());std::remove(attrs.c_str());
     }
     {
@@ -5464,6 +7189,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             strings.imports.emplace(0x3014,Import{0x3014,0x23a10d9b,0xbec3f77a,"sceRegMgrSrvGetRegion"});
             Cpu region;region.r[15]=0x3014;region.r[0]=0x77;strings.service(region);
             check(region.r[0]==2,"a 0x104 console reports region 2 (UC2)");
+            strings.imports.emplace(0x3fe0,Import{0x3fe0,0x23a10d9b,0xbc3fe639,"sceRegMgrSrvGetRegionStr"});
+            strings.map(0x7000,16,6);
+            auto region_name=[&](uint32_t to,uint32_t size){region.r[15]=0x3fe0;region.r[0]=to;region.r[1]=size;strings.service(region);return region.r[0];};
+            check(region_name(0x7000,4)==2&&strings.read(0x7000,4)==0x00324355u,"the region name and number are returned");
+            strings.write(0x7000,0x11111111,4);
+            check(region_name(0x7000,3)==0x800d0004u&&region_name(0,4)==0x800d0004u&&strings.read(0x7000,4)==0x11111111u,"a short or null region buffer is refused unchanged");
             auto saved_capability=*strings.kernel_objects->processes.at(1).capability;
             strings.kernel_objects->processes.at(1).capability->at(0)=0;region.r[15]=0x3014;strings.service(region);
             check(region.r[0]==0x80010058u,"only system programs read the region");
@@ -5515,8 +7246,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(blocked&&bytes(0x2000,16)==std::string(16,'x'),"utility lookup distinguishes unresolved values from missing IDs");
         }
         strings.kernel_objects->processes.at(1).capability->at(0)=0;
-        blocked=false;try{call4(0x3018,21,0x2000,16,0);}catch(const Fault&){blocked=true;}
-        check(blocked,"unaudited utility string permissions stop");
+        check(!call4(0x3018,21,0x2000,16,0)&&bytes(0x2000,3)==std::string("AB\0",3),"a game reads string settings by ID, which has no caller check");
+        fill();
         strings.kernel_objects->processes.at(1).capability->at(0)=0x40;
         check(call4(0x3018,21,0x2000,0xffffffffu,0)==0&&bytes(0x2000,3)==std::string("AB\0",3)&&
               bytes(0x27ff,2)==std::string("\0x",2),"string utility clamps the copy to the RegMgr pool");
@@ -5540,7 +7271,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         const auto written=read_file(file);
         check(call4(0x3004,0x1000,0x1020,0x2000,9)==0&&read_file(file)==written&&notified==1,"an equal value is neither written nor notified");
         blocked=false;try{call4(0x3004,0x1000,0x1020,0x2000,11);}catch(const Fault&){blocked=true;}
-        check(blocked&&read_file(file)==written&&notified==1,"equality over stale RegMgr scratch bytes stops");
+        check(blocked&&read_file(file)==written&&notified==1,"equality that depends on boot text in RegMgr's scratch stops");
         put(0x2000,std::string("1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",16));
         check(call4(0x3004,0x1000,0x1020,0x2000,16)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/primary_dns_for_3g").size()==16&&notified==2,
               "a longer value replaces a shorter one, bytes after the NUL included");
@@ -5575,6 +7306,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call4(0x3010,0x1060,0x3100,1,0)==0&&read_file(file).find("str /CONFIG/NP/env 737000\n")!=std::string::npos&&notified==3,"SetKeys writes a string entry to the store");
         entry(0,0x10a0,1,0,0x2000);check(call4(0x3010,0x1060,0x3100,1,0)==0x800d000cu,"SetKeys rejects a zero-size string entry");
         put(0x2000,"spx");entry(0,0x10a0,1,3,0x2000);check(call4(0x3010,0x1060,0x3100,1,0)==0x800d001du&&notified==3,"SetKeys rejects a string entry without a NUL");
+        // 0x8100038a compares past a shorter stored value with what earlier reads left: here "10.0.0.1".
+        put(0x2000,std::string("AB\0" "0.0.1\0",9));const auto before=read_file(file);
+        check(call4(0x3004,0x1000,0x10c0,0x2000,9)==0&&read_file(file)==before&&notified==3,"a value equal to the stale scratch is taken as unchanged");
+        put(0x2000,std::string("AB\0\0",4));
+        check(call4(0x3004,0x1000,0x10c0,0x2000,4)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/short")==std::string("AB\0\0",4)&&notified==4,
+              "a longer value that differs from the stale scratch is written");
+        put(0x2000,std::string(16,'\0'));put(0x2000,std::string("AB",2));
+        check(call4(0x3004,0x1000,0x10c0,0x2000,16)==0&&strings.kernel_objects->registry_strings.at("/CONFIG/NET/short").size()==16&&notified==5,
+              "NUL bytes never equal the REG-BAS text left at boot");
         strings.kernel_objects->processes.at(1).capability->at(0)=0;
         check(call4(0x3000,0x1000,0x1020,0x2000,16)==0x80010058u&&call4(0x3004,0x1000,0x1020,0x2000,16)==0x80010058u,"only system programs may use the string syscalls");
     }
@@ -5681,6 +7421,19 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     cancel_alarm(0);check(!alarm_cpu.r[0]&&alarm_cpu.r[2]==0xdeadbeef&&alarm.kernel_objects->rtc_alarm->tick==0&&alarm.kernel_objects->rtc_alarm->mode==1&&alarm.kernel_objects->rtc_alarm->syscon_counter==0xffffffffu,"null alarm request applies the original RTC/software and Syscon disarm state");
     cancel_alarm(0x1000);check(!alarm_cpu.r[0]&&!alarm.read(0x1000,4)&&!alarm.read(0x1004,4),"an explicit zero tick cancels without changing the input buffer");
     alarm.write(0x1000,1,4);blocked=false;try{cancel_alarm(0x1000);}catch(const Fault&){blocked=true;}check(blocked&&alarm.kernel_objects->rtc_alarm->tick==0,"arming without a clock/device contract cannot alter the disabled alarm");
+    {
+        auto& k=*alarm.kernel_objects;k.rtc_base_tick=100000000;k.rtc_counter=7000000;alarm.microseconds=1000000;
+        auto arm=[&](uint32_t tick){alarm.write(0x1000,tick,4);alarm.write(0x1004,0,4);cancel_alarm(0x1000);return k.rtc_alarm->syscon_counter;};
+        const auto thread=alarm.create_thread(0x1001,4096,100);
+        k.callbacks.emplace(77,KernelObjects::Callback{"rtc",0x1001,0,thread});k.rtc_callback=77;auto& callback=k.callbacks.at(77);
+        check(arm(100999999)==0xffffffffu&&!callback.notify_count,"an alarm tick in the past never fires");
+        check(arm(103200000)==21&&k.rtc_alarm->tick==103200000&&!callback.notify_count,"an alarm waits for the half second after its tick");
+        alarm.microseconds=3499999;expire_timers(alarm);check(!callback.notify_count,"no early RTC alarm");
+        alarm.microseconds=3500000;expire_timers(alarm);expire_timers(alarm);
+        check(callback.notify_count==1&&callback.notify_argument==1,"a reached alarm notifies the RTC callback once");
+        cancel_alarm(0);check(callback.notify_count==2&&!callback.notify_argument,"disarming a raised alarm reports it down");
+        k.rtc_callback.reset();
+    }
     blocked=false;try{cancel_alarm(0,2);}catch(const Fault&){blocked=true;}check(blocked&&alarm.kernel_objects->rtc_alarm->mode==1,"unknown RTC alarm modes preserve shared state and stop");
     alarm.imports.emplace(0x3010,Import{0x3010,1,2,"vshPowerGetWakeupFactor"});alarm_cpu.r[15]=0x3010;blocked=false;try{alarm.service(alarm_cpu);}catch(const Fault&){blocked=true;}check(blocked&&!alarm.kernel_objects->wakeup_factor,"missing console startup state cannot fabricate a wakeup cause");
     alarm.kernel_objects->wakeup_factor=0x87654321u;alarm_cpu.r[15]=0x3010;alarm_cpu.r[1]=0xdeadbeef;alarm.service(alarm_cpu);check(alarm_cpu.r[0]==0x87654321u&&alarm_cpu.r[1]==0xdeadbeef,"wakeup getter preserves the whole shared raw value without interpreting its bits");
@@ -5716,6 +7469,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(blocked,"J1 CEX depends on an unmodeled product sub-code and stops");
         ka.registry_product_code=0x104;
         check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==0&&query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==0,"retail QA flags allow neither");
+        check(query(0x3f5c,0x333875ab,"vshNpDrmIsLooseAccountBind")==0,"retail QA flags never bind accounts loosely");
+        ka.qa_flags[15]=1;blocked=false;try{query(0x3f5c,0x333875ab,"vshNpDrmIsLooseAccountBind");}catch(const Fault&){blocked=true;}
+        check(blocked,"NpDrm debug settings of a QA console stop");ka.qa_flags[15]=0;
         ka.qa_flags[15]=1;ka.qa_flags[6]=2;
         check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==1&&query(0x302c,0x5,"vshSblQafMgrIsAllowFakeACInstall")==1&&
               query(0x3030,0x6,"vshSblQafMgrIsAllowShowTitleUpgradeInfo")==1&&query(0x3034,0x7,"vshSblQafMgrIsAllowLiblocationChangeModel")==1,
@@ -5728,7 +7484,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             const std::vector<std::tuple<const char*,uint32_t,unsigned,unsigned>> bits{
                 {"sceSblQafManagerIsAllowKernelDebugForUser",0x3f40,13,0},{"sceSblQafMgrIsAllowAllDebugMenuDisplay",0x3f44,12,1},
                 {"sceSblQafMgrIsAllowLimitedDebugMenuDisplay",0x3f48,6,1},{"sceSblQafMgrIsAllowMinimumDebugMenuDisplay",0x3f4c,15,0},
-                {"sceSblQafMgrIsAllowScreenShotAlways",0x3f50,6,1},{"sceSblQafMgrIsAllowNonQAPup",0x3f54,15,0},{"sceSblQafMgrIsAllowForceUpdate",0x3f58,15,1}};
+                {"sceSblQafMgrIsAllowScreenShotAlways",0x3f50,6,1},{"sceSblQafMgrIsAllowNonQAPup",0x3f54,15,0},{"sceSblQafMgrIsAllowForceUpdate",0x3f58,15,1},
+                {"vshSblQafMgrIsAllowLoadMagicGate",0x3f60,11,4}};
             const auto saved=ka.qa_flags;
             for(auto [name,at,byte,bit]:bits){
                 ka.qa_flags.fill(0xff);ka.qa_flags[byte]&=uint8_t(~(1u<<bit));const bool clear=query(at,at,name)==0;
@@ -5747,6 +7504,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ka.dip_switches[159/32]&=~(1u<<(159%32));check(query(0x3f3c,0x7d4f8f83,"sceAppMgrIsDevelopmentMode")==0,"AppMgr: retail DIP 159 clear");
         ka.dip_switches[159/32]|=1u<<(159%32);
         check(query(0x3028,0x4,"vshSblQafMgrIsAllowKeepCoreFile")==0x80010058u,"QA queries keep the VSH denial");
+        check(query(0x3f5c,0x333875ab,"vshNpDrmIsLooseAccountBind")==0x80010058u,"loose binding query keeps the VSH denial");
         ka.dip_switches[159/32]&=~(1u<<(159%32));ka.processes.at(1).capability->at(0)=0x40;
         ka.registry_store=saved_store;ka.registry_product_code=saved_code;ka.processes.at(1).capability->at(0)=0;
     }

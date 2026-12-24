@@ -31,6 +31,10 @@ def replace_bytes(data,offset,value):
 
 
 class FirmwareToolChecks(unittest.TestCase):
+    def test_application_executables_are_converted_with_the_modules(self):
+        names=('vs0/vsh/shell/shell.self','vs0/sys/a.SUPRX','os0/kd/a.skprx','vs0/app/TEST00001/eboot.bin','vs0/data/other.bin','vs0/app/a.rco')
+        self.assertEqual([firmware.converted(Path(name)) for name in names],[True,True,True,True,False,False])
+
     def test_provider_candidates_are_kind_and_library_specific(self):
         symbol = dict(library=1, nid=2)
         caller = dict(path='caller', inventory=dict(imports=[symbol, dict(library=3, nid=2)],

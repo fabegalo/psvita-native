@@ -58,11 +58,23 @@ class RegistryDefaultsChecks(unittest.TestCase):
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             clock=Path(directory)/'console'/'clock.txt'
-            self.assertEqual(psvn.console_clock(clock,123),123)
-            self.assertEqual(clock.read_text(),'psvn-clock 1 0\n')
+            self.assertEqual(psvn.console_clock(clock,123),(123,0))
+            self.assertRegex(clock.read_text(),r'^psvn-clock 2 0 [0-9]+\n$')
             clock.write_text('psvn-clock 1 -60000000\n')
             now=psvn.UNIX_EPOCH_TICK+psvn.time.time_ns()//1000
-            self.assertLess(abs(psvn.console_clock(clock)-(now-60000000)),5000000)
+            self.assertLess(abs(psvn.console_clock(clock)[0]-(now-60000000)),5000000)
+            self.assertLess(abs(int(clock.read_text().split()[3])-now),5000000)
+            # The counter runs from the recorded start, whatever the date offset.
+            started=now-86400000000;clock.write_text(f'psvn-clock 2 -60000000 {started}\n')
+            self.assertLess(abs(psvn.console_clock(clock)[1]-86400000000),5000000)
+            # The original setter's change moves the offset once; a pinned session's change is dropped.
+            change=Path(directory)/'clock-change.txt'
+            for text,pinned,offset in (('5000000\n',None,-55000000),('7\n',1,-55000000)):
+                change.write_text(text);psvn.keep_clock_change(clock,change,pinned)
+                self.assertFalse(change.exists());psvn.keep_clock_change(clock,change,pinned)
+                self.assertEqual(clock.read_text(),f'psvn-clock 2 {offset} {started}\n')
+            change.write_text('soon\n')
+            with self.assertRaisesRegex(ValueError,'clock change'):psvn.keep_clock_change(clock,change,None)
             clock.write_text('psvn-clock 1 x\n')
             with self.assertRaisesRegex(ValueError,'unsupported'):psvn.console_clock(clock)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_clock(Path(directory).parents[2]/'clock.txt')
@@ -119,10 +131,12 @@ class RegistryDefaultsChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             base=Path(directory);saved=psvn.LOCAL;psvn.LOCAL=base
             try:
-                def pup(word,text):
-                    # An owned PUP container: header, one entry table record for version.txt (0x100) and its text.
-                    head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,word,1)
-                    return bytes(head)+struct.pack('<4Q',0x100,0xa0,len(text),0)+text
+                def pup(word,text,os0=None):
+                    # An owned PUP container: header, entry table, version.txt (0x100) and the os0 package (type 1).
+                    head=bytearray(0x80);head[:6]=b'SCEUF\0';struct.pack_into('<QQ',head,0x10,word,2)
+                    part=bytearray(0xa4);struct.pack_into('<4sIIIQ',part,0,b'SCE\0',3,0x30040,0,0x20)
+                    struct.pack_into('<II8xQQQ',part,0x20,4,1,os0 or word&0xffffffff,4,4);struct.pack_into('<4Q',part,0x70,0,4,1,1)
+                    return bytes(head)+struct.pack('<8Q',0x100,0xc0,len(text),0,0x303,0xc0+len(text),0xa4,2)+text+bytes(part)
                 def bind(data):
                     source=base/'PSVUPDAT.PUP';source.write_bytes(data);digest=hashlib.sha256(data).hexdigest()
                     (base/'catalog').mkdir(exist_ok=True);(base/'catalog'/(digest+'.json')).write_text(json.dumps(dict(source=str(source))))
@@ -132,6 +146,8 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 self.assertEqual(psvn.console_system_version(snvs,None,output),'')
                 self.assertEqual(psvn.console_system_version(snvs,inventory,output),str(output))
                 self.assertEqual(output.read_text(),f'psvn-system-version 1\nversion 0x03650000\nsource pup\nfirmware-sha256 {digest}\n')
+                inventory,_=bind(pup(0x03740000,b'3.74\n',0x03730000))
+                with self.assertRaisesRegex(ValueError,'os0 package version'):psvn.console_system_version(snvs,inventory,output)
                 inventory,_=bind(pup(0x03740000,b'3.73\n'))
                 with self.assertRaisesRegex(ValueError,'disagrees with its version.txt'):psvn.console_system_version(snvs,inventory,output)
                 inventory,_=bind(pup(0x037a0000,b'3.7a\n'))
@@ -144,21 +160,21 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'SNVS'):psvn.console_system_version(snvs,inventory,output)
             finally:psvn.LOCAL=saved
 
-    def test_open_psid_is_private_and_opt_in(self):
-        self.assertEqual(psvn.console_open_psid(None),'')
+    def test_console_identities_are_private_and_opt_in(self):
+        self.assertEqual(psvn.console_identity(None),'')
         psvn.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
             path=Path(directory)/'identity'
             for size in (15,17):
                 path.write_bytes(bytes(size))
-                with self.assertRaisesRegex(ValueError,'16-byte'):psvn.console_open_psid(path)
+                with self.assertRaisesRegex(ValueError,'16-byte'):psvn.console_identity(path)
             path.write_bytes(bytes(range(16)))
-            self.assertEqual(psvn.console_open_psid(path),str(path.resolve()))
+            self.assertEqual(psvn.console_identity(path),str(path.resolve()))
             self.assertEqual(path.read_bytes(),bytes(range(16)))
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'identity'
             path.write_bytes(bytes(range(16)))
-            with self.assertRaisesRegex(ValueError,'ignored'):psvn.console_open_psid(path)
+            with self.assertRaisesRegex(ValueError,'ignored'):psvn.console_identity(path)
 
     def test_console_system_data_has_its_own_bound_pup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,11 +201,11 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 entries=psvn.pup_metadata(source,head,len(data))['entries']
                 for tail in (part(1),part(2,0x01000011)):
                     source.write_bytes(data[:-0xa4]+tail)
-                    with self.assertRaises(psvn.ContentError):psvn.sa0_component_version(source,entries)
+                    with self.assertRaises(psvn.ContentError):psvn.spkg_version(source,entries,0x17)
                 source.write_bytes(data[:-0x148]+part(1,0x01000011)+part(2,0x01000011))
-                self.assertEqual(psvn.sa0_component_version(source,entries),0x01000011)
+                self.assertEqual(psvn.spkg_version(source,entries,0x17),0x01000011)
                 for bad in (entries[:1],entries[:2],entries[:2]+[dict(entries[2],size=0x22)]):
-                    with self.assertRaises(psvn.ContentError):psvn.sa0_component_version(source,bad)
+                    with self.assertRaises(psvn.ContentError):psvn.spkg_version(source,bad,0x17)
                 source.write_bytes(data+b'x')
                 with self.assertRaisesRegex(ValueError,'SHA-256 mismatch'):psvn.console_sa0_version(mount,output)
                 with self.assertRaisesRegex(ValueError,'installed partition'):psvn.console_sa0_version(base,output)
@@ -246,6 +262,21 @@ class RegistryDefaultsChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'declares absent'):psvn.console_vd0(second,emmc)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_vd0(Path(directory).parents[2]/'vd0',emmc)
 
+    def test_console_ud0_uses_the_updater_layout(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            base=Path(directory);emmc=base/'emmc';ud0=base/'ud0'
+            self.assertEqual(psvn.console_ud0(ud0,emmc),str(ud0.resolve()))
+            # 256 MiB virtual profile with 16 KiB clusters: metadata and both FATs aligned to one cluster.
+            fresh=b'psvn-exfat-entries 3\nvolume fat16 virtual 4292608 524288 512 32 16378 32 64 512\nroot 0 0\nnext 1\n'
+            self.assertEqual((base/'ud0.entries').read_bytes(),fresh)
+            self.assertEqual(psvn.console_ud0(ud0,emmc),str(ud0.resolve()))
+            (base/'ud0.entries').unlink()
+            with self.assertRaisesRegex(ValueError,'never reinitialised'):psvn.console_ud0(ud0,emmc)
+            emmc.mkdir();(emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\nupdater absent\n')
+            self.assertEqual(psvn.console_ud0(base/'other',emmc),'')
+            self.assertFalse((base/'other').exists())
+
     def test_sa0_is_bound_to_one_installed_revision(self):
         with tempfile.TemporaryDirectory() as directory:
             original=psvn.ROOT
@@ -283,10 +314,31 @@ class RegistryDefaultsChecks(unittest.TestCase):
             store.mkdir();(store/'slots.txt').write_text('psvn-media-slots 1\nmcd empty\ngcd empty\n')
             self.assertEqual(psvn.console_media(store,output),str(output))
             self.assertEqual(output.read_text(),'psvn-media 1\ngcd empty\nmcd empty\n')
-            for bad in ('xmc empty','mcd card.img','mcd empty\nmcd empty','mcd'):
+            (store/'slots.txt').write_text('psvn-media-slots 1\nmcd virtual\ngcd empty\n')
+            self.assertEqual(psvn.console_media(store,output),str(output))
+            self.assertEqual(output.read_text(),'psvn-media 1\ngcd empty\n')
+            for bad in ('gcd virtual','xmc empty','mcd card.img','mcd empty\nmcd empty','mcd'):
                 (store/'slots.txt').write_text(f'psvn-media-slots 1\n{bad}\n')
                 with self.assertRaisesRegex(ValueError,'invalid media slot'):psvn.console_media(store,output)
             with self.assertRaisesRegex(ValueError,'local storage'):psvn.console_media(Path(directory).parents[2]/'media',output)
+
+    def test_console_card_exists_only_for_a_declared_virtual_slot(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            media,card=Path(directory)/'media',Path(directory)/'ux0'
+            media.mkdir();(media/'slots.txt').write_text('psvn-media-slots 1\nmcd empty\n')
+            self.assertEqual(psvn.console_card(card,media),'')
+            self.assertFalse(card.exists())
+            with self.assertRaisesRegex(ValueError,'mcd virtual'):psvn.console_card(card,media,0x100000)
+            (media/'slots.txt').write_text('psvn-media-slots 1\nmcd virtual\n')
+            self.assertEqual(psvn.console_card(card,media,0x100000),str(card.resolve()))
+            manifest=card.parent/'ux0.entries';text=manifest.read_bytes()
+            self.assertIn(b'volume exfat virtual 32768 1048576 ',text)
+            self.assertEqual(psvn.console_card(card,media),str(card.resolve()))
+            self.assertEqual(manifest.read_bytes(),text)
+            with self.assertRaisesRegex(ValueError,'explicit migration'):psvn.console_card(card,media,0x200000)
+            manifest.unlink()
+            with self.assertRaisesRegex(ValueError,'never reinitialised'):psvn.console_card(card,media)
 
     def test_console_store_is_created_once_from_invariant_keys(self):
         keys=registry.invariant_keys(registry.defaults(encode(config(-1)),KEY))

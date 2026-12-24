@@ -278,6 +278,17 @@ def three_source():
             EMIT]
 
 
+def declared(data):
+    """A vertex program with its primary registers in the parameter table, as vertex attributes of four components."""
+    if struct.unpack_from('<I', data, 0x14)[0] & 1 or struct.unpack_from('<I', data, 0x24)[0]:
+        return data
+    data, primary = bytearray(data), struct.unpack_from('<H', data, 0x30)[0]
+    struct.pack_into('<II', data, 0x24, 1, len(data) - 0x28)
+    data += struct.pack('<IHHII', 0, 0x410, 0, (primary + 3) // 4, 0)
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data)
+
+
 def examples():
     phase, emit = 0xfa44070000000000, 0xfb275000a0200000
     xy, zw = 0x08a5118590040001, 0x0883118190568001
@@ -345,7 +356,7 @@ if __name__ == '__main__':
     programs.append(controlled())
     programs.append(fraction())
     programs.append(undefined_alpha())
-    functions = [usse.generate(data) for data in programs]
+    functions = [usse.generate(declared(data)) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'
     source += ''.join(f'    {symbol}(gxm);\n' for symbol, _ in functions) + '}\n'

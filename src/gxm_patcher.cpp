@@ -354,7 +354,16 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     const uint32_t program=m.read(record,4),flags=m.read(program+20,4);
     if(!(flags&1))return 0x805b0003;
     if(!(sdk_compatibility(m)&0x2000)&&(format>8||msaa>2))return 0x805b0003;
-    if(flags&0x10040)m.fault(c.r[15],flags,"GXP fragment program variants with flags 0x10040 are not audited");
+    if(flags&0x10000)m.fault(c.r[15],flags,"GXP fragment program variants with flag 0x10000 are not audited");
+    // SceGxm 3.74 0x81016d84: native color programs (0x40) ignore the blend info, and 0x8101ee1c skips the output
+    // conversion. Those that read the stored color (0x80) must have been compiled for the MSAA mode (0x300).
+    const bool native=flags&0x40;
+    if(native){
+        if((flags&0x80)&&(msaa==0?(flags&0x300)!=0:msaa==1?!(flags&0x300):msaa==2?!(flags&0x200):false))return 0x805b0003;
+        blend=0;
+        if((flags&0x2080)==0x2000)msaa=0;
+    }
+    const bool native_msaa=native&&(flags&0x2080)!=0x2000;
     // SceGxm 3.74 0x81017058/0x810174bc/0x81017670: a blend whose color and alpha both keep
     // the source (func NONE, or ADD/SUBTRACT with ONE and ZERO) under the full mask takes the
     // path of a null one. A kept blend reads the destination unless both parts ignore it
@@ -365,7 +374,7 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     auto ignores=[](uint32_t func,uint32_t src,uint32_t dst){return !func||(src<=5&&dst==0);};
     if(blend&&(info&0xff)==15&&keeps(field(8),field(16),field(20))&&keeps(field(12),field(24),field(28)))blend=0;
     const bool reads_destination=blend&&((info&0xff)!=15||!ignores(field(8),field(16),field(20))||!ignores(field(12),field(24),field(28)));
-    const uint32_t variant_msaa=reads_destination?msaa:0;
+    const uint32_t variant_msaa=reads_destination||native_msaa?msaa:0;
     if(sdk_compatibility(m)&0x40)m.fault(c.r[15],0,"GXM legacy varying routing is not audited");
     // Varying routing (10 bytes) from the supplied program's word at varyings+20.
     std::array<uint8_t,10> routing{0,1,2,3,4,5,6,7,8,9};
@@ -376,8 +385,8 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     const uint32_t varyings=program+44+m.read(program+44,4);
     // SceGxm 3.74 0x8100f27c: output register (type,count) per SceGxmOutputRegisterFormat.
     static constexpr uint8_t output_types[9][2]={{9,0},{7,4},{8,4},{5,2},{6,2},{1,4},{1,2},{0,2},{0,1}};
-    uint32_t conversion=1;
-    if(format){
+    uint32_t conversion=native?(flags>>2)&1:1;
+    if(format&&!native){
         const uint32_t type=m.read(varyings+10,1),components=m.read(varyings+11,1);
         const auto [new_type,new_components]=output_types[format];
         if(!(new_components<=components&&new_type==type)){
@@ -406,7 +415,7 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     for(uint32_t object=m.read(record+20,4);object;object=m.read(object+124,4)){
         if(!std::equal(routing.begin(),routing.end(),m.ptr(object+88,10))||m.read(object+100,4)!=format)continue;
         const uint32_t stored=m.read(object+104,4);
-        if(bool(stored)!=bool(blend)||(blend&&m.read(stored,4)!=info)||(reads_destination&&m.read(object+108,4)!=msaa))continue;
+        if(bool(stored)!=bool(blend)||(blend&&m.read(stored,4)!=info)||((reads_destination||native_msaa)&&m.read(object+108,4)!=msaa))continue;
         m.write(object+112,m.read(object+112,4)+1,4);m.write(output,object,4);
         return 0;
     }

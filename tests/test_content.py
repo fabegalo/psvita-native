@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
@@ -32,7 +33,25 @@ def module_with_variables():
     struct.pack_into('<II',b,96+176,0xabcd,0x10c0)
     return b
 
+def title_sfo(title):
+    value=title+b'\0'
+    return struct.pack('<4s4I',b'\0PSF',0x101,36,48,1)+struct.pack('<HHIII',0,0x204,len(value),len(value),0)+b'TITLE_ID\0\0\0\0'+value
+
 class ContentChecks(unittest.TestCase):
+    def test_application_folder(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root=Path(scratch)/'OWND00001';(root/'sce_sys').mkdir(parents=True);(root/'sce_module').mkdir()
+            (root/'eboot.bin').write_bytes(elf())
+            with self.assertRaisesRegex(psvn.ContentError,'param.sfo'):psvn.application_folder(root)
+            (root/'sce_sys/param.sfo').write_bytes(title_sfo(b'OWND00001'))
+            (root/'sce_module/a.suprx').write_bytes(bytes(range(1,65)))
+            info,converted=psvn.application_folder(root)
+            self.assertEqual(converted,{})
+            self.assertEqual((info['title_id'],info['modules']),('OWND00001',{'eboot.bin':'readable','sce_module/a.suprx':'encrypted file (PFS layer)'}))
+            (root/'sce_sys/param.sfo').write_bytes(title_sfo(b'OWND00002'))
+            with self.assertRaisesRegex(psvn.ContentError,'named OWND00002'):psvn.application_folder(root)
+            (root/'sce_sys/param.sfo').write_bytes(b'\x5a'*64)
+            with self.assertRaisesRegex(psvn.ContentError,'encrypted dump'):psvn.application_folder(root)
     def test_plain_elf(self):
         _,info=psvn.inspect(elf())
         self.assertEqual(info['entry'],0x1001)

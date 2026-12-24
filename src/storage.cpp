@@ -357,6 +357,19 @@ uint32_t WritableMount::space_for(const Entry& file,uint64_t end) const{
     return need>have&&need-have>free_clusters()?enospc:0;
 }
 
+void WritableMount::own(Entry& file) const{
+    const auto host=object_path(file.object);
+    std::error_code error;
+    if(fs::hard_link_count(host,error)<=1&&!error)return;
+    auto copy=root;copy+=".own.tmp"; // beside the directory: an interruption leaves the listed object in place
+    if(!error)fs::copy_file(host,copy,fs::copy_options::overwrite_existing,error);
+    if(!error)fs::last_write_time(copy,fs::file_time_type(fs::file_time_type::duration(file.host_time)),error);
+    if(error)throw Fault("writable partition cannot separate an installed file from its source");
+    {HostFile output(copy,"r+b");output.durable();output.close();}
+    fs::last_write_time(copy,fs::file_time_type(fs::file_time_type::duration(file.host_time)),error);
+    rename_host(copy,host,"writable partition cannot separate an installed file from its source");
+}
+
 // Journal: the manifest before the transaction and, per touched object, how to undo it.
 void WritableMount::begin(const std::vector<Undo>& undo) const{
     std::ostringstream output;
@@ -571,7 +584,7 @@ void WritableMount::verify() const{
 
 WritableMount::Entry& WritableMount::entry(const Entry& file){
     auto found=entries.find(key(split(file.path)));
-    if(found==entries.end()||&found->second!=&file||file.directory)throw Fault("writable partition file handle is stale");
+    if(found==entries.end()||&found->second!=&file||file.directory)throw Fault("writable partition file handle is stale: "+file.path);
     return found->second;
 }
 
@@ -719,6 +732,7 @@ uint64_t WritableMount::read(const Entry& file,uint64_t offset,void* buffer,uint
 uint32_t WritableMount::write(const Entry& file,uint64_t offset,const void* data,uint64_t length,const uint64_t* modified){
     auto& target=entry(file);
     if(auto error=space_for(target,offset+length))return error;
+    own(target);
     std::string previous;
     if(offset<target.size){previous.resize(std::size_t(std::min(length,target.size-offset)));read(target,offset,previous.data(),previous.size());}
     begin({Undo{target.object,false,target.size,target.host_time,offset,std::move(previous)}});
@@ -742,6 +756,7 @@ uint32_t WritableMount::write(const Entry& file,uint64_t offset,const void* data
 uint32_t WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* modified){
     auto& target=entry(file);
     if(size>target.size)if(auto error=space_for(target,size))return error;
+    own(target);
     std::string previous;
     if(size<target.size){previous.resize(std::size_t(target.size-size));read(target,size,previous.data(),previous.size());}
     begin({Undo{target.object,false,target.size,target.host_time,size,std::move(previous)}});
@@ -766,9 +781,11 @@ uint32_t WritableMount::resize(const Entry& file,uint64_t size,const uint64_t* m
 }
 
 void WritableMount::set_modified(const Entry& file,uint64_t tick){
-    auto& target=entry(file);
+    // Directories have a time too, unlike the contents that entry() guards.
+    const auto found=entries.find(key(split(file.path)));
+    if(found==entries.end()||&found->second!=&file)throw Fault("writable partition entry is stale: "+file.path);
     begin({});
-    target.modified=tick;
+    found->second.modified=tick;
     commit();
 }
 

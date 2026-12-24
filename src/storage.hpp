@@ -112,6 +112,8 @@ private:
     struct Undo {uint64_t object;bool remove;uint64_t size=0;int64_t host_time=0;uint64_t offset=0;std::string bytes;bool unremove=false;};
     std::string serialize() const;
     std::filesystem::path object_path(uint64_t object) const;
+    // D46: an object may be a hard link into an installation tree. It becomes the card's own copy before it changes.
+    void own(Entry& file) const;
     void begin(const std::vector<Undo>& undo) const;
     void commit() const;
     Entry& entry(const Entry& file);

@@ -10,23 +10,40 @@ import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import psvn
 import usse
-from make_shader_fixture import EMIT, NOP, PHASE, dependent, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
+from make_shader_fixture import EMIT, NOP, PHASE, controlled, dependent, fixture, modifiers, textured, three_source, transform, vmad, vmad2, vnmad, vpck
 
 
 class PreparedArtifactChecks(unittest.TestCase):
-    def test_only_split_dispatchers_change_native_cache_identity(self):
+    def test_translated_units_depend_only_on_the_native_interface(self):
         common=dict(compiler_sha256='a',headers_sha256='b',flags=['/MD','/Od','/fp:strict'],target='windows-x64')
-        standalone='native_81000000'
-        linked='linked/'+standalone
-        pieces=[standalone+'_part0',standalone+'_part1']
-        options=psvn.native_object_options(dict(common,module='x'),[standalone,linked,*pieces,'load','gxp'])
-        self.assertEqual(options[standalone],dict(common,flags=['/MD','/O2','/fp:strict']))
-        for unit in [linked,*pieces,'load','gxp']:
-            self.assertEqual(options[unit],common)
-        options=psvn.native_object_options(common,[linked,linked+'_part0',standalone])
-        self.assertIn('/O2',options[linked]['flags'])
-        self.assertEqual(options[standalone],common)
-        self.assertEqual(common['flags'],['/MD','/Od','/fp:strict'])
+        identity=dict(common,native_header_sha256='c',module='x')
+        native=lambda level:dict(common,headers_sha256='c',flags=['/MD',level,'/fp:strict'])
+        split,small='native_81000000','linked/native_81000000'
+        pieces=[split+'_part0',split+'_part1']
+        options=psvn.native_object_options(identity,[split,small,*pieces,'load','linked/load','gxp_blocked','gxp0'])
+        self.assertEqual(options[split],native('/O2'))
+        for unit in [small,*pieces]:self.assertEqual(options[unit],native('/clang:-O1'))
+        for unit in ['load','linked/load','gxp_blocked']:self.assertEqual(options[unit],common)
+        self.assertEqual(options['gxp0'],dict(common,flags=['/MD','/O2','/fp:strict']))
+        self.assertEqual(psvn.native_object_options(identity,[small,small+'_part0'])[small],native('/O2'))
+        changed=psvn.native_object_options(dict(identity,headers_sha256='d'),[split,'load'])
+        self.assertEqual(changed[split]['headers_sha256'],'c');self.assertEqual(changed['load']['headers_sha256'],'d')
+
+    def test_additional_entries_name_one_process_image(self):
+        def modules(address):return [(b'',dict(segments=[dict(flags=5,address=address,filesz=0x100),dict(flags=6,address=address+0x1000,filesz=0x100)]))]
+        images=[modules(0x81000000),modules(0x81002000)]
+        entries=[psvn.process_entry(v) for v in ('0x81000005','1:0x81002008','1:0x81002003','1:0x81002003')]
+        self.assertEqual(psvn.additional_entries(entries,images),[[0x81000005],[0x81002003,0x81002008]])
+        self.assertEqual(psvn.additional_entries([],images),[[],[]])
+        for value in ('2:0x81000005','1:0x81000005','0x81002003','0x81000006','0x81001001','0x81000101'):
+            with self.assertRaises(psvn.ContentError):psvn.additional_entries([psvn.process_entry(value)],images)
+        for value in ('0:0x81000005',':0x81000005','a:0x81000005','1:','-1:1'):
+            with self.assertRaises(ValueError):psvn.process_entry(value)
+
+    def test_linked_module_names_one_process_and_guest_path(self):
+        self.assertEqual(psvn.linked_module('2:vs0:sys/external/one.suprx'),(2,'vs0:sys/external/one.suprx'))
+        for value in ('vs0:sys/external/one.suprx','0:vs0:sys/one.suprx','1:vs0:../one.suprx','1:ux0:sys/one.suprx','1:vs0:sys/one.self'):
+            with self.assertRaises(ValueError):psvn.linked_module(value)
 
     def test_streams_all_bytes_and_rejects_changed_tail(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -105,13 +122,36 @@ class BundleChecks(unittest.TestCase):
                 entries=[dict(path=relative,elf_sha256=digest(elf),original_sha256=digest(original)),
                          dict(path='vs0/system/provider.suprx',elf_sha256=digest(provider))]
                 inventory.write_text(json.dumps(dict(source=str(root),pup_sha256='ab'*32,modules=entries)))
-            def select(value=path,main='cd'*32):
-                return psvn.linked_firmware_image(inventory,value,dict(profile='PCH-1000',sha256=main))[0]
+            def select(value=path,main='cd'*32,supplied=()):
+                return psvn.linked_firmware_image(inventory,value,dict(profile='PCH-1000',sha256=main),supplied)[0]
             record()
             first=select()
             self.assertEqual(first['path'],path)
             self.assertEqual(first['dependencies'][0]['sha256'],digest(provider))
             self.assertEqual(first,select())
+            # The same image under a second path is linked once, by its first path.
+            manifest=json.loads(inventory.read_bytes());original_manifest=inventory.read_bytes()
+            copy=elf.parent/'second.suprx.elf';copy.write_bytes(provider.read_bytes())
+            manifest['modules'].append(dict(path='vs0/system/second.suprx',elf_sha256=digest(copy)))
+            inventory.write_text(json.dumps(manifest))
+            self.assertEqual(select()['dependencies'],first['dependencies'])
+            # Of different images with the same exports, the one whose path the importer names is linked.
+            copy.write_bytes(copy.read_bytes().replace(b'module',b'edited'))
+            manifest['modules'][-1]['elf_sha256']=digest(copy);inventory.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(psvn.ContentError,'duplicate provider'):select()
+            plain=elf.read_bytes();name=b'vs0:system/second.suprx\0'
+            elf.write_bytes(plain[:128+300]+name+plain[128+300+len(name):])
+            manifest['modules'][0]['elf_sha256']=digest(elf);inventory.write_text(json.dumps(manifest))
+            self.assertEqual([d['firmware_path'] for d in select()['dependencies']],['vs0:system/second.suprx'])
+            elf.write_bytes(plain);copy.unlink();inventory.write_bytes(original_manifest)
+            # A module loaded by system module ID is named explicitly and does not move the closure's images.
+            loaded=elf.parent/'loaded.suprx.elf';loaded.write_bytes(module(0x456,5));manifest=json.loads(original_manifest)
+            manifest['modules'].append(dict(path='vs0/system/loaded.suprx',elf_sha256=digest(loaded)));inventory.write_text(json.dumps(manifest))
+            supplied=select(supplied=['vs0:system/loaded.suprx'])['dependencies']
+            self.assertEqual(supplied[0]['relocated_sha256'],first['dependencies'][0]['relocated_sha256'])
+            self.assertEqual([d['firmware_path'] for d in supplied],['vs0:system/provider.suprx','vs0:system/loaded.suprx'])
+            with self.assertRaisesRegex(psvn.ContentError,'missing from the firmware inventory'):select(supplied=['vs0:system/absent.suprx'])
+            loaded.unlink();inventory.write_bytes(original_manifest)
             self.assertIsNone(psvn.linked_application_sfo(inventory,first))
             sfo=original.parent/'sce_sys/param.sfo';sfo.parent.mkdir()
             keys=b'TITLE_ID\0CATEGORY\0ATTRIBUTE\0'
@@ -166,6 +206,7 @@ class BundleChecks(unittest.TestCase):
     def test_image_symbols_and_private_loader(self):
         def image(digit):
             return [(b'ABCD',dict(sha256=digit*64,entry=0x81000001,imports=[],
+                     exports=[dict(library=0,symbols=[dict(nid=0x79f8e492,address=0x81000003,kind='function')])],
                      segments=[dict(address=0x81000000,flags=5,offset=0,size=4,filesz=4)]))]
         root=psvn.image_symbols(image('a'),primary=True)
         child=psvn.image_symbols(image('b'),primary=False)
@@ -176,6 +217,7 @@ class BundleChecks(unittest.TestCase):
         generated='\n'.join(psvn.process_loader(image('b'),{},[],None,{},{},*child))
         self.assertIn('void '+child[0]+'(Machine&m)',generated)
         self.assertIn('.execute='+child[1][0]+';',generated)
+        self.assertIn(f'm.modules.back().stop={0x81000003}u;',generated)
         self.assertNotIn('m.gxm',generated)
         self.assertNotIn('main(',generated)
         modules=image('a')+image('b')+image('c')
@@ -186,6 +228,10 @@ class BundleChecks(unittest.TestCase):
         code=ordered()
         self.assertLess(code.index('register_module_path(m,2u'),code.index('register_module_path(m,1u'))
         self.assertLess(code.index('.execute=b;'),code.index('.execute=c;'))
+        # The libc of a package takes the place of the firmware row.
+        modules[2][1]['firmware_path']='app0:sce_module/libc.suprx'
+        code=ordered()
+        self.assertLess(code.index('register_module_path(m,1u'),code.index('register_module_path(m,2u'))
         modules[2][1]['firmware_path']='os0:us/other.suprx'
         with self.assertRaisesRegex(psvn.ContentError,'unknown linked preload'):ordered()
         with self.assertRaises(psvn.ContentError):
@@ -254,24 +300,23 @@ class BundleChecks(unittest.TestCase):
         stops = {
             'undefined internal register i0.x': [vmad((out, 0), (sa, 0), 0b0011)],
             'predicate 1': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, p=1)],
-            'repeat count 2': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, t=1)],
+            r'out\[4\] exceeds': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, t=1)],
             'VMAD3 writes to W': [load, vmad((temp, 61), (sa, 0), 0b1000, gpi1=0, o=0)],
             'undefined VMAD3 swizzle': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, o=0, swizzle0=11, z=1)],
             'Z/W of a unified-store': [load, vmad((out, 0), (sa, 0), 0b0111, gpi1=0)],
             r'sa\[8\] exceeds': [load, vmad((out, 0), (sa, 4), 0b0011, gpi1=0)],
             'special source bank': [load, vmad((out, 0), (1, 2), 0b0011, gpi1=0, r=1)],
             'unwritten output register o2': [vpck(6, 6, (out, 0), (out, 1), (out, 1), 0b0001, (0, 0, 0, 0))],
-            'one repeated source': [vpck(6, 6, (temp, 124), (pa, 0), (pa, 0), 0b0111, (0, 1, 2, 0))],
             'F16 internal-register': [vpck(6, 5, (temp, 124), (pa, 0), (pa, 1), 0b0011, (0, 1, 0, 0))],
             'U8 to F32': [vpck(0, 6, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0))],
             'VPCK scale': [vpck(6, 5, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0), h=1)],
-            'VDP clip plane': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0) & ~(1 << 53) | 1 << 54],
+            'VDP clip plane': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0) & ~(1 << 53) | 1 << 34],
             'leading single phase': [PHASE],
         }
         for reason, words in stops.items():
             with self.subTest(reason=reason), self.assertRaisesRegex(usse.ShaderError, reason):
                 lower(*words)
-        with self.assertRaisesRegex(usse.ShaderError, 'flags: discard, buffer store'):
+        with self.assertRaisesRegex(usse.ShaderError, 'flags: buffer store'):
             lower(flags=0x190000 | 8 | 0x4000)
         # NOPs lower to nothing; PA-only programs without a default buffer drop SA space.
         program = fixture(0x1001, 4, 2, 0, [PHASE, NOP, vpck(6, 5, (pa, 0), (pa, 0), (pa, 1), 0b1111, (0, 1, 2, 3))])
@@ -279,6 +324,9 @@ class BundleChecks(unittest.TestCase):
         registers, lines = usse.primary_program(program)
         self.assertEqual(registers, (4, 0, 0, 0))
         self.assertEqual(lines[-3:], ['        pa[0]=v0|(v1<<16);', '        pa[1]=v2|(v3<<16);', '    }'])
+        # One pair named by both sources is not four contiguous registers: selector 3 is its Y.
+        lines = lower(vpck(6, 6, (out, 0), (pa, 0), (pa, 0), 0b0011, (0, 3, 0, 0)))
+        self.assertIn('        const uint32_t v1=psvn::usse_move_f32(pa[1]);', lines)
         # Mask bit 1 alone writes the high half and keeps the low half.
         lines = lower(vpck(6, 5, (pa, 1), (pa, 0), (pa, 1), 0b0010, (0, 1, 0, 0)))
         self.assertIn('        pa[1]=(pa[1]&0xffffu)|(v0<<16);', lines)
@@ -327,6 +375,16 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('usse_move_f32(0x3f800000u)', code)
         with self.assertRaisesRegex(usse.ShaderError, 'special source bank'):
             lower(vnmad(True, (1, 0), (1, 1), (2, 0), 3, op=1, swizzle1=2, b=1))
+        for number, words in {22: ('40490fdb', '3fc90fdb'), 24: ('40c90fdb', '41490fdb'), 29: ('39888889', '3b2aaaab')}.items():
+            code = '\n'.join(lower(vnmad(True, (1, 0), (1, number), (2, 0), 3, op=1, b=1)))
+            for word in words:
+                self.assertIn(f'usse_move_f32(0x{word}u)', code)
+        # VTST bit 54 is NOSCHED: the same program with it set lowers to the same lines.
+        program = bytearray(controlled())
+        at = next(i for i in range(0xc0, len(program) - 7, 8) if struct.unpack_from('<Q', program, i)[0] >> 59 == 9)
+        expected = usse.primary_program(bytes(program))
+        struct.pack_into('<Q', program, at, struct.unpack_from('<Q', program, at)[0] | 1 << 54)
+        self.assertEqual(usse.primary_program(bytes(program)), expected)
         nmad = {
             'V16DSX is not implemented': vnmad(False, (2, 0), (3, 0), (2, 0), 0b1111, op=3),
             'V32DSY is not implemented': vnmad(True, (1, 0), (2, 0), (3, 0), 0b0001, op=4),
@@ -383,8 +441,8 @@ class BundleChecks(unittest.TestCase):
         parent = [module_image('shell', shared)]
         child = [module_image('app', unique), module_image('common', shared)]
         child[1][1]['segments'][0]['address'] = 0x82000000
-        self.assertEqual([x[0] for x in psvn.shader_inventory(parent, None)], [shared])
-        programs = list(psvn.shader_inventory(parent, ({}, child, {}, {}, {})))
+        self.assertEqual([x[0] for x in psvn.shader_inventory(parent, [])], [shared])
+        programs = list(psvn.shader_inventory(parent, [({}, child, {}, {}, {})]))
         self.assertEqual([(name, record['address'], data) for data, record, name in programs],
                          [('shell', 0x81000000, shared), ('app', 0x81000000, unique)])
         with self.assertRaisesRegex(usse.ShaderError, 'undefined internal register'):
@@ -458,13 +516,27 @@ class BundleChecks(unittest.TestCase):
         put(0x81002488+8*1,'<IHH',0x81002900,2,1)   # public 1: liba, libb
         put(0x81002488+8*2,'<IHH',0x81002902,1,1)   # public 2: libc (record flag bit 2)
         put(0x81002488+8*3,'<IHH',0x81002901,1,0x5) # public 3: entry flag bit 2
+        put(0x81002488+8*4,'<IHH',0,0,1)            # public 4: no module to load
         put(0x81002848+8*8,'<IHH',0x81002903,1,0x42) # internal 8: libb
         header=bytearray(52+32);header[:7]=b'\x7fELF\x01\x01\x01';struct.pack_into('<IHHH',header,28,52,0,0,0);struct.pack_into('<H',header,44,1)
         struct.pack_into('<8I',header,52,1,len(header),0x81000000,0x81000000,len(image),len(image),5,0x10)
         table=psvn.sysmodule_table(bytes(header+image))
         self.assertEqual(table,{1:dict(flags=1,paths=['vs0:sys/external/libb.suprx','vs0:sys/external/liba.suprx']),
+                                4:dict(flags=1,paths=[]),
                                 0x80000008:dict(flags=0x42,paths=['vs0:sys/external/libb.suprx'])})
         with self.assertRaisesRegex(psvn.ContentError,'not ELF32'):psvn.sysmodule_table(b'own')
+
+    def test_module_information_keeps_the_original_record(self):
+        _,info=psvn.inspect(module(),inventory=True)
+        self.assertEqual(info['module_info']['name'],info['name'])
+        start,stop=0x81000101,0x81000201
+        metadata=dict(segments=[dict(address=0x81000000,size=0x300,filesz=0x200,flags=5)],
+                      module_info=dict(name='Own"Name',attribute=2,version=0x101,unwind=[1,2,3,4],tls=[5,6,7]),
+                      exports=[dict(library=0,symbols=[dict(nid=0x935cd196,address=start,kind='function'),dict(nid=0x79f8e492,address=stop,kind='function')]),
+                               dict(library=1,symbols=[dict(nid=0x913482a9,address=9,kind='function')])])
+        self.assertEqual(psvn.module_information(metadata),
+                         'm.modules.back().info=Module::Info{"Own\\"Name",2,257,'+f'{start}u,{stop}u,0u,'
+                         '{1u,2u,3u,4u},{5u,6u,7u},{{2164260864u,768u,512u,5u}}};')
 
     def root(self,imports=None):
         data=module(imports=imports);_,info=psvn.inspect(data)
@@ -522,6 +594,114 @@ class BundleChecks(unittest.TestCase):
             self.assertEqual(path.read_bytes(),original)
             path.write_bytes(module(0x123,3))
             with self.assertRaisesRegex(psvn.ContentError,'unresolved variable'):psvn.bundle(data,info,[path])
+            # A weak import (attribute bit 3) without a provider keeps its linked value.
+            weak=bytearray(data);struct.pack_into('<H',weak,128+196,8);_,info=psvn.inspect(bytes(weak),inventory=True)
+            info.update(sha256=hashlib.sha256(weak).hexdigest(),profile='PCH-1000')
+            self.assertTrue(info['variable_imports'][0]['weak'])
+            linked=psvn.u32(weak,128+400)
+            self.assertEqual(psvn.u32(psvn.bundle(bytes(weak),info,[path])[0][0][0],128+400),linked)
+            path.write_bytes(original)
+            self.assertEqual(psvn.u32(psvn.bundle(bytes(weak),info,[path])[0][0][0],128+400),0x82000190)
+
+    def test_application_modules_replace_the_firmware_preloads(self):
+        def classify(auth,libraries,mask=0,paths=('app0:sce_module/libc.suprx','app0:sce_module/libfios2.suprx','app0:sce_module/libult.suprx')):
+            image=bytearray(0x80);struct.pack_into('<I',image,0,0x34);struct.pack_into('<I',image,0x24,0x1040);struct.pack_into('<I',image,0x40,mask)
+            root=dict(name='game',auth_id=auth,import_libraries=[dict(library=l) for l in libraries],segments=[dict(address=0x1000,offset=0,filesz=0x80,size=0x80,flags=6)])
+            modules=[(bytes(image),root)]+[(b'',dict(name=p,application_path=p)) for p in paths]
+            self.assertEqual(psvn.module_lifecycles(modules,0x1000),(mask,{}))
+            return [m['lifecycle'] for _,m in modules[1:]]
+        game=0x210000101cc401f7
+        self.assertEqual(classify(game,[0xbe43bb07]),['preload','preload','open'])
+        self.assertEqual(classify(game,[0x3ad4d630]),['open','preload','open'])
+        self.assertEqual(classify(game,[]),['open']*3)
+        self.assertEqual(classify(game,[0xbe43bb07],0x10000),['open','preload','open'])
+        with self.assertRaisesRegex(psvn.ContentError,'not a game'):classify(0x2800000000000001,[0xbe43bb07])
+        with self.assertRaisesRegex(psvn.ContentError,'duplicated application module'):classify(game,[],paths=('app0:a','app0:a'))
+        self.assertEqual([psvn.game_program(v) for v in (None,game,0x2f00000000000001,0x2f00000000000002,0x2200000000000000)],[False,True,True,False,False])
+
+    def test_closure_of_an_application(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();records=[]
+            def add(path,data):
+                elf=root/(path+'.elf');elf.parent.mkdir(parents=True,exist_ok=True);elf.write_bytes(data);records.append(dict(path=path,elf_sha256=hashlib.sha256(data).hexdigest()))
+                return elf
+            firmware_libc=add('vs0/sys/external/libc.suprx',module(0x55,1));other=add('vs0/sys/external/other.suprx',module(0x66,1)+b'x')
+            (root/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=records)),encoding='utf-8')
+            own=root/'own.elf';own.write_bytes(module(0x55,1)+b'own')
+            info=lambda imports:dict(source=str(root/'eboot.elf'),sha256='00'*32,imports=imports,variable_imports=[]);(root/'eboot.elf').write_bytes(b'eboot')
+            closure=lambda imports,paths,application:psvn.firmware_closure(info(imports),paths,root/'inventory.json',application)
+            application={own:'app0:sce_module/libc.suprx'};libc,weak=dict(library=0x55,nid=1),dict(library=0x66,nid=1,weak=True)
+            # The packaged libc replaces the firmware one; another module does not.
+            self.assertEqual(closure([libc],[own],application),[own])
+            self.assertEqual(closure([libc],[own],{own:'app0:sce_module/own.suprx'})[0],own)
+            self.assertNotIn(firmware_libc,closure([libc],[own],application))
+            # A weak import alone does not bring its provider in.
+            self.assertEqual(closure([weak],[own],application),[own])
+            self.assertEqual(closure([dict(library=0x66,nid=1)],[own],application),[own,other])
+
+    def test_linked_application_is_named_by_its_card_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();title=root/'app/TEST00001';(title/'sce_sys').mkdir(parents=True)
+            elf=root/'eboot.elf';elf.write_bytes(module(imports=(0x55,1)))
+            own=root/'own.elf';own.write_bytes(module(0x55,1))
+            loaded=root/'vs0/sys/external/loaded.suprx.elf';loaded.parent.mkdir(parents=True);loaded.write_bytes(module(0x66,1)+b'x')
+            inventory=root/'inventory.json'
+            inventory.write_text(json.dumps(dict(pup_sha256='ab'*32,modules=[dict(path='vs0/sys/external/loaded.suprx',elf_sha256=hashlib.sha256(loaded.read_bytes()).hexdigest())])),encoding='utf-8')
+            main=dict(elf=elf,auth_id=0x210000101cc401f7,capability=[0]*32,attribute=[0]*32,sha256='cd'*32)
+            converted={'eboot.bin':main,'sce_module/own.suprx':dict(elf=own),'sce_sys/about/right.suprx':dict(blocker='unused')}
+            record=dict(root=str(title),title_id='TEST00001',modules={'eboot.bin':'readable','sce_module/own.suprx':'readable','sce_sys/about/right.suprx':'encrypted'})
+            select=lambda supplied=():psvn.linked_application_image(inventory,title,dict(profile='PCH-1000'),supplied)[0]
+            with patch.object(psvn,'application_folder',return_value=(record,converted)):
+                image=select()
+                self.assertEqual(image['path'],'ux0:app/TEST00001/eboot.bin')
+                self.assertEqual([d['firmware_path'] for d in image['dependencies']],['app0:sce_module/own.suprx'])
+                self.assertEqual((image['process_metadata']['auth_id'],image['process_metadata']['self_sha256']),(main['auth_id'],'cd'*32))
+                self.assertEqual([d['firmware_path'] for d in select(['vs0:sys/external/loaded.suprx'])['dependencies']],
+                                 ['app0:sce_module/own.suprx','vs0:sys/external/loaded.suprx'])
+                record['modules']['sce_module/own.suprx']='encrypted file (PFS layer)'
+                with self.assertRaisesRegex(psvn.ContentError,'not fully decrypted'):select()
+
+    def test_application_brings_the_modules_it_loads_by_id(self):
+        # Own Thumb code: a BLX to the ARM import stub after `movs r0,#1`, a BL to it after `movs r0,#4`, and a branch elsewhere.
+        base,stub=0x81000000,0x81000100;code=bytearray(0x110)
+        def branch(at,target,link):
+            offset=target-((at+4)&~3 if not link else at+4);struct.pack_into('<HH',code,at-base,0xf000|offset>>12&0x3ff,(0xf800 if link else 0xe800)|offset>>1&0x7ff)
+        struct.pack_into('<HH',code,0,0x2001,0xbf00);branch(base+4,stub,False)
+        struct.pack_into('<H',code,8,0x2004);branch(base+10,stub,True)
+        struct.pack_into('<H',code,14,0x2009);branch(base+16,stub-0x40,True)
+        load=dict(library=0x03fcf19d,nid=0x79a0160a,address=stub)
+        info=dict(imports=[load],variable_imports=[],segments=[dict(address=base,offset=0,filesz=len(code),flags=5)])
+        self.assertEqual(psvn.requested_system_modules(bytes(code),info),{1,4})
+        self.assertEqual(psvn.requested_system_modules(bytes(code),dict(info,imports=[dict(load,nid=5)])),set())
+        # An internal ID is `movs r2,#0x12` completed by `movt r2,#0x8000`, in an image that imports an internal loader.
+        internal=bytearray(code);struct.pack_into('<HHHH',internal,0x40,0x2212,0xbf00,0xf2c8,0x0200)
+        self.assertEqual(psvn.requested_system_modules(bytes(internal),dict(info,imports=[load,dict(load,nid=0xc3c26339,address=stub+16)])),{1,4,0x80000012})
+        self.assertEqual(psvn.requested_system_modules(bytes(internal),info),{1,4})
+        self.assertEqual(psvn.requested_dialogs(dict(imports=[dict(library=0xe537816c,nid=0x755ff270),dict(library=1,nid=0x1e7043bf)])),
+                         ['vs0:sys/external/libcdlg_msg.suprx'])
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();records=[]
+            for name,library in (('a',0x55),('b',0x66),('c',0x77)):
+                elf=root/f'vs0/sys/external/{name}.suprx.elf';elf.parent.mkdir(parents=True,exist_ok=True);elf.write_bytes(module(library,1))
+                records.append(dict(path=f'vs0/sys/external/{name}.suprx',elf_sha256='00'))
+            (root/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=records)),encoding='utf-8')
+            (root/'eboot.elf').write_bytes(code);info.update(source=str(root/'eboot.elf'),sha256='00'*32)
+            path='vs0:sys/external/{}.suprx'.format
+            table={1:dict(flags=1,paths=[path('a'),path('b')]),2:dict(flags=1,paths=[path('c')]),4:dict(flags=1,paths=[])}
+            with patch.object(psvn,'firmware_system_modules',return_value=table):
+                added=psvn.firmware_closure(info,[],root/'inventory.json',{root/'own.elf':'app0:own.suprx'})
+            # Every module of a requested list joins, imported or not; the other list stays out.
+            self.assertEqual([p.name for p in added],['a.suprx.elf','b.suprx.elf'])
+
+    def test_main_module_tls_template_is_registered_by_the_loader(self):
+        main=dict(sha256='ab'*32,entry=0x1001,exports=[],imports=[],segments=[dict(program_header=0,address=0x1000,offset=0,filesz=64,size=64,flags=5)],
+                  tls=dict(segment=0,address=32,filesz=4,size=8))
+        emit=lambda:psvn.process_loader([(bytes(64),main)],{},None,None,{},{},'load',['module0'])
+        self.assertIn('initialize_process_tls(m,4128u,4u,8u);','\n'.join(emit()))
+        main['tls']=dict(segment=0,address=62,filesz=4,size=8)
+        with self.assertRaisesRegex(psvn.ContentError,'TLS template'):emit()
+        main['tls']=dict(segment=0,address=0,filesz=0,size=0)
+        self.assertNotIn('initialize_process_tls','\n'.join(emit()))
 
 
     def test_module_lifecycle_follows_inventory_paths_and_preload_inhibit(self):

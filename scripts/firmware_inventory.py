@@ -22,6 +22,11 @@ WHEELS = {
 }
 
 
+def converted(path):
+    """Modules, and the main executable of an application, which carries no SELF suffix."""
+    return path.suffix.lower() in ('.self', '.suprx', '.skprx') or path.name.lower() == 'eboot.bin'
+
+
 def digest(path):
     with path.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
@@ -59,8 +64,9 @@ def optional_auth_info(data):
     return result
 
 
-def process_auth_info(data,tools):
-    """Decrypt only offline, using the same immutable tools as module inventory."""
+def process_auth_info(data,tools,license_key=None):
+    """Decrypt only offline, using the same immutable tools as module inventory.
+    An application SELF also needs the key of its installed licence."""
     packages=verify_tools(tools);sys.path.insert(0,str(packages))
     from sceutils import keys
     from sceutils.scetypes import SceHeader,SelfType,KeyType,MetadataInfo,MetadataHeader
@@ -68,12 +74,16 @@ def process_auth_info(data,tools):
     keys.use_keys('keys_external.py')
     psvn.self_auth_id(data);header=SceHeader.unpack(io.BytesIO(data))
     app=psvn.u64(data,0x38);version=psvn.u64(data,app+16);kind=SelfType(psvn.u32(data,app+12))
-    if kind==SelfType.APP:raise psvn.ContentError('application NPDRM capability preparation is not implemented')
+    if (kind==SelfType.APP)!=(license_key is not None):raise psvn.ContentError('only an application SELF takes a licence key')
     if not 0<header.header_length<=1024*1024:raise psvn.ContentError('SELF metadata exceeds header budget')
     encrypted=psvn.span(data,header.metadata_offset+48,header.header_length-header.metadata_offset-48)
     if len(encrypted)<96 or len(encrypted)%16:raise psvn.ContentError('invalid encrypted SELF metadata size')
     key,iv=keys.SCE_KEYS.get(KeyType.METADATA,header.sce_type,version,header.key_revision,kind)
-    info=MetadataInfo.unpack(AES.new(key,AES.MODE_CBC,iv).decrypt(encrypted[:64]))
+    first=encrypted[:64]
+    if license_key is not None:
+        npdrm,vector=keys.SCE_KEYS.get(KeyType.NPDRM,header.sce_type,version,int(header.key_revision>=2),kind)
+        first=AES.new(AES.new(npdrm,AES.MODE_CBC,vector).decrypt(license_key),AES.MODE_CBC,vector).decrypt(first)
+    info=MetadataInfo.unpack(AES.new(key,AES.MODE_CBC,iv).decrypt(first))
     decoded=AES.new(info.key,AES.MODE_CBC,info.iv).decrypt(encrypted[64:])
     metadata=MetadataHeader.unpack(psvn.span(decoded,0,32))
     if metadata.section_count>32 or metadata.key_count>1024:raise psvn.ContentError('SELF metadata table exceeds budget')
@@ -148,7 +158,7 @@ def main():
             continue
         relative = path.relative_to(source)
         record['files'].append(dict(path=relative.as_posix(), sha256=digest(path), size=path.stat().st_size))
-        if path.suffix.lower() not in ('.self', '.suprx', '.skprx'):
+        if not converted(path):
             continue
         out = target / (relative.as_posix() + '.elf')
         out.parent.mkdir(parents=True, exist_ok=True)

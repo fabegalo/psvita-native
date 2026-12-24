@@ -71,6 +71,16 @@ Track ARM/Thumb mode at each entry/transfer, IT state, condition flags, architec
 PC values, VFP/NEON registers/FPSCR, alignment/faults, atomics and memory barriers.
 Unsupported instructions are errors. Host C/C++ shifts, aliasing, overflow and FP
 defaults cannot silently substitute for guest semantics. No global fast-math.
+Shifted operands follow ARM ARM A8.4.3: a zero LSR or ASR field means 32, a zero ROR
+field means RRX, and logical flag-setting forms take C from the shifter or from a
+rotated immediate.
+
+Translated units include only `include/psvn/native.hpp`. Their loads and stores go
+through per-page host pointers that `Machine::ptr` fills; `Machine::unmap` is the only
+way to drop a mapping and clears them. Stores leave that path while any thread holds an
+exclusive monitor. The end of a scheduling slice can fall between any two instructions.
+The guest page cache of translated code belongs to its address space and survives process switches; unmapping drops it.
+A stop inside a block reports the instruction count of the block's entry, with the exact PC.
 
 Resolve functions, variables and TLS by library/module identity, NID, firmware
 revision and provider provenance, with explicit HLE/original bindings. Preserve
@@ -194,8 +204,12 @@ substantially greater preparation and compilation cost.
 Discovery runs only during offline preparation. An unprepared indirect entry or
 mode still stops explicitly with module identity/address for later preparation;
 there is no runtime decoder, compiler, interpreter/JIT fallback or automatic
-continuation. Repeatable `prepare --entry <PC>` adds an exact address/mode to a
-separate artifact variant. Discovery follows direct branches, supported PC-relative
+continuation. Repeatable `prepare --entry [N:]<PC>` adds an exact address/mode to a
+separate artifact variant, in the main process or in the Nth linked process
+(the `--firmware-process` images, then the `--linked-application` ones).
+Hand-written ARM code may have no EHABI row of its own. An explicit ARM entry there is
+followed as ARM up to the next indexed function. `--linked-module N:vs0:PATH` adds a
+module that the Nth process loads by system module ID or path. Discovery follows direct branches, supported PC-relative
 tables/literals, reached relocation references and exact original function bindings
 across modules until entry sets converge. Reached pointer runs prepare initializer
 arrays and version-prefixed callback tables, including pointers across modules.
@@ -227,8 +241,13 @@ required callbacks and one optional callback. They require a full zero record
 at the end. Every nonzero callback must have one relocation to
 an exact [EHABI function start](https://github.com/ARM-software/abi-aa/blob/main/ehabi32/ehabi32.rst#the-binary-searched-index-table)
 in the same image, with the [Thumb bit](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst#symbol-values)
-set. In the tagged array, a zero tag ends the walk immediately. Other layouts can
-still require explicit entry additions.
+set. In the tagged array, a zero tag ends the walk immediately. Read-only 16-byte
+rows of one increasing flag bit and three callbacks follow the same rule, as do
+writable rows of a parameter name, a length and its writer. Both end
+before the first unrelocated row. Other layouts of a library can
+still require explicit entry additions. The main image of a process also prepares every
+relocated data pointer to the exact start of one of its indexed functions, such as the
+callbacks of a game's script command table.
 Unreferenced public exports are not
 unconditionally translated. Coverage can require further offline preparation. CPU, memory,
 kernel, GPU and synchronization remain in the same shared runtime. No per-title
@@ -256,11 +275,12 @@ until an original request starts them. Start arguments are copied to the guest
 initializer stack; the caller waits for its actual return. Successful repeated
 loads retain references without rerunning initialization. Unknown providers,
 concurrent starts, unsupported flags and failed/nonresident returns stop. This
-does not implement filesystem loading, unload or generation replacement.
+does not implement filesystem loading or generation replacement.
 Original SceShell executed its 24-byte Paf load request through this path. Paf
 completed its original initializer with status zero and the waiting caller resumed.
 Subsequent original execution reached power/RTC startup services and printed the
-original SceShell build identification. No LiveArea pixels have been produced.
+original SceShell build identification. Later progress is in
+[compatibility](compatibility.md).
 
 ### D9 — explicit console startup context
 
@@ -464,9 +484,12 @@ Impact: one console clock shared by every process, by direct launch and by
 LiveArea launch. Alarms, save timestamps and time-gated behavior use it.
 
 Implementation: `psvn.py run` keeps `.local/consoles/pch-1000/clock.txt`
-(`psvn-clock 1 <offset microseconds>`). It is created at 0 and never overwritten.
+(`psvn-clock 2 <offset microseconds> <start tick>`), created at offset 0; only the original clock setter
+(`_vshRtcSetCurrentTick`, through the session's `clock-change.txt`) moves the offset.
 The session receives host UTC plus that offset, or the `--clock-start` tick, as
-its RTC base tick. `_sceRtcGetCurrentClockLocalTime` returns the base tick plus
+its RTC base tick. The start tick is the host UTC at which the console's Syscon RTC counter began; a
+version 1 store starts it at its first run. `sceRtcGetAccumulativeTime` (0x81002490) returns that counter,
+which setting the date does not change (0 at the start of a pinned session). `_sceRtcGetCurrentClockLocalTime` returns the base tick plus
 session microseconds plus the time-zone and DST minutes as a SceDateTime. The
 audit corrects the proposal: RTC 3.74 does not read the registry itself. Only
 VshBridge imports `ksceRtcSetConf`, so the original VSH applies the time zone and
@@ -477,7 +500,10 @@ The network tick is never valid. Module start (0x81001562) clears the
 network and debug-network flags, and only the VshBridge setters, which are not
 implemented, set them. `_sceRtcGetCurrentNetworkTick` therefore follows
 0x81001be0 as unsynchronised: it writes the 1980-01-01 tick and returns 0x80251002,
-or 0x80251001 for a null output. The other RTC setters and getters still stop.
+or 0x80251001 for a null output. The secure clock is unset in the same way (flag +0x50): its
+tick, alarm and alarm-tick services return 0x80251002, and only its callback slot is live.
+`_vshRtcSetAlarmTick` arms the Syscon alarm in mode 1 and notifies the registered callback when
+the counter reaches it. The network and secure clock setters still stop.
 
 ### D12 — console IdStorage
 
@@ -516,7 +542,9 @@ On 2026-12-12 the maintainer also explicitly declared optional leaves 0x118 and
 missing-leaf branches without physical dumps or manufactured calibration data.
 On 2026-12-19 the maintainer declared leaf 0x112 absent for a single fresh PCH-1000
 UC2 test profile only. This permits the original UsbMtp lookup-error branch in that
-profile. All other profiles still require their own D12 declaration or verified leaf.
+profile. On 2026-12-22 the maintainer extended that declaration to the two local
+LiveArea profiles, `pch-1000-livearea` and `pch-1000-first-boot`. All other profiles
+still require their own D12 declaration or verified leaf.
 
 ### D13 — console removable-media slots
 
@@ -564,15 +592,20 @@ so they stop. IoFileMgr 0x810021d9 limits the device name to 0x400 bytes
 0x80010013 for an argument over 0x14 bytes and 0x80010030 for a command outside
 1–8.
 
-Implementation: `_sceIoDevctl` implements only `sdstor0:` command 3 on
-`xmc-lp-act-entire`, and the activation flags are shared kernel state.
+Implementation: on `sdstor0:`, `_sceIoDevctl` implements only command 3 on
+`xmc-lp-act-entire`, and the activation flags are shared kernel state. For a device
+of an empty slot or absent partition the mount lookup at 0x81007770 fails first:
+any command returns 0x80010013 and copies nothing out.
 `psvn.py run --media` (default `.local/consoles/pch-1000/media/`) reads
 `slots.txt`. Its first line is `psvn-media-slots 1`, and each further line is
 `<gcd|mcd|usd> empty`. The PCH-1000 declaration holds `mcd empty` and `gcd empty`.
 On a handheld, IoFileMgr backs `ux0:` with `sdstor0:xmc-lp-ign-userext`
 (0x81018da8, chosen by `ksceSysrootUseExternalStorage`) and `gro0:` with
-`sdstor0:gcd-lp-ign-gamero` (0x8101de1c). With the slot declared empty neither is
-mounted, so `sceIoGetstat` copies out a zeroed 0x58-byte stat and returns the
+`sdstor0:gcd-lp-ign-gamero` (0x8101de1c); `grw0:` is the card's `gamerw` partition.
+Bit 0 of Syscon NVS byte 0x486 makes the same choice for AppMgr's cloud data ID. No NVS dump
+exists, so the bit is deduced: SceShell sets it when `ux0:` moves to the card (0x811c8e92), and a console with
+neither internal-memory-card hardware nor `userext` (D14) has only the card.
+With the slot declared empty none is mounted, so `sceIoGetstat` copies out a zeroed 0x58-byte stat and returns the
 mount walk's 0x80010013 (0x81004a30). A slot not declared empty stops.
 
 ### D14 — console internal-storage partition map
@@ -614,7 +647,8 @@ name, its partition lookup (0x8100142c) returns nothing and the lookup vop
 Implementation: `psvn.py run --emmc` (default `.local/consoles/pch-1000/emmc/`)
 reads `partitions.txt`. Its first line is `psvn-emmc-partitions 1`, and each
 further line is `<partition> absent` for one of the 14 SdStor 3.74 partition
-names. Opening `sdstor0:int-lp-ign-<partition>` returns 0x80010013 for a declared
+names. `ud0:` is the `updater` partition (D37); a console that declares it absent
+has no `ud0:` mount. Opening `sdstor0:int-lp-ign-<partition>` returns 0x80010013 for a declared
 partition. Any other partition, or a console with no map, stops.
 
 ### D15 — AppMgr application table (approved 2026-12-12)
@@ -637,7 +671,9 @@ shell in the shared runtime. The AppMgr 3.74 audit (export 0x8103566d, core
   0x81008628). Then it runs the foreground update (0x81008198), which calls
   `ksceDisplaySetOwner` and `ksceAudioOutSetAdoptMode`. With the sole shell,
   both display destinations adopt the shell PID; audio adopt mode becomes 1.
-  The foreground snapshot is `[shell PID, -1, -1, -1, 0, -1, 0]`.
+  The foreground snapshot is `[shell PID, -1, -1, shell PID, 0, -1, 0]`. The last
+  fields follow `sceAppMgrSetSystemImposeState2` (0x81008850): state 1 moves touch
+  and controls from the application to the Shell, state 2 mutes the owner's keys.
 - It starts a kernel thread, `SceAppMgrShellWatchDog`, at priority 0x11 with a
   4 KiB stack. The thread wakes every 15 s. If the shell has not refreshed its
   timestamp (0x81009b18) for more than 30 s, outside development mode, it
@@ -677,6 +713,11 @@ reserves 16 bytes for the drive. IoFileMgr resolves the resulting path through
 the same PID's FIOS overlay and approved PFS drive before reading immutable
 assets. File descriptors and offsets remain owned by the opener.
 
+The BGM owner (0x81005ef8) is the active application with the highest port request, else
+the foreground application, else the Shell; a proxy title forwards its claim.
+MAIN and BGM ports are heard only for the processes that AppMgr adopts. The others output
+silence and keep their pacing.
+
 Alternatives: (a) run the original `appmgr.skprx` as kernel guest code (faithful
 by construction, but every kernel dependency would also run as guest code, which
 departs from the approved faithful-HLE kernel); (b) record only a "shell
@@ -699,9 +740,12 @@ mount-name buffer and copies it out whatever the result.
   (0x81019698), returning any error other than EEXIST before the PFS mount.
 - With the card slot declared empty (D13), `ux0:` is unmounted and the result is
   0x80010013.
+- Ids 0x65, 0x66 and 0x67 use `ur0:user/<account>/` plus `psnfriend`, `psnmsg`
+  and `near/data_sys`. They create missing directories like D39's work
+  directory and mount it the same way, with the name prefix `ad` and PFS mode
+  0x16.
 
-The PFS mount (kscePfsMount mode 0x16, NULL klicensee), the per-process Fios2
-overlay, the other ids and non-shell callers stop.
+Mounts of a present card's `ux0:`, the other ids and non-shell callers stop.
 
 ### D16 — Display/IFTU merge configuration (approved 2026-12-12)
 
@@ -726,8 +770,10 @@ vblank and preserves the last descriptor. Immediate flips stop.
 A single active plane supports mode 2, alpha 256, full-range RGB and optional
 inversion. Assigning an idle plane to a process leaves the visible plane
 unchanged. Full-range RGB is a compatibility choice pending panel calibration.
-Simultaneous active planes, other merge modes, additional color matrices
-and external output remain unverified.
+With both planes active and merge configuration {2, 256}, the overlay covers the base.
+An all-zero overlay pixel, with which the Shell clears its plane to reveal the application,
+shows the base. Any other translucent pixel or another size stops. Other merge modes, additional color matrices and external output
+remain unverified.
 Ctrl's original null
 remapping reset clears its enable state; non-null maps still stop.
 
@@ -785,8 +831,13 @@ For a no-option Path4 system launch the app supplies its own metadata.
 AppMgr 3.74 at 0x81001ebe derives the display flags from ATTRIBUTE bits
 29 and 30. ProcessMgr writes those flags and the launch name at +0x408 and
 +0x4c0. Sysroot reads the latter through ProcessMgr 0x81000aac. Display
-0x810040bc compares seven retail identifiers. Only verified system titles
-outside that namespace use the flags directly.
+0x810040bc compares seven retail identifiers and gives them flag 1; every
+other title uses the flags directly.
+
+A direct entry of an installed application takes its title ID, category and
+display flags from the PARAM.SFO bound at preparation, as a Shell launch does.
+Its AppMgr record uses slot 1, because the Shell owns slot 0. The slot and the
+main module path `ux0:app/<title>/eboot.bin` are inferred for this context.
 
 ### D19 — Read-only system assets (approved 2026-12-13)
 
@@ -823,6 +874,9 @@ with any combination of PHYCONT 0x200000 and alignment flag 0x4. Other attribute
   and base as without an option. Neither attribute publishes a name.
 - SceShell allocates its SceScreenShotBuffer (0x0c208060, 0x1fe000 bytes) this
   way.
+- USER_MAIN_PHYCONT_NC_RW blocks (0x0d808060) of a full-game process take whole
+  MiB (0x81007530) from the 26 MiB physical partition of ProcessMgr 0x81008130.
+  Block options, other processes and exhaustion stop.
 - Main-memory blocks are virtually aligned as by 0x8100b9a4, without an
   alignment option: the largest power of two not above the size, between 4 KiB
   and 1 MiB.
@@ -859,7 +913,10 @@ The initial system-owner path covers creation, info, deletion and the update
 begin/end pair. Begin stores the 0x40-byte render info that info then reports.
 Its handoff count matches opened client entries against the rendering list;
 with no opened clients it is 0, so End signals nothing.
-Client opens, per-process handoffs and client begin/end remain explicit gaps.
+A client opens the slot by index, maps the same backing and takes its turn with its
+own begin and end (AppMgr 3.74 0x81036fd8, 0x81037528, 0x81037938). The owner's
+UpdateProcess hands the turn to the next process of the rendering list (0x810381b8).
+Closing the client, or ending its process, drops the mapping and returns a held turn.
 
 ### D24 — Read-only touch panel queries (approved 2026-12-13)
 
@@ -874,12 +931,20 @@ other models remain unverified.
 
 Selective SceTouch HLE keeps regions and sampling in the shared kernel process
 state. Only real host input may supply contacts through the host adapter.
-The default full active area can be enabled and disabled. Each process has
+Each panel has eight regions per process. Region zero is the full area. A process
+may set, clear, activate and flag the others (0x81002f10, 0x8100302c, 0x810030f0,
+0x81003198). A new contact goes to the first process, in AppMgr's order, with an
+active region around the point, highest region first. The order is the Shell and then
+the foreground application (0x810082dc). The region keeps the contact until it is
+lifted. A system program that raises its own privilege (0x81003568) also receives
+contacts of other owners, except those of regions that hide them. Each process has
 independent front and rear sampling bits. Setting a bit returns its previous
 value. PeekRegion copies the newest samples from 64-entry per-process rings
-through the shared kernel record buffer without consuming them. Only host
-panel frames may advance a ring, so without them records stay zeroed.
-Custom regions, report filtering, Read and frame timing remain unverified.
+through the shared kernel record buffer without consuming them. The panel is
+sampled once per vblank for every process, whichever one is running. ScePaf drops a
+contact when its newest sample is 200 ms or more after the previous one, so a frame
+slower than that ends a drag.
+The Read variants, multiple contacts and frame timing remain unverified.
 
 ### D26 — AppMgr Shell events (approved 2026-12-14)
 
@@ -927,6 +992,20 @@ upper bounds of 34%, 54%, 69% and 100%. This deterministic choice does
 not identify a physical Syscon revision. Controller-supplied level pairs,
 host telemetry and physical power transitions remain unsupported.
 
+The PS button reaches programs only as power notifications, as in ScePower 3.74
+(0x81001c4c). Release within one second is 0x20000000, one second held is 0x10000000
+and PS with START is 0x04000000. Ctrl drops bit 0x10000 from every program's buffer
+(0x8100142c), and START is hidden from applications while PS is held (0x81000d6c).
+The Shell answers a press by suspending the foreground application (see
+"Application switching").
+
+Idle time runs on the guest clock for the suspend, dim and display-off slots. The
+registry's `/CONFIG/POWER_SAVING/suspend_interval` and the original AVConfig calls set
+the intervals: 195, 60 and 180 s by default, and 15 s each on the lock screen. Input and
+power ticks restart them. Expired dimming changes nothing. An expired display-off
+or suspend stops the session by name, because their transitions and resume are
+not implemented.
+
 ### D30 — Read-only vs0 resources (approved 2026-12-14)
 
 The D19 IoFileMgr service also owns process-scoped reads from installed
@@ -936,9 +1015,13 @@ own SQLite templates (for example `vsh/common/mms/db_template/friends.db`) into
 ur0. Windows snapshots the files at startup after
 `run --vs0 firmware/<revision>/vs0` verifies the whole set, sizes and hashes
 against the selected firmware inventory. Original Paf and Shell code must
-request and process the assets. SCE and ELF images are listed for getstat, but
-opening one stops: writes and executable loading through this mount remain
-unsupported.
+request and process the assets. SCE and ELF images are listed for getstat. SceShell
+reads the plain header of each system application's SELF when it rebuilds app.db
+(0x8103301c), so a SELF serves its header and stops at the first byte after it.
+Opening an ELF stops. Installed directories answer getstat too: the database
+recovery finds each application by its directory. The extraction keeps no
+directory allocation, so their size is 0. Opening one as a file or listing it
+stops. Writes and executable loading through this mount remain unsupported.
 
 ### D31 — VFS buffer-cache ioctls on system assets (approved 2026-12-14)
 
@@ -1002,8 +1085,8 @@ ModuleMgr 3.74 0x81007fa8/0x81008470:
 Exports are reachable from the load, as ModuleMgr links a library before its
 start, so they are not restricted until module_start returns. The module list
 runs newest first. Paths without a prepared original stop. So do nonzero flags,
-options, repeated opens of a loaded module, failed or nonresident starts, unload
-and TLS providers.
+options, repeated opens of a loaded module, failed or nonresident starts and TLS
+providers.
 
 `_sceKernelLoadModule` and `_sceKernelStartModule` split the same path into two
 calls (ModuleMgr 3.74 0x81007c78 and 0x81007cc8). LibKernel passes the load arguments
@@ -1046,6 +1129,17 @@ The rules come from 0x81000130 and 0x81000230:
   class 0x8000. A later list naming the same module adds a module reference.
 - Loading an ID that is already loaded adds only an ID reference.
 - The caller resumes after the last module_start returns.
+
+An unload (0x81000614) of an ID that is not loaded returns 0xc05a1001. The last ID
+reference releases the list from its first index to its last, the reverse of the load.
+A module without references runs module_stop on its own thread, then unloads
+(ModuleMgr 0x81002b40, 0x810026bc). `_sceKernelStopUnloadModule` uses the same steps for
+modules loaded by path and reports the module_stop return. `_sceKernelStopModule` and
+`_sceKernelUnloadModule` run them one at a time.
+
+AOT code is bound to its address, so an unloaded module keeps it. Its segments
+return to their prepared bytes, it loses its UID and an entry into it stops. A later load
+starts from that fresh image. A module_stop that refuses (returns 1) stops the run.
 
 Entry flag bits 2–5, record flag bits 2, 3 and 5–8, records 6 and 0x26, and
 internal IDs requested through the public loader are not audited, so they stop.
@@ -1200,6 +1294,12 @@ never reads r3:
   result or INT64_MAX is 0x80010016. Seeking past the end is allowed, and exFAT
   subtype 2 has no 4 GiB limit. sceIoLseek32 returns the low 32 bits.
 - Close releases the descriptor; exFAT close changes no timestamp.
+- sceIoChstatByFd and sceIoChstat change only the size (mask 4). Growing allocates
+  clusters without writing them (exFAT 0x810082d4): the new bytes would be the
+  clusters' earlier contents, and they read as zero because this volume stores nothing
+  in free clusters. Both need the ACMgr write check (0x8001000d) and refuse a null stat (0x80010016).
+  The descriptor form also needs the write bit and keeps the position; the path form is
+  EISDIR for a directory. Other fields stop.
 - sceIoSyncByFd with flag 0 returns 0, since every transaction is already
   durable.
 
@@ -1228,10 +1328,11 @@ ignores O_APPEND, writes at the offset with the ENOSPC pre-check and zero-fills
 any gap. It returns the full count. Neither call moves the position, because the
 exFAT cores 0x810038f4/0x81003a4c save and restore it.
 
-**File locks.** `sceIoFlockForSystem` (0x8101825d, ksceIoFlock 0x810015dd,
-core 0x81003214) reads only the descriptor and the mode, copies nothing, and
+**File locks.** `sceIoFlockForSystem` (0x8101825d) and, for system programs only
+(otherwise 0x80010058), VshBridge's `vshIoFlock` (0x81002070) reach ksceIoFlock
+0x810015dd and its core 0x81003214. The core reads only the descriptor and the mode, copies nothing, and
 never reaches exFAT:
-- One record per file identity holds the owner process and its level. Locks
+- One record per file identity holds the level of each registered process. Locks
   belong to the process, not to the descriptor.
 - The descriptor is registered before the operation `mode & 0x1f` is checked.
   Anything other than 1 (shared), 2 (exclusive), 4 (reserved) or 0x10 (unlock)
@@ -1240,10 +1341,12 @@ never reaches exFAT:
   - Shared and exclusive always succeed.
   - Reserved is 0x80010010 when reserved is already held.
   - Unlock with no lock is 0x80010016.
+- With several owners, shared yields to another process's reserved or exclusive
+  lock, and exclusive to any other lock. With 0x100 the result is 0x8002a005.
 - The file's last close drops the record. An earlier close of a registered
   descriptor whose last lock call succeeded releases the owner's lock.
 - Stops:
-  - a second owner process, whose contention waits on an event flag;
+  - a contended lock without 0x100, which would wait on an event flag;
   - reserved while exclusive, which leaves the record mutex locked
     (0x810038c6);
   - renaming a locked file;
@@ -1254,13 +1357,9 @@ never reaches exFAT:
 0x81002dfc), `_sceIoDread` (0x81001f25) and `sceIoDclose` (0x81016871) on the
 exFAT ur0.
 
-The core picks one of two branches on a word (0x8102100c) that iofilemgr never
-stores and whose writer is not established:
-- the VFS worker (0x81007248, 0x810073c8, 0x8100749c);
-- FIOS dir-open (Fios2 0x810025fd), which resolves overlays itself, translates
-  its own errors and clears the dirent before every read.
-
-Only results that both branches return alike are served.
+The core tests a weak-import slot (0x8102100c) that Modulemgr fills when Fios2 is
+resident, which it always is. Every call therefore takes the FIOS branch (Fios2
+0x810025fd), whose own open is ksceIoDopen on the resolved path.
 
 **Open.**
 - The path is walked:
@@ -1270,8 +1369,10 @@ Only results that both branches return alike are served.
 - The descriptor shares the file descriptor space.
 - The open raises the vnode open count, so `rmdir` of an open directory is EBUSY
   0x80010010 (0x81006776).
-- Every open error stops, because the FIOS translation is not audited. So do:
-  - a path that an overlay changes;
+- Open errors return unchanged: IoFileMgr 0x81016248 translates only facility 0x8082.
+- These stop:
+  - a directory with an overlay of the caller below it, whose listings FIOS
+    merges (0x81001d48); an OPAQUE overlay only replaces the path;
   - a mount root;
   - FAT16 vd0, whose walker 0x8100f580 is not audited.
 
@@ -1283,9 +1384,7 @@ Only results that both branches return alike are served.
 - The dirent is 0x160 bytes:
   - `st_*` are filled as for getstat, with `st_attr` cleared;
   - the name, with its NUL, is at +0x58.
-- The other bytes keep the caller's on the VFS branch and are zero on the FIOS
-  branch. They are served only when the caller's bytes are already zero;
-  otherwise the read stops.
+- Fios2 0x81002c6c clears the whole dirent before each read, including the last one.
 - An `SCEDEL~` entry whose file is still open is skipped. A leftover with no
   open node stops (exfatfs 0x810032d8).
 - These also stop:
@@ -1590,6 +1689,9 @@ negative.
   - word 0 is a thread UID; a failed `kscePUIDtoGUID` is -22;
   - otherwise it sets +0x50 of that thread's SceNetPs record, created on first
     use, to word 2 (any value), and returns 0.
+- **Global control 0x20000017** (0x81000b7c) stores its second word in the
+  record of the process named by the first. A short buffer or an unknown
+  process is -22.
 
   Libnet's NID 0x9dbd2f60 sends {thread, 0, 0 or 1}, and SceShell's NP worker
   threads exit when it fails. The flag is bookkeeping only: it creates no
@@ -1684,6 +1786,10 @@ The 3.74 audit behind the implementation:
   default is 32 MiB placed after the virtual ur0. Laid out by the formatter
   rules, it gives 8179 clusters (31.95 MiB), but that figure is not presented as
   a hardware measurement.
+- **ud0.** `ud0:` is `exfatud0` on `sdstor0:int-lp-ign-updater`, with the same mount
+  and device flags as vd0. SceShell creates `ud0:/PSP2UPDATE` itself. The formatter
+  entry (code 0xb) differs only in its 16 KiB clusters, which are also its data
+  alignment. Its size is a virtual profile too: 256 MiB after the virtual vd0.
 - **Entry sets.** A valid upper-case 8.3 name takes one entry. Any other name
   takes one long-name entry per 13 UTF-16 units plus the 8.3 entry. A lossy name
   gets "~N", bumped past existing 8.3 entries, with the digits written least
@@ -1703,8 +1809,8 @@ The 3.74 audit behind the implementation:
 The implementation:
 - `WritableMount` carries a `fat16` volume line with the reserved sectors, FAT
   length and root entries, and each record's 8.3 alias.
-- `psvn.py` provisions `vd0` per console through `scripts/vd0_volume.py`.
-- The runtime routes ur0 and vd0 through the same IoFileMgr functions, and adds
+- `psvn.py` provisions `vd0` and `ud0` per console through `scripts/vd0_volume.py`.
+- The runtime routes ur0, vd0 and ud0 through the same IoFileMgr functions, and adds
   rmdir.
 - Unestablished FAT16 branches stop: directory growth, a root set that only
   partly fits, gap writes, sync, and the buffer cache ioctl.
@@ -1829,7 +1935,7 @@ Implementation:
   - At boot, RegMgr opens the registry and preloads every cached key from it
     (0x81005554 -> 0x81002f54). Writes go to the database and then to the slot
     (0x81002d4c, 0x8100445c), so the cache is a write-through copy and its
-    value is the store's.
+    value is the store's. A string equal to its slot is not written (0x8100475c).
   - A cached read copies the caller's `size` bytes from the slot (0x810009ca).
     On v5 stores the runtime clears the 0x800-byte cache (0x810056b2) and
     assigns consecutive slots by declared size in REG-BAS order (0x8100192e).
@@ -1837,10 +1943,11 @@ Implementation:
     Reads across slots stay inside the pool. Overlays on cached byte records
     prevent v5 creation until their layout is audited.
 - **Stops.** The following paths remain unmodelled:
-  - class-0x1000 keys and cached string writes,
-    plus cached string reads and reads across slots without a verified layout;
-  - a SetKeyStr equality test that would compare stale bytes of the separate
-    scratch at 0x81019160.
+  - class-0x1000 keys, plus cached string access and reads across slots
+    without a verified layout (v5 stores have one);
+  - a SetKeyStr equality test decided by REG-BAS text that boot left in the
+    scratch at 0x81019160. Bytes left there by later compares are tracked, and
+    a byte outside that text's range (10-122) is known to differ.
 
 ### D39 — FIOS overlays and PFS redirect drives on ur0 (approved 2026-12-16)
 
@@ -1868,8 +1975,10 @@ runtime models each layer in shared code, over the one D34 ur0.
   sync, and both paths of rename. Each copies the user path once (0x400 bytes)
   and resolves it before its own checks. A path whose device names no overlay
   of the caller keeps its bytes, so every earlier service result is unchanged.
-- **PFS redirect drive** (PfsMgr kscePfsMount2 0x810000d0). Only mode 0x15
-  exists: a pass-through to its source, without a cipher or metadata files.
+- **PFS redirect drive** (PfsMgr kscePfsMount2 0x810000d0). Modes 0x15 and 0x16
+  are a pass-through to their source, without a cipher or metadata files. Mode
+  0x16 nodes carry attribute 4 (0x8100897c), which grants system levels the same
+  rights. An access below level 0x40 stops.
   - IoFileMgr sees the drive as `<drive>0:`. `PD<h>d0:/X` becomes
     `ur0:/temp/sqlite/X`, so every alias reaches the same D34 entries. Files
     therefore keep one identity, one descriptor table, one flock record,
@@ -1881,8 +1990,7 @@ runtime models each layer in shared code, over the one D34 ur0.
   - Unmounting an unknown drive is 0x80010013.
   - An access by an unapproved auth id below level 0x80 would be 0x80010001.
     It stops, because the IoFileMgr result is not traced.
-  - Other modes stop: AppDataMount's 0x16, the protected and encrypted modes,
-    and 0x28. So does an unmount while a file below the source is open.
+  - Other modes stop: the protected and encrypted modes, and 0x28. So does an unmount while a file below the source is open.
 - **WorkDirMount(0xc8)** (AppMgr 0x81033d74, core 0x8101deb0, engine
   0x81019e94). It needs the caller's application slot (0x80801002), and only
   the declared shell slot's flags are audited.
@@ -2000,7 +2108,9 @@ BCD release and version.txt and binds the record to the sibling `sa0` mount.
 All parts must agree on component version and cover one contiguous range.
 The twelve parts in the 3.73 data PUP report 0x01000010. Passing the PUP
 release number instead triggers Shell error 0x80af0002 at 0x8140b8fe.
-A missing source stops the query. Other package types remain unaudited.
+A missing source stops the query. Type 1 (os0) reports the system version: the
+launcher requires the os0 SPKG of the firmware PUP to carry the same word.
+Other package types remain unaudited.
 This models the installed data revision at the HLE boundary. Hardware
 UpdateMgr 3.74 also consults the eMMC partition map and Syscon record 3
 (offset 8), whose physical contents are outside this model.
@@ -2015,10 +2125,12 @@ The cores take turns, one dispatch budget at a time, in least-recently-run
 order. Exclusive monitors are still cleared on every switch.
 
 Thread creation keeps affinity bits 16-18 as cores 0-2. Zero allows all
-three. ThreadMgr 3.74 0x8100114c lets some budgets name core 3. Core 3 is
-not modelled: a mask that also names other cores runs only on them (the
-Shell uses 0xf0000), and a mask naming core 3 alone stops. The greedy core assignment is inferred. ThreadMgr keeps a run queue
-per core, and its migration rules are not modelled.
+three. ThreadMgr 3.74 0x8100114c lets some budgets, and a game's common
+dialog threads, name core 3. A fourth virtual core serves the threads that
+name it alone, such as a dialog's worker; a mask that also names other cores
+runs only on them (the Shell uses 0xf0000). The greedy core assignment is
+inferred. ThreadMgr keeps a run queue per core, and its migration rules are
+not modelled.
 
 Reason: InitialSetup's ScePafJobDefault (priority 160) never ran while its
 main thread (147) rendered without blocking, so Paf's fade never advanced.
@@ -2057,6 +2169,137 @@ Rejected alternatives:
 - Failing the mount would invent a console state that differs from the
   declared installation.
 - Keys or a decrypter in the runtime would break the execution policy.
+
+### D44 — Offline package installation (requested 2026-12-22)
+
+`import <pkg> --license work.bin` installs a DRM type 2 package on the PC
+(`scripts/package_install.py`). It amends D43 for retail packages only: the
+importer holds the content key in memory while it works. The runtime still has
+no keys, license decrypter or PFS cipher, and pd0 titles still need D43.
+
+- Constants and layouts come from the user's own 3.74 modules at run time:
+  npdrm and pfsmgr, plus kprx_auth_sm from the matching PUP. Those routines are
+  the audited specification. They are reimplemented here, not executed.
+- Only the 512-byte license with a plain content key and the fixed offline
+  account is accepted. A license bound to an account needs a console
+  activation, which this project never creates. Neither the license signature
+  nor an entitlement is verified.
+- The item table digest, the `files.db` tree and every file sector are checked
+  before anything is published. Publication is all-or-nothing.
+- The tree keeps the console's paths under `<ux0>/app`, `patch`, `addcont` and
+  `license`. Converted ELFs, the receipt and `sce_pfs` stay outside it, in
+  `<ux0>.records`. No key is written there.
+- `<ux0>/license` holds an unchanged copy of the user's license file.
+
+An installed application prepares like any other image, with three rules from
+3.74:
+- ModuleMgr preloads `app0:sce_module/libc.suprx` and `libfios2.suprx` for a game
+  program before the firmware copies (0x81003494). Other packaged modules wait
+  for an open.
+- ThreadMgr copies the main module's TLS template to each new thread
+  (0x81006ee8).
+- An unresolved weak import (attribute bit 3) does not stop a module start
+  (0x81008db0), so its references keep their linked value.
+
+Preparing an application that has a patch installed still stops: the overlay
+order is not implemented.
+
+### D45 — Virtual memory card per logical console (approved 2026-12-22)
+
+`mcd virtual` in the D13 slot file puts a virtual card in the memory card slot.
+`ux0:` is then a writable exFAT volume with D34's rules, kept in
+`<console>/ux0` and shared by every process, the Shell included.
+`--memory-card` selects its folder. `--memory-card-sectors` sets its size when it
+is created (default 0x1000000 sectors, 8 GiB), a virtual value rather than a
+measured card. `mcd empty` still means a console without a card.
+
+- devctl 0x3001 on `ux0:` holds back 32 MiB of the free space (0x81009a66).
+- AppMgr prepares `ux0:user/<account>/savedata/<title>` in a `_TMP` folder and
+  renames it when complete. An interrupted creation is discarded at the next start.
+- A `gd` program gets that folder as `savedata0:`, a D39 redirect drive of mode 5.
+- The drive stores plain files. `sealedkey`, `param.sfo` and `sce_pfs` need console
+  keys (D43) and are not created, so a card is not interchangeable with a real one.
+- Save slots and `DataSave` write through AppMgr's order. A save that comes close to
+  `SAVEDATA_MAX_SIZE` stops: the space the real drive's metadata takes is not modelled.
+- The media ID sector (`sdstor0:xmc-lp-act-mediaid`) is `<console>/ux0.mediaid`. A
+  new card has none (0x80800085), and the Shell then has AppMgr generate one.
+- AppDataMount 0x64, 0x69 and 0x6d mount `ux0:picture`, `ux0:music` and `ux0:video`
+  as `photo0:`, `music0:` and `video0:` (mode 0x16). WorkDirMount 0xca mounts
+  `ux0:pspemu` as `ms0:` (mode 0x15) for the programs ACMgr lists (0x81001001).
+- The other raw card partitions and rewriting an existing save's parameters
+  (AppMgr 0x81017c74) still stop.
+
+### D46 — Games launched by the original Shell (approved 2026-12-22)
+
+Services such as NP and the dialogs are answered by the original SceShellSvc
+server. A game that needs them is prepared with the original Shell
+(`--linked-application`) and launched by it through AppMgr LaunchAppByPath4.
+
+- `ur0_volume.py install` places the imported package (D44) on the virtual card
+  (D45): `ux0:app/<title>`, `ux0:license/app/<title>` and `ux0:appmeta/<title>`.
+  File data is hard-linked and copied on the first write.
+- The Shell finds the game through its own database rebuild.
+- The package is mounted as `app0:` of the game's process, a D39 redirect drive of
+  mode 2. It is read-only; `sce_sys` still stops for applications.
+- A license file must exist, and AppMgr reads only its plain header. Its signature,
+  account and key are not checked, and the key field stays zero.
+- Trophy data mounts are D39 redirect drives of mode 6 under the account's folder.
+- Patches, add-on content and retail LiveArea contents still stop.
+
+### D47 — ATRAC9 decoding with LibAtrac9 (approved 2026-12-23)
+
+`src/audiodec.cpp` implements the SceAvcodec 3.74 system calls behind SceAudiodec for
+ATRAC9: library, create, decode, clear and delete. The codec processor's work is done
+by the pinned MIT LibAtrac9 decoder.
+
+- Decoders belong to the calling game process. Handles, limits, the table of accepted
+  configurations and the errors follow the kernel module.
+- One call decodes one frame; the last frame of a superframe also takes its padding.
+- Other codecs and multi-frame calls stop; AAC is D48. A damaged frame
+  stops when the decoder reports it, because the codec processor's error codes are not
+  known. LibAtrac9 does not check every field, so damaged data can also read out of bounds.
+
+### D48 — H.264 with OpenH264 and AAC with libxaac (approved 2026-12-23)
+
+`src/videodec.cpp` implements the SceAvcodec 3.74 system calls behind SceVideodec and
+SceAvcdec, and the codec memory calls of SceCodecEngineWrapper. `src/audiodec.cpp` adds
+AAC decoders in caller memory. The original SceAvPlayer library plays films on top of
+them. The codec processor's work is done by two pinned portable decoders, built from
+source without assembly on every host: OpenH264 (BSD-2-Clause) and libxaac (Apache-2.0).
+
+- Both carry a small own patch, kept beside them and pinned in `deps.lock.json`. With it,
+  all 43 films of PCSB00503 decode to the same pictures as the Windows decoder, and their
+  172 AAC tracks to samples within 7/32768 of it.
+- Library, decoder and picture checks follow the kernel module. The frame memory size is
+  asked of the codec processor on the console, so here it is inferred.
+- A picture is handed out as soon as its display order is known.
+- Codec memory stays mapped, while the console takes it from the process.
+- MPEG-4 video, scaled pictures, picture formats other than two-plane 4:2:0, ADTS and SBR
+  stop. So does a damaged unit, because the codec's error codes are not known.
+- GXM samples YUV420P2 textures: each plane is filtered, then converted with the
+  context's profile. The hardware's coefficients and rounding are not verified.
+
+### D49 — GXM drawing on Vulkan (approved 2026-12-23)
+
+`src/gxm_vulkan.cpp` draws SceGxm scenes with Vulkan 1.3 on Windows and Linux, and on macOS
+through MoltenVK. It is the acceleration that D3 announced, not a second GXM:
+`gxm_render.cpp` still owns the state, checks every draw and describes it, and rasterises it
+itself when the GPU renderer declines it. A session uses it when the host has a usable device;
+`--renderer software` or `vulkan` names one. The software renderer stays the reference.
+
+- No effect is replaced. `scripts/spirv.py` turns the program that `usse.py` lowered into
+  SPIR-V offline, next to its C++ form. The session compiles no shader language.
+- Guest memory stays the home of every surface. An image drawn on the GPU marks its pages
+  newer, and `Machine::ptr` brings them back before anyone else reads or writes them. Pages
+  behind a texture are watched, so a write makes its image stale. A stored depth surface
+  stays on the GPU for the scene that loads it; S8D24 depth is rounded to its 24 bits there.
+- Declined draws move the scene's samples, depth and stencil to the host and finish there:
+  programs without a SPIR-V form, native color programs, two inputs routed to one output.
+  `session.txt` counts them and names the first reason.
+- Differences from the software renderer: F32 instead of double arithmetic, the host's
+  filtering, edge and level-of-detail rules, seamless cube maps, and YUV pictures converted
+  before they are filtered. A GPU cannot stop the session, so an unaudited value (NaN,
+  infinity) follows IEEE there; rerun with the software renderer to look for one.
 
 ### Named kernel objects
 
@@ -2170,7 +2413,52 @@ process id.
 Registration pushes onto the target's list, with no permission, duplicate or
 count check. Unregistration removes the first match, or returns 0x80029005 when
 there is none. The process destructor (0x810011c0) notifies each callback with
-the pid. The runtime does not destroy processes yet.
+the pid, newest first and before AppMgr's final event.
+
+Path4 accepts system applications of class 0, such as Settings. An application takes
+its launch strings one at a time with `_sceAppMgrGetAppParam` (0x81012324), oldest
+first, and gets 0x80802015 when none is left.
+
+An application process may call only the services in the child allow list and open
+files only on vs0, sa0, pd0 and ur0. Anything else stops by name.
+
+A started Path4 application ends by itself (`sceKernelExitProcess`) or through
+`sceAppMgrDestroyAppByName` / `ByAppId` (AppMgr 0x8100fdd0, 0x8100fe64):
+- The request returns the foreground to the Shell, marks the slot stopped
+  (0x810014f4) and queues Shell event 3 (requested), plus 0x12 unless the
+  application was suspended.
+- ProcessMgr works asynchronously, so the scheduler ends the process outside
+  any native batch: sockets, mounts, threads, the objects the pid created, its
+  handles, audio ports and display planes, then its address space.
+- The destroyed process publishes event 4 and frees the slot (0x81000860,
+  0x8100aa10). A caller in another process then resumes.
+
+- ScePower's exit and kill handlers return the pid's suspend locks (0x810025a4).
+- A published object that another process has open outlives its creator until the
+  last close, because delete and close are the same kscePUIDClose (0x8102c2bc).
+  Opening such an object by name again stops.
+
+Anything whose fate is not audited stops the run: a mutex held by a dead thread
+that another process uses, a thread another process waits for, open writable files, timers.
+
+Application switching. `sceAppMgrDeactivateApp` (AppMgr 0x8100e5e0) gives the
+input to the Shell at once. `sceAppMgrActivateApp` (0x8100e764) selects the
+application again. Both leave the process to the ProcessMgr worker:
+- Five milliseconds later the drivers are asked (0x81002248). A shared
+  framebuffer client that is drawing postpones the answer. Then its turn is
+  withdrawn, all threads of the process stop and its clock stands still.
+- The resume (0x81003d70) returns the client to idle, sends the application
+  event 0x10000003 and rebases the process clock. Timeouts of its waits keep running.
+- The base plane has a separate owner (AppMgr +0x144). Activation sets it, and it stays
+  with the application until `_sceAppMgrSetBackRenderPortOwner` or the process end.
+- A process without the input still gets controller samples: bit 0x10000
+  (intercepted) and no keys (SceCtrl 0x810040cc).
+
+Pausing process timers is not implemented: no audited child may create one.
+
+`_sceKernelGetThreadInfo` (ThreadMgr 0x810059cc) covers only the calling
+thread. Its run clock and switch counters are measured by the scheduler
+(host time, D11), not estimates of the console's values.
 
 Timed semaphore waits (`_sceKernelWaitSema` 0x8102a710, core 0x81011bc0):
 - The timeout is copied in before every other check and written back on every
@@ -2372,10 +2660,20 @@ The secondary hardware flag for capability 13 remains unknown and stops explicit
 Other models cannot inherit this mask. This limited descriptor does not establish
 physical reset, full boot parameters, panel-driver execution or host device readiness.
 SblSsMgr 3.74 caches the 16-byte OpenPSID from KBL +0x70 at 0x81003100.
-The launcher accepts a private `--open-psid` file under `.local` for this console.
+The ConsoleId (0x81003440) comes from a secure module instead.
+The launcher accepts private `--open-psid` and `--console-id` files under `.local`
+for this console.
 All its processes read the same bytes. A missing file option leaves the identity
 unspecified and stops a valid query. There is no generation, IdStorage fallback
 or writeback. Keep offline virtual test identities separate from real imports.
+
+Keys inside the console's secure modules are never available here (D43).
+`_vshSblSsDecryptWithPortability` keeps the original argument checks and the
+unkeyed type 0. For key types 1-20 the secure module never starts, so the call
+fails with SblSmComm's 0x800f0016 and returns the size with zeroed data; the
+session receipt counts these as `secure_key_refusals`. SceShell asks for it while
+signing the network clock request (`SceNpUpdateClock`), which it starts because
+the network tick is invalid (D11).
 
 The profile is retail, with all KBL DIP-switch and QA flags initially clear.
 VshBridge 3.74 reads Syscon hardware-info bits 1 (WWAN) and 7 (IDU kiosk).
@@ -2446,6 +2744,8 @@ contexts, targets, queue and display callback worker. ScePaf 3.74 at
 0x81089228..0x8108927a requests flags 2 for a private parameter buffer and
 shared sync support, or 6 for a shared buffer creator. Both clients may
 allocate at the same CDRAM VA without sharing bytes or granting fence access.
+Flag 8 allocates nothing and adds a reference to the console's shared parameter
+buffer (0x8100cb78). Without a creator it returns 0x805b0017.
 
 The shared Machine owns software GXM initialization, parameter-buffer
 reservation in the same CDRAM allocator as kernel allocations, GPU mapping
@@ -2464,7 +2764,7 @@ is still named by a pending display queue entry (old or new buffer) holds the ca
 BeginScene until that entry flips, in place of the GPU-side wait. The display queue runs as a
 guest-scheduled driver thread (priority 64, 4096-byte stack) that calls the guest
 callback and holds the caller when all slots are busy. Asynchronous transfer sync,
-notifications, depth/stencil, blending, clipping, culling and other formats stop.
+notifications, two-sided depth state, depth surface force load or store and other formats stop.
 Offline USSE preparation (`scripts/usse.py`) decodes each primary word into its
 fields, then lowers the program to straight-line C++ over the PA, SA and output
 register files, four 4xF32 internal registers and temporaries. VMAD (vec4) and
@@ -2476,7 +2776,44 @@ NOP and the final vertex EMIT lower to nothing. Reading an internal register,
 temporary or output before it is written stops preparation. Predicates, repeats,
 three-component VMAD, internal VPCK sources, Z/W writes to unified-store F32
 destinations, other formats, banks and opcodes also stop and name the word and field.
-Denormal, infinite and NaN operands and overflowing or denormal results stop at run time.
+Denormal, infinite and NaN operands and overflowing results stop at run time and name the
+operands, except pow(0, y), whose LOG(0) is -infinity.
+Programs come from every module and, for a linked application, from its data files; each is matched
+at run time by its complete image. A skinning program computes the address of its bone rows from
+vertex attributes: the draw gives it the address of user uniform buffer 0, and only the bytes its
+parameter table declares are readable. Products, sums of products and EXP
+results below 2^-126 become zero with their sign (inferred, not hardware-verified).
+
+Native color programs (GXP flags 0x40, 0x80 and 0x2000) read the pixel's stored U8x4 color
+from O0 and leave their result there. SceGxm 3.74 ignores their blend info and appends no
+output conversion (0x81016d84, 0x8101ee1c); programs that read the color must match the
+requested MSAA mode through flags 0x300. SOP2, SOP2M and the U8 forms of VPCK cover the
+drop-shadow and overlay programs of Paf. Their field layout comes from the Vita3K decoder,
+and the single final rounding is not hardware-verified. F16 surfaces, multisampled scenes
+and SOP2 operations other than sums stop.
+
+`sceGxmDrawInstanced` restarts the index list after its 22-bit wrap count; streams with an
+instance index source advance once per instance. Triangles that span two instances stop.
+Vertex attributes may be F16, F32 or 8 and 16-bit integers. MSAA 4X scenes shade once per pixel and keep
+coverage, depth, blending and storage per sample.
+
+A linear mip chain stores its levels without padding between them; each level halves both
+sizes and aligns its rows to eight texels. Trilinear sampling takes the level from the
+longer screen-space derivative: exactly at the pixel for an iterated query, from the 2x2
+quad's coordinate differences for one dependent read, or from the F32 level a program
+supplies (replaced LOD), the only form a vertex program may use on a chain. The level's
+precision is not hardware-verified. The texture's LOD bias counts eighths of a level (inferred).
+Minimum LOD, F16 coordinates or a bias with a replaced LOD, a chain without the mip filter,
+paletted or non-power-of-two chains and a second dependent mip read stop.
+Textures may be linear, strided or swizzled, and UBC1-3 blocks are decoded. Tiled F32M shadow
+maps can only be gathered. A cube map holds one level of six swizzled faces, read by
+three-coordinate queries and dependent reads; its face order and orientation are inferred.
+Other layouts stop. Stencil values are kept per depth sample beside the scene's depth
+and follow the surface's load and store flags. Color masks apply per channel on U8x4 surfaces.
+A scene may have no color surface, as a shadow map pass: SceGxm 3.74 rejects one only when it has no
+enabled depth surface either (0x81004be4). Its draws write depth alone, and the fragment program runs
+only when it can discard. Window depth below 0 is clamped to 0 (inferred); above 1 it stops.
+
 An HLE service may call a guest function on the calling thread, such as the shader
 patcher's allocator callbacks. The service resumes when the function returns to a
 reserved return address. Nested callbacks stop. Patcher objects, records and heap
@@ -2484,4 +2821,5 @@ nodes are guest memory obtained through those callbacks, in the original order a
 sizes. Internal SceGxm code-pointer fields are left zero.
 This timing is not hardware conformance. Full software GXM/USSE and original
 LiveArea remain mandatory. One reviewed homebrew scene/shader pass exists (see
-compatibility); the first milestone also needs original LiveArea pixels.
+compatibility). Original LiveArea pixels exist since 2026-12-22; starting an
+application from it is still missing.

@@ -9,11 +9,16 @@ directory of one cluster, no volume label.
 
     python scripts/ur0_volume.py show --ur0 .local/consoles/pch-1000/ur0
     python scripts/ur0_volume.py migrate --ur0 .local/consoles/pch-1000/ur0 [--partition-offset N --partition-sectors N]
+    python scripts/ur0_volume.py install --ur0 .local/consoles/pch-1000/ux0 --from .local/ux0 --title PCSB00503
+
+Install puts a D44 application and its license on a virtual memory card (D46). The card shares the files of the
+installation tree by hard link; the runtime gives the card its own copy before it changes one.
 
 Migration turns metadata written before D35 into the geometry-carrying form, keeping every entry and object.
 """
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -24,6 +29,10 @@ LOCAL=ROOT/'.local'
 # logical console, not measurements of a PS Vita.
 DEFAULT_OFFSET=0x8000
 DEFAULT_SECTORS=0x400000
+# D45 virtual memory card: an 8 GiB partition starting 16 MiB into the card, also a configuration choice. The safemode
+# formatter gives the card's partition (code 8, entry after ur0's at 0x812cca9c) the same type and cluster size as ur0.
+CARD_OFFSET=0x8000
+CARD_SECTORS=0x1000000
 
 SECTOR=512
 CLUSTER_SECTORS=64  # 3.74 partition table entry for ur0: cluster 0x8000 (safemode 0x812cca9c)
@@ -132,6 +141,90 @@ def manifest_of(directory):
     return directory.parent/(directory.name+'.entries'),directory.parent/(directory.name+'.journal')
 
 
+def read_manifest(text):
+    """Version 3 metadata as (head line, volume, [root clusters, end], next object, records keyed by folded path)."""
+    lines=text.split('\n')
+    if lines[0]!='psvn-exfat-entries 3' or not lines[1].startswith('volume exfat '):raise VolumeError('only an exFAT volume with its geometry takes an installation')
+    records={}
+    for line in filter(None,lines[4:]):
+        count=7 if line[0]=='d' else 8
+        fields=line.split(' ',count)
+        records[fold(fields[count])]=dict(kind=fields[0],fields=[fields[1],*map(int,fields[2:count])],path=fields[count])
+    return lines[1],[int(v) for v in lines[2].split(' ')[1:]],int(lines[3].split(' ')[1]),records
+
+
+def host_ticks(path):
+    # std::filesystem on Windows counts 100 ns units from 1601.
+    return path.stat().st_mtime_ns//100+116444736000000000
+
+
+def install(directory,tree,title,offset=CARD_OFFSET,sectors=CARD_SECTORS):
+    """D46: adds <tree>/app/<title> and its license to the card in one transaction of the runtime's own journal format."""
+    manifest,journal=manifest_of(directory)
+    directory=directory.resolve();tree=tree.resolve()
+    if not tree.is_relative_to(LOCAL.resolve()):raise VolumeError('the installation tree must remain in ignored local storage')
+    if not re.fullmatch('[A-Z0-9]{9}',title):raise VolumeError('invalid title')
+    application=tree/'app'/title
+    if not (application/'sce_sys/param.sfo').is_file():raise VolumeError(f'{title} is not installed in {tree.name}')
+    if (tree/'patch'/title).exists() or (tree/'addcont'/title).exists():raise VolumeError(f'{title} has a patch or add-on content, which is not placed on the card yet')
+    if not directory.exists() and not manifest.exists():
+        text=fresh_manifest(offset,sectors).decode('utf-8');directory.mkdir(parents=True);manifest.write_bytes(text.encode('utf-8'))
+    if journal.exists():raise VolumeError('an interrupted transaction is pending; it is rolled back by the runtime, never here')
+    text=manifest.read_bytes().decode('utf-8')
+    volume,(root_clusters,root_end),number,records=read_manifest(text)
+    if fold('app/'+title) in records:raise VolumeError(f'{title} is already on the card')
+    reserved=int(volume.split(' ')[9]);cluster=CLUSTER_SECTORS*SECTOR
+    owners={'':dict(end=root_end,clusters=root_clusters,used=[(0,reserved)])}
+    for key,record in records.items():
+        if record['kind']=='d':owners[key]=dict(end=record['fields'][5],clusters=record['fields'][4],used=[])
+    for key,record in records.items():
+        slot=record['fields'][3];owners[key.rpartition('/')[0]]['used'].append((slot,slot+entry_slots(record['path'].rpartition('/')[2])))
+    def add(path,kind,fields):
+        parent,_,name=path.rpartition('/');owner=owners[fold(parent)];need=entry_slots(name)
+        slot,owner['end'],owner['clusters']=place(owner['used'],owner['end'],owner['clusters'],need)
+        owner['used'].append((slot,slot+need))
+        # shortcut: the original installer's modes and times are not audited; 6 is what AppMgr gives its own directories.
+        records[fold(path)]=dict(kind=kind,fields=['6',fields[0],fields[0],slot,*fields[1:]],path=path)
+        if kind=='d':owners[fold(path)]=dict(end=0,clusters=1,used=[])
+    sources=[application]+([tree/'license/app'/title] if (tree/'license/app'/title).is_dir() else [])
+    if (application/'sce_sys/retail').exists():raise VolumeError(f'{title} has retail LiveArea contents, which are not placed on the card yet')
+    placed=[(source,source.relative_to(tree).as_posix(),sorted(source.rglob('*'))) for source in sources]
+    # The Shell's installer leaves the icon, the optional pic0.png and the LiveArea (0x8104dbc8) and param.sfo (0x8107e838)
+    # in ux0:appmeta/<title>, where the database rebuild (dbrecovery_plugin 0x8100be60) looks for applications.
+    # Its ebootparam.bin (boot parameters under a MAC of a Shell key) is not written: the Shell takes the defaults for a
+    # missing file (0x81033486).
+    system=application/'sce_sys'
+    placed.append((system,'appmeta/'+title,[p for p in (system/'param.sfo',system/'icon0.png',system/'pic0.png',system/'livearea',*sorted((system/'livearea').rglob('*'))) if p.exists()]))
+    links=[]
+    for source,target,paths in placed:
+        parts=target.split('/')
+        for count in range(1,len(parts)+1):
+            if fold('/'.join(parts[:count])) not in records:add('/'.join(parts[:count]),'d',[host_ticks(source)//10+50491123200000000])
+        for path in paths:
+            name=target+'/'+path.relative_to(source).as_posix()
+            if path.is_symlink() or fold(name) in records:raise VolumeError(f'{name} cannot be placed on the card')
+            ticks=host_ticks(path);tick=ticks//10+50491123200000000 # microseconds since year 1
+            if path.is_dir():add(name,'d',[tick]);continue
+            add(name,'f',[tick,number,path.stat().st_size,ticks]);links.append((path,directory/f'{number:016x}'));number+=1
+    out=['psvn-exfat-entries 3',volume,f'root {owners[""]["clusters"]} {owners[""]["end"]}',f'next {number}']
+    used=int(volume.split(' ')[8])+owners['']['clusters']
+    for key,record in sorted(records.items(),key=lambda item:item[0].encode('utf-8')):
+        if record['kind']=='d':record['fields'][4:]=[owners[key]['clusters'],owners[key]['end']]
+        used+=record['fields'][4] if record['kind']=='d' else -(-record['fields'][5]//cluster)
+        out.append(' '.join([record['kind'],*map(str,record['fields']),record['path']]))
+    if used>int(volume.split(' ')[7]):raise VolumeError(f'{title} does not fit on the card')
+    def durable(target,data):
+        temporary=target.with_name(target.name+'.tmp')
+        with temporary.open('wb') as output:output.write(data);output.flush();os.fsync(output.fileno())
+        os.replace(temporary,target)
+    previous=text.encode('utf-8')
+    durable(journal,b'psvn-exfat-journal 1\nmanifest %d\n'%len(previous)+previous+''.join(f'remove {int(target.name,16)}\n' for _,target in links).encode()+b'end\n')
+    for source,target in links:os.link(source,target)
+    durable(manifest,('\n'.join(out)+'\n').encode('utf-8'))
+    journal.unlink()
+    return len(links)
+
+
 def migrate(directory,offset,sectors):
     manifest,journal=manifest_of(directory)
     if journal.exists():raise VolumeError('an interrupted transaction is pending; it is rolled back by the runtime, never here')
@@ -166,13 +259,16 @@ def describe(directory):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command',choices=['show','migrate'])
+    parser.add_argument('command',choices=['show','migrate','install'])
     parser.add_argument('--ur0',type=Path,required=True)
+    parser.add_argument('--from',dest='tree',type=Path,default=LOCAL/'ux0',help='install: installation tree written by `psvn.py import` (D44)')
+    parser.add_argument('--title',help='install: title ID of the application')
     parser.add_argument('--partition-offset',type=lambda v:int(v,0),default=DEFAULT_OFFSET,help='virtual profile: partition start, 512-byte sectors')
     parser.add_argument('--partition-sectors',type=lambda v:int(v,0),default=DEFAULT_SECTORS,help='virtual profile: partition size, 512-byte sectors')
     args=parser.parse_args()
     try:
         if args.command=='migrate':migrate(args.ur0,args.partition_offset,args.partition_sectors)
+        if args.command=='install':print(f'{install(args.ur0,args.tree,args.title or "")} files on the card')
         print(describe(args.ur0),end='')
     except VolumeError as error:
         sys.exit(f'ur0 volume: {error}')

@@ -214,6 +214,8 @@ with tempfile.TemporaryDirectory() as directory:
         assert (0x1069 in caller[1]['aot_discovery']['entries'])==expected
         assert 0x106d not in caller[1]['aot_discovery']['entries']
         assert 0x1070 not in caller[1]['aot_discovery']['entries']
+    # A main image also prepares unreached pointers to its indexed functions, so the records below are a library's.
+    stub=image(0x9000,0x9001,bytes.fromhex('704700bf'))
     def discover_record(data,pointers,omit,table,slot,entry):
         data[:4]=bytes.fromhex('00487047') if omit!='unreached' else bytes.fromhex('704700bf')
         data[16:24]=bytes.fromhex('7047704770477047')
@@ -234,8 +236,23 @@ with tempfile.TemporaryDirectory() as directory:
             layout=psvn.executable_text(data,mod[1],code)
             records=psvn.descriptor_callbacks(data,code,refs,layout)
             return {pc for entries in records.values() for pc in entries}
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         return set(mod[1]['aot_discovery']['entries'])
+    # A record table with a name and a callback every 28 bytes is not a pointer run. The main image prepares its
+    # callbacks by their exact indexed starts; an interior label, the other pointers and a library's table are not entries.
+    for library in (False,True):
+        data=bytearray(192)
+        data[:4]=bytes.fromhex('704700bf');data[16:24]=bytes.fromhex('7047704770477047')
+        pointers={100:0x1050,104:0x1011,128:0x1050,132:0x1015,156:0x1050,160:0x1013}
+        for at,value in pointers.items():struct.pack_into('<I',data,at,value)
+        starts=[0x1001,0x1011,0x1015,0x1020]
+        for i,start in enumerate(starts):struct.pack_into('<II',data,40+8*i,(start-0x1000-40-8*i)&0x7fffffff,1)
+        mod=image(0x1000,0x1001,data,[(0x1000+a,v,'data') for a,v in pointers.items()])
+        mod[1]['segments'][0]['program_header']=0
+        mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[40,40+8*len(starts)])
+        psvn.discover_entries([stub,mod] if library else [mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])
+        assert found==({0x1001} if library else {0x1001,0x1011,0x1015}),(library,found)
     # Indexed driver classes: two read-only records in a reached pointer
     # array, a null callback before request_size and a sentinel just beyond it.
     for omit in ('','index','name','relocation','start','pair','mandatory','stubs','unreached'):
@@ -316,9 +333,22 @@ with tempfile.TemporaryDirectory() as directory:
         mod[1]['segments'][0]['program_header']=0
         if omit=='writable':mod[1]['segments'][0]['flags']=7
         if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[104,152])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
+    # Hand-written ARM may have no index row of its own. An explicit entry there is
+    # followed as ARM up to the next indexed function; without one nothing is.
+    for extra in ([],[0x1010]):
+        data=bytearray(72);data[:2]=bytes.fromhex('7047');data[32:34]=bytes.fromhex('7047')
+        struct.pack_into('<4I',data,16,0xe5900000,0xf2803e10,0xe1a00000,0xe1a00000)
+        for i,start in enumerate((0x1001,0x1021)):
+            at=56+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x1001,data);mod[1]['segments'][0]['program_header']=0
+        mod[1]['unwind']=dict(segment=0,module_info=48,exidx=[56,72])
+        psvn.discover_entries([mod],{},extra,folder,Path(sys.argv[1]))
+        sites={int(line.split()[1]) for line in (folder/'discovery_0.txt').read_text().splitlines() if line.startswith('code ')}
+        assert sites-{0x1001,0x1021}==({0x1010,0x1014,0x1018,0x101c} if extra else set()),sites
     # The cmap format zero is a real record. Format 14 extends the
     # character lookup callbacks with five variation-selector operations.
     for omit in ('','unreached','order','size','format','methods','relocation','info','mode','end','anchor'):
@@ -348,9 +378,84 @@ with tempfile.TemporaryDirectory() as directory:
         mod=image(0x1000,0x101f if omit=='unreached' else 0x1001,data,edges)
         code=mod[1]['segments'][0];code.update(program_header=0,flags=0x9d00005)
         mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[224,288])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert (found&{0x1013,0x1015,0x1017,0x1019,0x101b})==({0x1013,0x1015,0x1017,0x1019,0x101b} if not omit else set()),(omit,found)
+    # Two 16-byte rows: a flag bit, then three callbacks. The ordinary pointer
+    # walk reaches the first row alone; the unrelocated row after them is data.
+    for omit in ('','unreached','index','flag','order','start','relocation','single'):
+        data=bytearray(152)
+        data[:10]=movw(0,0,0x1030)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:32]=bytes.fromhex('7047')*8
+        edges=[(0x1001,0x1030,'code'),(0x1005,0x1030,'code')]
+        for row,flag in enumerate((1,{'flag':3,'order':1}.get(omit,2),4)):
+            struct.pack_into('<I',data,48+16*row,flag)
+            if row==2 or (omit=='single' and row):break
+            for k in range(3):
+                pc=0x101c if (omit,row,k)==('start',1,2) else 0x1011+2*(3*row+k)
+                struct.pack_into('<I',data,52+16*row+4*k,pc|1)
+                if (omit,row,k)!=('relocation',1,1):edges.append((0x1034+16*row+4*k,pc|1,'data'))
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x101b)):
+            at=96+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101f if omit=='unreached' else 0x1001,data,edges)
+        mod[1]['segments'][0].update(program_header=0,flags=5)
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[96,152])
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])
+        assert ({0x1017,0x1019,0x101b}<=found)==(not omit),(omit,found)
+    # Three rows of a selector, a callback and an optional second one, or of a selector, a size, two callbacks and an
+    # optional third; the all-zero row ends them. The ordinary pointer walk reaches the first row alone.
+    for width,omit in ((w,o) for w in (3,5) for o in ('','unreached','index','repeat','end','start','relocation','short')):
+        data=bytearray(192)
+        data[:10]=movw(0,0,0x1030)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:32]=bytes.fromhex('7047')*8
+        edges=[(0x1001,0x1030,'code'),(0x1005,0x1030,'code')]
+        rows=[(1,0x1011,0),(5,0x1013,0x1014 if omit=='start' else 0x1015),(1 if omit=='repeat' else 6,0x1017,0)]
+        if width==5:rows=[(selector,0x2000,first,0x101b,second) for selector,first,second in rows]
+        if omit=='short':rows.pop()
+        for row,words in enumerate(rows+[(0,int(omit=='end'),*(0,)*(width-2))]):
+            struct.pack_into(f'<{width}I',data,48+4*width*row,*words)
+            for k in range(width//2,width):
+                if words[k]>1 and (omit,row,k)!=('relocation',1,width-1):edges.append((0x1030+4*width*row+4*k,words[k],'data'))
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017,0x1019,0x101b)):
+            at=136+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x101f if omit=='unreached' else 0x1001,data,edges)
+        mod[1]['segments'][0].update(program_header=0,flags=5)
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[136,192])
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])
+        assert ({0x1013,0x1015,0x1017}<=found)==(not omit),(omit,found)
+    # Writable 12-byte request rows: a name, a length and its writer. The
+    # row without a relocated name ends the array.
+    for omit in ('','unreached','index','flags','name','text','limit','scalar','start','relocation','double','short'):
+        data=bytearray(256)
+        data[:10]=movw(0,0,0x3000)+movw(1,0,0)+bytes.fromhex('7047')
+        data[16:26]=bytes.fromhex('7047')*5
+        data[32:44]=b'ver\0sid\0nd\0\0'
+        if omit=='text':data[37]=0x20
+        edges=[(0x1001,0x3000,'code'),(0x1005,0x3000,'code')]
+        for row in range(2 if omit=='short' else 3):
+            name=0x1010 if (omit,row)==('name',1) else 0x1020+4*row
+            pc=0x101a if (omit,row)==('start',1) else 0x1010+2*row
+            struct.pack_into('<3I',data,128+12*row,name,0 if (omit,row)==('limit',1) else 8,pc|1)
+            edges.append((0x3000+12*row,name,'data'))
+            if (omit,row)!=('relocation',1):edges.append((0x3008+12*row,pc|1,'data'))
+        struct.pack_into('<3I',data,164,1,8,0x1017)
+        if omit!='relocation':edges.append((0x302c,0x1017,'data'))
+        if omit=='scalar':edges.append((0x3010,8,'data'))
+        if omit=='double':edges.append((0x3014,0x1011,'data'))
+        for i,start in enumerate((0x1001,0x1011,0x1013,0x1015,0x1017)):
+            at=64+8*i
+            struct.pack_into('<II',data,at,(start-0x1000-at)&0x7fffffff,1)
+        mod=image(0x1000,0x1019 if omit=='unreached' else 0x1001,data,edges)
+        mod[1]['segments'][0].update(filesz=128,size=128,program_header=0,flags=5)
+        mod[1]['segments'].append(dict(address=0x3000,offset=128,filesz=128,size=128,flags=7 if omit=='flags' else 6))
+        if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[64,104])
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
+        found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
+        assert found&{0x1011,0x1013,0x1015,0x1017}==({0x1011,0x1013,0x1015} if not omit else set()),(omit,found)
     # A default module list contains a hinter, service and renderer.
     # The hinter has three optional methods before load_glyph. The
     # service methods stop before the next separately referenced object.
@@ -406,7 +511,7 @@ with tempfile.TemporaryDirectory() as directory:
         code=mod[1]['segments'][0];code.update(program_header=0,flags=7 if omit=='flags' else 0x9d00005)
         if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[448,512])
         if omit in ('','unreached'):
-            psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+            psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
             found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
             assert found==({0x1011,0x1013,0x1015,0x1017,0x101b} if not omit else set()),(omit,found)
         else:
@@ -441,7 +546,7 @@ with tempfile.TemporaryDirectory() as directory:
         mod=image(0x1000,0x1017 if omit=='unreached' else 0x1001,data,edges)
         mod[1]['segments'][0].update(program_header=0,flags=0x9d00005)
         mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[32,64])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013} if not omit else set()),(omit,found)
     # An initialized RW array is reached through a relocated MOVW/MOVT.
@@ -470,7 +575,7 @@ with tempfile.TemporaryDirectory() as directory:
         length={'end':96,'short':94}.get(omit,128)
         mod[1]['segments'].append(dict(address=0x3000,offset=128,filesz=length,size=128,flags=7 if omit=='flags' else 6))
         if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[64,120])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
     # A range table follows indexed code. Allow gaps, repeated callbacks
@@ -505,7 +610,7 @@ with tempfile.TemporaryDirectory() as directory:
         mod=image(0x1000,0x101d if omit=='entry' else 0x1001,data,edges)
         mod[1]['segments'][0].update(program_header=0,flags=7 if omit=='flags' else 5)
         if omit!='index':mod[1]['unwind']=dict(segment=0,module_info=32,exidx=[40,96])
-        psvn.discover_entries([mod],{},[],folder,Path(sys.argv[1]))
+        psvn.discover_entries([stub,mod],{},[],folder,Path(sys.argv[1]))
         found=set(mod[1]['aot_discovery']['entries'])-{mod[1]['entry']}
         assert found==({0x1011,0x1013,0x1015,0x1017} if not omit else set()),(omit,found)
     def bl(at,target):
@@ -534,3 +639,24 @@ with tempfile.TemporaryDirectory() as directory:
         assert thumb in found and inside not in found and rodata not in found
         assert (arm in found)==indexed and (tail in found)!=indexed
         assert (0x1069 in sites)!=indexed and not any(line.startswith('edge ') for line in report)
+    # Assembly helpers linked before the first index row are code when called directly, in Thumb only.
+    data=bytes.fromhex('70477047')+struct.pack('<I',0xe12fff1e)+bytes(8)+bl(0x1010,0x1000)+bytes.fromhex('704700bf')
+    data=data.ljust(0x60,b'\0')+struct.pack('<2I',(0x1011-0x1060)&0x7fffffff,1)
+    module=image(0x1000,0x1011,data)
+    module[1]['segments'][0]['program_header']=0
+    module[1]['unwind']=dict(segment=0,module_info=0x40,exidx=[0x60,0x68])
+    psvn.discover_entries([module],{},[],folder,Path(sys.argv[1]))
+    sites={int(l.split()[1]) for l in (folder/'discovery_0.txt').read_text().splitlines() if l.startswith('code ')}
+    assert {0x1001,0x1011,0x1015}<=sites and not {0x1003,0x1004}&sites,sites
+    # Switch tables named by ADR.W ahead of or behind the jump (whose offset uses the imm3 field) and by an ARM
+    # LDR PC,[PC,r0,LSL #2]. Only relocated slots are targets.
+    for at,entry,table,jump in ((0,0x1001,0x110,struct.pack('<4H',0xf20f,0x130c,0xf853,0xf020)),
+                                (0x120,0x1121,0x10,struct.pack('<4H',0xf2af,0x1314,0xf853,0xf020)),
+                                (0,0x1000,0x8,struct.pack('<2I',0x979ff100,0xe12fff1e))):
+        for relocated in (True,False):
+            data=bytearray(0x200);data[at:at+8]=jump;data[0x1f0:0x1f4]=bytes.fromhex('70477047')
+            struct.pack_into('<3I',data,table,0x11f1,0x11f3,42)
+            module=image(0x1000,entry,data,[(0x1000+table+4*k,0x11f1+2*k,'data') for k in range(2)] if relocated else [])
+            psvn.discover_entries([module],{},[],folder,Path(sys.argv[1]))
+            found=set(module[1]['aot_discovery']['entries'])-{entry}
+            assert found==({0x11f1,0x11f3} if relocated else set()),(hex(entry),relocated,found)

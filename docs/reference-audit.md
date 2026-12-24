@@ -7,8 +7,8 @@ review, not an exhaustive correctness, security or legal audit. Upstream runtime
 results below are author-reported, not independently reproduced here.
 
 [deps.lock.json](../deps.lock.json) records immutable snapshots separately from
-integrated dependencies. This section describes the initial audit; subsequent
-D1 adoption selected only the pristine MIT decoder. Current execution evidence
+integrated dependencies. This section describes the initial audit; later
+adoptions are the decoders of D1, D47 and D48 and the Vulkan headers of D49. Current execution evidence
 and external preparation tools are recorded in [compatibility](compatibility.md)
 and [notices](../THIRD_PARTY_NOTICES.md).
 
@@ -44,11 +44,37 @@ confirms runtime CPU recompilation, unsuitable as this project's principal AOT p
 The [SELF loader](https://github.com/Vita3K/Vita3K/blob/825a2ff275e968c81906624f8ab559b622dfafcd/vita3k/kernel/src/load_self.cpp)
 exposes module/import/relocation boundaries; the
 [shader translator](https://github.com/Vita3K/Vita3K/blob/825a2ff275e968c81906624f8ab559b622dfafcd/vita3k/shader/src/spirv_recompiler.cpp)
-shows GXP/USSE to SPIR-V responsibilities. The tree also contains NGS, ATRAC9,
+shows GXP/USSE to SPIR-V responsibilities. Its USSE decoder (`src/usse_translator_entry.cpp` and
+`src/translator/`) was read for the field layouts and repeat steps of SMP, VTST, VMOV, VPCK,
+VMAD, VDUAL, VBW, I32MAD, I32MAD2 and VLDST; `scripts/usse.py` implements them independently and
+stops on forms the firmware or game programs do not confirm. The tree also contains NGS, ATRAC9,
 kernel synchronization and graphics memory/queue components; those bodies were
 not exhaustively audited. COPYing/license text and selected headers show GPLv2
 and v2-or-later grants. Use as behavioral/format reference; no copied or linked
 implementation under the current dependency policy.
+
+`vita3k/packages/src/pkg.cpp` and `license.cpp` were read for the package install
+order (D44). For the memory card and save data (D45), `vita3k/io/src/io.cpp`,
+`vita3k/modules/SceAppUtil/SceAppUtil.cpp`, `vita3k/modules/SceAppMgr/SceAppMgr.cpp`
+and `vita3k/packages/include/packages/savedata.h` were read to locate the services
+involved. The behavior comes from the 3.74 modules. For the texture layouts,
+`vita3k/renderer/src/texture/format.cpp`, `vita3k/renderer/src/texture/cache.cpp`,
+`vita3k/gxm/src/textures.cpp` and `vita3k/gxm/include/gxm/types.h` were read for the
+bit order of swizzled texels and the format numbers. The master branch's
+`vita3k/renderer/src/vulkan/pipeline_cache.cpp` and `sync_state.cpp`,
+`vita3k/renderer/src/gl/sync_state.cpp` and the shader translator were read, in part through
+a summary, for window depth below 0: it is clamped to 0, with no statement about the console.
+
+## Package and PFS tools
+
+- [pkg2zip / 9222c4e0](https://github.com/mmozeiko/pkg2zip/tree/9222c4e00235dfe7914e9db0cc352da07e63d9f9):
+  PKG header, item table and content types.
+- [psvpfstools / 558b91ca](https://github.com/motoharu-gosuto/psvpfstools/tree/558b91ca401cbf2720b44e8d65e232ce248b795a)
+  and Vita3K's [psvpfsparser / 05d43a06](https://github.com/Vita3K/psvpfsparser/tree/05d43a06a6189302d31091c65e4fc8707476eef3):
+  `files.db` and `unicv.db` layouts. No code license was found in the first.
+
+They are format references for D44. Nothing was copied, linked or run; the 3.74
+modules decide wherever they disagree.
 
 ## vitarecomp
 

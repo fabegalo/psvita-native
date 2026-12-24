@@ -3,10 +3,34 @@
 #include <cfenv>
 #include <cmath>
 #include <limits>
+#include <optional>
+#include <type_traits>
+#if defined(_M_X64)||defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 #pragma STDC FENV_ACCESS ON
 
 namespace psvn {
 namespace {
+#if defined(_M_X64)||defined(__x86_64__)
+// The <cfenv> calls below on MXCSR alone, the only FP state x64 arithmetic uses. Guest
+// NEON runs one scope per lane, where the library calls cost more than the arithmetic.
+struct Environment {
+    Cpu& cpu;const unsigned saved=_mm_getcsr();
+    explicit Environment(Cpu& c,bool standard=false):cpu(c){
+        if(!standard&&(c.fpscr&0x03371f00u))throw Fault("VFP control mode/traps require further implementation");
+        // ARM RMode RN, RP, RM, RZ as MXCSR RC, with every exception masked and no flag set.
+        static constexpr unsigned rounding[]={0,0x4000,0x2000,0x6000};
+        _mm_setcsr(0x1f80u|rounding[standard?0:(c.fpscr>>22)&3]);
+    }
+    ~Environment(){
+        const unsigned flags=_mm_getcsr();
+        // IE, ZE, OE, UE and PE to IOC, DZC, OFC, UFC and IXC.
+        cpu.fpscr|=(flags&1)|((flags>>1)&0x1e);
+        _mm_setcsr(saved);
+    }
+};
+#else
 struct Environment {
     Cpu& cpu;fenv_t saved{};
     explicit Environment(Cpu& c,bool standard=false):cpu(c){
@@ -19,22 +43,81 @@ struct Environment {
         if(flags&FE_INVALID)guest|=1;if(flags&FE_DIVBYZERO)guest|=2;if(flags&FE_OVERFLOW)guest|=4;
         if(flags&FE_UNDERFLOW)guest|=8;if(flags&FE_INEXACT)guest|=16;cpu.fpscr|=guest;std::fesetenv(&saved);}
 };
-template<class T>T supported(T value){
-    if(std::isnan(value)||std::fpclassify(value)==FP_SUBNORMAL)
-        throw Fault("VFP NaN input or subnormal semantics not implemented; execution stopped");
+#endif
+// IEEE bit patterns: tests on them never raise a host exception, unlike comparisons with a NaN.
+template<class T>struct Format {
+    using Bits=std::conditional_t<sizeof(T)==4,uint32_t,uint64_t>;
+    static constexpr Bits sign=Bits(1)<<(sizeof(T)*8-1),minimum=std::bit_cast<Bits>(std::numeric_limits<T>::min()),
+        infinity=std::bit_cast<Bits>(std::numeric_limits<T>::infinity()),quiet=minimum>>1;
+    static Bits magnitude(T value){return std::bit_cast<Bits>(value)&~sign;}
+    static bool nan(T value){return magnitude(value)>infinity;}
+    static bool signaling(T value){return nan(value)&&!(std::bit_cast<Bits>(value)&quiet);}
+    static T negate(T value){return std::bit_cast<T>(std::bit_cast<Bits>(value)^sign);}
+};
+template<class T>T evaluate(unsigned op,T aa,T bb){
+    volatile T a=aa,b=bb,v=0;
+    switch(op){case 0:v=a+b;break;case 1:v=a-b;break;case 2:v=a*b;break;case 3:v=a/b;break;case 4:v=std::sqrt(a);break;
+    default:throw Fault("unsupported VFP arithmetic");}
+    return v;
+}
+// ARM detects a tiny result before rounding and x64 after it. They differ only when the result rounds up to the smallest
+// normal number, so evaluating again toward zero raises the missing underflow.
+template<class Again>void underflow_before_rounding(Again again){
+    const int mode=std::fegetround();std::fesetround(FE_TOWARDZERO);again();std::fesetround(mode);
+}
+// With rounding to nearest and IXC already set, an operation whose result is finite and above the smallest normal number
+// can raise nothing new, so it needs no scope of its own: the host's default state rounds the same way, and its flags
+// are read nowhere. A zero is exact when it is a sum or a product by zero. False leaves the case to the full path.
+bool steady(const Cpu& cpu){return (cpu.fpscr&0x03f71f10u)==0x10u;}
+template<class T>bool settled(T value){
+    using F=Format<T>;
+    return typename F::Bits(F::magnitude(value)-F::minimum-1)<typename F::Bits(F::infinity-F::minimum-1);
+}
+template<class T>bool quick_arithmetic(unsigned op,T a,T b,T& result){
+    switch(op){
+    case 0:result=a+b;return settled(result)||result==0;
+    case 1:result=a-b;return settled(result)||result==0;
+    case 2:result=a*b;return settled(result)||(result==0&&(a==0||b==0));
+    case 3:result=a/b;return settled(result);
+    default:return false;
+    }
+}
+template<class T>bool quick_binary(unsigned op,T a,T b,T old,T& result){
+    if(op<4)return quick_arithmetic(op,a,b,result);
+    T product;
+    if((op!=5&&op!=6&&op!=7&&op!=25&&op!=26)||!quick_arithmetic(2,a,b,product))return false;
+    if(op==6||op==7||op==26)product=Format<T>::negate(product);
+    if(op==7){result=product;return true;}
+    return quick_arithmetic(0,op>=25?Format<T>::negate(old):old,product,result);
+}
+template<class T>T arithmetic(Cpu& cpu,unsigned op,T a,T b){
+    using F=Format<T>;
+    const T value=evaluate(op,a,b);const auto magnitude=F::magnitude(value);
+    if(magnitude>F::infinity){
+        // FPProcessNaNs: the first signaling operand, else the first quiet one, made quiet. An invalid operation gives the default NaN.
+        const bool second=op!=4&&F::nan(b)&&(!F::nan(a)||(F::signaling(b)&&!F::signaling(a)));
+        const T source=second?b:a;
+        if(!F::nan(source))return std::numeric_limits<T>::quiet_NaN();
+        if(F::signaling(source))cpu.fpscr|=1;
+        return std::bit_cast<T>(std::bit_cast<typename F::Bits>(source)|F::quiet);
+    }
+    if(magnitude==F::minimum)underflow_before_rounding([&]{evaluate(op,a,b);});
     return value;
 }
-template<class T>T binary(unsigned op,T aa,T bb,T old){
-    volatile T a=supported(aa),b=supported(bb),v=0;
-    switch(op){case 0:v=a+b;break;case 1:v=a-b;break;case 2:v=a*b;break;case 3:v=a/b;break;
-    case 4:v=std::sqrt(a);break;case 5:{volatile T product=a*b;v=supported(old)+product;break;}
-    case 6:{volatile T product=a*b;v=supported(old)-product;break;}case 7:v=-(a*b);break;
-    case 25:case 26:{volatile T product=a*b;v=-supported(old)+(op==25?product:-product);break;}
-    default:throw Fault("unsupported VFP arithmetic");}
-    // With NaN inputs excluded, invalid arithmetic produces the ARM default
-    // quiet NaN. The scoped FP environment also records IOC/DZC/OFC.
-    if(std::isnan(T(v)))return std::numeric_limits<T>::quiet_NaN();
-    return supported(T(v));
+template<class T>T binary(Cpu& cpu,unsigned op,T a,T b,T old){
+    using F=Format<T>;
+    if(op<5)return arithmetic(cpu,op,a,b);
+    T product=arithmetic(cpu,2,a,b);
+    if(op==6||op==7||op==26)product=F::negate(product);
+    if(op==7)return product;
+    if(op!=5&&op!=6&&op!=25&&op!=26)throw Fault("unsupported VFP arithmetic");
+    return arithmetic(cpu,0,op>=25?F::negate(old):old,product);
+}
+// VCMP raises IOC for a signaling NaN, VCMPE for any NaN; both leave them unordered.
+template<class T>uint32_t compare(Cpu& cpu,T a,T b,bool signal){
+    using F=Format<T>;
+    if(F::nan(a)||F::nan(b)){if(signal||F::signaling(a)||F::signaling(b))cpu.fpscr|=1;return 0x30000000u;}
+    return a==b?0x60000000u:a<b?0x80000000u:0x20000000u;
 }
 uint32_t neon_unpack(Cpu& cpu,uint32_t value){
     if(!(value&0x7f800000u)&&(value&0x7fffffu)){cpu.fpscr|=0x80;return value&0x80000000u;}return value;
@@ -55,6 +138,9 @@ uint32_t neon_arithmetic(Cpu& cpu,unsigned op,uint32_t a,uint32_t b){
     if(op==11||op==12){
         if(op==12)b^=0x80000000u;
         if(aa==0x7f800000u&&bb==aa&&a!=b){cpu.fpscr|=1;return 0x7fc00000u;}
+        if(cpu.fpscr&16){
+            float sum;if(quick_arithmetic(0,std::bit_cast<float>(a),std::bit_cast<float>(b),sum))return std::bit_cast<uint32_t>(sum);
+        }
         Environment env(cpu,true);
         volatile float result=std::bit_cast<float>(a)+std::bit_cast<float>(b);
         uint32_t bits=std::bit_cast<uint32_t>(float(result));
@@ -148,23 +234,49 @@ void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
         else v.at(vd)=neon_arithmetic(*this,op,v.at(vn),v.at(vm));
         return;
     }
+    if(steady(*this)){
+        if(dp){double result;if(quick_binary(op,df(vn),df(vm),df(vd),result)){df(vd,result);return;}}
+        else{float result;if(quick_binary(op,sf(vn),sf(vm),sf(vd),result)){sf(vd,result);return;}}
+    }
     Environment env(*this);
-    if(dp)df(vd,binary(op,df(vn),df(vm),df(vd)));else sf(vd,binary(op,sf(vn),sf(vm),sf(vd)));
+    if(dp)df(vd,binary(*this,op,df(vn),df(vm),df(vd)));else sf(vd,binary(*this,op,sf(vn),sf(vm),sf(vd)));
 }
-void Cpu::fp_compare(bool dp,unsigned vd,int vm){Environment env(*this);
-    double a=supported(dp?df(vd):double(sf(vd))),b=vm<0?0:supported(dp?df(unsigned(vm)):double(sf(unsigned(vm))));
-    uint32_t flags=a==b?0x60000000u:a<b?0x80000000u:0x20000000u;fpscr=(fpscr&0x0fffffffu)|flags;
+// vm is the second register, or -1 for zero. VCMPE passes the register plus 64, or -2.
+void Cpu::fp_compare(bool dp,unsigned vd,int vm){
+    std::optional<Environment> env;if(fpscr&0x03371f00u)env.emplace(*this); // comparisons of ordered values raise nothing
+    const bool signal=vm<-1||vm>=64;const unsigned other=unsigned(vm)&63;
+    const uint32_t flags=dp?compare(*this,df(vd),vm<0?0.0:df(other),signal):compare(*this,sf(vd),vm<0?0.f:sf(other),signal);
+    fpscr=(fpscr&0x0fffffffu)|flags;
 }
 void Cpu::fp_convert(bool to_double,unsigned vd,unsigned vm){Environment env(*this);
-    if(to_double){volatile float value=supported(sf(vm));df(vd,double(value));}
-    else{volatile double value=supported(df(vm));volatile float converted=float(value);sf(vd,supported(float(converted)));}
+    // The host conversion quiets a NaN and keeps the top of its payload, as FPConvertNaN does.
+    if(to_double){volatile float value=sf(vm);df(vd,double(value));}
+    else{
+        volatile double value=df(vm);volatile float converted=float(value);
+        if(Format<float>::magnitude(converted)==Format<float>::minimum)underflow_before_rounding([&]{converted=float(value);converted=0;});
+        else{sf(vd,converted);return;}
+        sf(vd,std::copysign(std::numeric_limits<float>::min(),float(value)));
+    }
 }
-void Cpu::fp_from_int(bool dp,bool is_unsigned,unsigned vd,unsigned vm){Environment env(*this);
+void Cpu::fp_from_int(bool dp,bool is_unsigned,unsigned vd,unsigned vm){
+    if(dp||steady(*this)){ // a double holds every 32-bit integer
+        if(fpscr&0x03371f00u)throw Fault("VFP control mode/traps require further implementation");
+        const double value=is_unsigned?double(v.at(vm)):double(int32_t(v.at(vm)));
+        if(dp)df(vd,value);else sf(vd,float(value));
+        return;
+    }
+    Environment env(*this);
     if(dp){volatile double value=is_unsigned?double(v.at(vm)):double(int32_t(v.at(vm)));df(vd,value);}
     else{volatile float value=is_unsigned?float(v.at(vm)):float(int32_t(v.at(vm)));sf(vd,value);}
 }
-void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned vm){Environment env(*this);
-    double value=supported(dp?df(vm):double(sf(vm)));
+void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned vm){
+    if(truncate&&steady(*this)&&!is_unsigned){
+        const double value=dp?df(vm):double(sf(vm));
+        if(value>-2147483649.0&&value<2147483648.0){v.at(vd)=uint32_t(int32_t(value));return;}
+    }
+    Environment env(*this);
+    const double value=dp?df(vm):double(sf(vm));
+    if(Format<double>::nan(value)){v.at(vd)=0;fpscr|=1;return;}
     double integral=truncate?std::trunc(value):std::nearbyint(value);
     const double minimum=is_unsigned?0.0:-2147483648.0,maximum=is_unsigned?4294967295.0:2147483647.0;
     if(integral<minimum){v.at(vd)=is_unsigned?0:0x80000000u;fpscr|=1;}
@@ -174,16 +286,18 @@ void Cpu::fp_to_int(bool dp,bool is_unsigned,bool truncate,unsigned vd,unsigned 
 // VCVTB/VCVTT.F16.F32 with IEEE half precision (ARM ARM FPConvert/FPRound, N=16):
 // FPSCR rounding; tininess before rounding raises UFC when inexact; overflow gives
 // infinity or the largest finite value by rounding mode with OFC and IXC. Control
-// modes (FZ, DN, AHP, traps) and NaN or subnormal inputs stop as elsewhere.
+// modes (FZ, DN, AHP, traps) stop as elsewhere. A NaN turns quiet and keeps the top of its payload.
 static uint16_t ieee_half(uint32_t bits,unsigned mode,uint32_t& fpscr){
     const uint16_t sign=uint16_t((bits>>16)&0x8000u);
     const uint32_t magnitude=bits&0x7fffffffu;
-    if(magnitude>0x7f800000u||(magnitude&&magnitude<0x00800000u))
-        throw Fault("VFP NaN input or subnormal semantics not implemented; execution stopped");
+    if(magnitude>0x7f800000u){
+        if(!(magnitude&0x400000u))fpscr|=1;
+        return uint16_t(sign|0x7e00u|((magnitude>>13)&0x1ffu));
+    }
     if(magnitude==0x7f800000u)return sign|0x7c00u;
     if(!magnitude)return sign;
     const int exponent=int(magnitude>>23)-112;
-    const uint64_t mantissa=(magnitude&0x7fffffu)|0x800000u;
+    const uint64_t mantissa=(magnitude&0x7fffffu)|(magnitude>>23?0x800000u:0u);
     const unsigned shift=exponent>=1?13u:unsigned(std::min(14-exponent,40));
     uint64_t q=mantissa>>shift;
     const uint64_t rest=mantissa&((1ull<<shift)-1),halfway=1ull<<(shift-1);
@@ -224,6 +338,18 @@ void Cpu::neon_convert(unsigned op,unsigned vd,unsigned vm){
         v.at(vd)=out[0];v.at(vd+1)=out[1];return;
     }
     uint32_t a=v.at(vm);
+    if(op==5||op==6){
+        // Scalar half to single (FPConvert): exact, also for subnormal halves; FPSCR.DN selects the default NaN.
+        if(fpscr&(1u<<26))throw Fault("VFP alternative half precision is not implemented");
+        const uint32_t half=op==6?a>>16:a&0xffffu,sign=(half&0x8000u)<<16,exponent=(half>>10)&31,fraction=half&0x3ffu;
+        uint32_t value;
+        if(exponent==31){
+            if(fraction&&!(fraction&0x200u))fpscr|=1;
+            value=!fraction?sign|0x7f800000u:fpscr&(1u<<25)?0x7fc00000u:sign|0x7fc00000u|(fraction<<13);
+        }else if(exponent)value=sign|((exponent+112)<<23)|(fraction<<13);
+        else value=sign|std::bit_cast<uint32_t>(float(fraction)*0x1p-24f);
+        v.at(vd)=value;return;
+    }
     if(op<2){Environment env(*this,true);volatile float value=op?float(a):float(int32_t(a));v.at(vd)=std::bit_cast<uint32_t>(float(value));return;}
     a=neon_unpack(*this,a);
     if((a&0x7fffffffu)>0x7f800000u){fpscr|=1;v.at(vd)=0;return;}

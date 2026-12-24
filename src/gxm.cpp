@@ -24,10 +24,13 @@ uint32_t append_record(uint32_t used,uint32_t bytes) {
     uint32_t next_page=align_up(used,4096);
     return (next_page-used<bytes?next_page:used)+bytes;
 }
-uint32_t driver_memory_size(uint32_t width,uint32_t height,uint32_t scenes,uint32_t msaa) {
+// Macrotile synchronization (flag 2) replaces the four-by-four macrotile grid with the counts in flag bits 8-11 and
+// 12-15; grids up to two by two keep a two-by-two control record (0x81014260..0x810142a8, 0x810145cc).
+uint32_t driver_memory_size(uint32_t width,uint32_t height,uint32_t scenes,uint32_t msaa,uint32_t flags) {
     uint32_t tiles_x=(width+31)/32,tiles_y=(height+31)/32;
     uint32_t samples_x=msaa==2?2:1,samples_y=msaa?2:1;
-    uint32_t padded_x=align_up(tiles_x,16)*samples_x,padded_y=align_up(tiles_y,16)*samples_y;
+    const uint32_t grid_x=flags&2?(flags>>8)&15:4,grid_y=flags&2?(flags>>12)&15:4,grid=grid_x<=2&&grid_y<=2?2:4;
+    uint32_t padded_x=align_up((tiles_x+grid_x-1)/grid_x,4)*grid*samples_x,padded_y=align_up((tiles_y+grid_y-1)/grid_y,4)*grid*samples_y;
     uint32_t side=std::bit_ceil(std::max(padded_x,padded_y));
     uint32_t regions=align_up(side*side*8,64);
     uint32_t headers=0;
@@ -43,7 +46,7 @@ uint32_t driver_memory_size(uint32_t width,uint32_t height,uint32_t scenes,uint3
     for(unsigned i=0;i<2*scenes;i++){
         for(unsigned core=0;core<4;core++)tiles=append_record(align_up(tiles,64),per_scene);
         tiles=append_record(tiles,1776);
-        control=append_record(control,256);
+        control=append_record(control,16*grid*grid);
     }
     return align_up(1600+3280*scenes,4096)+align_up(control,4096)+
         align_up(headers,4096)+4096+8192+align_up(tiles,4096);
@@ -56,26 +59,48 @@ std::array<uint32_t,4> linear_texture(uint32_t data,uint32_t width,uint32_t heig
     uint32_t stride=stride_bytes/4-1;
     return {0x90|((stride<<9)&0xe00)|((stride<<14)&0x07fe0000)|((stride>>12)&6)|extended,0xc0000000|size,data,control};
 }
+// libgxm 3.74 0x8102200c, 20 bytes per base format (bits 24-28, then bit 31): the halfwords at +8 (flags),
+// +10 (first SDK level, 0 for all but one public format) and +12 (data alignment), and the bits per texel at +14.
+struct TextureFormat {
+    bool valid=true,later=false;
+    bool gamma,block,yuv422,yuv420,palette,packed24; // flag bits 0-5
+    uint32_t alignment,bits;
+};
+TextureFormat texture_format(uint32_t format) {
+    const uint32_t i=(format>>24)&31;
+    if(!(format>>31)){
+        constexpr uint32_t gamma=0x000010bd;
+        return {i!=0x16,false,bool(gamma>>i&1),false,false,false,false,false,i>=0x1b?8u:4u,i<2?8u:i<0xc?16u:i<0x1b?32u:64u};
+    }
+    constexpr uint32_t valid=0x07370fff,gamma=0x013005ff;
+    const bool block=i<0xc;
+    constexpr std::array<uint8_t,32> bits={2,4,2,4,4,4,8,8,4,4,8,8,0,0,0,0,12,12,16,0,4,8,0,0,24,24,32};
+    return {bool(valid>>i&1),i==4,bool(gamma>>i&1),block,i==0x12,i==0x10||i==0x11,i==0x14||i==0x15,i==0x18||i==0x19,
+        block?(i==6||i==7||i==10||i==11?16u:8u):4u,bits[i]};
+}
 }
 bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
     return std::any_of(mappings.begin(),mappings.end(),[&](auto& item){auto [base,mapping]=item;
         return mapping.kind==MemoryKind::data&&address>=base&&uint64_t(address)+size<=uint64_t(base)+mapping.size&&(mapping.attributes&attributes)==attributes;});
 }
-bool Gxm::pins(uint32_t address,uint32_t size) const {
+std::string Gxm::pinned_by(uint32_t address,uint32_t size) const {
     Range block{address,size};
-    if(initialized&&parameter_buffer&&overlaps(block,{parameter_buffer,parameters[4]}))return true;
-    for(const auto& [base,mapping]:mappings)if(overlaps(block,{base,mapping.size}))return true;
-    for(const auto& [base,context]:contexts)if(overlaps(block,context.buffers.front()))return true;
-    for(const auto& [base,target]:render_targets)if(overlaps(block,{base,target.driver_size}))return true;
-    return false;
+    auto describe=[](const char* user,uint32_t base,uint32_t length){
+        char text[96];std::snprintf(text,sizeof text,"%s 0x%08x+0x%x",user,base,length);return std::string(text);};
+    if(initialized&&parameter_buffer&&overlaps(block,{parameter_buffer,parameters[4]}))return describe("parameter buffer",parameter_buffer,parameters[4]);
+    for(const auto& [base,mapping]:mappings)if(overlaps(block,{base,mapping.size}))
+        return describe(mapping.kind==MemoryKind::data?"mapping":mapping.kind==MemoryKind::vertex_usse?"vertex USSE mapping":"fragment USSE mapping",base,mapping.size);
+    for(const auto& [base,context]:contexts)if(overlaps(block,context.buffers.front()))return describe("context",context.buffers.front().base,context.buffers.front().size);
+    for(const auto& [base,target]:render_targets)if(overlaps(block,{base,target.driver_size}))return describe("render target",base,target.driver_size);
+    return {};
 }
 uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
-    const auto& name=im.name;
+    const ServiceName name{im.name};
     if(name.starts_with("sceGxmProgram")||name=="sceGxmSetUniformDataF")return gxm_program_service(m,c,im);
     if(name.starts_with("sceGxmShaderPatcher"))return gxm_patcher_service(m,c,im);
-    for(const char* scene:{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
+    for(const std::string_view scene:{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmDrawInstanced","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
         "sceGxmSetFragmentTexture","sceGxmSetVertexTexture","sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
-        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish"})if(name==scene)return gxm_scene_service(m,c,im);
+        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish","sceGxmSetVertexUniformBuffer","sceGxmNotificationWait"})if(im.name==scene)return gxm_scene_service(m,c,im);
     if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};
     auto argument=[&](unsigned i){return i<4?c.r[i]:m.read(c.r[13]+(i-4)*4,4);};
@@ -90,30 +115,44 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         const bool invalid_flags=vsh?((params[0]&~0x1fu)||(params[0]&12u)==12u):(params[0]!=0&&params[0]!=0x10000&&params[0]!=0x20000);
         if(invalid_flags||params[4]%0x40000||uint64_t(params[1])*params[3]>512)return 0x805b0003;
         if(vsh){
-            if(params[0]&~6u)stop(("GXM VSH initialization flags="+std::to_string(params[0])+": LPDDR/shared parameter-buffer open and extended formats are not implemented").c_str());
+            if(params[0]&~14u)stop(("GXM VSH initialization flags="+std::to_string(params[0])+": LPDDR parameter buffer and extended formats are not implemented").c_str());
             if(!is_system_program(m,c,im.nid))stop("non-system GXM VSH initialization permissions are not audited");
         }else if(params[0])stop("GXM display thread core affinity is not implemented");
-        if(params[4]<0x40000||params[4]>128*1024*1024)stop("GXM parameter buffer size outside supported CDRAM budget");
+        // 0x8100cb78: flag 8 allocates no parameter buffer. The driver lookup (gpu_es4 0x81004fb4) ignores the size and
+        // adds one reference to the console's shared one, which stays outside this process's address space.
+        const bool open=vsh&&(params[0]&8);
+        auto& shared=m.kernel_objects->shared_gxm_parameter_buffer;
+        if(open&&!shared)return 0x805b0017;
+        if(!open&&(params[4]<0x40000||params[4]>128*1024*1024))stop("GXM parameter buffer size outside supported CDRAM budget");
         if(params[2]&&!std::any_of(m.modules.begin(),m.modules.end(),[&](auto& module){auto pc=params[2]&~1u;
             return module.execute&&pc>=module.code_base&&uint64_t(pc)<uint64_t(module.code_base)+module.code_size;}))stop("GXM display callback outside prepared module");
-        if((params[0]&4)&&m.kernel_objects->shared_gxm_parameter_buffer)stop("GXM shared parameter-buffer creation with an existing console allocation is not audited");
-        const auto parameter=m.allocate_cdram(params[4],0);
+        if((params[0]&4)&&shared)stop("GXM shared parameter-buffer creation with an existing console allocation is not audited");
+        const auto parameter=open?0:m.allocate_cdram(params[4],0);
         // 0x8100cd34..0x8100cd68: one zero-filled allocation, including the
         // private prefix. Do not publish the shared parameter UID on failure.
         try{notification_buffer=m.allocate(0x820);}
         catch(const Fault&){
-            std::erase_if(m.memory,[&](const auto& region){return region.base==parameter;});
+            if(parameter)m.unmap(parameter);
             return 0x805b0017;
         }
         parameter_buffer=parameter;
         if(params[0]&4){
             const auto owner=m.kernel_objects->thread_process.at(m.current);int uid=m.next_id++;
             m.blocks.emplace(uid,std::pair{parameter_buffer,params[4]});
-            m.kernel_objects->shared_gxm_parameter_buffer=KernelObjects::GxmParameterBuffer{parameter_buffer,params[4],uid,owner};
+            shared=KernelObjects::GxmParameterBuffer{parameter_buffer,params[4],uid,owner};
         }
+        if(open)shared->references++;
         parameters=params;initialized=true;
         gxm_start_display_queue(m);return 0;
     }
+    // The state block at 0x81024000: byte +0 initialized, byte +1 set at the end of the initialization (0x8100cf18) and
+    // cleared with it (0x8100d540), word +0x398 the immediate context's scene state, +0x39c the display queue.
+    if(name=="sceGxmIsInitializationInternal")return initialized; // 0x8100d5f4
+    if(name=="sceGxmRenderingContextIsWithinSceneInternal") // 0x8100d5d4
+        return initialized&&std::any_of(contexts.begin(),contexts.end(),[](const auto& context){return context.second.target!=0;});
+    if(name=="sceGxmGetDisplayQueueThreadIdInternal")return display_thread?uint32_t(display_thread):~0u; // 0x8100b8c0
+    // 0x8100dec0 asks the driver services, whose check is an empty stub that always fails in 3.74 (0x81000b2c).
+    if(name=="sceGxmCheckMemoryInternal")return initialized?0x805b0017u:0x805b0000u;
     if(name=="sceGxmTerminate") {
         if(!initialized)return 0x805b0000;
         if(!contexts.empty())stop("GXM termination with live immediate contexts");
@@ -127,17 +166,21 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
                 stop("GXM shared parameter-buffer termination requires its sole owning reference");
             m.blocks.erase(shared->block);shared.reset();
         }
+        if(parameters[0]&8)m.kernel_objects->shared_gxm_parameter_buffer->references--;
         if(display_thread){m.threads.at(display_thread).state=Thread::exited;display_thread=0;}
         mappings.clear();
-        std::erase_if(m.memory,[&](const auto& region){
-            return region.base==parameter_buffer||region.base==notification_buffer;
-        });
+        if(parameter_buffer)m.unmap(parameter_buffer);
+        m.unmap(notification_buffer);
         m.next_memory=std::min(m.next_memory,notification_buffer);
         notification_buffer=0;
         parameter_buffer=0;parameters={};initialized=false;return 0;
     }
     auto kind=name.find("VertexUsse")!=name.npos?MemoryKind::vertex_usse:MemoryKind::fragment_usse;
-    if(name=="sceGxmMapMemory"||name=="sceGxmMapVertexUsseMemory"||name=="sceGxmMapFragmentUsseMemory") {
+    // The internal USSE mappings (0x8100e320, 0x8100e518) use heaps of their own, whose banks start at 8 and 9.
+    const bool internal=name.ends_with("UsseMemoryInternal");
+    auto same_heap=[&](const Mapping& mapping){return mapping.kind==kind&&(mapping.offset>=0x08000000u)==internal;};
+    if(name=="sceGxmMapMemory"||name=="sceGxmMapVertexUsseMemory"||name=="sceGxmMapFragmentUsseMemory"||
+       name=="sceGxmMapVertexUsseMemoryInternal"||name=="sceGxmMapFragmentUsseMemoryInternal") {
         if(!initialized)return 0x805b0000;
         if(name=="sceGxmMapMemory")kind=MemoryKind::data;
         auto address=c.r[0],size=c.r[1],attributes=kind==MemoryKind::data?c.r[2]:1u;
@@ -147,16 +190,22 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(!size||!attributes||(attributes&~3u))stop("unsupported GXM mapping size/attributes");
         if((address|size)&4095)stop("GXM memory mapping must cover whole pages");
         m.ptr(address,size);if(attributes&2)m.ptr(address,size,true);
-        if(std::any_of(mappings.begin(),mappings.end(),[&](auto& item){return uint64_t(address)<uint64_t(item.first)+item.second.size&&uint64_t(item.first)<uint64_t(address)+size;}))stop("overlapping GXM memory mapping");
+        // libgxm 3.74 passes a heap per kind (0x8100dd5c, 0x8100df98, 0x8100e18c) and the driver refuses an overlap only
+        // inside one heap: 0x804c0006 (gpu_es4 0x81003aa8, 0x81003b48), which libgxm reports as its driver error.
+        // The list used below SDK 2.10 accepts a new range that encloses a mapped one.
+        for(const auto& [base,mapping]:mappings)if(same_heap(mapping)&&overlaps({address,size},{base,mapping.size})){
+            if(address<base&&uint64_t(address)+size>=uint64_t(base)+mapping.size)stop("GXM mapping encloses another in its heap; the driver result depends on the SDK version");
+            return 0x805b0017;
+        }
         uint32_t offset=0;
         if(kind!=MemoryKind::data){
             // Each SGX USSE bank holds 8 MiB; the stage bank number is in bits 31:24.
-            uint32_t bank=kind==MemoryKind::vertex_usse?0:0x04000000;
+            uint32_t bank=(kind==MemoryKind::vertex_usse?0:internal?0x01000000:0x04000000)+(internal?0x08000000:0);
             offset=bank;
             for(;;){
                 auto collision=std::find_if(mappings.begin(),mappings.end(),[&](const auto& item){
                     const auto& mapping=item.second;
-                    return kind==mapping.kind&&overlaps({offset,size},{mapping.offset,mapping.size});
+                    return same_heap(mapping)&&overlaps({offset,size},{mapping.offset,mapping.size});
                 });
                 if(collision==mappings.end())break;
                 offset=collision->second.offset+collision->second.size;
@@ -166,12 +215,13 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         }
         mappings.emplace(address,Mapping{size,attributes,kind,offset});return 0;
     }
-    if(name=="sceGxmUnmapMemory"||name=="sceGxmUnmapVertexUsseMemory"||name=="sceGxmUnmapFragmentUsseMemory") {
+    if(name=="sceGxmUnmapMemory"||name=="sceGxmUnmapVertexUsseMemory"||name=="sceGxmUnmapFragmentUsseMemory"||
+       name=="sceGxmUnmapVertexUsseMemoryInternal"||name=="sceGxmUnmapFragmentUsseMemoryInternal") { // 0x8100e66c
         if(!initialized)return 0x805b0000;
         if(!c.r[0])return 0x805b0004;
         if(name=="sceGxmUnmapMemory")kind=MemoryKind::data;
-        auto found=mappings.find(c.r[0]);
-        if(found==mappings.end()||found->second.kind!=kind)stop("GXM unmap has no matching mapping for this stage");
+        auto found=std::find_if(mappings.begin(),mappings.end(),[&](const auto& item){return item.first==c.r[0]&&same_heap(item.second);});
+        if(found==mappings.end())stop("GXM unmap has no matching mapping for this stage");
         // An idle context may lose its ring mappings before destruction; BeginScene checks them again.
         for(const auto& [base,context]:contexts)for(auto range:context.buffers)
             if(context.target&&overlaps(range,{found->first,found->second.size}))stop("GXM mapping is in use by an active scene");
@@ -225,6 +275,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(auto [at,value]:{std::pair{0x1c0u,0xdfffu},{0x1c4u,0x00c00200u},{0x1d0u,0x00c00200u},{0x1ccu,0x0e000000u},
                              {0x1d8u,0x0e000000u},{0x210u,0x3727c5acu},{0x214u,0x8000u}})
             m.write(host.base+at,value,4);
+        m.write(host.base+0x550,1,4); // 0x81008998: the YUV profiles start as 0 and 1
         m.write(c.r[1],host.base,4);
         return 0;
     }
@@ -322,23 +373,80 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(word&0xa0000000)return ((word>>(width?12:0))&4095)+1;
         return 1u<<((word>>(width?16:0))&15);
     }
+    if(name=="sceGxmTextureInitSwizzled"||name=="sceGxmTextureInitTiled"||name=="sceGxmTextureInitCube") {
+        // libgxm 3.74 0x81019938, 0x81019c64 and 0x81019dac. SWIZZLED (type 0) and CUBE (type 2) hold log2 of both
+        // sizes; TILED (type 4) holds each size less one like LINEAR.
+        if(!c.r[0])return 0x805b0004;
+        const uint32_t format=c.r[2],width=c.r[3];
+        const auto info=texture_format(format);
+        m.ptr(c.r[13],8);
+        const uint32_t height=argument(4),mips=argument(5);
+        if(!info.valid)return 0x805b0003;
+        if(info.later)stop("GXM texture format depends on the SDK version");
+        uint32_t size;
+        if(name=="sceGxmTextureInitTiled"){
+            if(info.block)return 0x805b0009;
+            if(info.yuv420)stop("GXM tiled YUV420 textures depend on the SDK version");
+            if(c.r[1]&(info.alignment-1))return 0x805b0005;
+            if(width<32||width>4096||height<32||height>4096||mips>13)return 0x805b0003;
+            const uint32_t last=mips?mips-1:0;
+            if(width>>last<32||height>>last<32)return 0x805b0003;
+            size=0x80000000u|((width-1)<<12)|(height-1);
+        }else{
+            if(c.r[1]&(info.alignment-1)||!std::has_single_bit(width)||!std::has_single_bit(height))return 0x805b0005;
+            if(width>4096||height>4096||mips>13)return 0x805b0003;
+            if(info.yuv420||info.yuv422)return 0x805b0009;
+            size=(name=="sceGxmTextureInitCube"?0x40000000u:0u)|(uint32_t(std::countr_zero(width))<<16)|uint32_t(std::countr_zero(height));
+        }
+        const std::array<uint32_t,4> words={0x03e00090u|(((mips-1)&15)<<17)|(format&0x80000000u),size|(format&0x1f000000u),
+            c.r[1]&~3u,0x80000000u|((format&0x7000u)<<16)};
+        m.ptr(c.r[0],16,true);
+        for(unsigned i=0;i<words.size();i++)m.write(c.r[0]+i*4,words[i],4);
+        return 0;
+    }
+    if(name=="sceGxmTextureSetFormat") {
+        // libgxm 3.74 0x8101a5d8, in the form of SDK 2.10 and later (0x8100d630 sets no bit it tests from there on).
+        if(!c.r[0])return 0x805b0004;
+        const uint32_t format=c.r[1];
+        const auto next=texture_format(format);
+        if(!next.valid)return 0x805b0003;
+        const auto owner=m.kernel_objects->thread_process.find(m.current);
+        if(next.later||(owner!=m.kernel_objects->thread_process.end()&&
+            m.kernel_objects->processes.at(owner->second).compiled_sdk.value_or(0x02100000)<0x02100000))
+            stop("GXM texture format change depends on the SDK version");
+        std::array<uint32_t,4> words;for(unsigned i=0;i<4;i++)words[i]=m.read(c.r[0]+4*i,4);
+        const uint32_t type=words[1]>>29;
+        if(texture_format((words[0]&0x80000000u)|(words[1]&0x1f000000u)).bits!=next.bits)return 0x805b0009;
+        if((words[2]&~3u)&(next.alignment-1))return 0x805b0005;
+        const bool rows=type==4||type==6;
+        if((next.block&&(type==3||rows))||(next.yuv420&&type!=3)||(next.yuv422&&type!=3&&!rows)||(next.packed24&&type==6))return 0x805b0009;
+        if((next.block||next.yuv420||next.yuv422||next.palette)&&(words[0]&0x120u))return 0x805b0009;
+        if(!next.gamma&&words[0]&0x18000000u)return 0x805b0009;
+        m.write(c.r[0],(words[0]&~0x80000000u)|(format&0x80000000u),4);
+        m.write(c.r[0]+4,(words[1]&~0x1f000000u)|(format&0x1f000000u),4);
+        m.write(c.r[0]+12,(words[3]&~0x70000000u)|((format&0x7000u)<<16),4);
+        return 0;
+    }
     if(name=="sceGxmTextureInitLinear"||name=="sceGxmTextureInitLinearStrided") {
         if(!c.r[0])return 0x805b0004;
-        // libgxm 3.74 0x81019b3c/0x81019fb4 validate the base format through the 0x8102200c table.
-        // Non-extended formats except reserved index 0x16 have version 0
-        // and neither exclusion bit (0x8100bf40/0x8100c04c). The halfword
-        // at +12 is the data alignment, independent of the stride alignment.
-        const uint32_t base=c.r[2]&~0x7000u;
-        const bool direct=!(base&~0x1f000000u)&&base!=0x16000000;
-        if(!direct&&base!=0x94000000&&base!=0x95000000)stop("GXM linear texture format is not implemented");
-        const unsigned alignment=direct&&base>=0x1b000000?8:4;
-        if(c.r[1]&(alignment-1))return 0x805b0005;
+        // libgxm 3.74 0x81019b3c/0x81019fb4 validate the base format through the 0x8102200c table: block formats are
+        // refused (0x8100bf40), and the strided form also refuses YUV420 and 24-bit formats (0x8100c04c, 0x8100bfb0).
+        const auto format=texture_format(c.r[2]);
+        const bool later=format.valid&&format.later;
+        if(!format.valid&&!(c.r[2]>>31)&&(c.r[2]&0x1f000000u)==0x16000000u)stop("GXM reserved texture format is not audited");
+        if(!format.valid)return 0x805b0003;
+        if(later)stop("GXM linear texture format depends on the SDK version");
+        if(format.block)return 0x805b0009;
+        if(c.r[1]&(format.alignment-1))return 0x805b0005;
         m.ptr(c.r[13],8);
         uint32_t width=c.r[3],height=argument(4),last=argument(5);
         if(!width||!height||width>4096||height>4096)return 0x805b0003;
         bool strided=name=="sceGxmTextureInitLinearStrided";
         if(strided&&last%4)return 0x805b0005;
         if(strided?(!last||last>131072):last>13)return 0x805b0003;
+        if(strided&&(format.yuv420||format.packed24))return 0x805b0009;
+        // 0x81019bbc: SDK compatibility bit 0x200 decides whether a planar YUV420 texture without a chain takes any width.
+        if(!strided&&!last&&(c.r[2]&0x9f000000u)==0x91000000u&&width%16)stop("GXM YUV420P3 texture width depends on the SDK version");
         auto words=linear_texture(c.r[1],width,height,strided?0:last,strided?last:0,c.r[2]);
         m.ptr(c.r[0],16,true);
         for(unsigned i=0;i<words.size();i++)m.write(c.r[0]+i*4,words[i],4);
@@ -374,6 +482,13 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(unsigned i=0;i<texture.size();i++)m.write(c.r[0]+32+i*4,texture[i],4);
         return 0;
     }
+    if(name=="sceGxmColorSurfaceGetStrideInPixels")return ((m.read(c.r[0]+12,4)&0x3fff)+1)*2; // libgxm 3.74 0x81019224
+    if(name=="sceGxmDepthStencilSurfaceSetForceLoadMode"||name=="sceGxmDepthStencilSurfaceSetForceStoreMode") {
+        // libgxm 3.74 0x81019428/0x8101944c: bit 1 or 2 of word 0. No validation; r0 holds the new word.
+        const uint32_t mask=name=="sceGxmDepthStencilSurfaceSetForceLoadMode"?2u:4u;
+        const uint32_t word=(m.read(c.r[0],4)&~mask)|(c.r[1]&mask);
+        m.write(c.r[0],word,4);return c.r[0];
+    }
     if(name=="sceGxmColorSurfaceSetClip") {
         // libgxm 3.74 0x81018fd0: no validation; the low 24 bits of words 5 and 6
         // take (yMin<<12|xMin) and (yMax<<12|xMax), keeping the tile byte, and
@@ -395,7 +510,34 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             {"sceGxmSetFrontLineFillLastPixelEnable",false,0x80000,false},{"sceGxmSetBackLineFillLastPixelEnable",true,0x80000,false},
             {"sceGxmSetFrontPolygonMode",false,0x38000,false},{"sceGxmSetBackPolygonMode",true,0x38000,false},
             {"sceGxmSetFrontStencilRef",false,0xff,false},{"sceGxmSetBackStencilRef",true,0xff,false},
-            {"sceGxmSetFrontPointLineWidth",false,0xf0000000u,false},{"sceGxmSetBackPointLineWidth",true,0xf0000000u,false}};
+            {"sceGxmSetFrontPointLineWidth",false,0xf0000000u,false},{"sceGxmSetBackPointLineWidth",true,0xf0000000u,false},
+            {"sceGxmSetFrontVisibilityTestEnable",false,0x4000,false},{"sceGxmSetBackVisibilityTestEnable",true,0x4000,false},
+            {"sceGxmSetFrontVisibilityTestOp",false,0x40000,false},{"sceGxmSetBackVisibilityTestOp",true,0x40000,false},
+            // 0x8100a614/0x8100a650 and 0x8100a9c4 also merge the bound program's own state word, which draws check directly.
+            {"sceGxmSetFrontFragmentProgramEnable",false,0x200000,false},{"sceGxmSetBackFragmentProgramEnable",true,0x200000,false},
+            {"sceGxmSetTwoSidedEnable",false,0x800,false}};
+        auto replace=[&](uint32_t at,uint32_t mask,uint32_t input,uint32_t dirty){
+            const uint32_t old=m.read(c.r[0]+at,4),value=(old&~mask)|input;
+            if(value!=old){m.write(c.r[0]+at,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|dirty,4);}
+            return value!=old;
+        };
+        const bool back=name.starts_with("sceGxmSetBack");
+        if(back||name.starts_with("sceGxmSetFront")){
+            const auto part=std::string_view(im.name).substr(back?13:14);
+            const uint32_t base=back?0x1d0:0x1c4,dirty=back?8:1;
+            if(part=="VisibilityTestIndex"){ // 0x8100ac10/0x8100ac60
+                replace(base,0x3000,c.r[1]&0x3000,dirty);replace(base+4,0xfff,c.r[1]&0xfff,2*dirty);return c.r[0];
+            }
+            if(part=="DepthBias"){ // 0x8100a94c/0x8100a988: five-bit factor and units
+                replace(base+4,0x3ff0000,(c.r[1]&31)<<21|(c.r[2]&31)<<16,2*dirty);return c.r[0];
+            }
+            if(part=="StencilFunc"){ // 0x8100a814/0x8100a8b0
+                m.ptr(c.r[13],12);
+                const uint32_t word=(c.r[1]&0xe000000)|(c.r[2]&7)<<22|(c.r[3]&7)<<19|(argument(4)&7)<<16|m.read(c.r[13]+4,1)<<8|m.read(c.r[13]+8,1);
+                if(replace(base+8,~0u,word,4*dirty))m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
+                replace(base,0x100,word>>16==0xe00?0:0x100,dirty);return c.r[0];
+            }
+        }
         for(const auto& field:fields)if(name==field.name){
             const uint32_t at=c.r[0]+(field.back?0x1d0:0x1c4),old=m.read(at,4);
             const uint32_t input=field.mask==0xff?c.r[1]:field.mask==0xf0000000u?(c.r[1]-1)<<28:c.r[1]&field.mask;
@@ -487,15 +629,32 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(create&&!initialized)return 0x805b0000;
         auto width=m.read(p+4,2),height=m.read(p+6,2),scenes=m.read(p+8,2),msaa=m.read(p+10,2);
         if(!width||width>4096||!height||height>4096||!scenes||scenes>8||msaa>2)return 0x805b0003;
-        if(flags)stop("GXM render target custom flags are not implemented");
+        // libgxm 3.74 0x810140ec: the counts are 1 to 4, not both 1, and split a single-sampled target into equal
+        // macrotiles of whole 128-pixel blocks. They only order GPU work inside a scene, which runs at call time here.
+        const uint32_t grid_x=(flags>>8)&15,grid_y=(flags>>12)&15;
+        if(flags&2){
+            if(grid_x<1||grid_x>4||grid_y<1||grid_y>4||(grid_x==1&&grid_y==1)||width%(grid_x*128)||height%(grid_y*128)||
+                width/grid_x>1024||height/grid_y>1024||msaa)return 0x805b0003;
+        }else if(flags&0xff00)return 0x805b0003;
+        // Bits 2 and 3 reach the driver as two scheduling classes (0x81014984, 0x810149a0), each with its own quota per
+        // process: 4 and 2 targets, 48 without them (gpu_es4 0x81000354), and driver error 0xb8 beyond it. Scenes run at
+        // call time here, so a class changes nothing else.
+        auto& classes=m.kernel_objects->gxm_target_classes;
+        const auto process=m.kernel_objects->thread_process.find(m.current);
+        const int pid=process==m.kernel_objects->thread_process.end()?0:process->second;const uint32_t target_class=flags&12;
+        auto quota_left=[&]{return std::count_if(render_targets.begin(),render_targets.end(),[&](const auto& target){
+            const auto found=classes.find({pid,target.first});return (found==classes.end()?0:found->second)==target_class;})<(target_class==4?4:target_class?2:48);};
+        if(flags&~0xff0eu){char detail[80];std::snprintf(detail,sizeof detail,"GXM render target custom flags 0x%x are not implemented",flags);stop(detail);}
         if(!c.r[1])return 0x805b0004;
-        uint32_t size=driver_memory_size(width,height,scenes,msaa);
+        uint32_t size=driver_memory_size(width,height,scenes,msaa,flags);
         if(!create){m.write(c.r[1],size,4);return 0;}
         int uid=int32_t(m.read(p+16,4));
         m.ptr(c.r[1],4,true);
         uint32_t base;
-        if(uid==-1)base=m.allocate(size);
-        else{
+        if(uid==-1){
+            if(!quota_left())return 0x805b0027;
+            base=m.allocate(size);
+        }else{
             // 0x8101480c checks the supplied Sysmem block before registering it.
             auto block=m.blocks.find(uid);
             if(block==m.blocks.end()||block->second.second<size)return 0x805b0003;
@@ -503,7 +662,9 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             base=block->second.first;
             if(pins(base,size))stop("GXM render target driver memory is already in use");
             m.ptr(base,size,true);
+            if(!quota_left())return 0x805b0027;
         }
+        if(target_class)classes[{pid,base}]=target_class;else classes.erase({pid,base});
         render_targets.emplace(base,RenderTarget{width,height,scenes,size,uid,msaa});
         m.write(c.r[1],base,4);
         return 0;
@@ -518,9 +679,11 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         for(auto& [base,mapping]:mappings)if(overlaps({base,mapping.size},{target->first,target->second.driver_size}))
             stop("GXM render target driver memory still has GPU mappings");
         if(target->second.driver_block==-1){
-            std::erase_if(m.memory,[&](const auto& region){return region.base==target->first;});
+            m.unmap(target->first);
             m.next_memory=std::min(m.next_memory,target->first);
         }
+        const auto process=m.kernel_objects->thread_process.find(m.current);
+        m.kernel_objects->gxm_target_classes.erase({process==m.kernel_objects->thread_process.end()?0:process->second,target->first});
         render_targets.erase(target);return 0;
     }
     // SceGxm 3.74 0x81019710..0x81019934. PAF publishes an existing

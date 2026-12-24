@@ -29,6 +29,18 @@ int main(){try{
               m.read(0x1b08,2)==0xc000&&m.read(0x1b0a,2)==0x7bff&&m.read(0x1b0c,2)==0x3555&&m.read(0x1b0e,2)==0xaaaa&&cpu.fpscr==0x10,
               "F16 vectors pack halves after the element offset");
         check(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,5,4,0x1a80})==0x805b0003,"F16 uniform range covers elements times components");
+        // Values 1.0, -2.0, 65504 and 1/3 from flat value 1: two components leave the second word of
+        // each element alone and three leave the fourth half alone.
+        auto halves=[&](uint32_t shape,std::initializer_list<uint32_t> expected){
+            m.write(0x1a44,shape,4);
+            for(uint32_t i=0;i<16;i++)m.write(0x1b00+4*i,0xaaaaaaaau,4);
+            if(call("sceGxmSetUniformDataF",{0x1b00,0x1a40,1,4,0x1a80}))return false;
+            uint32_t at=0x1b04;for(auto value:expected){if(m.read(at,2)!=value)return false;at+=2;}
+            return true;
+        };
+        m.write(0x1a48,3,4);
+        check(halves(0x211,{0xaaaa,0x3c00,0xaaaa,0xaaaa,0xc000,0x7bff,0xaaaa,0xaaaa,0x3555,0xaaaa}),"F16 vec2 elements use two words each");
+        check(halves(0x311,{0xaaaa,0x3c00,0xc000,0xaaaa,0x7bff,0x3555,0xaaaa}),"F16 vec3 elements skip every fourth half");
         m.write(0x1a44,0x111,4);m.write(0x1a48,4,4);m.write(0x1a4c,0,4);
         m.write(0x1a80,0x4788b800u,4);m.write(0x1a84,0x358637bdu,4);cpu.fpscr=0;
         for(uint32_t i=0;i<16;i++)m.write(0x1b00+4*i,0xaaaaaaaau,4);
@@ -65,6 +77,17 @@ int main(){try{
         check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x0b005000,32,4,64})&&
               m.read(t+4,4)==0xcb01f003&&call("sceGxmTextureGetFormat",{t})==0x0b005000,
               "strided F16_1RRR preserves its swizzle");
+        check(!call("sceGxmTextureInitTiled",{t,0x10000,0x13000000,960,544,1})&&m.read(t,4)==0x03e00090&&m.read(t+4,4)==0x933bf21f&&m.read(t+12,4)==0x80000000,
+              "a tiled texture stores its sizes less one");
+        check(call("sceGxmTextureInitTiled",{t,0x10000,0x13000000,960,31,1})==0x805b0003&&call("sceGxmTextureInitTiled",{t,0x10000,0x13000000,64,64,3})==0x805b0003&&
+              call("sceGxmTextureInitTiled",{t,0x10000,0x85000000,64,64,1})==0x805b0009,"every tiled level covers a tile and block formats are refused");
+        check(!call("sceGxmTextureInitSwizzled",{t,0x10000,0x85001000,256,64,3})&&m.read(t,4)==0x83e40090&&m.read(t+4,4)==0x05080006&&m.read(t+12,4)==0x90000000&&
+              !call("sceGxmTextureInitCube",{t,0x10000,0x0c000000,128,128,1})&&m.read(t+4,4)==0x4c070007,"swizzled and cube textures store log2 sizes");
+        check(call("sceGxmTextureInitSwizzled",{t,0x10000,0x0c000000,96,64,1})==0x805b0005&&call("sceGxmTextureInitSwizzled",{t,0x10008,0x87000000,64,64,1})==0x805b0005&&
+              call("sceGxmTextureInitSwizzled",{t,0x10000,0x90000000,64,64,1})==0x805b0009&&call("sceGxmTextureInitSwizzled",{t,0x10000,0x8c000000,64,64,1})==0x805b0003,
+              "swizzled sizes, alignment and formats are validated");
+        check(!call("sceGxmTextureSetFormat",{t,0x0e002000})&&m.read(t+4,4)==0x4e070007&&m.read(t+12,4)==0xa0000000&&
+              call("sceGxmTextureSetFormat",{t,0x05000000})==0x805b0009,"a new format keeps the texel size");
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x1b002000,64,2,1})&&m.read(t+4,4)==0x7b03f001&&
               call("sceGxmTextureGetFormat",{t})==0x1b002000,"four-channel F16 format and swizzle");
         check(call("sceGxmTextureInitLinear",{t,0x10004,0x1b002000,64,2,1})==0x805b0005&&
@@ -89,6 +112,9 @@ int main(){try{
               m.read(t+4,4)==0xd5007007,"strided P8 sets the extended format bit");
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x94000000,8,8,1})&&m.read(t,4)==0x83e00090&&
               m.read(t+4,4)==0x74007007&&!call("sceGxmTextureSetPalette",{t,0x20040}),"linear P4 takes a palette");
+        check(!call("sceGxmTextureInitLinear",{t,0x10000,0x90003000,16,8,0})&&m.read(t,4)==0x83fe0090u&&m.read(t+4,4)==0x7000f007u&&m.read(t+12,4)==0xb0000000u&&
+              call("sceGxmTextureInitLinearStrided",{t,0x10000,0x90003000,16,8,16})==0x805b0009u&&call("sceGxmTextureInitLinear",{t,0x10000,0x85000000,8,8,1})==0x805b0009u,
+              "linear YUV420 textures are described and block formats are refused");
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x95000000,8,8,1})&&
               call("sceGxmTextureSetPalette",{0,0x20000})==0x805b0004&&
               call("sceGxmTextureSetPalette",{t,0x20020})==0x805b0005&&
@@ -136,7 +162,9 @@ int main(){try{
     m.write(0x1000,0,4);m.write(0x1004,2,4);m.write(0x100c,257,4);
     check(call("sceGxmInitialize",{0x1000})==0x805b0003,"display callback queue data budget");
     m.write(0x100c,4,4);
+    check(!call("sceGxmIsInitializationInternal",{})&&call("sceGxmCheckMemoryInternal",{0x1000,16,1})==0x805b0000u,"the dialog queries an absent GXM");
     check(call("sceGxmInitialize",{0x1000})==0&&m.gxm.initialized,"actual software GPU initialization");
+    check(call("sceGxmIsInitializationInternal",{})==1&&call("sceGxmGetDisplayQueueThreadIdInternal",{})==~0u,"the dialog finds GXM without a display queue");
     auto parameter=m.gxm.parameter_buffer;
     const auto notifications=call("sceGxmGetNotificationRegion",{});
     check(notifications&&notifications==m.gxm.notification_buffer+0x20,"driver prefix precedes notification region");
@@ -147,6 +175,9 @@ int main(){try{
     check(call("sceGxmVshInitialize",{0})==0x805b0001,"retail and VSH initialization share the same duplicate-state check");
     check(call("sceGxmGetNotificationRegion",{})==notifications&&m.read(notifications,4)==0x1234&&
           m.read(notifications+0x7fc,4)==0xaabbccdd,"repeated queries and rejected init preserve both endpoints");
+    m.write(0x1100,notifications+0x7fc,4);m.write(0x1104,0xaabbccdd,4);m.write(0x1108,notifications+0x800,4);
+    check(!call("sceGxmNotificationWait",{0x1100})&&call("sceGxmNotificationWait",{0})==0x805b0004&&
+          call("sceGxmNotificationWait",{0x1108})==0x805b0003,"notification wait returns at its value and rejects words outside the region");
     check(call("sceGxmMapMemory",{0x10000,8192,3})==0,"source/destination GPU mapping");
     check(call("sceGxmMapMemory",{0x20000,4096,1})==0,"GPU read-only mapping");
     check(call("sceGxmTransferFill",{0xaabbccdd,0x60000,0x10000,1,2,3,2,32,0,0,0})==0,"strided rectangle fill");
@@ -172,6 +203,14 @@ int main(){try{
     check(call("sceGxmMapFragmentUsseMemory",{0x41000,4096,0x1210})==0&&m.read(0x1210,4)==0x04000000,"fragment USSE bank offset");
     check(call("sceGxmMapFragmentUsseMemory",{0x42000,4096,0x1210})==0&&m.read(0x1210,4)==0x04001000,"fragment USSE offsets preserve extents");
     check(call("sceGxmMapVertexUsseMemory",{0x43000,4096,0x1210})==0&&m.read(0x1210,4)==0,"vertex and fragment banks are independent");
+    check(call("sceGxmMapFragmentUsseMemoryInternal",{0x41000,4096,0x1214})==0&&m.read(0x1214,4)==0x09000000&&
+          call("sceGxmMapVertexUsseMemoryInternal",{0x41000,4096,0x1214})==0&&m.read(0x1214,4)==0x08000000&&
+          call("sceGxmMapFragmentUsseMemoryInternal",{0x41000,4096,0x1214})==0x805b0017&&
+          call("sceGxmUnmapFragmentUsseMemoryInternal",{0x41000})==0&&call("sceGxmUnmapVertexUsseMemoryInternal",{0x41000})==0,
+          "internal USSE mappings have heaps and banks of their own");
+    check(call("sceGxmMapFragmentUsseMemory",{0x43000,4096,0x1214})==0&&call("sceGxmMapMemory",{0x43000,4096,1})==0,"one block is mapped in every GPU heap");
+    check(call("sceGxmMapVertexUsseMemory",{0x43000,4096,0x1214})==0x805b0017&&call("sceGxmMapMemory",{0x43000,4096,1})==0x805b0017,"an overlap inside one heap is a driver error");
+    check(call("sceGxmUnmapMemory",{0x43000})==0&&call("sceGxmUnmapFragmentUsseMemory",{0x43000})==0,"unmapping selects the mapping of its heap");
     check(!m.gxm.mapped(0x41000,4,1),"USSE mappings cannot be used as data mappings");
     blocked([&]{call("sceGxmUnmapVertexUsseMemory",{0x41000});});
     std::array<uint32_t,11> params={0x44000,2048,0x30000,4096,0x31000,32768,0x39000,32768,0x41000,4096,0x04001000};
@@ -216,6 +255,17 @@ int main(){try{
     check(call("sceGxmSetBackDepthWriteEnable",{0x44000,0x100000})==0x44000&&m.read(0x441d0,4)==0x100000&&m.read(0x441c0,4)==9,"back depth write marks back state");
     check(call("sceGxmSetFrontStencilRef",{0x44000,0x1ff})==0x44000&&m.read(0x441c4,4)==0x1c001ff,"stencil ref ORs the unmasked value into the cleared byte");
     check(call("sceGxmSetFrontPointLineWidth",{0x44000,3})==0x44000&&m.read(0x441c4,4)==0x21c001ff,"point line width stores width minus one in the top nibble");
+    {
+        const uint32_t state=m.read(0x441c4,4),bias=m.read(0x441c8,4),stencil=m.read(0x441cc,4);
+        check(call("sceGxmSetFrontVisibilityTestIndex",{0x44000,0x2345})==0x44000&&m.read(0x441c4,4)==(state|0x2000)&&(m.read(0x441c8,4)&0xfff)==0x345,
+              "a visibility index splits into its high and low fields");
+        check(call("sceGxmSetFrontDepthBias",{0x44000,0xffffffff,2})==0x44000&&(m.read(0x441c8,4)&0x3ff0000)==0x3e20000,"depth bias keeps five bits of factor and units");
+        check(call("sceGxmSetFrontStencilFunc",{0x44000,0x2000000,1,2,3,0x1ff,0x80})==0x44000&&m.read(0x441cc,4)==0x0253ff80&&m.read(0x441c4,4)&0x100,
+              "a stencil function other than ALWAYS and KEEP enables the test");
+        check(call("sceGxmSetFrontStencilFunc",{0x44000,0xe000000,0,0,0,0xff,0xff})==0x44000&&!(m.read(0x441c4,4)&0x100),"ALWAYS with KEEP disables the stencil test");
+        check(call("sceGxmSetFrontFragmentProgramEnable",{0x44000,0x200000})==0x44000&&m.read(0x441c4,4)&0x200000,"a disabled fragment program is front state");
+        m.write(0x441c4,state,4);m.write(0x441c8,bias,4);m.write(0x441cc,stencil,4);
+    }
     m.write(0x441c0,0,4);m.write(0x44004,0,4);
     check(call("sceGxmSetBackDepthFunc",{0x44000,0})==0x44000&&!m.read(0x441c0,4)&&!m.read(0x44004,4),"unchanged back depth function stays clean");
     m.write(0x441c4,0,4);m.write(0x441d0,0,4);
@@ -229,6 +279,11 @@ int main(){try{
     for(uint32_t at:{0x441e8u,0x441ecu,0x441c0u,0x444b4u})m.write(at,0,4);
     m.write(0x1204,960,2);m.write(0x1206,544,2);m.write(0x1208,1,2);m.write(0x1210,0xffffffff,4);
     check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0&&m.read(0x1220,4)==184320,"3.74 render target footprint");
+    m.write(0x1200,0x4202,4);m.write(0x1204,1024,2);m.write(0x1206,512,2);
+    check(!call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})&&m.read(0x1220,4)%4096==0,"macrotile counts split the target into whole blocks");
+    m.write(0x1206,544,2);check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0x805b0003,"macrotiles cover whole 128-pixel blocks");
+    m.write(0x1200,0x1102,4);m.write(0x1206,512,2);check(call("sceGxmGetRenderTargetMemSize",{0x1200,0x1220})==0x805b0003,"one macrotile cannot be synchronized");
+    m.write(0x1200,0,4);m.write(0x1204,960,2);m.write(0x1206,544,2);
     check(call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0,"render target owns driver storage");
     auto target=m.read(0x1220,4);
     check(call("sceGxmRenderTargetGetDriverMemBlock",{target,0x1224})==0&&m.read(0x1224,4)==0xffffffff,"internal target reports no caller-owned block");
@@ -260,11 +315,23 @@ int main(){try{
     check(call("sceGxmDepthStencilSurfaceInit",{0x1340,0x1266000,0x11000,64,0x10000,0})==0&&m.read(0x1340,4)==0x1377008&&m.read(0x134c,4)==0x3f800000,"packed tiled S8D24 descriptor and default depth");
     check(call("sceGxmDepthStencilSurfaceInit",{0x1340,0x66000,0x11000,64,0x10000,0})==0x805b0003,"separate stencil storage is required");
     check(call("sceGxmDestroyRenderTarget",{target})==0&&call("sceGxmCreateRenderTarget",{0x1200,0x1220})==0&&m.read(0x1220,4)==target,"released render target memory can be reused");
-    check(call("sceGxmDestroyRenderTarget",{target})==0,"release driver memory");
+    // Translated code caches page pointers: a released mapping must not stay reachable through them.
+    auto released=[&](uint32_t address){try{native_machine(m).read(address,4);}catch(const Fault&){return true;}return false;};
+    check(!released(target)&&call("sceGxmDestroyRenderTarget",{target})==0&&released(target),"release driver memory");
     m.write(0x1200,12,4);
     check(call("sceGxmGetRenderTargetMemSizeInternal",{0x1200,0x1220})==0x805b0003,"exclusive driver flags");
     m.write(0x1200,0,4);
     check(!call("sceGxmGetRenderTargetMemSizeInternal",{0x1200,0x1220})&&m.read(0x1220,4)==184320,"internal target footprint");
+    {
+        // Flags 4 and 8 name scheduling classes with their own quotas of 4 and 2 targets; a destroyed target frees its place.
+        std::vector<uint32_t> targets;const auto uid=m.read(0x1210,4);m.write(0x1210,0xffffffff,4);
+        const auto create=[&](uint32_t flags){m.write(0x1200,flags,4);const auto error=call("sceGxmCreateRenderTargetInternal",{0x1200,0x1220});if(!error)targets.push_back(m.read(0x1220,4));return error;};
+        check(!create(8)&&!create(8)&&create(8)==0x805b0027u&&!create(4)&&!create(4)&&!create(4)&&!create(4)&&create(4)==0x805b0027u&&!create(0),"render target classes have their own quotas");
+        check(!call("sceGxmDestroyRenderTarget",{targets.front()})&&!create(8)&&create(8)==0x805b0027u,"a destroyed target frees its class quota");
+        for(std::size_t i=1;i<targets.size();i++)check(!call("sceGxmDestroyRenderTarget",{targets[i]}),"destroy class targets");
+        check(m.kernel_objects->gxm_target_classes.empty(),"no class outlives its target");
+        m.write(0x1200,0,4);m.write(0x1210,uid,4);
+    }
     const auto driver=m.allocate(184320);
     m.blocks.emplace(77,std::pair{driver,184320u});m.write(0x1210,77,4);
     m.write(0x1208,2,2);
@@ -280,7 +347,7 @@ int main(){try{
     blocked([&]{m.service(cpu);});check(m.blocks.contains(7),"mapped memory cannot become stale through kernel free");
     check(call("sceGxmUnmapMemory",{0x10000})==0,"explicit unmap");
     blocked([&]{call("sceGxmTransferFill",{0xffffffff,0x60000,0x10000,0,0,1,1,32,0,0,0});});
-    check(call("sceGxmTerminate",{})==0&&!m.gxm.initialized&&m.gxm.mappings.empty(),"terminate releases software GPU state");
+    check(!released(notifications)&&call("sceGxmTerminate",{})==0&&!m.gxm.initialized&&m.gxm.mappings.empty()&&released(notifications),"terminate releases software GPU state");
     check(!call("sceGxmGetNotificationRegion",{})&&std::none_of(m.memory.begin(),m.memory.end(),
           [&](const auto& region){return region.base==notifications-0x20;}),"termination unmaps notification memory");
     check(!call("sceGxmInitialize",{0x1000}),"reinitialize after releasing notifications");
@@ -319,6 +386,7 @@ int main(){try{
         check(!sync("sceGxmVshSyncObjectDestroy",7)&&!sync("sceGxmSyncObjectDestroy",handle)&&vsh.gxm.sync_objects.empty()&&kernel.gxm_sync_access.empty(),"unpublish then destroy");
         check(vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"})==0&&!vsh.gxm.initialized,"VSH termination releases the same GPU initialization");
         vsh.write(0x1000,6,4);
+        vsh.write(0x1000,10,4);check(initialize_vsh()==0x805b0017&&!vsh.gxm.initialized,"there is no shared parameter buffer to open");vsh.write(0x1000,6,4);
         const auto next=vsh.next_memory;vsh.next_memory=0xa0000000;
         const auto regions=vsh.memory.size();
         check(initialize_vsh()==0x805b0017&&!vsh.gxm.initialized&&!vsh.gxm.notification_buffer&&
@@ -332,6 +400,14 @@ int main(){try{
         vsh.imports.emplace(0x8000,Import{0x8000,1,1,"sceKernelFreeMemBlock"});vsh_cpu.r[0]=uint32_t(shared_block);denied=false;
         try{vsh.service(vsh_cpu);}catch(const Fault&){denied=true;}
         check(denied&&vsh.blocks.contains(shared_block),"kernel free cannot invalidate the active shared GPU allocation");
+        {
+            // libgxm 3.74 0x8100cb78, gpu_es4 0x81004fb4: flag 8 maps no parameter buffer and ignores the size.
+            Gxm client;vsh.write(0x1000,10,4);vsh.write(0x1010,0,4);
+            auto of_client=[&](const char* name){vsh_cpu.r[0]=0x1000;return client.service(vsh,vsh_cpu,Import{0x8001,1,1,name});};
+            check(!of_client("sceGxmVshInitialize")&&client.initialized&&!client.parameter_buffer&&shared.references==2,"another process opens the shared parameter buffer");
+            check(!of_client("sceGxmTerminate")&&!client.initialized&&shared.references==1&&shared.base==shared_base,"its termination drops only its reference");
+            vsh.write(0x1000,6,4);vsh.write(0x1010,0x40000,4);
+        }
         shared.references=2;denied=false;try{vsh.gxm.service(vsh,vsh_cpu,Import{0x8001,1,1,"sceGxmTerminate"});}catch(const Fault&){denied=true;}
         check(region()==address&&vsh.read(address,4)==42,"failed termination keeps live notification memory");
         check(denied&&vsh.gxm.initialized&&vsh.blocks.contains(shared_block),"termination preserves a shared allocation with other references");shared.references=1;
@@ -458,6 +534,20 @@ int main(){try{
                 const uint32_t multisampled=p.read(0x1508,4);
                 check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0&&p.read(0x1508,4)==blended&&p.read(blended+112,4)==2,
                       "identical blend bytes share the variant");
+                // A native color program ignores the blend and the output format; its MSAA mode must match its flags.
+                p.write(0x1614,0x20c1,4);allocs.clear();
+                const uint32_t native_before=p.read(patcher+0x90,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,1})==0x805b0003&&allocs.empty(),
+                      "a program reading single-sample color rejects MSAA");
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0&&allocs.front()==167&&!p.read(p.read(0x1508,4)+104,4)&&
+                      p.read(patcher+0x90,4)-native_before==128,"native color variants have no blend copy, conversion or blend operation");
+                const uint32_t native=p.read(0x1508,4);
+                check(guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,native})==0,"native color variant release");
+                p.write(0x1614,0x22c1,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0x805b0003&&
+                      guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,2})==0&&p.read(p.read(0x1508,4)+108,4)==2,
+                      "4X color input needs the 4X mode, which the variant keeps");
+                guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,p.read(0x1508,4)});p.write(0x1614,1,4);
                 for(uint32_t object:{blended,blended,multisampled})guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,object});
                 p.write(0x1636,0,2);
                 check(guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,fragment})==0&&

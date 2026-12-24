@@ -1,0 +1,185 @@
+{
+  "ziglang": {
+    "version": "0.17.1",
+    "windows-x64": {
+      "url": "https://files.pythonhosted.org/packages/c8/6c/2013114fa780f0cf490cdc98bdd5bf7dce706a5dbd86e50ec4132cf7d4b1/ziglang-0.17.1-py3-none-win_amd64.whl",
+      "sha256": "69c3dfc3aff6a297ec4017aa904782c0e450eb988982d7f675d83edce27526fb",
+      "size": 101924940
+    },
+    "windows-arm64": {
+      "url": "https://files.pythonhosted.org/packages/70/34/a1d775ceaf325b08c3aca909865e057919d0fe1355e2b59081500ef230a1/ziglang-0.17.1-py3-none-win_arm64.whl",
+      "sha256": "27a8da5f8eaa0e76ebbc7c2594130ed4646c1101ada2ce0aa86fe580c74154b9",
+      "size": 97412346
+    },
+    "linux-x64": {
+      "url": "https://files.pythonhosted.org/packages/59/e3/2a34676370a11c36b7cd04ffb2439c1089c0530cf4b01408c77cf7f8d9c3/ziglang-0.17.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+      "sha256": "ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54",
+      "size": 101083562
+    },
+    "linux-arm64": {
+      "url": "https://files.pythonhosted.org/packages/91/72/bb7c4f098ba3e535fa2ebefd9f26327ba63fb0672562959255cb5dd37aff/ziglang-0.17.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64.whl",
+      "sha256": "b7c5f02fccd40f89b999ee16a1f5ddced56e6182370f8affe494bcf8a28cf07e",
+      "size": 98063064
+    },
+    "macos-x64": {
+      "url": "https://files.pythonhosted.org/packages/17/f6/f4dfc8cf0e510980fda251a8edf99823b9446f5d7a2a6a24801e55e09c28/ziglang-0.17.1-py3-none-macosx_13_0_x86_64.whl",
+      "sha256": "4e0b4b9c02b8d0d220e9948010f860b62ff11d96abb39762eca5fa2ef3f7bc97",
+      "size": 104485232
+    },
+    "macos-arm64": {
+      "url": "https://files.pythonhosted.org/packages/ea/e1/4a9a97324fcf2d292c14a2e0121ea0df86c01d0c307ea24fa35aebaccd15/ziglang-0.17.1-py3-none-macosx_13_0_arm64.whl",
+      "sha256": "09953b6af7f64168b915180a42774f520f92d86ef6331b28e33915c7e1f0bb23",
+      "size": 100390379
+    }
+  },
+  "pysdl2-dll": {
+    "version": "2.32.10",
+    "windows-x64": {
+      "url": "https://files.pythonhosted.org/packages/91/8e/3a90c664cca4c61c7538a8b1a7fd86c7dc3521465198a844bce21b4a97c1/pysdl2_dll-2.32.10-py2.py3-none-win_amd64.whl",
+      "sha256": "65eba83d68c33b22aa5eca6c9a8521cff5044435ecd5b49521068df82674de6a",
+      "size": 4064320
+    },
+    "linux-x64": {
+      "url": "https://files.pythonhosted.org/packages/5d/6e/07ec92ba241b2aa941abf478e96c1474f2c5975b61d84303fbcb2ba1dcc9/pysdl2_dll-2.32.10-py2.py3-none-manylinux2014_x86_64.whl",
+      "sha256": "12b136c38114ae0f8a85453a879795ba5d61663d98673ba19c36c3008ff00353",
+      "size": 4272860
+    },
+    "linux-arm64": {
+      "url": "https://files.pythonhosted.org/packages/65/fc/8e35a36010e9dce25247991762ba3fc058c2626d323848c5e293447dcb35/pysdl2_dll-2.32.10-py2.py3-none-manylinux_2_28_aarch64.whl",
+      "sha256": "248b1c6c6ba1f43e964f2f9bc723ee4ce39892aca840aee6de25da90c46f685d",
+      "size": 4478001
+    },
+    "macos-x64": {
+      "url": "https://files.pythonhosted.org/packages/0e/43/4abf8109b7c68cb73bd0f09bfd429bfbfe9767fdab952098ec4f8fb4418a/pysdl2_dll-2.32.10-py2.py3-none-macosx_10_11_x86_64.whl",
+      "sha256": "cab126a82c2bd2cd79b6cb8da906916884789c9f4f1ae4cf861f26438ce651a4",
+      "size": 6629721
+    },
+    "macos-arm64": {
+      "url": "https://files.pythonhosted.org/packages/5e/cb/356315a7a30dff1d6b155d70c5293043fa683c52aae2eda236bab163081f/pysdl2_dll-2.32.10-py2.py3-none-macosx_11_0_universal2.whl",
+      "sha256": "5ccbd89cd2a032f4ac890606dfe5c33874c0e5e909b2e667438ad7d7fc7fcc5d",
+      "size": 6629724
+    }
+  },
+  "pycryptodomex": {
+    "version": "3.23.0",
+    "windows-x64": {
+      "url": "https://files.pythonhosted.org/packages/69/96/11f36f71a865dd6df03716d33bd07a67e9d20f6b8d39820470b766af323c/pycryptodomex-3.23.0-cp37-abi3-win_amd64.whl",
+      "sha256": "52e5ca58c3a0b0bd5e100a9fbc8015059b05cffc6c66ce9d98b4b45e023443b9",
+      "size": 1803124
+    },
+    "windows-arm64": {
+      "url": "https://files.pythonhosted.org/packages/f9/93/45c1cdcbeb182ccd2e144c693eaa097763b08b38cded279f0053ed53c553/pycryptodomex-3.23.0-cp37-abi3-win_arm64.whl",
+      "sha256": "02d87b80778c171445d67e23d1caef279bf4b25c3597050ccd2e13970b57fd51",
+      "size": 1707161
+    },
+    "linux-x64": {
+      "url": "https://files.pythonhosted.org/packages/c8/a9/8862616a85cf450d2822dbd4fff1fcaba90877907a6ff5bc2672cafe42f8/pycryptodomex-3.23.0-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "f489c4765093fb60e2edafdf223397bc716491b2b69fe74367b70d6999257a5c",
+      "size": 2272578
+    },
+    "linux-arm64": {
+      "url": "https://files.pythonhosted.org/packages/8c/fd/5a054543c8988d4ed7b612721d7e78a4b9bf36bc3c5ad45ef45c22d0060e/pycryptodomex-3.23.0-cp37-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+      "sha256": "43c446e2ba8df8889e0e16f02211c25b4934898384c1ec1ec04d7889c0333587",
+      "size": 2186227
+    },
+    "macos-x64": {
+      "url": "https://files.pythonhosted.org/packages/7a/62/f5221a191a97157d240cf6643747558759126c76ee92f29a3f4aee3197a5/pycryptodomex-3.23.0-cp37-abi3-macosx_10_9_x86_64.whl",
+      "sha256": "b2c2537863eccef2d41061e82a881dcabb04944c5c06c5aa7110b577cc487545",
+      "size": 1644042
+    },
+    "macos-arm64": {
+      "url": "https://files.pythonhosted.org/packages/dd/9c/1a8f35daa39784ed8adf93a694e7e5dc15c23c741bbda06e1d45f8979e9e/pycryptodomex-3.23.0-cp37-abi3-macosx_10_9_universal2.whl",
+      "sha256": "06698f957fe1ab229a99ba2defeeae1c09af185baa909a31a5d1f9d42b1aaed6",
+      "size": 2499240
+    }
+  },
+  "sceutils": {
+    "version": "0.1.0",
+    "windows-x64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    },
+    "windows-arm64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    },
+    "linux-x64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    },
+    "linux-arm64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    },
+    "macos-x64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    },
+    "macos-arm64": {
+      "url": "https://files.pythonhosted.org/packages/d1/26/cac3de2c051ace18d79eeb01fa6708bc7869b0dec382b6358d885e64a444/sceutils-0.1.0-py3-none-any.whl",
+      "sha256": "f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676",
+      "size": 42641
+    }
+  },
+  "python": {
+    "version": "3.13.18",
+    "windows-x64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "sha256": "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932",
+      "size": 22419587
+    },
+    "windows-arm64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "sha256": "5c4f730b340221d5513ca9f6490d85e987b7ea295287534bd03a5b4712e0b6db",
+      "size": 21409127
+    },
+    "linux-x64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7",
+      "size": 31647691
+    },
+    "linux-arm64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "6ba18019c976442543df14609e3c8d32943a85dff417900cea3fc9290a61748d",
+      "size": 27388148
+    },
+    "macos-x64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0",
+      "size": 22515558
+    },
+    "macos-arm64": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8",
+      "size": 22986874
+    }
+  },
+  "llvm": {
+    "version": "23.1.7",
+    "windows-x64": {
+      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz",
+      "sha256": "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0",
+      "size": 901266728
+    },
+    "windows-arm64": {
+      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-aarch64-pc-windows-msvc.tar.xz",
+      "sha256": "68c706884a3f12f1946affcb70f1b35563324a35c0a1c4b8daf1d50f2cb8fd9c",
+      "size": 759984804
+    },
+    "linux-x64": {
+      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.xz",
+      "sha256": "18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78",
+      "size": 2014889512
+    },
+    "linux-arm64": {
+      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-ARM64.tar.xz",
+      "sha256": "66cef051e42dd9b131130495079886549a51c6c03766636a7ec3d505c04ff153",
+      "size": 1828196644
+    }
+  }
+}

@@ -22,6 +22,8 @@ import re
 import sys
 from pathlib import Path
 
+import aot_cache
+
 ROOT=Path(__file__).resolve().parents[1]
 LOCAL=ROOT/'.local'
 
@@ -188,13 +190,13 @@ def install(directory,tree,title,offset=CARD_OFFSET,sectors=CARD_SECTORS):
         if kind=='d':owners[fold(path)]=dict(end=0,clusters=1,used=[])
     sources=[application]+([tree/'license/app'/title] if (tree/'license/app'/title).is_dir() else [])
     if (application/'sce_sys/retail').exists():raise VolumeError(f'{title} has retail LiveArea contents, which are not placed on the card yet')
-    placed=[(source,source.relative_to(tree).as_posix(),sorted(source.rglob('*'))) for source in sources]
+    placed=[(source,source.relative_to(tree).as_posix(),sorted(source.rglob('*'),key=aot_cache.path_order)) for source in sources]
     # The Shell's installer leaves the icon, the optional pic0.png and the LiveArea (0x8104dbc8) and param.sfo (0x8107e838)
     # in ux0:appmeta/<title>, where the database rebuild (dbrecovery_plugin 0x8100be60) looks for applications.
     # Its ebootparam.bin (boot parameters under a MAC of a Shell key) is not written: the Shell takes the defaults for a
     # missing file (0x81033486).
     system=application/'sce_sys'
-    placed.append((system,'appmeta/'+title,[p for p in (system/'param.sfo',system/'icon0.png',system/'pic0.png',system/'livearea',*sorted((system/'livearea').rglob('*'))) if p.exists()]))
+    placed.append((system,'appmeta/'+title,[p for p in (system/'param.sfo',system/'icon0.png',system/'pic0.png',system/'livearea',*sorted((system/'livearea').rglob('*'),key=aot_cache.path_order)) if p.exists()]))
     links=[]
     for source,target,paths in placed:
         parts=target.split('/')

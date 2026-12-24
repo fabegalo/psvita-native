@@ -15,17 +15,15 @@ from make_shader_fixture import EMIT, NOP, PHASE, controlled, dependent, fixture
 
 class PreparedArtifactChecks(unittest.TestCase):
     def test_translated_units_depend_only_on_the_native_interface(self):
-        common=dict(compiler_sha256='a',headers_sha256='b',flags=['/MD','/Od','/fp:strict'],target='windows-x64')
+        common=dict(compiler_sha256='a',headers_sha256='b',flags=['-g0','-O0','-ffp-model=strict'],target='linux-x64')
         identity=dict(common,native_header_sha256='c',module='x')
-        native=lambda level:dict(common,headers_sha256='c',flags=['/MD',level,'/fp:strict'])
+        native=dict(common,headers_sha256='c',flags=['-g0','-O2','-ffp-model=strict'])
         split,small='native_81000000','linked/native_81000000'
         pieces=[split+'_part0',split+'_part1']
         options=psvn.native_object_options(identity,[split,small,*pieces,'load','linked/load','gxp_blocked','gxp0'])
-        self.assertEqual(options[split],native('/O2'))
-        for unit in [small,*pieces]:self.assertEqual(options[unit],native('/clang:-O1'))
+        for unit in [split,small,*pieces]:self.assertEqual(options[unit],native)
         for unit in ['load','linked/load','gxp_blocked']:self.assertEqual(options[unit],common)
-        self.assertEqual(options['gxp0'],dict(common,flags=['/MD','/O2','/fp:strict']))
-        self.assertEqual(psvn.native_object_options(identity,[small,small+'_part0'])[small],native('/O2'))
+        self.assertEqual(options['gxp0'],dict(common,flags=['-g0','-O2','-ffp-model=strict']))
         changed=psvn.native_object_options(dict(identity,headers_sha256='d'),[split,'load'])
         self.assertEqual(changed[split]['headers_sha256'],'c');self.assertEqual(changed['load']['headers_sha256'],'d')
 

@@ -178,7 +178,7 @@ renewed approval; new architectural changes still follow AGENTS.md.
    dependency and license, and preserve exact input hashes. Harden the selected
    loader path before allowing untrusted files into it.
 2. Prepare ARM/Thumb and required VFP/NEON, relocations, imports and native entry
-   maps offline; compile with the established host toolchain; verify cache identity.
+   maps offline; compile with the pinned toolchain (D52); verify cache identity.
 3. Start the sole runtime; implement actual thread/memory/display/audio/input
    contracts demanded by the corpus. Stop at the first unimplemented requirement.
 4. Demonstrate the original homebrew drawing, producing audible audio and reacting
@@ -2221,6 +2221,9 @@ measured card. `mcd empty` still means a console without a card.
   keys (D43) and are not created, so a card is not interchangeable with a real one.
 - Save slots and `DataSave` write through AppMgr's order. A save that comes close to
   `SAVEDATA_MAX_SIZE` stops: the space the real drive's metadata takes is not modelled.
+- `GetSaveDataInfo` (0x81020da0) reports an existing save, which the Shell asks for before
+  a game starts again. The owner comes from the console's account and the used size is the
+  estimate of the quota check, because `param.sfo` and the drive's own files are missing.
 - The media ID sector (`sdstor0:xmc-lp-act-mediaid`) is `<console>/ux0.mediaid`. A
   new card has none (0x80800085), and the Shell then has AppMgr generate one.
 - AppDataMount 0x64, 0x69 and 0x6d mount `ux0:picture`, `ux0:music` and `ux0:video`
@@ -2300,6 +2303,82 @@ itself when the GPU renderer declines it. A session uses it when the host has a 
   filtering, edge and level-of-detail rules, seamless cube maps, and YUV pictures converted
   before they are filtered. A GPU cannot stop the session, so an unaudited value (NaN,
   infinity) follows IEEE there; rerun with the software renderer to look for one.
+
+### D50 — Desktop launcher (requested 2026-12-24)
+
+`launcher/` is boundary 1: a Qt 6 Quick program, adapted from psp-native's launcher (same
+owner and license). It keeps a library of references and runs one job at a time. It links no
+runtime code and draws no Vita screen; the home screen is the original Shell in the session
+window. Builds without Qt 6 leave it out, and nothing else depends on it.
+
+- `scripts/session.py` is its only backend and works alone from a command line. It reports
+  the firmware, consoles, tools and prepared code as JSON, identifies files, installs a
+  package (D44) and places it on a card (D46), and prepares and starts the Shell with one
+  installed game, or a homebrew. All of it goes through `psvn.py`, so every check stays there.
+  Its `setup` command does the first setup (D51).
+- `scripts/shell_374.json` names the modules and entry points of the Shell of firmware 3.74.
+  They are addresses and paths, bound to that firmware's inventory hash.
+- Without a choice, the console is the one whose card holds the game. Only `setup` creates a
+  console. An existing one is never repaired, replaced or changed to make a game fit.
+- `Ready` compares the identity of the project's tools with the one in the artifact's receipt.
+  Starting still verifies every input and the executable.
+- `--seconds 0` lets a session last until its window closes or the software ends. The limit of
+  300 seconds stays for timed runs. Closing from the launcher closes the session window, so
+  the console state is written; the process is only ended by force after 20 seconds.
+- The launcher, preparation and sessions share one code for Windows, Linux and macOS (D52).
+
+### D51 — First setup from the user's own files (requested 2026-12-24)
+
+`session.py setup`, also a page of the launcher, takes a checkout without local state to a
+console that can start. `scripts/firmware_setup.py` does the work, and steps already done are
+never repeated.
+
+- The user brings two PUPs: the full 3.74 update, pinned by the SHA-256 the Shell's entry
+  points belong to, and the `sa0` system data. The launcher links to Sony's files and does not
+  fetch them. It keeps copies under `firmware/`, because D41 verifies them again.
+- A third PUP, with the `pd0` preinstalled data, is optional. Only its `data/`, the system
+  music, is extracted, since Welcome Park needs D43. A console created without it declares
+  `pidata` absent (D14): the original InitialSetup and home screen run, without that music.
+- A partition is the joined payload of its SPKG parts, a FAT16 image, or exFAT for `pd0`, that
+  this module reads itself. Decryption stays in the external tools pinned by
+  `firmware_inventory.py`, which install by themselves (D52); keys never enter this project.
+- The extraction matches the earlier one by Vita3K in every file that one produced, and has 316
+  files under `icudt40l` that it had left out. The `vs0_tarpatch` package, with files for some
+  models such as the panorama camera modules, is not applied.
+- A new console is a virtual PCH-1000 with an empty memory card. It declares absent the parts
+  that D12, D14 and D40 declare absent for the project's own profiles. No factory data is made
+  up. Its ConsoleId is the model followed by the word `VIRTUAL`, and its OpenPSID is random.
+  Both belong to that console alone. Its first session runs the original initial setup.
+- The NID database of vita-headers is part of the checkout, so preparation needs no VitaSDK.
+
+### D52 — Self-installed tools and one host layer (requested 2026-12-24)
+
+The user brings firmware and games; everything else installs by itself, in the same way on
+every system. `scripts/toolchain.json` pins one official package of each tool per system by
+address, size and SHA-256. `scripts/toolchain.py` unpacks them under `.local/tools`: no
+installer, administrator rights or change to the system.
+
+- LLVM 23.1.7, the version of x360-native, compiles the runtime, the translator and every
+  prepared unit. It has no C++ library of its own on Windows, so Zig 0.17.1 supplies the C and
+  C++ libraries and links. This replaces Visual C++ and the Windows SDK. LLVM publishes no
+  macOS build that fits; Zig's own Clang compiles there. Of LLVM only the compiler and its
+  headers are kept (150 MB of about 4 GB).
+- Bodies are compiled with `-O2`. On one LEGO unit LLVM took 12.9 s and Zig 19.5 s; `-O1` took
+  11.2 s, but its code ran about 14% slower in a small integer, memory and VFP loop.
+- The runtime and the translator are built from the checkout's sources into `.local/native`,
+  named by the hash of their inputs, and again when those change. CMake keeps building the same
+  sources for the tests; a repository test compares both lists.
+- `src/host.cpp` is the only window, input and audio code. It loads SDL2 2.32.10 (zlib) at run
+  time from beside the prepared program. Only the sleep period of Windows stays outside it.
+- The launcher needs Python 3.11 or newer. Without one it downloads the pinned
+  python-build-standalone release itself, then has `session.py setup` install the rest at its
+  first start. Firmware files given meanwhile are converted afterwards.
+- C++ libraries count file times from different years. A console's metadata always uses 100 ns
+  units since 1601, so a console and its card move between systems.
+- Paths are sorted in one case-insensitive order, because module addresses follow it.
+- C libraries differ in details the guest can see: that of Zig on Windows drops the raised
+  floating-point flags when the rounding changes, so x64 code changes MXCSR itself.
+- There is no pinned SDL2 for Windows ARM64 yet, so games are refused there.
 
 ### Named kernel objects
 
@@ -2664,8 +2743,8 @@ The ConsoleId (0x81003440) comes from a secure module instead.
 The launcher accepts private `--open-psid` and `--console-id` files under `.local`
 for this console.
 All its processes read the same bytes. A missing file option leaves the identity
-unspecified and stops a valid query. There is no generation, IdStorage fallback
-or writeback. Keep offline virtual test identities separate from real imports.
+unspecified and stops a valid query. A session has no generation, IdStorage fallback
+or writeback; only the first setup gives a new console a virtual identity (D51). Keep offline virtual test identities separate from real imports.
 
 Keys inside the console's secure modules are never available here (D43).
 `_vshSblSsDecryptWithPortability` keeps the original argument checks and the

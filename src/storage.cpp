@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstring>
 #include <iterator>
+#include <ratio>
+#include <type_traits>
 #include <utility>
 #include <fstream>
 #include <set>
@@ -126,7 +128,25 @@ struct HostFile {
     void close(){if(std::fclose(std::exchange(file,nullptr)))throw Fault("writable partition host close failed");}
 };
 
-static int64_t host_time(const fs::path& path){return fs::last_write_time(path).time_since_epoch().count();}
+// Windows counts file times in 100 ns units since 1601. The metadata uses that count on every host, because the
+// clocks of the C++ libraries start at different years: a console moves between hosts and the scripts write it too.
+#ifdef _MSC_VER
+static_assert(std::is_same_v<fs::file_time_type::period,std::ratio<1,10000000>>);
+int64_t host_time(const fs::path& path){return fs::last_write_time(path).time_since_epoch().count();}
+void host_time(const fs::path& path,int64_t time,std::error_code& error){
+    fs::last_write_time(path,fs::file_time_type(fs::file_time_type::duration(time)),error);
+}
+#else
+using HostTicks=std::chrono::duration<int64_t,std::ratio<1,10000000>>;
+constexpr int64_t unix_epoch=116444736000000000;
+int64_t host_time(const fs::path& path){
+    return std::chrono::floor<HostTicks>(std::chrono::file_clock::to_sys(fs::last_write_time(path)).time_since_epoch()).count()+unix_epoch;
+}
+void host_time(const fs::path& path,int64_t time,std::error_code& error){
+    const std::chrono::sys_time<std::chrono::nanoseconds> known{HostTicks(time-unix_epoch)};
+    fs::last_write_time(path,std::chrono::time_point_cast<fs::file_time_type::duration>(std::chrono::file_clock::from_sys(known)),error);
+}
+#endif
 
 // Windows scanners briefly hold freshly written files: retry a rename, never skip it.
 static void rename_host(const fs::path& from,const fs::path& to,const char* what){
@@ -363,10 +383,10 @@ void WritableMount::own(Entry& file) const{
     if(fs::hard_link_count(host,error)<=1&&!error)return;
     auto copy=root;copy+=".own.tmp"; // beside the directory: an interruption leaves the listed object in place
     if(!error)fs::copy_file(host,copy,fs::copy_options::overwrite_existing,error);
-    if(!error)fs::last_write_time(copy,fs::file_time_type(fs::file_time_type::duration(file.host_time)),error);
+    if(!error)host_time(copy,file.host_time,error);
     if(error)throw Fault("writable partition cannot separate an installed file from its source");
     {HostFile output(copy,"r+b");output.durable();output.close();}
-    fs::last_write_time(copy,fs::file_time_type(fs::file_time_type::duration(file.host_time)),error);
+    host_time(copy,file.host_time,error);
     rename_host(copy,host,"writable partition cannot separate an installed file from its source");
 }
 
@@ -433,7 +453,7 @@ void WritableMount::recover(){
         fs::resize_file(path,step->size,error);
         if(error)throw Fault("writable partition rollback cannot restore an object size");
         {HostFile file(path,"r+b");file.seek(step->offset);file.put(step->bytes.data(),step->bytes.size());file.durable();file.close();}
-        fs::last_write_time(path,fs::file_time_type(fs::file_time_type::duration(step->host_time)),error);
+        host_time(path,step->host_time,error);
         if(error)throw Fault("writable partition rollback cannot restore an object time");
     }
     replace_durable(manifest,previous);

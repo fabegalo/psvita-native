@@ -1,5 +1,6 @@
 #include <psvn/runtime.hpp>
 #include "gxm_gpu.hpp"
+#include "host.hpp"
 #include "kernel_objects.hpp"
 #include <algorithm>
 #include <cctype>
@@ -16,7 +17,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
-#include <mmsystem.h>
+#include <mmsystem.h> // the sleep period alone; everything else of the host is in host.cpp
 #endif
 
 namespace psvn {
@@ -543,6 +544,15 @@ static WritableMount& writable_mount(Machine& m,Cpu& c,uint32_t nid,const VfsPat
 // IoFileMgr 3.74 ksceIoMkdir (0x81000ad5 -> 0x810090b5) on the D34 writable partition.
 // SceDateTime {u16 year, month, day, hour, minute, second; u32 microsecond} for an SceRtc tick
 // (microseconds since 0001-01-01): H. Hinnant's civil-date algorithm with March-based years.
+// Microseconds since year 1, the RTC tick, of a host file time.
+static uint64_t host_tick(std::filesystem::file_time_type time){
+#ifdef _MSC_VER
+    const auto known=std::chrono::clock_cast<std::chrono::system_clock>(time);
+#else
+    const auto known=std::chrono::file_clock::to_sys(time);
+#endif
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(known.time_since_epoch()).count())+62135596800000000ull;
+}
 static std::array<uint8_t,16> sce_datetime(uint64_t tick){
     const uint64_t us=tick%86400000000ull;const int64_t z=int64_t(tick/86400000000ull)-719162+719468;
     const int64_t era=z/146097,doe=z-era*146097,yoe=(doe-doe/1460+doe/36524-doe/146096)/365,doy=doe-(365*yoe+yoe/4-yoe/100),mp=(5*doy+2)/153;
@@ -592,7 +602,7 @@ static void exfat_stat(const WritableMount& mount,const WritableMount::Entry& en
     // midnight, and no time zone applies. A FAT directory's size is its chain (new: one cluster, 0x8100896a).
     const bool fat=mount.volume.fat16();
     auto seconds=[&](uint64_t tick){return tick-tick%(fat?2000000:1000000);};
-    const auto accessed=fat?entry.created-entry.created%86400000000ull:entry.created;
+    const auto accessed=fat?entry.created-entry.created%uint64_t(86400000000):entry.created;
     std::memcpy(stat,&mode,4);std::memcpy(stat+4,&attribute,4);std::memcpy(stat+8,&size,8);
     for(auto [offset,tick]:{std::pair{0x10,entry.created},std::pair{0x20,accessed},std::pair{0x30,entry.modified}}){
         const auto date=sce_datetime(seconds(tick));std::memcpy(stat+offset,date.data(),16);
@@ -1871,29 +1881,21 @@ static std::string asset_key(std::string path){
 // For vs0 and the pd0 data subtree, SCE/ELF images are listed. Only the plain header of a SELF is served, never code.
 // An application folder keeps its exact names and stays on disk: only its table is loaded.
 static void load_assets(KernelObjects& kernel,std::map<std::string,KernelObjects::SystemFile>& files,const std::string& mount,const std::filesystem::path& root,bool exclude_images,bool application=false){
-#ifdef _WIN32
     namespace fs=std::filesystem;
     uint64_t total=0;
     for(const auto& item:fs::recursive_directory_iterator(root)){
-        WIN32_FILE_ATTRIBUTE_DATA info{};
-        if(!GetFileAttributesExW(item.path().c_str(),GetFileExInfoStandard,&info)||
-           (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw Fault("invalid system asset installation entry");
+        if(host::linked(item.path()))throw Fault("invalid system asset installation entry");
         const auto relative=item.path().lexically_relative(root);
         const auto name=relative.generic_u8string();
         const auto key=application?std::string(name.begin(),name.end()):asset_key(relative.generic_string());
-        // SceIoStat, exfatfs 3.74 0x81001af8. User/system read, installation dates.
+        // SceIoStat, exfatfs 3.74 0x81001af8. User/system read, the archive bit of an installed file, installation date.
         auto describe=[&](std::array<uint8_t,0x58>& stat,uint32_t type,uint64_t length){
-            const uint32_t mode=type|0400|04,attr=info.dwFileAttributes&0x27;
+            const uint32_t mode=type|0400|04,attr=type==0020000?0x20:0;
             std::memcpy(stat.data(),&mode,4);
             std::memcpy(stat.data()+4,&attr,4);
             std::memcpy(stat.data()+8,&length,8);
-            auto date=[&](unsigned offset,const FILETIME& time){
-                SYSTEMTIME t{};
-                if(!FileTimeToSystemTime(&time,&t))throw Fault("invalid system asset installation date");
-                uint16_t fields[]={t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond};
-                std::memcpy(stat.data()+offset,fields,sizeof fields);
-            };
-            date(16,info.ftCreationTime);date(32,info.ftLastAccessTime);date(48,info.ftLastWriteTime);
+            const auto date=sce_datetime(host_tick(item.last_write_time()));
+            for(const unsigned offset:{16u,32u,48u})std::memcpy(stat.data()+offset,date.data(),date.size());
         };
         if(item.is_directory()){
             // The extraction keeps no directory allocation, so its size is 0.
@@ -1929,9 +1931,6 @@ static void load_assets(KernelObjects& kernel,std::map<std::string,KernelObjects
         describe(file.stat,0020000,size);
     }
     if(files.empty())throw Fault("empty system asset installation");
-#else
-    throw Fault("system asset installation metadata adapter unavailable");
-#endif
 }
 // The decrypted application folder a direct entry reads as app0:. The user supplies it; the runtime holds no keys (D43).
 void load_application(Machine& m,const std::filesystem::path& root){
@@ -2078,96 +2077,57 @@ struct Host {
         TimerPeriod(const TimerPeriod&)=delete;
         TimerPeriod& operator=(const TimerPeriod&)=delete;
     } timer_period;
+#endif
     FrontPointer pointer;
-    HWND window=nullptr;
+    bool windowed=false; // a session shows its panel; tests have no window
+    std::unique_ptr<host::Window> window;
+    std::vector<host::PointerEvent> pointer_events;
     uint64_t events_read=0;uint32_t keys=0; // when poll last read window events, and the buttons held then
-    bool repaint=true; // the window lost its pixels, or shows a blank panel
-    std::vector<uint32_t> pixels; // the panel image as GDI takes it
+    bool repaint=true; // the window shows a blank panel
+    std::vector<uint8_t> inverted; // the panel image after color inversion
     struct AudioPort {
-        HWAVEOUT wave=nullptr;
-        WAVEHDR header{};
-        std::vector<int16_t> samples;
+        host::AudioStream stream;
         unsigned rate=0,channels=0,frames=0;
         int volume[2]={32768,32768};
-        // The thread whose output waits for the block in WinMM, and its samples (none for a null buffer).
+        // The thread whose output waits for the block being played, and its samples (none for a null buffer).
         int waiter=0;
         std::vector<int16_t> queued;
         std::chrono::steady_clock::time_point deadline{};
     };
     // Ports by {process, port ID}: SceAudio 3.74 keeps them in process-local
-    // storage (0x81000646). WinMM retains the addresses of the header and PCM
-    // while queued, so live ports must never move.
+    // storage (0x81000646).
     std::map<std::pair<int,uint32_t>,AudioPort> audio;
     // Host streams are shared, Vita descriptors are process-local.
     struct Tty {std::map<int,FILE*> files;std::array<int,3> standard_files{};};
     std::map<int,Tty> tty;
-#endif
     std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
 };
-#ifdef _WIN32
-static LRESULT CALLBACK wndproc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
-    if(msg==WM_NCCREATE){
-        auto* creation=reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
-    }
-    auto* m=reinterpret_cast<Machine*>(GetWindowLongPtrW(w,GWLP_USERDATA));
-    if(m&&(msg==WM_LBUTTONDOWN||msg==WM_MOUSEMOVE||msg==WM_LBUTTONUP||
-           msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE||msg==WM_KILLFOCUS||msg==WM_DESTROY)){
-        auto& h=*static_cast<Host*>(m->host);
-        auto& pointer=h.pointer;
-        const bool press=msg==WM_LBUTTONDOWN;
-        if(press||pointer.down){
-            const auto now=std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now()-h.started).count();
-            if(press||(msg==WM_MOUSEMOVE&&(wp&MK_LBUTTON))){
-                RECT client{};
-                GetClientRect(w,&client);
-                pointer.update(*m->kernel_objects,now,press,short(LOWORD(lp)),short(HIWORD(lp)),client.right,client.bottom);
-            }else pointer.release(*m->kernel_objects,now);
-            if(press&&pointer.down)SetCapture(w);
-            if(!pointer.down&&GetCapture()==w)ReleaseCapture();
-        }
-    }
-    if(m&&(msg==WM_PAINT||msg==WM_SIZE))static_cast<Host*>(m->host)->repaint=true;
-    if(msg==WM_CLOSE){DestroyWindow(w);return 0;}return DefWindowProcW(w,msg,wp,lp);
-}
 static bool audio_playing(Host::AudioPort& h){
-    if(!h.header.dwBufferLength||(h.header.dwFlags&WHDR_DONE))return false;
+    if(!h.stream.playing())return false;
     if(std::chrono::steady_clock::now()>h.deadline)throw Fault("host audio playback stalled");
     return true;
 }
-static void retire_audio(Host::AudioPort& h){
-    if((h.header.dwFlags&WHDR_PREPARED)&&waveOutUnprepareHeader(h.wave,&h.header,sizeof(h.header))!=MMSYSERR_NOERROR)
-        throw Fault("host audio buffer is still in use");
-    h.header={};
-}
 static void play_audio(Machine& m,Host::AudioPort& h){
-    retire_audio(h);
     if(h.queued.empty())return;
-    h.samples.swap(h.queued);h.queued.clear();
-    h.header.lpData=reinterpret_cast<char*>(h.samples.data());h.header.dwBufferLength=h.frames*4;
     h.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(2000+uint64_t(h.frames)*1000/h.rate);
-    if(waveOutPrepareHeader(h.wave,&h.header,sizeof(h.header))!=MMSYSERR_NOERROR||waveOutWrite(h.wave,&h.header,sizeof(h.header))!=MMSYSERR_NOERROR)
-        throw Fault("host audio queue failed");
+    if(!h.stream.queue(h.queued))throw Fault("host audio queue failed");
+    h.queued.clear();
     m.pcm_frames+=h.frames;
 }
 // Closing or reconfiguring a port drains it. shortcut: this holds the whole session for up to one block.
 static void drain_audio(Machine& m,Host::AudioPort& h){
     if(h.waiter)throw Fault("audio port change during another thread's output is not implemented");
-    while(audio_playing(h)){m.poll();std::this_thread::sleep_for(std::chrono::milliseconds(1));}
-    retire_audio(h);
+    while(!h.stream.drained()){
+        if(std::chrono::steady_clock::now()>h.deadline)throw Fault("host audio playback stalled");
+        m.poll();std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
-#endif
 // sceAudioOutOutput blocks only its caller until the port's previous block has played.
 void expire_audio_waits(Machine& machine){
-#ifdef _WIN32
     for(auto& [key,port]:static_cast<Host*>(machine.host)->audio)if(port.waiter&&!audio_playing(port)){
         play_audio(machine,port);
         machine.threads.at(std::exchange(port.waiter,0)).state=Thread::ready;
     }
-#else
-    (void)machine;
-#endif
 }
 KernelObjects::KernelObjects(StartupContext context):startup_context(context){
     switch(context){
@@ -2178,17 +2138,7 @@ KernelObjects::KernelObjects(StartupContext context):startup_context(context){
     }
 }
 Machine::Machine(StartupContext startup):kernel_objects(std::make_unique<KernelObjects>(startup)){host=new Host;}
-Machine::~Machine(){auto h=static_cast<Host*>(host);
-#ifdef _WIN32
-    for(auto& [key,port]:h->audio)if(port.wave){
-        waveOutReset(port.wave);
-        if(port.header.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(port.wave,&port.header,sizeof(port.header));
-        waveOutClose(port.wave);
-    }
-    if(h->window&&IsWindow(h->window))DestroyWindow(h->window);
-#endif
-    delete h;
-}
+Machine::~Machine(){delete static_cast<Host*>(host);}
 void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     memory.swap(m.memory);
     recent_regions.swap(m.recent_regions);
@@ -2625,25 +2575,27 @@ static const KernelObjects::AddressSpace* inactive_space(const KernelObjects& k,
     throw Fault(why);
 }
 void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count();
-#ifdef _WIN32
     // Guest threads that sleep for microseconds poll far more often than host keys or window events can matter, and asking
     // for the keys takes the host longer than many services. The guest samples its pad once per 16.7 ms frame.
-    if(!h->window||microseconds-h->events_read>=4000){
-    h->events_read=microseconds;
-    MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
-    if(h->window&&!IsWindow(h->window))running=false;
-    h->keys=0;if(h->window&&GetForegroundWindow()==h->window)for(auto [key,mask]:{std::pair<int,uint32_t>{VK_UP,16},{VK_RIGHT,32},{VK_DOWN,64},{VK_LEFT,128},{'Z',0x4000},{'X',0x2000},{'C',0x8000},{'V',0x1000},{VK_RETURN,8},{VK_SPACE,1},{'Q',256},{'E',512},{VK_HOME,0x10000}})if(GetAsyncKeyState(key)&0x8000)h->keys|=mask;
+    if(h->window&&microseconds-h->events_read>=4000){
+        h->events_read=microseconds;
+        h->pointer_events.clear();
+        if(!h->window->poll(h->pointer_events))running=false;
+        h->keys=h->window->buttons();
+        for(const auto& event:h->pointer_events){
+            using Kind=host::PointerEvent::Kind;
+            if(event.kind==Kind::release)h->pointer.release(*kernel_objects,microseconds);
+            else if(event.kind==Kind::press||h->pointer.down)
+                h->pointer.update(*kernel_objects,microseconds,event.kind==Kind::press,event.x,event.y,event.width,event.height);
+        }
     }
     buttons=h->keys;
-#endif
     if(!input_replay.empty()){buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
-#ifdef _WIN32
     for(auto& k=*kernel_objects;k.touch_replayed<k.touch_replay.size()&&k.touch_replay[k.touch_replayed].at<=microseconds;k.touch_replayed++){
         const auto& point=k.touch_replay[k.touch_replayed].point;
         if(point)h->pointer.update(k,microseconds,!h->pointer.down,point->first,point->second,960,544);
         else if(h->pointer.down)h->pointer.release(k,microseconds);
     }
-#endif
 }
 // Display 3.74 0x810025d8/0x8100448e -> 0x810028a4/0x8100484e.
 // The first non-null submission marks process-local storage before vblank,
@@ -2841,28 +2793,21 @@ bool compose_panel(Machine& m){const bool changed=update_panel(m);unpack_scanout
 void Machine::present(){auto h=static_cast<Host*>(host);
     latch_overlays(*this);
     if(!framebuffer){
-#ifdef _WIN32
         h->repaint=true;
-        if(h->window){RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));ReleaseDC(h->window,dc);}
-#endif
+        if(h->window)h->window->present(nullptr,0,0,0);
         return;
     }
-    [[maybe_unused]] const bool changed=update_panel(*this);
-#ifdef _WIN32
-    if(!h->window){WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"psvita-native";wc.hbrBackground=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));RegisterClassW(&wc);
-        h->window=CreateWindowW(wc.lpszClassName,L"psvita-native | original software | arrows, Z/X/C/V",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,980,590,nullptr,nullptr,wc.hInstance,this);if(!h->window)throw Fault("window creation failed");ShowWindow(h->window,SW_SHOW);}
-    if(!changed&&!std::exchange(h->repaint,false)){frames++;return;}
-    h->repaint=false;
-    const auto& image=kernel_objects->panel_image;const uint32_t inverted=image.mask?0xffffffu:0;
-    auto& rgb=h->pixels;rgb.resize(size_t(width)*height);
-    for(unsigned y=0;y<height;y++){
-        const auto* const from=image.source.data()+size_t(y)*image.pitch*4;auto* const to=rgb.data()+size_t(y)*width;
-        for(unsigned x=0;x<width;x++){uint32_t pixel;std::memcpy(&pixel,from+size_t(x)*4,4);to[x]=((pixel&0xffu)<<16|(pixel&0xff00u)|(pixel>>16&0xffu))^inverted;}
-    }
-    BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=width;bi.bmiHeader.biHeight=-int(height);bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;
-    RECT rect;GetClientRect(h->window,&rect);auto dc=GetDC(h->window);StretchDIBits(dc,0,0,rect.right,rect.bottom,0,0,width,height,rgb.data(),&bi,DIB_RGB_COLORS,SRCCOPY);ReleaseDC(h->window,dc);
-#endif
+    const bool changed=update_panel(*this);
     frames++;
+    if(h->windowed&&!h->window)h->window=std::make_unique<host::Window>();
+    if(!h->window||(!changed&&!h->repaint&&!h->window->stale()))return;
+    h->repaint=false;
+    const auto& image=kernel_objects->panel_image;const auto* pixels=image.source.data();
+    if(image.mask){
+        h->inverted=image.source;pixels=h->inverted.data();
+        for(size_t at=0;at<h->inverted.size();at++)h->inverted[at]^=0xffu;
+    }
+    h->window->present(pixels,image.pitch,width,height);
 }
 void check_block_owner(Machine& m,Cpu& cpu,int uid){
     auto& k=*m.kernel_objects;
@@ -3414,6 +3359,40 @@ static uint32_t savedata_slot(Machine& m,Cpu& c,uint32_t nid,std::string_view op
     k.ux0->set_modified(*k.ux0->find(target.components),tick);
     return 0;
 }
+// What a save takes of its quota: its clusters with a reserve for PfsMgr's own files, which the card does not hold (D45).
+static uint64_t savedata_used(const WritableMount& card,const std::vector<std::string>& save){
+    const uint64_t cluster=card.volume.cluster_bytes();const auto prefix=card.key(save)+"/";
+    uint64_t used=0x100000;
+    for(const auto& [key,entry]:card.entries)
+        if(key.starts_with(prefix))used+=((entry.directory?1:entry.size)+cluster-1)/cluster*cluster+5*cluster;
+    return used;
+}
+// The save data information of a save that this runtime created for the game installed at `application`, from info+4 on
+// (AppMgr 3.74 0x81020f16..0x8102120c). Its param.sfo is not on the card (D45), so the words that 0x81017008 takes from
+// it come from what every start writes there (0x81017c74): the console's account and the game's SAVEDATA_MAX_SIZE.
+static uint32_t savedata_information(Machine& m,Cpu& c,uint32_t nid,const std::string& application,const std::string& source,
+                                     const std::vector<std::string>& save,std::array<uint32_t,6>& info){
+    auto& k=*m.kernel_objects;const auto& card=*k.ux0;
+    bool mounted=false;
+    for(const auto& mount:k.app_mount_globals)if(mount.source==source){if(mount.id==0x385)return 0x80800017u;mounted=true;}
+    info[0]=mounted;
+    auto metadata=save;metadata.push_back("sce_sys");
+    if(!card.find(metadata))return 0x80010002u; // an interrupted creation
+    VfsPath file;
+    if(parse_vfs_path(application+"/sce_sys/param.sfo",file))m.fault(c.r[15],nid,("save data of this application path is not audited: "+application).c_str());
+    const auto* entry=exfat_find(m,c,nid,card,file.components);
+    if(!entry)m.fault(c.r[15],nid,("save data information without the installed application is not audited: "+application).c_str());
+    std::string sfo(size_t(std::min<uint64_t>(entry->size,0x10000)),'\0');card.read(*entry,0,sfo.data(),sfo.size());
+    if(sfo.find(std::string("SAVEDATA_VER")+'\0')!=std::string::npos)m.fault(c.r[15],nid,"the save data version of a game is not audited");
+    const auto account=k.registry_strings.find("/CONFIG/NP/account_id");
+    const bool signed_in=account!=k.registry_strings.end()&&std::any_of(account->second.begin(),account->second.end(),[](char byte){return byte!=0;});
+    info[1]=0;                 // +8: the drive or a file of it is broken
+    info[2]=0;                 // +0xc: SAVEDATA_VER
+    info[3]=signed_in?0:2;     // +0x10: 1 another owner, 2 a save without an account
+    if(const auto quota=sfo_value(sfo,"SAVEDATA_MAX_SIZE",4))std::memcpy(&info[4],quota->data(),4); // +0x14, KiB
+    info[5]=uint32_t(savedata_used(card,save)>>10); // +0x18, KiB
+    return 0;
+}
 // AppMgr 3.74 0x81028b30, _sceAppMgrSaveDataDataSave: up to five files or directories below savedata0: and their slot.
 // `param` is the 0x4c-byte parameter {size, slot or -1, slot parameter, ..., items +0x2c, count +0x30, mount +0x34, flags
 // +0x44, missing KiB +0x48}; an item is {path, data, size, 0, offset +0x10, mode +0x18, ...} with mode 0 for a file, 1 for a
@@ -3472,9 +3451,7 @@ static uint32_t savedata_save(Machine& m,Cpu& c,uint32_t nid,std::array<uint8_t,
     if(!limit)m.fault(c.r[15],nid,"save data of an application without a quota is not audited");
     VfsPath root;parse_vfs_path([&]{k.file_access.drive_depth=0;return resolve_user_path(m,c,nid,"savedata0:sce_sys");}(),root);
     root.components.pop_back();
-    uint64_t used=0x100000;const auto prefix=card.key(root.components)+"/";
-    for(const auto& [key,entry]:card.entries)if(key.starts_with(prefix))used+=clusters(entry.directory?1:entry.size)+5*cluster;
-    if(used+growth>uint64_t(limit)*1024)m.fault(c.r[15],nid,"a save close to its quota is not audited");
+    if(savedata_used(card,root.components)+growth>uint64_t(limit)*1024)m.fault(c.r[15],nid,"a save close to its quota is not audited");
     // The card holds back 32 MiB (devctl 0x3001); below 2 MiB of the rest nothing grows (0x81028c68, 0x81029c46).
     const uint64_t available=cluster*card.free_clusters(),free=available-std::min<uint64_t>(available,0x2000000);
     if(growth&&free<=0x200000){
@@ -7197,7 +7174,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         // _sceAppMgrGetSaveDataInfo, AppMgr 3.74 0x81032c98 -> 0x81020da0: save data of the application installed at a
         // path. Three system programs may ask. 0x81017474 knows save data for ux0:, pd0: and gro0: installations
         // (or any path with option bit 0); the others, such as vs0:, answer 0x8080000b.
-        ptr(r[3],0x10);const auto info=read(r[3],4);std::string path;uint32_t location=0;
+        ptr(r[3],0x10);const auto info=read(r[3],4);std::string path;uint32_t location=0;std::array<uint32_t,6> details{};
         const auto& auth=kernel_objects->processes.at(int(process_id(*this,c))).auth_id;
         if(!auth)fault(r[15],im.nid,"process has no verified original SELF metadata");
         if(!copy_application_name(*this,r[0],path,0x124))result=0x8002710bu;
@@ -7214,14 +7191,14 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
                 if(auto error=unmounted_media(*this,c,im.nid,"ux0"))fault(r[15],*error,"save data information without a memory card is not audited");
                 if(!name[0]||parse_vfs_path(source,target))fault(r[15],im.nid,"save data directory name is not audited");
                 const FileAccessScope access(*kernel_objects,0x80);
-                if(exfat_find(*this,c,im.nid,*kernel_objects->ux0,target.components))
-                    fault(r[15],im.nid,"AppMgr information of existing save data is not implemented");
-                result=0x80010002u;location=4;
+                location=4;
+                result=exfat_find(*this,c,im.nid,*kernel_objects->ux0,target.components)
+                    ?savedata_information(*this,c,im.nid,path,source,target.components,details):0x80010002u;
             }
             else if(path.starts_with("pd0:")||path.starts_with("gro0:"))
                 fault(r[15],im.nid,"AppMgr save data information of a pd0 or gro0 game is not implemented");
             else result=0x8080000bu;
-            if(info){std::memset(ptr(info,0x1c,true),0,0x1c);write(info,location,4);}
+            if(info){std::memcpy(ptr(info,0x1c,true)+4,details.data(),0x18);write(info,location,4);}
         }
     }
     else if(im.library==0x8af17416u&&im.nid==0x15d7ca34u){
@@ -8093,23 +8070,15 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         int descriptor=kernel_objects->processes.at(int(process_id(*this,c))).extra_tty;
         // Processmgr 3.74 leaves this slot at -1 unless the extra debug TTY is opened.
         if(descriptor!=-1){
-#ifdef _WIN32
             if(!static_cast<Host*>(host)->tty[kernel_objects->memory_process].files.contains(descriptor))fault(r[15],im.nid,"extra TTY descriptor has no registered stream");
-#else
-            fault(r[15],im.nid,"extra TTY adapter unavailable");
-#endif
         }
         result=uint32_t(descriptor);
     }
     else if(n=="sceKernelGetStdin"||n=="sceKernelGetStdout"||n=="sceKernelGetStderr"){
-#ifdef _WIN32
         unsigned index=n=="sceKernelGetStdin"?0:n=="sceKernelGetStdout"?1:2;
         auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];auto& uid=tty.standard_files[index];
         if(!uid){uid=next_id++;tty.files.emplace(uid,index==0?stdin:index==1?stdout:stderr);}
         result=uint32_t(uid);
-#else
-        fault(r[15],im.nid,"host tty adapter unavailable");
-#endif
     }
     else if(n=="_sceIoIoctl"&&(r[1]==0x1801||r[1]==0x1802)){
         // IoFileMgr 3.74 0x81016cfc admits bit 0x800 commands from system programs only (0x80010030), and vfsIoctl 0x810083b8 sets
@@ -8629,31 +8598,19 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         }else fault(r[15],im.nid,("getstat path is not audited: "+path).c_str());
     }
     else if(n=="sceIoOpen"||n=="_sceIoOpen"){
-#ifdef _WIN32
         if(n=="_sceIoOpen")ptr(r[3],8);
         auto path=user_path(0);if(path!="tty0:"&&path!="tty1:")fault(r[15],im.nid,("filesystem device/mount unsupported: "+path+" flags="+std::to_string(r[1])).c_str());
         auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];result=next_id++;tty.files[int(result)]=(r[1]&3)==1?stdin:stdout;
-#else
-        fault(r[15],im.nid,"host tty adapter unavailable");
-#endif
     }
     else if(n=="sceIoWrite"){
-#ifdef _WIN32
         auto& files=static_cast<Host*>(host)->tty[kernel_objects->memory_process].files;
         auto f=files.find(int(r[0]));if(f==files.end())fault(r[15],im.nid,"unknown tty descriptor");
         result=uint32_t(std::fwrite(ptr(r[1],r[2]),1,r[2],f->second));std::fflush(f->second);
-#else
-        fault(r[15],im.nid,"host tty adapter unavailable");
-#endif
     }
     else if(n=="sceIoClose"){
-#ifdef _WIN32
         auto& tty=static_cast<Host*>(host)->tty[kernel_objects->memory_process];
         if(!tty.files.erase(int(r[0])))fault(r[15],im.nid,"unknown tty descriptor");
         for(auto& uid:tty.standard_files)if(uid==int(r[0]))uid=0;
-#else
-        fault(r[15],im.nid,"host tty adapter unavailable");
-#endif
     }
     else if(n=="_sceIoRemove"){
         // IoFileMgr 3.74 0x81001c20: 0x400-byte path copy (unterminated: 0x8002710b), then 0x81016598
@@ -9196,7 +9153,6 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         result=r[0]==1||r[0]==2?flags:r[0];
     }
     else if(n=="sceAudioOutOpenPort"||n=="sceAudioOutOpenExtPort"||n=="sceAudioOutSetConfig"){
-#ifdef _WIN32
         auto& ports=static_cast<Host*>(host)->audio;
         const int pid=int(process_id(*this,c));
         Host::AudioPort* h=nullptr;
@@ -9240,24 +9196,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         }
         else{
             const auto found=ports.find({pid,port});
-            if(found==ports.end()||!found->second.wave)fault(r[15],im.nid,"unknown audio port");
+            if(found==ports.end()||!found->second.stream.opened())fault(r[15],im.nid,"unknown audio port");
             h=&found->second;
         }
         const bool open=n!="sceAudioOutSetConfig";
         auto frames=r[1]==~0u?h->frames:r[1],rate=r[2]==~0u?h->rate:r[2],channels=open?(r[3]&0xffu)+1:r[3]==~0u?h->channels:r[3]+1;
         if(frames<64||frames>65472||frames%64||channels<1||channels>2||rate<8000||rate>48000)fault(r[15],im.nid,"unsupported audio configuration");
-        if(h->wave){
-            drain_audio(*this,*h);
-            if(waveOutClose(h->wave)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio device still busy");
-            h->wave=nullptr;
-        }
-        WAVEFORMATEX fmt{};fmt.wFormatTag=WAVE_FORMAT_PCM;fmt.nChannels=2;fmt.nSamplesPerSec=rate;fmt.wBitsPerSample=16;fmt.nBlockAlign=4;fmt.nAvgBytesPerSec=rate*4;
-        if(waveOutOpen(&h->wave,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio playback device unavailable");
+        if(h->stream.opened()){drain_audio(*this,*h);h->stream.close();}
+        if(!h->stream.open(rate))fault(r[15],im.nid,"host audio playback device unavailable");
         h->frames=frames;h->rate=rate;h->channels=channels;
         result=open?port:0;
-#else
-        fault(r[15],im.nid,"host audio adapter unavailable");
-#endif
     }
     else if(n=="sceAudioOutGetAdopt"){
         // SceAudio 3.74 0x81002168: whether the caller holds the MAIN (0), BGM (1) or VOICE (2) port type.
@@ -9273,24 +9221,18 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         else if(r[0])fault(r[15],r[0],"audio equalizer types and level control other than 0 are not implemented");
     }
     else if(n=="sceAudioOutSetVolume"){
-#ifdef _WIN32
         const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
-        if(found==static_cast<Host*>(host)->audio.end()||!found->second.wave||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
+        if(found==static_cast<Host*>(host)->audio.end()||!found->second.stream.opened()||(r[1]&~3u))fault(r[15],im.nid,"invalid audio volume request");
         auto h=&found->second;
         for(int j=0;j<2;j++)if(r[1]&(1u<<j)){auto v=read(r[2]+j*4,4);if(v>32768)fault(r[15],im.nid,"volume outside supported range");h->volume[j]=int(v);}
         // Guest port gain is applied to its PCM; never change the host device volume.
-#else
-        fault(r[15],im.nid,"host audio adapter unavailable");
-#endif
     }
     else if(n=="sceAudioOutOutput"||n=="sceAudioOutReleasePort"){
-#ifdef _WIN32
         const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
-        if(found==static_cast<Host*>(host)->audio.end()||!found->second.wave)fault(r[15],im.nid,"unknown audio port");
+        if(found==static_cast<Host*>(host)->audio.end()||!found->second.stream.opened())fault(r[15],im.nid,"unknown audio port");
         auto h=&found->second;
         if(n=="sceAudioOutReleasePort"){
             drain_audio(*this,*h);
-            if(waveOutClose(h->wave)!=MMSYSERR_NOERROR)fault(r[15],im.nid,"host audio device still busy");
             static_cast<Host*>(host)->audio.erase(found);
         }
         else{
@@ -9308,9 +9250,6 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             if(audio_playing(*h)){h->waiter=current;threads.at(current).state=Thread::waiting;}
             else play_audio(*this,*h);
         }
-#else
-        fault(r[15],im.nid,"host audio adapter unavailable");
-#endif
     }
     else return false;
     return true;
@@ -10543,18 +10482,7 @@ static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch)
     app.type=(app.type&~0xff0u)|0x10;
 }
 static void close_audio_ports(Machine& m,int pid){
-#ifdef _WIN32
-    auto& ports=static_cast<Host*>(m.host)->audio;
-    for(auto port=ports.begin();port!=ports.end();){
-        if(port->first.first!=pid){++port;continue;}
-        if(port->second.wave){
-            waveOutReset(port->second.wave);
-            if(port->second.header.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(port->second.wave,&port->second.header,sizeof(WAVEHDR));
-            waveOutClose(port->second.wave);
-        }
-        port=ports.erase(port);
-    }
-#endif
+    std::erase_if(static_cast<Host*>(m.host)->audio,[&](const auto& port){return port.first.first==pid;});
 }
 // ProcessMgr 3.74 deletes the threads of a killed process before the objects it owns. A published object that
 // another process still has open outlives it. A shared mutex that a dead thread holds has no audited fate and stops.
@@ -10637,9 +10565,7 @@ static void release_process_objects(Machine& m,int pid){
     }else m.framebuffer=m.pitch=m.width=m.height=0;
     if(k.front_contact&&k.front_contact->owner==pid)k.front_contact.reset();
     close_audio_ports(m,pid);
-#ifdef _WIN32
     static_cast<Host*>(m.host)->tty.erase(pid);
-#endif
     std::erase_if(m.threads,[&](const auto& thread){return mine(thread.first);});
     std::erase_if(k.thread_process,[&](const auto& thread){return thread.second==pid;});
 }
@@ -10864,7 +10790,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     kernel_objects->processes.at(1).main_thread=create_thread(entry,startup.stack,initial_priority(*this,startup.priority),1);
     if(kernel_objects->direct_application)describe_main_thread(*this,threads.at(1),startup,kernel_objects->processes.at(1).sysroot_title_id.value_or(""));
     mount_application_savedata(*this);
-    auto until=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);uint64_t last=0;
+    auto until=seconds?std::chrono::steady_clock::now()+std::chrono::seconds(seconds):std::chrono::steady_clock::time_point::max();uint64_t last=0;
     for(size_t index=0;index<modules.size();index++)if(auto& module=modules[index];module.dependency&&!demand_module(*this,index)){
         module.state=ModuleState::starting;
         if(module.entry){threads.at(1).state=Thread::waiting;current=create_thread(module.entry,1024*1024,initial_priority(*this,0x10000100));auto& thread=threads.at(current);auto& cpu=thread.cpu;
@@ -10932,21 +10858,16 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
         if(absent&&absent->contains("pidata"))throw Fault("pd0 conflicts with absent pidata (D14)");
         const std::filesystem::path root=argv[19];
         if(root.filename()!="pd0")throw Fault("invalid pre-install partition root");
-#ifdef _WIN32
-        if((GetFileAttributesW(root.c_str())|GetFileAttributesW((root/"data").c_str()))&FILE_ATTRIBUTE_REPARSE_POINT)
-            throw Fault("invalid pd0 data installation");
-#endif
+        if(host::linked(root)||host::linked(root/"data"))throw Fault("invalid pd0 data installation");
         load_assets(*m.kernel_objects,m.kernel_objects->pd0_data,"pd0:data/",root/"data",true);
-#ifdef _WIN32
         // D43: the rest of the installation is listed by name only, so absence answers are not invented.
         namespace fs=std::filesystem;
         for(auto item=fs::recursive_directory_iterator(root);item!=fs::recursive_directory_iterator();++item){
             if(item->path()==root/"data"){item.disable_recursion_pending();continue;}
-            if(GetFileAttributesW(item->path().c_str())&FILE_ATTRIBUTE_REPARSE_POINT)throw Fault("invalid pd0 installation entry");
+            if(host::linked(item->path()))throw Fault("invalid pd0 installation entry");
             if(m.kernel_objects->pd0_entries.size()>=4096)throw Fault("oversized pd0 installation");
             m.kernel_objects->pd0_entries.insert(asset_key(item->path().lexically_relative(root).generic_string())+(item->is_directory()?"/":""));
         }
-#endif
     }
     for(auto [index,name]:{std::pair{14,"vd0"},std::pair{20,"ud0"}})if(argc>index&&argv[index][0]){
         auto volume=WritableMount::open(argv[index],fold_ascii);
@@ -10960,7 +10881,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
             if(value->empty()||value->size()>19||!std::all_of(value->begin(),value->end(),[](char c){return c>='0'&&c<='9';}))throw Fault("invalid console RTC base tick or counter");
         m.kernel_objects->rtc_base_tick=std::stoull(tick);m.kernel_objects->rtc_counter=std::stoull(counter);m.kernel_objects->rtc_change_file="clock-change.txt";}
     if(argc>3){std::string budget=argv[3];if(budget=="full-game")m.process_budget=ProcessBudget::full_game;else if(budget=="other")m.process_budget=ProcessBudget::other;else if(budget!="unspecified")throw Fault("unknown process budget descriptor class");}
-    load(m);stages<<"module loaded\n"<<std::flush;m.native=code;unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
+    load(m);stages<<"module loaded\n"<<std::flush;m.native=code;static_cast<Host*>(m.host)->windowed=true;host::library_folder(std::filesystem::absolute(std::filesystem::path(argv[0])).parent_path());unsigned seconds=argc>1?unsigned(std::stoul(argv[1])):10;if(seconds>300)throw Fault("session limit is 300 seconds");
     if(argc>2&&argv[2][0]){std::ifstream input(argv[2]);if(!input)throw Fault("input replay missing");uint64_t milliseconds;std::string mask;bool touches=false;
         while(input>>milliseconds>>mask){
             if(milliseconds>300000||m.input_replay.size()>=1000||(!m.input_replay.empty()&&milliseconds*1000<m.input_replay.back().first))throw Fault("input replay outside limits/order");
@@ -10983,7 +10904,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
         std::string reason;m.kernel_objects->gpu=GpuRenderer::create(reason);
         if(!m.kernel_objects->gpu&&renderer=="vulkan")throw Fault("Vulkan renderer is not available: "+reason);
         m.kernel_objects->renderer=m.kernel_objects->gpu?"vulkan "+m.kernel_objects->gpu->device():"software ("+reason+")";
-        std::cout<<"renderer="<<m.kernel_objects->renderer<<"\n";
-    }
+    }else m.kernel_objects->renderer="software";
+    std::cout<<"renderer="<<m.kernel_objects->renderer<<std::endl;
     stages<<"run entered: "<<seconds<<" seconds\n"<<std::flush;m.run(entry,seconds);stages<<"run returned\n"<<std::flush;return m.process_exited?m.process_exit_status:0;}catch(const std::exception&e){std::cerr<<"PSVN_BLOCKED: "<<e.what()<<"\n";return 3;}}
 }

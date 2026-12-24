@@ -1,5 +1,5 @@
 """Offline object integrity and reuse; no guest execution is certified here."""
-from pathlib import Path
+from pathlib import Path,PurePosixPath,PureWindowsPath
 import sys
 import tempfile
 import unittest
@@ -48,3 +48,10 @@ class NativeObjectCacheChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             with self.assertRaises(aot_cache.CacheError):aot_cache.bounded(root/'cache',root/'other')
+
+    def test_files_have_one_order_on_every_system(self):
+        names=['vs0/a/B.elf','vs0/a/a.elf','vs0/a/libSceFt2.elf','vs0/a/libc.elf','vs0/a-b/c.elf','vs0/A/c.elf']
+        ordered=['vs0/a/a.elf','vs0/a/B.elf','vs0/A/c.elf','vs0/a/libc.elf','vs0/a/libSceFt2.elf','vs0/a-b/c.elf']
+        for kind in (PurePosixPath,PureWindowsPath):
+            self.assertEqual([path.as_posix() for path in sorted(map(kind,names),key=aot_cache.path_order)],ordered)
+        self.assertEqual(sorted(map(PureWindowsPath,names)),sorted(map(PureWindowsPath,names),key=aot_cache.path_order))

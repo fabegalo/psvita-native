@@ -2007,6 +2007,796 @@
         }
       ],
       "adaptations": []
+    },
+    {
+      "repository": "vitasdk/vita-headers",
+      "revision": "c00157c2abd6dfa05c126e7f2f4efb29e8431ba6",
+      "license": "MIT",
+      "license_path": "third_party/vita-headers/LICENSE.md",
+      "license_sha256": "57cfaa2b34577e7d1afe314dca63bfa4e7a3326080b59f21fd1c50048268c160",
+      "approval": "D51: setup without a VitaSDK, requested by the maintainer on 2026-12-24; NID database of firmware 3.60 only, no headers",
+      "selected_files": [
+        {
+          "path": "third_party/vita-headers/db/360/libScePiglet.yml",
+          "sha256": "90a22b72ac6e38b5726fbe0719f464dd9f7cd717180166a583fe6a86e79b7609",
+          "upstream_path": "db/360/libScePiglet.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAppMgr.yml",
+          "sha256": "27bdb5d6af305032f6cc9601d89f55b856a5448eca65f8c0a89cf91528b2ccea",
+          "upstream_path": "db/360/SceAppMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAppUtil.yml",
+          "sha256": "a052a0434f2f873e3f9a4b254564b05d25b49f0762211ee6107fd56bc276f1e4",
+          "upstream_path": "db/360/SceAppUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAtrac.yml",
+          "sha256": "fb12753808e931d943528b168a7ce0f86ce25ca1478fa65affad38a0f520e177",
+          "upstream_path": "db/360/SceAtrac.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAudio.yml",
+          "sha256": "9610f18b4bdecbe84acff369323e35fecf72ee904afcdce8d42b9d91dc95ebf6",
+          "upstream_path": "db/360/SceAudio.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAudioin.yml",
+          "sha256": "f4ba6a68af52acd2ca57ded1e4f905933d5dd0806c9d1f9143ca20c5d41e87bf",
+          "upstream_path": "db/360/SceAudioin.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAvcodec.yml",
+          "sha256": "e085066e74d0df0752d40cca410aa8fa016e963d785082ae217c6598eca95862",
+          "upstream_path": "db/360/SceAvcodec.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAvcodecUser.yml",
+          "sha256": "f1ca4676320da57a0e0349ed2e9923550ffc647aef15d7b94b6991754e09d4ac",
+          "upstream_path": "db/360/SceAvcodecUser.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAVConfig.yml",
+          "sha256": "7adce23ecc42f149aa301750564e2b789c981c6b59ba9666cff074e7f409ade6",
+          "upstream_path": "db/360/SceAVConfig.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceAvPlayer.yml",
+          "sha256": "df97564cbb584bf5e45dff484b3c7757c62cecb9ec8c5d2eb4bf74aa9da7afae",
+          "upstream_path": "db/360/SceAvPlayer.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceBbmc.yml",
+          "sha256": "ce6206266310390efd2772f3e85bb4b6e0b684ce9a6c05462aa69a69546706ae",
+          "upstream_path": "db/360/SceBbmc.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceBgAppUtil.yml",
+          "sha256": "43d356b6e749f3823d71e4c047558bf4811ea53f4c603e7d07256d0e313585f0",
+          "upstream_path": "db/360/SceBgAppUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceBt.yml",
+          "sha256": "027784bc8891795dcaaf6536b1fd674175e702a43eb3a32a1c316b3b4fa7d904",
+          "upstream_path": "db/360/SceBt.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCamera.yml",
+          "sha256": "ae50e6445f8dabbb321daea941ba526865c0b673c2bb355bd5f2ac61fbc28b51",
+          "upstream_path": "db/360/SceCamera.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceClipboard.yml",
+          "sha256": "fff7e477c8eb08a5e371c6a28939274729b278b8d89e50e334d1f427474930ed",
+          "upstream_path": "db/360/SceClipboard.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceClockgen.yml",
+          "sha256": "d42e7db4e4c246f0d04e92700ee6e7274c7c7a42dd9dafb9c146a6f68da52637",
+          "upstream_path": "db/360/SceClockgen.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCodec.yml",
+          "sha256": "dff11204db3aabe1bc0e74f9bb998e27a7b8fd6e887dabeecb77d3bd4bb31ad3",
+          "upstream_path": "db/360/SceCodec.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCodecEnginePerf.yml",
+          "sha256": "f475915de7c6d6af65f70750eb58dadd748c288b1a833078d57b4e28e6a5fa8c",
+          "upstream_path": "db/360/SceCodecEnginePerf.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCodecEngineWrapper.yml",
+          "sha256": "98ec56f3455ce2888febb44542d47cc73f89920361b8eb0ee32b44e8fe5dd321",
+          "upstream_path": "db/360/SceCodecEngineWrapper.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCommonDialog.yml",
+          "sha256": "e599ea66adf77269196000d612cefe018cc5097fd5cdeb5b52903f7e514aed31",
+          "upstream_path": "db/360/SceCommonDialog.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCompat.yml",
+          "sha256": "151a2d900334b76c0900aeecc0def40578930e6c5f3af9097fb5ff9931734778",
+          "upstream_path": "db/360/SceCompat.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCoredump.yml",
+          "sha256": "20e35dcb4fb0be08c922d194bcdfe3446b4363c74848f7a1017f5c6f93a1c330",
+          "upstream_path": "db/360/SceCoredump.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceCtrl.yml",
+          "sha256": "30171450c7bdf31301fc3c8004ca34c4518a965a7c44b7212904691586e8496f",
+          "upstream_path": "db/360/SceCtrl.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceDeci4pDbgp.yml",
+          "sha256": "d89179eddc5d38f70b348126871f5f60f6fe853420713e231d1208c3be1e5301",
+          "upstream_path": "db/360/SceDeci4pDbgp.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceDeci4pDtracep.yml",
+          "sha256": "b7cc496cfbb72fe33b153343baba120551415a1d2ca02e51fbb68a12e44405fa",
+          "upstream_path": "db/360/SceDeci4pDtracep.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceDeci4pUserp.yml",
+          "sha256": "0cf40125d4fa6e68a3691e6e9b27d37a2c14ab56510f171175e7652bdfdc6b06",
+          "upstream_path": "db/360/SceDeci4pUserp.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceDisplay.yml",
+          "sha256": "a0997e311cb050560fb10a0639ec6854a34251514462d1a4bc82784c46b97606",
+          "upstream_path": "db/360/SceDisplay.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceDriverUser.yml",
+          "sha256": "2607941f3aa1d770cf92677f41f8cd845a825fc24f17c7552fcd38f72e114621",
+          "upstream_path": "db/360/SceDriverUser.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceError.yml",
+          "sha256": "51bea92ef542a6cd9fe52ff5307af73dcd7639001d18b0b02ab19fb058bbd410",
+          "upstream_path": "db/360/SceError.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceExcpmgr.yml",
+          "sha256": "4e3a7891ad9b214028623a2fdf283ac12a2526865e782d45f1238da7df676e89",
+          "upstream_path": "db/360/SceExcpmgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceFace.yml",
+          "sha256": "d95ce8085de9321205f10177e7a40a418b64f7d6a6594d5e36abc1fc38a437f8",
+          "upstream_path": "db/360/SceFace.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceFiber.yml",
+          "sha256": "5f47ee8f895da32fd245766cb0512492114dd6a2708ce6884593f57959b55742",
+          "upstream_path": "db/360/SceFiber.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceFios2Kernel.yml",
+          "sha256": "776f1134a467fc6bba105565a76b226777590736f400db6c1302102802c19c9c",
+          "upstream_path": "db/360/SceFios2Kernel.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceGameUpdate.yml",
+          "sha256": "1c84f3f0f7bc1172dff2ca25ba9ed75b1e83cb2704620ec0b895da7f6fc1074d",
+          "upstream_path": "db/360/SceGameUpdate.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceGps.yml",
+          "sha256": "4dbc09bef9b7be18d455235084706316e5e1e58b2d240d7533ada5788099b207",
+          "upstream_path": "db/360/SceGps.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceGpuEs4.yml",
+          "sha256": "e3e8ffd0e2496a6601c22aff834d25b641be4557fd820dfcc47169d39a9d7025",
+          "upstream_path": "db/360/SceGpuEs4.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceGxm.yml",
+          "sha256": "30a7a772053783ecd40073c694d06c37c62ff37d228066d42765b2f51239df0d",
+          "upstream_path": "db/360/SceGxm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceHandwriting.yml",
+          "sha256": "34ff20456c1bb641af8049b2954c221caa113420307b1d2d34e3048fdf82217b",
+          "upstream_path": "db/360/SceHandwriting.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceHid.yml",
+          "sha256": "20b3d923f691c8ca6d77e0938f83ac0a65e1f80a953f46dad33031ce0f4a9e75",
+          "upstream_path": "db/360/SceHid.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceHpremote.yml",
+          "sha256": "0dca18af7d0ef3b024656f4469ae17d3af2a7b015f980fe8703421d3a97b6bbd",
+          "upstream_path": "db/360/SceHpremote.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceIdStorage.yml",
+          "sha256": "8c54b4d2f234837f01f59a6921a19a50aa09506a54ab813cc4c80f78a608292d",
+          "upstream_path": "db/360/SceIdStorage.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceIme.yml",
+          "sha256": "6d1bcddf3de005210aeee2593a2facd43aa089d3a81c33efdf472f457e0a3887",
+          "upstream_path": "db/360/SceIme.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceIncomingDialog.yml",
+          "sha256": "41b0c6df23bb3cc9ba47e47729a743bf8105c841fefd6900f14980ea9a75abd9",
+          "upstream_path": "db/360/SceIncomingDialog.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceIofilemgr.yml",
+          "sha256": "e330f21c3c3cf18bf2d407be63a172ae228714fe1571078f01588ebe09cdff40",
+          "upstream_path": "db/360/SceIofilemgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceJpegArm.yml",
+          "sha256": "483e96b5a22647055735a41f50841a0ee70e6ab5f0cc27c9edf3c96036334a64",
+          "upstream_path": "db/360/SceJpegArm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceJpegEncArm.yml",
+          "sha256": "68283bce912b6a346f644a61792505bee41fa790ba57f13242286a1a93d8aea4",
+          "upstream_path": "db/360/SceJpegEncArm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceKernelBootimage.yml",
+          "sha256": "095258864e98933afd838981cc935c122860643a97c9df19eea689a7c874de45",
+          "upstream_path": "db/360/SceKernelBootimage.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceKernelDmacMgr.yml",
+          "sha256": "eee67112f57464648b0117e2f3a05241871a224a6ea1809ea553fc3c0a1702a2",
+          "upstream_path": "db/360/SceKernelDmacMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceKernelIntrMgr.yml",
+          "sha256": "59c7d707e37665f6ea2508a3d773d31851007b5a5837c5cfaa02ad29a41bf4df",
+          "upstream_path": "db/360/SceKernelIntrMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceKernelModulemgr.yml",
+          "sha256": "3bbd6976d0f3d48fc29cf4c2ba87100fed9ea59178f81a478243b732f7272ac6",
+          "upstream_path": "db/360/SceKernelModulemgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceKernelThreadMgr.yml",
+          "sha256": "2b8864ef8b8718bd051f4fc3da4cf42b0a14187ec6c1ef0f4a66c8dcf7d1eb76",
+          "upstream_path": "db/360/SceKernelThreadMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLcd.yml",
+          "sha256": "65b8d7172d21a363fc564f6dc9f19adf4d1b7e9e8a7f006dcf27e5954601f752",
+          "upstream_path": "db/360/SceLcd.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibc.yml",
+          "sha256": "b21cc6c9a5ccbb9e33443ca037ae5a17721c35250c79d8ca27cbd882c129b42a",
+          "upstream_path": "db/360/SceLibc.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibDbg.yml",
+          "sha256": "cbb82efa292acd20da4d8d4dab0e2d0725263f1423b52a00fe47f6945fd8e1c2",
+          "upstream_path": "db/360/SceLibDbg.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibFios2.yml",
+          "sha256": "9189cbe6b36afd3bb4ecfb39efe1bc3ba520e16ca81061563b1573b61ec29ea2",
+          "upstream_path": "db/360/SceLibFios2.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibG729.yml",
+          "sha256": "9c5ff4de7122daf40ff6369c29242968f563fe7a1ac17079aeafa7859fd1368f",
+          "upstream_path": "db/360/SceLibG729.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibHttp.yml",
+          "sha256": "afa7a1427c0c9dfc0d8a9704474d28c096b55f87ca59f93a2360afffb7f0fc4f",
+          "upstream_path": "db/360/SceLibHttp.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibJson.yml",
+          "sha256": "7c6ef27717abc3c26d0147106d1335969cf95c9edb8f845d0647808359e56372",
+          "upstream_path": "db/360/SceLibJson.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibKernel.yml",
+          "sha256": "2000a9fa5d447fe98921391c197d4be0c6f110ba4f00e4aac9e23340fab41bea",
+          "upstream_path": "db/360/SceLibKernel.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibLocation.yml",
+          "sha256": "92166074f3a22eda398827b500f604e7d47f2e1ef864315ac4db884fcb92a48f",
+          "upstream_path": "db/360/SceLibLocation.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibLocationExtension.yml",
+          "sha256": "f8b202d70fe717fa837d17101a7137552c00cb2e1d4f0bac39b48f8ac1c53e03",
+          "upstream_path": "db/360/SceLibLocationExtension.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibMono.yml",
+          "sha256": "cdd3c43ee2ec9cd7599bd46bd52a5f91af0fc136144779454f256aab1360f487",
+          "upstream_path": "db/360/SceLibMono.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibMonoBridge.yml",
+          "sha256": "6403cef04e5212dfc7bef07ddd75f1b8ec3ccd41a4945c448bae492f1f889170",
+          "upstream_path": "db/360/SceLibMonoBridge.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibMp4Recorder.yml",
+          "sha256": "1ac234e71effc96c4e88f13b90b0113143136a44ff90e4f1f24c0d48cbc24478",
+          "upstream_path": "db/360/SceLibMp4Recorder.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibMtp.yml",
+          "sha256": "15169a68a133e70815f13ae688d071290c18e219bbfac724c9079f7ce9d5a832",
+          "upstream_path": "db/360/SceLibMtp.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibNetCtl.yml",
+          "sha256": "8b55a56e2d593c2ffd324b3631a689d1ec23cecbf28d56fdf9312feaf5d46773",
+          "upstream_path": "db/360/SceLibNetCtl.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibPgf.yml",
+          "sha256": "2c31849ba6a2555126e8603cb9a8b182cf527b52e62cd12006e0ce9c3b365438",
+          "upstream_path": "db/360/SceLibPgf.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibPspnetAdhoc.yml",
+          "sha256": "ca5efb7bcd445e16d282f232459cff3df74068a2f7b9e8cb8f27dd298ab0ed02",
+          "upstream_path": "db/360/SceLibPspnetAdhoc.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibPvf.yml",
+          "sha256": "3c3264d6bcb685fe0bcb3b9119ac84c5d794ec2e432e73cedc7e1f310b2b5210",
+          "upstream_path": "db/360/SceLibPvf.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibRudp.yml",
+          "sha256": "585f6b59f30e38d8cbac1f610475691c7cf0195d138a78fa977d131bfec14aff",
+          "upstream_path": "db/360/SceLibRudp.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibSsl.yml",
+          "sha256": "ceef30bb69bde0debf9e644dac625bac677b067f1c4b3ebc9a54b8081d522d0d",
+          "upstream_path": "db/360/SceLibSsl.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLibXml.yml",
+          "sha256": "247a85e41a8382000079848966f8cc0fcd3d78c9df864979a0c6b9f7641b463f",
+          "upstream_path": "db/360/SceLibXml.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLiveAreaUtil.yml",
+          "sha256": "1cdd150d6dde8ab0793276cf3f8ec29a6d8ee0d49e46c4a7afc23d1a7505b891",
+          "upstream_path": "db/360/SceLiveAreaUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLowio.yml",
+          "sha256": "c2ab6b08614e7fb9309437e531a3d16ffe3f3bab78d2012891a5ea567ea56e69",
+          "upstream_path": "db/360/SceLowio.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceLsdb.yml",
+          "sha256": "f9d3ffeddfa73bdaad9bd8fbff957382d5d906543e8ea664baf38f887854662f",
+          "upstream_path": "db/360/SceLsdb.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceMotionDev.yml",
+          "sha256": "a3168f44ad4cd860e74596033bfe5c0884480d9381679004d05414b051c8f822",
+          "upstream_path": "db/360/SceMotionDev.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceMsif.yml",
+          "sha256": "991947ddb6773f3a3fced010f2b346e8c83448495ea69c2c5be85d6489b27ecf",
+          "upstream_path": "db/360/SceMsif.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceMtpIfDriver.yml",
+          "sha256": "8b2190a06dc27e33c45e3c0a69343a8c0e9820687f9a8ea3a6b894daf00c175a",
+          "upstream_path": "db/360/SceMtpIfDriver.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceMusicExport.yml",
+          "sha256": "979e95a05b98142da4b066518783557e594fa47714cb448954076dd376893c5c",
+          "upstream_path": "db/360/SceMusicExport.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNearDialogUtil.yml",
+          "sha256": "df12ff3eb346a9fd161260f2f9d85cda3ff6a17345b77745f7cf0f559d123912",
+          "upstream_path": "db/360/SceNearDialogUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNearUtil.yml",
+          "sha256": "8e00e45c4cda0e976c0876c630eda41afa9b85aa54c4d7d10a808b2b0104639e",
+          "upstream_path": "db/360/SceNearUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNet.yml",
+          "sha256": "9c3d616fc6b47d533096eed9fced58cb5ddd2a9f1233d41e90bb33d94826ae74",
+          "upstream_path": "db/360/SceNet.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNetAdhocMatching.yml",
+          "sha256": "3edf5a79c090727506bd66eda32318db58105bbc54b36417d8e81f01df39c659",
+          "upstream_path": "db/360/SceNetAdhocMatching.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNetPs.yml",
+          "sha256": "bcda17f1550c100542e7213c6d43cb0805d1471e8a90ff3c3266e1e5596dcdc9",
+          "upstream_path": "db/360/SceNetPs.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNgs.yml",
+          "sha256": "a8547853b9891d6d3fb2780cf00701c78b96c15896ed50064ad13b98da35ddbd",
+          "upstream_path": "db/360/SceNgs.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNgsUser.yml",
+          "sha256": "8efdb9a991426d04ffcc721ab2261cf36c3ad26403b950df65f4c3ff901732d3",
+          "upstream_path": "db/360/SceNgsUser.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNotificationUtil.yml",
+          "sha256": "841096e5b4103652f59305cf9e8293560d64b075ec35bfc436f4f63e675b6068",
+          "upstream_path": "db/360/SceNotificationUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpActivity.yml",
+          "sha256": "40a38bd08910aafd264f7797ca34302fc81fa35709c8c00f7b5c78a02a1e9778",
+          "upstream_path": "db/360/SceNpActivity.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpBasic.yml",
+          "sha256": "babf0abccf6757da69bcfd19a4e5cd9279446205845b85e09d552c02b3235a7b",
+          "upstream_path": "db/360/SceNpBasic.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpCommerce2.yml",
+          "sha256": "bb134387bd02c5019db048eb22b1c9eeeb98fde0c2d85d0a4a311c7f6171681b",
+          "upstream_path": "db/360/SceNpCommerce2.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpCommon.yml",
+          "sha256": "6e3eb40581fc2dd228d7a94e28b7f02570cf593f1d57799029d8b49db0d0bc89",
+          "upstream_path": "db/360/SceNpCommon.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpDrm.yml",
+          "sha256": "04f0c7e6a4b4f28b03996df60678a55eb6ab0991ebc7c7cef9fe378e6dd4947b",
+          "upstream_path": "db/360/SceNpDrm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpManager.yml",
+          "sha256": "a2b9526cce9f3a16f04f63a16f1cbc86d22cef57e6daa217069fd41abfa21707",
+          "upstream_path": "db/360/SceNpManager.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpMatching2.yml",
+          "sha256": "753cafe2621dbfe8093e3c34e44a26bade7a71534d9568d3c1c7b087f55b6aaf",
+          "upstream_path": "db/360/SceNpMatching2.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpMessage.yml",
+          "sha256": "f5f35985c0c97097fe06d2856c90dd1d59920d7595a320d1bfac0a51e62d4329",
+          "upstream_path": "db/360/SceNpMessage.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpParty.yml",
+          "sha256": "a463bf03af5a312fe51379022c74d43f868745e06370c8bf7fec0d40acf31af1",
+          "upstream_path": "db/360/SceNpParty.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpScore.yml",
+          "sha256": "c5a8e35cc8d6eb78414aa41aeb99d8950bc36fc912bd6f176bcf4876e5137a43",
+          "upstream_path": "db/360/SceNpScore.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpSignaling.yml",
+          "sha256": "ddf8d6cba72cf67920ad61389154e3b70371a69db5bce989f5a1ccdb48828b57",
+          "upstream_path": "db/360/SceNpSignaling.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpSnsFacebook.yml",
+          "sha256": "328ff8c0d32f66d4d2957ef37b8a6f066e2e615dde3c940c99181db37a813ef1",
+          "upstream_path": "db/360/SceNpSnsFacebook.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpTrophy.yml",
+          "sha256": "74dd7edf4ce018d19733cb387ab9fc6b124632108a23ca2945c55391dda8e996",
+          "upstream_path": "db/360/SceNpTrophy.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpTus.yml",
+          "sha256": "92a69dc04154d5b404d516532381094c26b78e8997cb9f261a348368e0f2e0d4",
+          "upstream_path": "db/360/SceNpTus.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpUtility.yml",
+          "sha256": "ac3015f7218f4cdd75356c78d9a44e240f57a023b458a3f0db5da19f0f7a6abb",
+          "upstream_path": "db/360/SceNpUtility.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceNpWebApi.yml",
+          "sha256": "39015c82c862c1e777530a96ea8f2498e476ee1c43c59ac2dab8ab1052a50638",
+          "upstream_path": "db/360/SceNpWebApi.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceOled.yml",
+          "sha256": "db36b19e05008d0e92050d615081c7004685d27b0876754c203f3f6c2ddb48c6",
+          "upstream_path": "db/360/SceOled.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePaf.yml",
+          "sha256": "f8e251bd755031449186f917a87761fa82fe6dd28b887d7fb6608b2a5168dcd7",
+          "upstream_path": "db/360/ScePaf.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePamgr.yml",
+          "sha256": "bfbe5aad1252608e9e13d5472b5ce6a644c430cd15586e390fd1cebb8007e9f0",
+          "upstream_path": "db/360/ScePamgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePerf.yml",
+          "sha256": "1c8f9b43e1a9dc7f635ead29d52a0b1c8fd69aeba638f50cffa02765519aeeb9",
+          "upstream_path": "db/360/ScePerf.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePfsMgr.yml",
+          "sha256": "ec65281cadb87412f036264df2f0264a6f0fc356dbc35f8df5d0b21431e17bc1",
+          "upstream_path": "db/360/ScePfsMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePhotoExport.yml",
+          "sha256": "bf63a4af6c6ab274e186af6940f7cfdff62cb74682a743f8a2eb88a2f18c0ee1",
+          "upstream_path": "db/360/ScePhotoExport.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePower.yml",
+          "sha256": "4c951b931a61f313bc86ed11c9c6735c6bcf2f502315ed90e292121197151afa",
+          "upstream_path": "db/360/ScePower.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceProcessmgr.yml",
+          "sha256": "3c4f64b52ce06aa9b50dd93e06c37d90534b0cab88170cdb4dd0b72dc24794fb",
+          "upstream_path": "db/360/SceProcessmgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/ScePromoterUtil.yml",
+          "sha256": "e18e9d3bcbd07f163b22442d13f0c669f10492355c792cccd5201d95eebc1363",
+          "upstream_path": "db/360/ScePromoterUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceRazorCapture.yml",
+          "sha256": "87d5767a957dade151202adeae583a6acb1af9aaa721c2824bfb0e26eedf8abc",
+          "upstream_path": "db/360/SceRazorCapture.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceRazorHud.yml",
+          "sha256": "17ec61b038ea46126517724320429643c1e637f806a3aa00fb638591eb0af9c8",
+          "upstream_path": "db/360/SceRazorHud.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceRegistryMgr.yml",
+          "sha256": "93f623d17aff897591f99cc4a2dab50df1540bb32910b64bfc7d71a84c6d0f1e",
+          "upstream_path": "db/360/SceRegistryMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceRtc.yml",
+          "sha256": "f292f4a25d9f10b70b26cf2dd984fa0f8eb8ac1ba566b81cc49bdf1a909d3f9c",
+          "upstream_path": "db/360/SceRtc.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSas.yml",
+          "sha256": "16ba554056d2b0c4a3fcb5824706da70f9f5b012379f82698ddeadaa3abf8001",
+          "upstream_path": "db/360/SceSas.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblACMgr.yml",
+          "sha256": "d7c44619c31f8430861ed4fea23ba81bccc880c706a3f4ecb2d7ed4e59d0973a",
+          "upstream_path": "db/360/SceSblACMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblAuthMgr.yml",
+          "sha256": "40ffc84f0ef95e6a80d075fa22b0e848b2ddec11b89f1e64f9ef71348bc16ddc",
+          "upstream_path": "db/360/SceSblAuthMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblGcAuthMgr.yml",
+          "sha256": "fc6330397484c5f928824da6ef45f042862b0b7e47665ac900342e149ad331aa",
+          "upstream_path": "db/360/SceSblGcAuthMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblPostSsMgr.yml",
+          "sha256": "6f9907b604058753427d68088eb657125c4cad2a798100d5f504e0a9a2b0174a",
+          "upstream_path": "db/360/SceSblPostSsMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblSmschedProxy.yml",
+          "sha256": "d504e7316c30f87c2111c38c1c4392abc474bd605ab0e912ae28759adcf31108",
+          "upstream_path": "db/360/SceSblSmschedProxy.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblSsMgr.yml",
+          "sha256": "dc993dfe77788c92a767496b259e0fa9a7ee31ce8921b27f6f08a07ae44ae1e9",
+          "upstream_path": "db/360/SceSblSsMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblSsSmComm.yml",
+          "sha256": "90c7ef29ae612a37e7fd05da35f2c1f229e2602833d342a74d07907e411d9cc9",
+          "upstream_path": "db/360/SceSblSsSmComm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSblUpdateMgr.yml",
+          "sha256": "e6c29c9e4849524f62ca4bfbc8469d8a04512867e03eb072b53ff16f324e62a7",
+          "upstream_path": "db/360/SceSblUpdateMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceScreenShot.yml",
+          "sha256": "2966725cf97b7361d1175f98266828b16cbc3fa57466d5a521fd34e618dd2033",
+          "upstream_path": "db/360/SceScreenShot.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSdif.yml",
+          "sha256": "c054de9d1c58852cc9b8e17cb85e1205511bf098e81ce4c72f5b33e050b6f8fc",
+          "upstream_path": "db/360/SceSdif.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceShaccCg.yml",
+          "sha256": "aad44b520f65046824eaa28626444f925998a74be2e19d342287d9977407e240",
+          "upstream_path": "db/360/SceShaccCg.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceShellSvc.yml",
+          "sha256": "418d5105f49c47f1416d8abcd56f7139f8b925409f12fb96cc04c4cf1528fbf0",
+          "upstream_path": "db/360/SceShellSvc.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceShutterSound.yml",
+          "sha256": "1bf26fd7a4ee9e2bbf7fd29ca9d40221e62c1d026a237ae1a9885757c3417108",
+          "upstream_path": "db/360/SceShutterSound.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSmart.yml",
+          "sha256": "41d4103adaf9fcc6ab26f2a270f8d0782719a89952409825c5b0f98a26d27a8c",
+          "upstream_path": "db/360/SceSmart.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSqlite.yml",
+          "sha256": "155a88164056f63cdf8a5397546a6d2617c4b2fadbc3a5472dfc548a6cf76340",
+          "upstream_path": "db/360/SceSqlite.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSulpha.yml",
+          "sha256": "11615f2ffc99b0184916216054e5e816046e6e8de542b45e3e5464f91aa7fc13",
+          "upstream_path": "db/360/SceSulpha.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSyscon.yml",
+          "sha256": "372bb27731f48b69c098b3f192b319699c720ab2323175d2298602161c00c83a",
+          "upstream_path": "db/360/SceSyscon.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSysmem.yml",
+          "sha256": "631707331150c0af841be9e43e154c53f50588a546cb729d8870cfec101f36b3",
+          "upstream_path": "db/360/SceSysmem.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSysmodule.yml",
+          "sha256": "eac97866460c4b91ab4e28d4fe01fa8e733bf396811683c527a1f37c0e0ad1de",
+          "upstream_path": "db/360/SceSysmodule.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSystemGesture.yml",
+          "sha256": "fe42644150c9d931aa2cab578840b59dfbd57485e5467ca2124634f84efa53f5",
+          "upstream_path": "db/360/SceSystemGesture.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceSystimer.yml",
+          "sha256": "31129fb9d86c6d33279e7657eae87313b5d9ae8bd17fa24ccb7639d8b366d9d2",
+          "upstream_path": "db/360/SceSystimer.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceTeleportClient.yml",
+          "sha256": "c0010ff47bfc8d1449ed7bffe3a49fc91f2150bea17915d269a5139987d50ba9",
+          "upstream_path": "db/360/SceTeleportClient.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceTeleportServer.yml",
+          "sha256": "ff3870e508a54bbc9291b21584084a08300343e4562069d14402b6f1337561bc",
+          "upstream_path": "db/360/SceTeleportServer.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceTouch.yml",
+          "sha256": "6be21a14faf69db0d38cdd5df684146dcdfabf6cdfdcf53464eb08fdcf35ef00",
+          "upstream_path": "db/360/SceTouch.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceTriggerUtil.yml",
+          "sha256": "3dad863046d353e3e8f5733538bed69c6958dfa62c14831e7f988662fec9d97c",
+          "upstream_path": "db/360/SceTriggerUtil.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUdcd.yml",
+          "sha256": "1a9748c9188e6759ebce87e992cf0358d986bc8552faefe1f0fe80861fb05bf6",
+          "upstream_path": "db/360/SceUdcd.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUlobjMgr.yml",
+          "sha256": "e7c5180acf0217f9a57364e48bb8f39fadfcbd11f03af51559bc149f103c4f50",
+          "upstream_path": "db/360/SceUlobjMgr.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUlt.yml",
+          "sha256": "ce3ab0654cf74863c12e184a4dd7baa992d8ae0b2113f34d662ea3d8c78f6484",
+          "upstream_path": "db/360/SceUlt.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbAudio.yml",
+          "sha256": "9f1713330f9f8d054f68450ddb93821dce0835e6b5276ed690018d750729a5a5",
+          "upstream_path": "db/360/SceUsbAudio.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbd.yml",
+          "sha256": "7ba7f27df9f705dc3c75fae05594521223b8c8ea5a58cd14ce841e09a64ddbf7",
+          "upstream_path": "db/360/SceUsbd.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbPspcm.yml",
+          "sha256": "c5eeab4b25bac3527eb160ce2a94a919006409e6d43999790120a809f91a4ff6",
+          "upstream_path": "db/360/SceUsbPspcm.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbSerial.yml",
+          "sha256": "96db1977997212efbdd1115f29e8e3de93e8a1f33fbdf2d4d8a7a245ff4a854b",
+          "upstream_path": "db/360/SceUsbSerial.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbServ.yml",
+          "sha256": "d3cd57a22c095f9b21aa09645b6750e10006b5cca82be447a47278d23c7f17ca",
+          "upstream_path": "db/360/SceUsbServ.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceUsbstorVStorDriver.yml",
+          "sha256": "d8fea3e858ac865be692cb1e89430b7a4688400baa7fe288a618ae6457d6dd4b",
+          "upstream_path": "db/360/SceUsbstorVStorDriver.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceVideoExport.yml",
+          "sha256": "dd67522ef322328677e8def586aa3cfe7146fc59ecb0cd0934f1247cddba5c35",
+          "upstream_path": "db/360/SceVideoExport.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceVoice.yml",
+          "sha256": "4a337ef4ee8709e4590ffe34989da6892d47178942d6ea4e4c34d31ec2bb3f24",
+          "upstream_path": "db/360/SceVoice.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceVoiceQoS.yml",
+          "sha256": "7bc3a9cfdbf38ddc6aa8948e3b19a4d0da62b7b0ed0e80bf28449caa04cafb6f",
+          "upstream_path": "db/360/SceVoiceQoS.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceVshBridge.yml",
+          "sha256": "7eab942783800036deec15852baf68d4ff04377e794f379411cf68a080b5c202",
+          "upstream_path": "db/360/SceVshBridge.yml"
+        },
+        {
+          "path": "third_party/vita-headers/db/360/SceWlanBt.yml",
+          "sha256": "6948dc2ba05a605a30e825ccf9cc56b83f2e27f782f16d2e49f4e6e48b8ecde2",
+          "upstream_path": "db/360/SceWlanBt.yml"
+        }
+      ]
     }
   ],
   "tooling": [

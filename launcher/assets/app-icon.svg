@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- psvita-native launcher icon: original artwork, BSD-3-Clause. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a2236"/>
+      <stop offset="1" stop-color="#05070d"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="62" fill="url(#tile)" stroke="#1a8cff" stroke-opacity="0.75" stroke-width="6"/>
+  <rect x="30" y="86" width="196" height="84" rx="42" fill="#0b0f17" stroke="#c9d6ea" stroke-width="6"/>
+  <rect x="78" y="100" width="100" height="56" rx="6" fill="#1a8cff"/>
+  <circle cx="54" cy="128" r="8" fill="#c9d6ea"/>
+  <circle cx="202" cy="128" r="8" fill="#c9d6ea"/>
+</svg>

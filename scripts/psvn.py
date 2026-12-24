@@ -2,11 +2,12 @@
 import argparse
 import bisect
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import hashlib
 import json
 import os
 import re
-import shutil
+import signal
 from pathlib import Path
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import time
 import zlib
 import relocation
 import aot_cache
+import toolchain
 import usse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -243,7 +245,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__,fromfile_prefix_chars='@')
     parser.add_argument('command',choices=['import','inspect','prepare','run'])
     parser.add_argument('source',type=Path)
-    parser.add_argument('--seconds',type=int,default=10)
+    parser.add_argument('--seconds',type=int,default=10,help='run: session length, up to 300; 0 lasts until the window is closed or the software ends')
     parser.add_argument('--license',type=Path,help='import: licence (work.bin) of the PKG source; decrypts and installs it offline into --ux0 (D44)')
     parser.add_argument('--ux0',type=Path,default=LOCAL/'ux0',help='installation tree of imported packages, with import records in ux0.records beside it')
     parser.add_argument('--input-replay',type=Path)
@@ -278,7 +280,7 @@ def main():
     parser.add_argument('--vs0',type=Path,help='read-only vs0 files from the selected firmware inventory (D30)')
     parser.add_argument('--firmware-inventory',type=Path,help='bind original SELF process metadata to the exact converted root ELF')
     parser.add_argument('--firmware-process',action='append',metavar='vs0:PATH',help='link an additional verified firmware executable (.self or eboot.bin) offline, without launching it; repeat for several')
-    parser.add_argument('--linked-application',action='append',type=Path,metavar='DIR',help='link a decrypted application folder (.local/ux0/app/TITLE) offline, for the Shell to launch from the memory card; numbered after the --firmware-process images')
+    parser.add_argument('--linked-application',action='append',default=[],type=Path,metavar='DIR',help='link a decrypted application folder (.local/ux0/app/TITLE) offline, for the Shell to launch from the memory card; numbered after the --firmware-process images')
     parser.add_argument('--linked-module',type=linked_module,action='append',default=[],metavar='N:vs0:PATH',help='exact firmware module also prepared for the Nth linked process, which loads it by system module ID or path')
     parser.add_argument('--entry',type=process_entry,action='append',default=[],metavar='[N:]PC',help='additional exact guest PC/mode prepared offline after an AOT miss, in the main process or in the Nth linked process')
     parser.add_argument('--shader',type=lambda value:int(value,0),action='append',default=[],metavar='ADDRESS',help='prepare the GXP image at this relocated guest address offline')
@@ -453,7 +455,7 @@ def package_call(function,*args):
 
 
 def application_modules(root):
-    return sorted(p for p in root.rglob('*') if p.name=='eboot.bin' or p.suffix.lower() in ('.suprx','.self'))
+    return sorted((p for p in root.rglob('*') if p.name=='eboot.bin' or p.suffix.lower() in ('.suprx','.self')),key=aot_cache.path_order)
 
 
 def application_folder(directory):
@@ -538,7 +540,7 @@ def firmware_process(path,metadata):
     if not path.is_file() or path.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
     raw=path.read_bytes()
     try:
-        record=json.loads(raw)
+        record=parsed_inventory(raw)
         matches=[entry for entry in record['modules'] if entry.get('elf_sha256')==metadata['sha256'] and (path.parent/(entry['path']+'.elf')).resolve()==Path(metadata['source']).resolve()]
         if len(matches)!=1:raise ContentError('firmware inventory does not bind one exact root ELF')
         root=Path(record['source']).resolve(strict=True);original=(root/matches[0]['path']).resolve(strict=True)
@@ -1349,13 +1351,13 @@ def firmware_closure(info,paths,inventory=None,application=None):
     elif application and inventory:
         root=inventory.resolve().parent
         if inventory.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
-        try:record=json.loads(inventory.read_bytes())
+        try:record=parsed_inventory(inventory.read_bytes())
         except ValueError as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
     else:raise ContentError('--firmware-closure requires the root in a firmware inventory')
     supplied={Path(path).resolve() for path in paths};providers={};images={}
     preloaded={(root/(row[0]+'.elf')).resolve() for row in PRELOAD_374 if not row[2]&0x80}
     replaced={row for path,row in APPLICATION_PRELOAD_374.items() if path in application.values()}
-    for elf in sorted(set(application)&supplied):
+    for elf in sorted(set(application)&supplied,key=aot_cache.path_order):
         data=elf.read_bytes();_,metadata=inspect(data,inventory=True)
         metadata.update(source=str(elf),sha256=hashlib.sha256(data).hexdigest());images[elf]=metadata
         for library in metadata['exports']:
@@ -1368,10 +1370,11 @@ def firmware_closure(info,paths,inventory=None,application=None):
         data=elf.read_bytes()
         try:_,metadata=inspect(data,inventory=True)
         except ContentError:continue
-        metadata.update(source=str(elf.resolve()),sha256=hashlib.sha256(data).hexdigest())
-        images[elf.resolve()]=metadata
+        elf=elf.resolve()
+        metadata.update(source=str(elf),sha256=hashlib.sha256(data).hexdigest())
+        images[elf]=metadata
         for library in metadata['exports']:
-            for symbol in library['symbols']:providers.setdefault((library['library'],symbol['nid']),set()).add(elf.resolve())
+            for symbol in library['symbols']:providers.setdefault((library['library'],symbol['nid']),set()).add(elf)
     pending=[info]+[images[path] for path in supplied if path in images];seen=set(supplied)|{Path(info['source']).resolve()};added=[]
     contents={images[path]['sha256'] for path in supplied if path in images}
     if not found:
@@ -1379,14 +1382,14 @@ def firmware_closure(info,paths,inventory=None,application=None):
         table=firmware_system_modules(root,record)
         def request(metadata,data):
             wanted={path for i in requested_system_modules(data,metadata) if i in table for path in table[i]['paths']}
-            for path in sorted((root/(path.replace(':','/')+'.elf')).resolve() for path in wanted|set(requested_dialogs(metadata))):
+            for path in sorted(((root/(path.replace(':','/')+'.elf')).resolve() for path in wanted|set(requested_dialogs(metadata))),key=aot_cache.path_order):
                 if path in images and path not in seen and images[path]['sha256'] not in contents:
                     seen.add(path);contents.add(images[path]['sha256']);added.append(path);pending.append(images[path])
     while pending:
         metadata=pending.pop();data=Path(metadata['source']).read_bytes()
         if not found:request(metadata,data)
         for im in metadata['imports']+metadata['variable_imports']:
-            choices=sorted(providers.get((im['library'],im['nid']),()))
+            choices=sorted(providers.get((im['library'],im['nid']),()),key=aot_cache.path_order)
             if len(choices)>1:
                 choices=[p for p in choices if p.is_relative_to(root) and p.relative_to(root).as_posix()[:-4].replace('/',':',1).encode()+b'\0' in data] or choices
             for provider in choices:
@@ -1394,7 +1397,7 @@ def firmware_closure(info,paths,inventory=None,application=None):
                 # A weak import loads nothing by itself: it binds only to what the process already has.
                 if application and im.get('weak') and provider not in preloaded:continue
                 seen.add(provider);contents.add(images[provider]['sha256']);added.append(provider);pending.append(images[provider])
-    return list(paths)+sorted(added)
+    return list(paths)+sorted(added,key=aot_cache.path_order)
 
 
 # ModuleMgr 3.74 ksceKernelLoadPreloadingModules (0x81003380) walks the table at 0x8100cf64:
@@ -1434,6 +1437,12 @@ def preload_inhibit(image,metadata,parameter):
     return image_word(image,metadata,pointer) if pointer else 0
 
 
+@functools.lru_cache(2)
+def parsed_inventory(raw):
+    # Every selected module asks for the same few MB again; the file is still read each time. Callers only read the result.
+    return json.loads(raw)
+
+
 def firmware_module(metadata):
     # The firmware inventory beside an original module records its path and revision.
     source=Path(metadata['source']).resolve()
@@ -1442,7 +1451,7 @@ def firmware_module(metadata):
         if not inventory.is_file():continue
         if inventory.stat().st_size>32*1024*1024:raise ContentError('firmware inventory outside budget')
         try:
-            record=json.loads(inventory.read_bytes())
+            record=parsed_inventory(inventory.read_bytes())
             matches=[entry['path'] for entry in record['modules'] if entry.get('elf_sha256')==metadata['sha256'] and (root/(entry['path']+'.elf')).resolve()==source]
             revision=record['pup_sha256']
         except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
@@ -2031,7 +2040,7 @@ def linked_firmware_image(inventory,path,root,supplied=()):
     raw=inventory.read_bytes()
     relative=path.replace(':','/',1)
     try:
-        entries=[m for m in json.loads(raw)['modules'] if m['path']==relative]
+        entries=[m for m in parsed_inventory(raw)['modules'] if m['path']==relative]
     except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
     if len(entries)!=1:raise ContentError('linked process path is missing or ambiguous')
     source=inventory.parent/(relative+'.elf')
@@ -2098,7 +2107,7 @@ def linked_application_sfo(inventory,description,directory=None):
     raw=inventory.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=description['process_metadata']['inventory_sha256']:
         raise ContentError('firmware inventory changed during PARAM.SFO selection')
-    record=json.loads(raw)
+    record=parsed_inventory(raw)
     relative=description['path'].replace(':','/',1).rsplit('/',1)[0]+'/sce_sys/param.sfo'
     entries=[f for f in record.get('files',[]) if f['path']==relative]
     if not entries:return None
@@ -2179,28 +2188,34 @@ def shader_inventory(modules,linked):
 
 def header_digest(*names):
     root=ROOT/'include'
-    paths=[root/name for name in names] if names else sorted(root.rglob('*.hpp'))
+    paths=[root/name for name in names] if names else sorted(root.rglob('*.hpp'),key=aot_cache.path_order)
     return hashlib.sha256(b''.join(path.read_bytes() for path in paths)).hexdigest()
 
 
 def native_object_options(identity,sources):
     # Translated modules include psvn/native.hpp only, so the rest of the
-    # runtime interface may change without recompiling them. Their bodies are
-    # large: -O1 inlines the register and memory helpers at a third of the
-    # code size of an unoptimized build. The per-module dispatcher is small.
-    # Shader programs are small and run once per vertex or fragment.
+    # runtime interface may change without recompiling them. Shader programs
+    # run once per vertex or fragment. Loaders run once: not worth optimizing.
     common={k:identity[k] for k in ('compiler_sha256','headers_sha256','flags','target')}
-    def optimized(options,level):return dict(options,flags=[level if flag=='/Od' else flag for flag in common['flags']])
-    native=dict(common,headers_sha256=identity['native_header_sha256'])
-    dispatch,body,shader=optimized(native,'/O2'),optimized(native,'/clang:-O1'),optimized(common,'/O2')
-    names=set(sources);result={}
-    for name in names:
-        unit=re.fullmatch(r'(?:linked\d*/)?native_[0-9a-f]{8}(_part[0-9]+)?',name)
-        result[name]=(dispatch if name+'_part0' in names else body) if unit else shader if re.fullmatch(r'gxp(?:_data)?[0-9]+',name) else common
-    return result
+    shader=dict(common,flags=['-O2' if flag=='-O0' else flag for flag in common['flags']])
+    native=dict(shader,headers_sha256=identity['native_header_sha256'])
+    return {name:native if re.fullmatch(r'(?:linked\d*/)?native_[0-9a-f]{8}(_part[0-9]+)?',name) else
+            shader if re.fullmatch(r'gxp(?:_data)?[0-9]+',name) else common for name in sources}
+
+
+def host_identity():
+    """The part of a prepared artifact's identity that comes from this checkout and its compiler, not from the content."""
+    digest=lambda *paths:hashlib.sha256(b''.join(Path(path).read_bytes() for path in paths)).hexdigest()
+    runtime,translator=(path for path,_ in (toolchain.runtime(),toolchain.translator()))
+    return dict(toolchain.identity(['-O0',*toolchain.STRICT]),runtime=digest(runtime),aot=digest(translator),
+                headers_sha256=header_digest(),native_header_sha256=header_digest('psvn/native.hpp'),
+                preparer_sha256=digest(__file__,relocation.__file__,aot_cache.__file__,toolchain.__file__,*(ROOT/'scripts'/name for name in ('registry_defaults.py','firmware_inventory.py','package_install.py'))),
+                shader_preparer_sha256=digest(usse.__file__,usse.spirv.__file__))
 
 
 def prepare(args,elf,info):
+    if args.command=='prepare':toolchain.prepare()
+    translator=toolchain.translator()[0]
     supplied=args.module+list(args.application_modules)
     if args.firmware_closure:supplied=firmware_closure(info,supplied,args.firmware_inventory,args.application_modules)
     modules,bindings=bundle(elf,info,supplied,args.application_modules)
@@ -2229,25 +2244,13 @@ def prepare(args,elf,info):
     for (description,*_),pcs in zip(linked,linked_extra):
         if pcs:description['extra_entries']=pcs
     shaders=[usse.module_program(modules,address) for address in sorted(set(args.shader))]
-    db=LOCAL/'audit/vita-headers/db/360'
-    if not db.is_dir():
-        db=Path(os.environ.get('VITASDK',''))/'share/vita-headers/db/360'
-    compiler=os.environ.get('CXX','clang-cl')
-    version=subprocess.check_output([compiler,'--version'],text=True).splitlines()[0]
-    identity={'module':info['sha256'],'profile':info['profile'],'compiler':version,
-              'target':'windows-x64','flags':['/std:c++20','/Od','/MD','/EHsc','/bigobj','/fp:strict'],
-              'runtime':hashlib.sha256((ROOT/'build/psvn_runtime.lib').read_bytes()).hexdigest(),
-              'aot':hashlib.sha256((ROOT/'build/psvn-aot.exe').read_bytes()).hexdigest()}
-    identity['compiler_sha256']=hashlib.sha256(Path(shutil.which(compiler)).read_bytes()).hexdigest()
-    identity['headers_sha256']=header_digest()
-    identity['native_header_sha256']=header_digest('psvn/native.hpp')
-    identity['preparer_sha256']=hashlib.sha256(Path(__file__).read_bytes()+Path(relocation.__file__).read_bytes()+Path(aot_cache.__file__).read_bytes()+(ROOT/'scripts/registry_defaults.py').read_bytes()+(ROOT/'scripts/firmware_inventory.py').read_bytes()+(ROOT/'scripts/package_install.py').read_bytes()).hexdigest()
+    db=ROOT/'third_party/vita-headers/db/360'
+    identity=dict(host_identity(),module=info['sha256'],profile=info['profile'])
     identity['dependencies']=[dict(sha256=m['sha256'],image=m.get('relocated_sha256')) for _,m in modules[1:]]
     if len(modules)>1:
         identity['module_lifecycle']=dict(preload_inhibit=inhibit,modules=[{k:m[k] for k in ('firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]],
                                           system_modules={f'{k:#x}':v for k,v in sorted(systems.items())})
-    identity.update(discovery='offline-reachability-v1',extra_entries=extra,
-                    shader_preparer_sha256=hashlib.sha256(Path(usse.__file__).read_bytes()+Path(usse.spirv.__file__).read_bytes()).hexdigest())
+    identity.update(discovery='offline-reachability-v1',extra_entries=extra)
     if shaders:
         identity['shaders']=[record for _,record in shaders]
     if registry:identity.update(registry_defaults=registry['sha256'],registry_product_code=registry['product_code'])
@@ -2258,7 +2261,7 @@ def prepare(args,elf,info):
         application_sfo=application_metadata(data),data
         identity['application']=dict(application_sfo[0],param_sfo_sha256=hashlib.sha256(data).hexdigest())
     identity['nid_database_sha256']=hashlib.sha256(b''.join(
-        p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml')))).hexdigest()
+        p.name.encode()+b'\0'+p.read_bytes()+b'\0' for p in sorted(db.glob('*.yml'),key=aot_cache.path_order))).hexdigest()
     folder=LOCAL/'prepared'/info['sha256']
     if len(modules)>1:folder/=hashlib.sha256(json.dumps(identity['dependencies'],sort_keys=True).encode()).hexdigest()
     if extra:folder/='entries-'+hashlib.sha256(json.dumps(extra).encode()).hexdigest()[:16]
@@ -2270,7 +2273,7 @@ def prepare(args,elf,info):
         # Keep standalone artifacts and different companion selections independent.
         selection=dict(main=folder.relative_to(LOCAL/'prepared').as_posix(),linked=identity['linked_processes'])
         folder=LOCAL/'prepared'/('linked-'+hashlib.sha256(json.dumps(selection,sort_keys=True).encode()).hexdigest())
-    artifact=folder/'psvita-native.exe'
+    artifact=folder/('psvita-native'+toolchain.EXECUTABLE)
     receipt=folder/'receipt.json'
     if args.command=='run':
         verify_prepared_artifact(receipt,artifact,identity)
@@ -2292,8 +2295,12 @@ def prepare(args,elf,info):
         command.append(args.application)
         command.append(console_card(args.memory_card,args.media,args.memory_card_sectors))
         command.append(args.renderer)
+        # Outside Windows a stop reaches the whole process group. The session closes itself; this waits to keep its state.
+        previous=signal.signal(signal.SIGTERM,lambda *_:None)
         try:subprocess.run(command,cwd=folder,check=True)
-        finally:keep_clock_change(args.clock_store,folder/'clock-change.txt',args.clock_start)
+        finally:
+            signal.signal(signal.SIGTERM,previous)
+            keep_clock_change(args.clock_store,folder/'clock-change.txt',args.clock_start)
         return
     folder.mkdir(parents=True,exist_ok=True)
     shader_sources={}
@@ -2316,7 +2323,7 @@ def prepare(args,elf,info):
             shader_sources[symbol]=f'gxp{len(shader_sources)}'
             (folder/(shader_sources[symbol]+'.cpp')).write_text(source,encoding='utf-8')
     # Games also keep programs in their data files. They are many and small, so they are compiled in groups, small
-    # enough that three compilers at a time stay within a few GiB.
+    # enough that every compiler stays within its share of memory (toolchain.workers).
     installed=[Path(path) for path in [args.application,*args.linked_application] if path]
     stored=usse.discover_files(installed) if installed else []
     shader_batches=[];stopped=0
@@ -2330,7 +2337,7 @@ def prepare(args,elf,info):
     (folder/'shaders.txt').write_text(''.join(line+'\n' for line in report),encoding='utf-8')
     (folder/'gxp_blocked.cpp').write_text(usse.blocked_source(blocked),encoding='utf-8')
     print(f'GXP images: {len(report)-stopped-len(blocked)} prepared, {len(blocked)} blocked (shaders.txt)')
-    discover_entries(modules,bindings,extra,folder,ROOT/'build/psvn-aot.exe')
+    discover_entries(modules,bindings,extra,folder,translator)
     names={}
     if db.is_dir():
         for path in db.glob('*.yml'):
@@ -2348,7 +2355,7 @@ def prepare(args,elf,info):
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     loader,symbols=image_symbols(modules,primary=True)
     sources=list(shader_sources.values())+['gxp_blocked']+shader_batches
-    sources.extend(translate_image(modules,folder,symbols,ROOT/'build/psvn-aot.exe'))
+    sources.extend(translate_image(modules,folder,symbols,translator))
     body=process_loader(modules,bindings,parameters,process,systems,names,loader,symbols)
     if application_sfo:
         declaration,statements=application_information(application_sfo)
@@ -2360,8 +2367,8 @@ def prepare(args,elf,info):
         unit=f'linked{index or ""}'
         directory=folder/unit;directory.mkdir(exist_ok=True)
         child,targets=image_symbols(images,primary=False)
-        discover_entries(images,links,description.get('extra_entries',()),directory,ROOT/'build/psvn-aot.exe')
-        sources.extend(f'{unit}/{name}' for name in translate_image(images,directory,targets,ROOT/'build/psvn-aot.exe'))
+        discover_entries(images,links,description.get('extra_entries',()),directory,translator)
+        sources.extend(f'{unit}/{name}' for name in translate_image(images,directory,targets,translator))
         body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets,ordered_preload=True)
         if sfo:
             declaration,statements=application_information(sfo)
@@ -2386,29 +2393,28 @@ def prepare(args,elf,info):
     sources.append('load')
     options=native_object_options(identity,sources)
     cache=LOCAL/'native-objects';aot_cache.bounded(ROOT,cache)
-    def compile_object(source,target,flags):
+    def compile_object(source,target,flags,environment):
         def unchanged():
             if header_digest()!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
         unchanged()
-        subprocess.run([compiler,'/nologo',*flags,'/I'+str(ROOT/'include'),'/c',str(source),'/Fo'+str(target)],check=True)
+        toolchain.run(toolchain.arguments(source,target,[*flags[len(toolchain.COMMON):],f'-I{ROOT/"include"}']),environment)
         unchanged()
     def compile_source(source):
         src,obj=folder/(source+'.cpp'),folder/(source+'.obj')
         config=options[source]
         return aot_cache.compile_cached(src,obj,cache,config,
-                                        lambda unit,target:compile_object(unit,target,config['flags']))
-    with ThreadPoolExecutor(max_workers=3) as workers:
-        objects=list(workers.map(compile_source,sources))
+                                        lambda unit,target:compile_object(unit,target,config['flags'],environment))
+    objects=[]
+    with toolchain.session() as environment,ThreadPoolExecutor(toolchain.workers()) as workers:
+        for item in workers.map(compile_source,sources):
+            objects.append(item)
+            if not item['cache_hit'] or len(objects)%50==0:print(f'[{len(objects)}/{len(sources)}] native objects',flush=True)
     if header_digest()!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
     (folder/'objects.json').write_text(json.dumps(dict(identity=options['load'],objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
     print(f'Verified native object reuse: {sum(item["cache_hit"] for item in objects)}/{len(objects)}',flush=True)
-    # A linked image can exceed the Windows command-line limit even with
-    # ordinary checkout paths. Keep the verified object order in the file.
-    with tempfile.TemporaryDirectory(dir=folder) as scratch:
-        response=Path(scratch)/'objects.rsp'
-        response.write_text(''.join(f'"{(folder/(source+".obj")).as_posix()}"\n' for source in sources),encoding='utf-8')
-        subprocess.run([compiler,'/nologo','@'+str(response),str(ROOT/'build/psvn_runtime.lib'),'/Fe'+str(artifact),
-                        '/link','user32.lib','gdi32.lib','winmm.lib'],check=True)
+    toolchain.link([folder/(source+'.obj') for source in sources],artifact,[toolchain.runtime()[0]])
+    library,name=toolchain.display_library()
+    aot_cache.replace_link(library,folder/name)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],
               'bindings':bindings,'objects':dict(zip(sources,objects)),'artifact_sha256':aot_cache.digest(artifact)}
     if linked:recorded['linked_processes']=[dict(modules=[m for _,m in process[1]],bindings=process[2]) for process in linked]

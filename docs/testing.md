@@ -156,7 +156,7 @@ translations, captures and private manifests stay ignored.
   vita-headers: `e37621bf80f5140b567c96782f8dc369e1108e0f`,
   vita-toolchain: `71f3789342f610a4eb3ba50fc33292c4900c6666`.
 - Offline NID database actually used: vita-headers
-  `c00157c2abd6dfa05c126e7f2f4efb29e8431ba6`, `db/360`. Firmware 3.74 symbols
+  `c00157c2abd6dfa05c126e7f2f4efb29e8431ba6`, `db/360`, in `third_party/vita-headers`. Firmware 3.74 symbols
   absent from that database are unresolved, never guessed.
 - Host: clang-cl 22.1.8 (`ca7933e47d3a3451d81e72ac174dcb5aa28b59d1`),
   CMake 3.31.6, Ninja 1.13.1; tool binaries/settings are hashed by preparation.
@@ -227,6 +227,16 @@ packages with invented keys: it checks the installed tree, damaged items, foreig
 licenses and rollback. The cases that need AES are skipped without the pinned package.
 
 ## Original PUP preparation
+
+The launcher's Console page, or one command, extracts and converts the user's PUP files and
+creates a console (D51). The third file, the system music, is optional. It takes under a minute in a new copy of the project:
+
+```powershell
+python scripts/session.py setup --download-tools PSVUPDAT.PUP SYSTEMDATA.PUP PREINST.PUP
+```
+
+`tests/test_firmware_setup.py` covers it with synthetic partitions and packages. The rest of
+this section records the first preparation, by hand, whose results the command reproduces.
 
 The provided PUP can supply the original system files. A separate console dump
 was not required for the extraction/conversion observed here. Preparation used:
@@ -460,8 +470,10 @@ waiter behavior, original shell return, suspend/resume or hardware conformance.
 
 Use C++20/CMake and CTest for affected runtime/loader/lifter tests after shared
 changes. Reuse one incremental Release build and the installed toolchain. Pin
-each selected dependency and verify adaptation hashes. Do not install a duplicate
-toolchain or claim Linux/macOS execution from cross-compilation.
+each selected dependency and verify adaptation hashes. Prepared games use the
+self-installed tools (D52), not the compiler CMake found: check a change to the
+C++ or floating-point behaviour with both. Do not claim Linux/macOS execution
+from cross-compilation.
 
 | Area | Focused checks and negative controls |
 | --- | --- |
@@ -534,6 +546,16 @@ second start covered the lock screen, closing and reopening the LiveArea.
 A drag needs consecutive samples less than 200 ms apart, so host load during a
 gesture can lose it. AppMgr's 30 s Shell watchdog counts the host clock (D11). Disabling
 or extending it is excluded, since it would simulate a result.
+
+The launcher (D50) builds with the project when CMake finds Qt 6.4 or newer
+(`-DCMAKE_PREFIX_PATH=<Qt prefix>`), or alone with `cmake -S launcher -B build/launcher-dev`.
+Its `launcher-*` tests drive the real window offscreen with synthetic content, and
+`tests/test_session.py` covers the script. The same window checks a real session, here
+closing it from the launcher after more than five minutes (the inputs are verified first):
+
+```powershell
+build/launcher/psvita-native.exe --automate --data-dir .local/launcher-check --import .local/ux0/app --job play:PCSB00503 --job-seconds 410
+```
 
 Console `ur0:` (D34): `run --ur0` (default `.local/consoles/pch-1000/ur0/`)
 creates an empty partition and `ur0.entries` only when both are absent. It refuses

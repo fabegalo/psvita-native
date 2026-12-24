@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace psvn {
@@ -32,6 +33,10 @@ struct ExfatVolume {
     uint64_t cluster_bytes() const{return uint64_t(bytes_per_sector)*sectors_per_cluster;}
     uint64_t slots_per_cluster() const{return cluster_bytes()/32;}
 };
+
+// Write time of a host file in 100 ns units since 1601, on every host.
+int64_t host_time(const std::filesystem::path& path);
+void host_time(const std::filesystem::path& path,int64_t time,std::error_code& error);
 
 // A writable partition of one logical console (D34). The namespace and the filesystem metadata
 // live in a manifest beside the partition directory; the directory holds only file contents,

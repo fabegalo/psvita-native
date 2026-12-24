@@ -14,12 +14,13 @@ import struct
 import sys
 import zipfile
 
+import aot_cache
 import psvn
+import toolchain
 
-WHEELS = {
-    'sceutils-0.1.0-py3-none-any.whl': 'f54fdb703dd79a7fdd922eb3ed262cd3d0a84952bbfade89d786ed684bd17676',
-    'pycryptodomex-3.23.0-cp37-abi3-win_amd64.whl': '52e5ca58c3a0b0bd5e100a9fbc8015059b05cffc6c66ce9d98b4b45e023443b9',
-}
+# The files toolchain.json pins for this Python.
+SOURCES = {toolchain.filename(entry): entry for entry in (toolchain.PACKAGES[name].get(toolchain.interpreter()) for name in ('sceutils', 'pycryptodomex')) if entry}
+WHEELS = {name: entry['sha256'] for name, entry in SOURCES.items()}
 
 
 def converted(path):
@@ -151,7 +152,7 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     record = dict(pup_sha256=digest(args.pup), source=str(source), tools=WHEELS,
                   status='offline conversion and inventory; no firmware executed', files=[], modules=[])
-    for path in sorted(source.rglob('*')):
+    for path in sorted(source.rglob('*'), key=aot_cache.path_order):
         if path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise psvn.ContentError('firmware links/reparse points unsupported')
         if not path.is_file():

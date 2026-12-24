@@ -1,0 +1,3 @@
+// Windows executable icon (Explorer, shortcuts). app-icon.ico is app-icon.svg rendered
+// at 16-256 px as PNG frames; the SVG stays the source and the window icon at runtime.
+IDI_APP_ICON ICON "app-icon.ico"

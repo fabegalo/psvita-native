@@ -783,7 +783,7 @@ int main(){try{
         load(0x3048,4,{8,10},1);step("VLD2.32 lane",0x3048);
         load(0x3048,2,{11,13,15},3);step("VLD3.16 lane",0x304e);
         load(0x304e,2,{4,5,6,7},2);step("VLD4.16 lane",0x304e);
-        for(unsigned j=0;j<16;j++)f[240+j]=uint8_t(g.read(0x304e+j,1));
+        for(unsigned j=0;j<16;j++)f[240+j]=uint8_t(g.read(0x304e +j,1));
         step("VLD1.32 multiple",0x304e);
         const auto stored=[&](uint32_t at,unsigned size,std::initializer_list<unsigned> registers,unsigned lane){
             unsigned slot=0;

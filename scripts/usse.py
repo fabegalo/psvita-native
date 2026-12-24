@@ -14,6 +14,7 @@ import re
 import struct
 from pathlib import Path
 
+import aot_cache
 import spirv
 
 class ShaderError(ValueError):
@@ -1389,7 +1390,7 @@ def nop(word):
 def discover_files(directories):
     """Every distinct valid GXP image stored uncompressed in the files below `directories`, in a stable order."""
     found = {}
-    for path in sorted(path for directory in directories for path in Path(directory).rglob('*') if path.is_file()):
+    for path in sorted((path for directory in directories for path in Path(directory).rglob('*') if path.is_file()), key=aot_cache.path_order):
         if not path.stat().st_size:
             continue
         with path.open('rb') as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as view:

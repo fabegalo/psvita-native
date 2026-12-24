@@ -1,9 +1,11 @@
 """Repository integrity only; these checks do not establish Vita compatibility."""
 
+import builtins
 import json
 import hashlib
 from pathlib import Path
 import re
+import symtable
 import unittest
 from urllib.parse import unquote
 
@@ -11,6 +13,18 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def undefined_names(source):
+    """Global names that a script reads and never defines: they fail only when their line runs."""
+    tables = [symtable.symtable(source, "script", "exec")]
+    known = {s.get_name() for s in tables[0].get_symbols() if s.is_assigned() or s.is_imported()}
+    for table in tables:
+        tables += table.get_children()
+        known |= {s.get_name() for s in table.get_symbols() if s.is_declared_global() and s.is_assigned()}
+    known |= set(dir(builtins)) | {"__file__"}
+    return sorted({s.get_name() for table in tables for s in table.get_symbols()
+                   if s.is_global() and s.is_referenced() and s.get_name() not in known})
 
 
 def validate_lock(lock):
@@ -71,6 +85,12 @@ def longest_else_chain(source):
 
 
 class RepositoryChecks(unittest.TestCase):
+    def test_scripts_define_every_name_they_use(self):
+        self.assertEqual(undefined_names("def f():\n    return missing\n"), ["missing"])
+        for path in sorted([*(ROOT / "scripts").glob("*.py"), *(ROOT / "launcher").rglob("*.py")]):
+            with self.subTest(path=path.name):
+                self.assertEqual(undefined_names(path.read_text(encoding="utf-8")), [])
+
     def test_lock(self):
         lock = json.loads((ROOT / "deps.lock.json").read_text(encoding="utf-8"))
         validate_lock(lock)

@@ -35,7 +35,7 @@ target_include_directories(vita_decode PUBLIC third_party/vitarecomp)
 add_executable(psvn-aot tools/aot.cpp src/usse.cpp)
 target_include_directories(psvn-aot PRIVATE include)
 target_link_libraries(psvn-aot PRIVATE vita_decode)
-add_library(psvn_runtime STATIC src/runtime.cpp src/storage.cpp src/fp.cpp src/gxm.cpp src/gxm_program.cpp src/gxm_patcher.cpp src/gxm_render.cpp src/gxm_vulkan.cpp src/usse.cpp
+add_library(psvn_runtime STATIC src/runtime.cpp src/host.cpp src/storage.cpp src/fp.cpp src/gxm.cpp src/gxm_program.cpp src/gxm_patcher.cpp src/gxm_render.cpp src/gxm_vulkan.cpp src/usse.cpp
   src/audiodec.cpp src/at9_decoder.c src/aac_decoder.c ${atrac9_sources} src/videodec.cpp src/avc_decoder.cpp
   $<TARGET_OBJECTS:openh264_objects> $<TARGET_OBJECTS:libxaac_objects>)
 target_include_directories(psvn_runtime PUBLIC include)
@@ -45,7 +45,7 @@ set_source_files_properties(src/avc_decoder.cpp PROPERTIES INCLUDE_DIRECTORIES $
 set_source_files_properties(src/gxm_vulkan.cpp PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/third_party/vulkan-headers)
 target_link_libraries(psvn_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
-  target_link_libraries(psvn_runtime PUBLIC user32 gdi32 winmm)
+  target_link_libraries(psvn_runtime PUBLIC winmm)
 endif()
 if(MSVC)
   target_compile_options(psvn_runtime PRIVATE /W4 /fp:strict)
@@ -86,3 +86,13 @@ add_test(NAME native-aot-contracts COMMAND aot-contracts)
 add_test(NAME offline-module-discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_discovery.py $<TARGET_FILE:psvn-aot>)
 add_test(NAME repository COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -v)
 set_tests_properties(repository PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# The desktop launcher needs Qt 6 and nothing else here does: AUTO builds it when Qt is found.
+set(PSVITA_NATIVE_LAUNCHER AUTO CACHE STRING "Build the desktop launcher: AUTO, ON or OFF")
+if(NOT PSVITA_NATIVE_LAUNCHER STREQUAL "OFF")
+  execute_process(COMMAND ${Python3_EXECUTABLE} scripts/compute_version.py --current
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE PSVITA_NATIVE_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(NOT PSVITA_NATIVE_VERSION)
+    set(PSVITA_NATIVE_VERSION 0.0.0-dev) # a source archive or shallow clone without history
+  endif()
+  add_subdirectory(launcher)
+endif()

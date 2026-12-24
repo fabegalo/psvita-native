@@ -63,7 +63,13 @@ template<class T>T evaluate(unsigned op,T aa,T bb){
 // ARM detects a tiny result before rounding and x64 after it. They differ only when the result rounds up to the smallest
 // normal number, so evaluating again toward zero raises the missing underflow.
 template<class Again>void underflow_before_rounding(Again again){
+#if defined(_M_X64)||defined(__x86_64__)
+    // Not every C library keeps the raised flags when it changes the rounding.
+    const unsigned mode=_mm_getcsr()&0x6000u;
+    _mm_setcsr(_mm_getcsr()|0x6000u);again();_mm_setcsr((_mm_getcsr()&~0x6000u)|mode);
+#else
     const int mode=std::fegetround();std::fesetround(FE_TOWARDZERO);again();std::fesetround(mode);
+#endif
 }
 // With rounding to nearest and IXC already set, an operation whose result is finite and above the smallest normal number
 // can raise nothing new, so it needs no scope of its own: the host's default state rounds the same way, and its flags

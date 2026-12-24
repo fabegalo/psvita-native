@@ -11,6 +11,11 @@ class CacheError(OSError):
     pass
 
 
+def path_order(path):
+    """One order of files on every system: only Windows ignores the case when it compares paths. Module addresses depend on it."""
+    return [part.lower() for part in path.parts],path.parts
+
+
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream,'sha256').hexdigest()

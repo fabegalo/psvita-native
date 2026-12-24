@@ -18,6 +18,16 @@ namespace psvn {void initialize_process_capability(Machine&,const std::array<uin
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_tls(Machine&,uint32_t,uint32_t,uint32_t);}
 static void check(bool value,const char* reason){if(!value){std::cerr<<"check failed: "<<reason<<'\n';throw Fault(reason);}}
+// Windows finishes a deletion only when its last handle closes, and not every remove_all waits for that.
+static void remove_tree(const std::filesystem::path& path){
+    std::error_code error;
+    for(int attempt=0;attempt<200;attempt++){
+        std::filesystem::remove_all(path,error);
+        if(!error)return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw std::filesystem::filesystem_error("test folder",path,error);
+}
 static void check_client_callbacks(Machine& m,Cpu& child){
     auto& k=*m.kernel_objects;
     auto invoke=[&](uint32_t address,uint32_t lib,uint32_t nid,const char* name,uint32_t arg){
@@ -78,7 +88,6 @@ static void check_client_callbacks(Machine& m,Cpu& child){
           release(id)==0xc00280a1u,"callback deletion discards pending notifications and invalidates the UID");
     check(!invoke(0x3684,0x859a24b1,0xe53e41f6,"sceKernelCheckCallback",0),"deleted callback is not dispatched");
 }
-#ifdef _WIN32
 static void check_audio_ports(Machine& m,int pid){
     const auto main=m.kernel_objects->processes.at(pid).main_thread;
     auto call=[&](uint32_t stub,uint32_t nid,const char* name,uint32_t a=0,uint32_t b=0,uint32_t c=0,uint32_t d=0){
@@ -152,7 +161,6 @@ static void check_audio_ports(Machine& m,int pid){
         check(m.pcm_frames==frames+1024*3+512+512+256,"Shell queue persists after child output and release");
     }
 }
-#endif
 static void check_simple_event(Machine& m,int pid){
     auto& k=*m.kernel_objects;
     auto& process=k.processes.at(pid);
@@ -804,7 +812,7 @@ static void check_direct_application(){
     check(queried&&returned==1&&std::count(ended.begin(),ended.end(),0x1801u)==2&&std::count(ended.begin(),ended.end(),0x1811u)>=1&&m.threads.at(1).exit_status==9&&
           m.kernel_objects->thread_event_handlers.contains(int(handler))&&!m.kernel_objects->thread_event_handlers.contains(int(once)),
           "end handlers run for exits and returns, and a nonzero result removes one");
-    std::error_code error;fs::remove_all(base,error);fs::remove_all(card,error);
+    remove_tree(base);remove_tree(card);
 }
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
     check_direct_application();
@@ -1395,13 +1403,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                               call(0x3480,fd,0x802450c9u,0)==uint32_t(-14)&&!call(0x3484,fd)&&
                               !call(0x3488,fd)&&call(0x3488,fd)==uint32_t(-9),
                               "the process owns its full-game socket and sees the console loopback");
-#ifdef _WIN32
                         cpu.r[15]=0x3408;check(machine.service(cpu)&&cpu.r[0],"child stdout registered");
                         const auto out=cpu.r[0];machine.write(0x1a40,out,4);
                         cpu.r[15]=0x3408;check(machine.service(cpu)&&out==cpu.r[0],"stable child stdout");
                         cpu.r[15]=0x340c;check(machine.service(cpu)&&out!=cpu.r[0],"child stdin is independent");
                         cpu.r[15]=0x3410;check(machine.service(cpu)&&cpu.r[0]==0xffffffffu,"no extra debug terminal");
-#endif
                         cpu.instructions++;cpu.r[0]=0;cpu.r[15]=0x3214;
                         check(machine.service(cpu),"demand module exits through the same child LibKernel");
                     };
@@ -1619,7 +1625,6 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(list(20,80)==unsigned(started)&&m.read(0x1b00,4)==(started?0x1004u:0u)&&
                       !m.read(0x1b4c,4)&&m.read(0x1b50,1)==0xff,"Shell list includes only started processes");
                 if(scenario==LaunchCase::services){
-#ifdef _WIN32
                     uint32_t child_output;std::memcpy(&child_output,process.address_space.memory.front().data.data()+0xa40,4);
                     m.imports.emplace(0x30f8,Import{0x30f8,0x2dd91812,0xe5aa625c,"sceKernelGetStdout"});
                     m.imports.emplace(0x30fc,Import{0x30fc,0xf2ff276e,0x34efd876,"sceIoWrite"});
@@ -1627,7 +1632,6 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     c.r[15]=0x30fc;c.r[0]=child_output;c.r[1]=0x1a40;c.r[2]=0;
                     bool refused=false;try{m.service(c);}catch(const Fault&){refused=true;}
                     check(refused,"Shell cannot write to another process's console descriptor");
-#endif
                     uint32_t heap;std::memcpy(&heap,process.address_space.memory.front().data.data()+0xa44,4);
                     check(!m.blocks.contains(int(heap))&&process.address_space.blocks.at(int(heap)).second==0x3000,
                           "child private allocations are absent from Shell's block table");
@@ -1834,9 +1838,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                               "client releases its pipe and restores the buffer budget");
                     }
                     m.current=1;
-#ifdef _WIN32
                     check_audio_ports(m,pid);
-#endif
                     check_simple_event(m,pid);
                     check_child_publication(m,pid);
                     check_gxm_switch(m,pid);
@@ -2019,10 +2021,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                       m.semaphores.at(43).opens==opens&&m.semaphores.size()==1&&m.mutexes.empty()&&k.event_flags.empty()&&
                       k.message_pipes.empty()&&!k.pipe_bytes&&k.app_mounts.empty()&&m.read(0x1100,1)=='X',
                       "nothing the process owned stays behind and Shell memory is untouched");
-                k.ur0.reset();fs::remove_all(base);continue;
+                k.ur0.reset();remove_tree(base);continue;
             }
             app_mount_teardown(m,c,0,pid);
-            k.ur0.reset();fs::remove_all(base);continue;
+            k.ur0.reset();remove_tree(base);continue;
         }
         const bool defaults=scenario==LaunchCase::defaults;
         check(stopped==!adopt&&k.path_launch&&k.path_launch->startup&&k.path_launch->path==path&&k.path_launch->name=="TEST00001"&&
@@ -2136,7 +2138,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(k.ur0->entries.size()==5&&k.ur0->find({"user","03","savedata","TEST00001_TMP","sce_sys"})&&
                   !k.ur0->find({"user","03","savedata","TEST00001"}),"existing staging content is never replaced");
         app_mount_teardown(m,c,0,pid);
-        if(k.ur0){k.ur0.reset();fs::remove_all(base);}
+        if(k.ur0){k.ur0.reset();remove_tree(base);}
         check(k.fios_overlays.empty()&&k.app_mounts.empty()&&k.app_mount_globals.empty()&&k.pfs_drives.empty(),
               "read-only application mount can be released without touching assets");
     }
@@ -2170,6 +2172,20 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         const auto base=fs::temp_directory_path()/("psvn-d34-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         auto make_console=[&](const char* name){auto root=base/name/"ur0";fs::create_directories(root);std::ofstream(base/name/"ur0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 0 64 512 1 40 2 3\nroot 1 3\nnext 1\n";return root;};
         auto first=make_console("first"),second=make_console("second");
+        {
+            // One time scale on every host: 2026-12-24 20:05:09.3509181 UTC, as ur0_volume.host_ticks writes it.
+            constexpr int64_t written=134426163093509181;
+            const auto file=base/"time.bin";std::ofstream(file)<<'x';
+            std::error_code error;host_time(file,written,error);
+#ifdef _MSC_VER
+            const auto known=std::chrono::clock_cast<std::chrono::system_clock>(fs::last_write_time(file));
+#else
+            const auto known=std::chrono::file_clock::to_sys(fs::last_write_time(file));
+#endif
+            check(!error&&host_time(file)==written&&std::chrono::duration_cast<std::chrono::seconds>(known.time_since_epoch()).count()==1798142709,
+                  "host file times count from 1601");
+            fs::remove(file);
+        }
         auto contents=[](WritableMount& mount,std::vector<std::string> path){
             const auto* file=mount.find(path);std::string bytes(file?file->size:0,'\0');
             if(file)mount.read(*file,0,bytes.data(),bytes.size());return bytes;
@@ -2371,7 +2387,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         fs::remove(first/"stray");fs::remove(base/"first"/"ur0.entries");refused=false;
         try{WritableMount::open(first,fold_ascii);}catch(const Fault&){refused=true;}
         check(refused&&fs::exists(object),"missing metadata is never recreated over existing data");
-        fs::remove_all(base);
+        remove_tree(base);
     }
     Cpu c;
     check(c.add(0xffffffffu,0,1,true)==0,"ADC wraps");
@@ -3487,6 +3503,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     char arg0[]="contract",arg1[]="1";char* argv[]={arg0,arg1};
     check(run_app(2,argv,[](Machine& machine){machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
         [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=7;machine.service(cpu);},0x9990)==7,"guest process failure reaches native process result");
+    char unlimited[]="0";char* open_ended[]={arg0,unlimited};
+    check(run_app(2,open_ended,[](Machine& machine){machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
+        [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=7;machine.service(cpu);},0x9990)==7,"a session of 0 seconds lasts until the software ends");
     char no_replay[]="",other_budget[]="other";char* configured[]={arg0,arg1,no_replay,other_budget};
     check(run_app(4,configured,[](Machine& machine){check(machine.process_budget==ProcessBudget::other,"budget class is configured before module load");machine.imports.emplace(0x9990,Import{0x9990,1,1,"sceKernelExitProcess"});},
         [](Machine& machine,Cpu& cpu,unsigned){cpu.r[0]=0;machine.service(cpu);},0x9990)==0,"explicit budget class supports a session without a replay file");
@@ -4358,7 +4377,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 }
                 // The media ids reach the card (D45) under fixed names.
                 const auto card=std::filesystem::path(k.ur0->root).parent_path()/"media-card";
-                auto saved_card=std::move(k.ux0);std::filesystem::remove_all(card);std::filesystem::create_directories(card/"ux0");
+                auto saved_card=std::move(k.ux0);remove_tree(card);std::filesystem::create_directories(card/"ux0");
                 std::ofstream(card/"ux0.entries")<<"psvn-exfat-entries 3\nvolume exfat virtual 32768 4194304 512 64 65519 3 3\nroot 1 3\nnext 1\n";
                 k.ux0=WritableMount::open(card/"ux0",fold_ascii);
                 for(const auto& [id,fixed,directory]:std::initializer_list<std::tuple<uint32_t,std::string,std::string>>{{0x64,"photo0:","picture"},{0x69,"music0:","music"},{0x6d,"video0:","video"}}){
@@ -4434,12 +4453,27 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     // GetSaveDataInfo before the first start: the card is named and the directory is missing.
                     put("ux0:app/GAME00001");std::memset(ipc.ptr(0x30c00,0x10,true),0,0x10);std::memcpy(ipc.ptr(0x30c00,9,true),"GAME00001",9);ipc.write(0x30510,0x30d00,4);
                     check(by_nid(0x8af17416,0x6c52a377,{0x30000,0x30c00,0,0x30510})==0x80010002u&&ipc.read(0x30d00,4)==4&&!ipc.read(0x30d18,4),"a game without save data names only its device");
+                    // After it: where the save is, whether it is mounted or broken, its owner and its size.
+                    const auto information=[&]{std::memset(ipc.ptr(0x30d00,0x1c,true),0xaa,0x1c);return by_nid(0x8af17416,0x6c52a377,{0x30000,0x30c00,0,0x30510});};
+                    directory({"user","07","savedata","GAME00001"});
+                    check(information()==0x80010002u&&ipc.read(0x30d00,4)==4,"a save whose creation was interrupted does not exist yet");
+                    directory({"user","07","savedata","GAME00001","sce_sys"});add({"user","07","savedata","GAME00001","game.dat"},std::string(700,'s'));
+                    const auto account=k.registry_strings;k.registry_strings.erase("/CONFIG/NP/account_id");
+                    check(!information()&&ipc.read(0x30d00,4)==4&&!ipc.read(0x30d04,4)&&!ipc.read(0x30d08,4)&&!ipc.read(0x30d0c,4)&&ipc.read(0x30d10,4)==2&&!ipc.read(0x30d14,4)&&
+                          ipc.read(0x30d18,4)>=1024,"an existing save is reported with its size and without an account");
+                    k.registry_strings["/CONFIG/NP/account_id"]=std::string("\1\0\0\0\0\0\0\0",8);
+                    k.app_mount_globals.push_back({0x3ed,"ux0:/user/07/savedata/GAME00001","sd0:",{1}});
+                    check(!information()&&ipc.read(0x30d04,4)==1&&!ipc.read(0x30d10,4),"a running game's save is mounted and belongs to the account");
+                    k.app_mount_globals.back().id=0x385;check(information()==0x80800017u,"a save that is being copied is busy");
+                    k.app_mount_globals.pop_back();k.registry_strings=account;
+                    k.ux0->remove_file(*k.ux0->find({"user","07","savedata","GAME00001","game.dat"}));
+                    k.ux0->remove_directory({"user","07","savedata","GAME00001","sce_sys"});k.ux0->remove_directory({"user","07","savedata","GAME00001"});
                     put("vs0:app/GAME00001");check(by_nid(0x8af17416,0x6c52a377,{0x30000,0x30c00,0,0x30510})==0x8080000bu&&!ipc.read(0x30d00,4),"a system application has no save data to report");
                     check(!umount(game)&&!k.pfs_drives.contains(drive),"the game data mount is released");
                     directory({"patch","GAME00001"});check(stops([&]{mount_game();}),"a patch stops until its overlay exists");
                     while(!k.app_mounts.empty()&&k.app_mounts.back().name.starts_with("gp"))check(!umount(k.app_mounts.back().name),"the application mount below a patch is released");
                 }
-                k.ux0=std::move(saved_card);std::filesystem::remove_all(card);
+                k.ux0=std::move(saved_card);remove_tree(card);
                 k.appmgr_user_digits=digits;
             }
             {
@@ -4477,7 +4511,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.applications[0].reset();k.shell_pid.reset();self.auth_id=auth;self.attribute=attribute;
         }
         capability=saved;k.rtc_base_tick.reset();
-        k.ur0.reset();fs::remove_all(base);
+        k.ur0.reset();remove_tree(base);
     }
     {
         // IoFileMgr 3.74 sceIoDopen/sceIoDread/sceIoDclose on the exFAT ur0 partition (SceShell lists ur0:shell/whats_new).
@@ -4532,7 +4566,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(stopped([&]{call("_sceIoDopen",{path("ur0:"),0});}),"the mount root stops");
         k.directory_handles.at(int(listing)).owner=2;
         check(stopped([&]{call("sceIoDclose",{listing});}),"another process's directory descriptor stops");
-        k.directory_handles.clear();capability=saved;k.ur0.reset();fs::remove_all(base);
+        k.directory_handles.clear();capability=saved;k.ur0.reset();remove_tree(base);
     }
     {
         // D37 vd0 (FAT16 on sdstor0:int-lp-ign-vshdata) through the same IoFileMgr paths, with the SceShell ifstat.bin
@@ -4607,7 +4641,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             k.vd0=WritableMount::open(base/"one"/"vd0",fold_ascii);
             check(interrupted&&k.vd0->find({"network","ifstat.bin"})->size==192&&!fs::exists(base/"one"/"vd0.journal"),"an interrupted truncation is rolled back on the next boot");
         }
-        capability=saved;k.vd0.reset();fs::remove_all(base);
+        capability=saved;k.vd0.reset();remove_tree(base);
     }
     ipc.imports.emplace(0x3208,Import{0x3208,1,1,"_sceAppMgrDeclareShellProcess2"});
     auto declare_shell=[&](uint32_t name=0x1600,uint32_t option=0x1200){endpoint.r[15]=0x3208;endpoint.r[0]=name;endpoint.r[1]=option;ipc.service(endpoint);return endpoint.r[0];};
@@ -5906,7 +5940,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 path(stopped);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"app0 names are exact and images or directories never open as data");
             }
             path("app0:Data/Level 1.bin");blocked=false;try{open(2);}catch(const Fault&){blocked=true;}check(blocked,"app0 write access stops");
-            fs::remove_all(base);
+            remove_tree(base);
         }
         path("vs0:vsh/absent.rco");
         check(open(1)==0x80010002u&&open(0x10001)==0x80010002u,"absent vs0 RCO");
@@ -6283,7 +6317,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             model_query.write(0x41c0,0x11223344,4);model_query.write(0x41c4,0x55667788,4);
             check(card_id(0x3ff8,1,0x41c0)==0,"a given ID is written");k.memory_card_id={};model_query.write(0x41c0,0,4);
             check(card_id(0x3ff4,1,0x41c0)==0&&id()==0x5566778811223344ull,"a given ID reads back");
-            k.ux0.reset();k.memory_card_id={};std::filesystem::remove_all(folder);
+            k.ux0.reset();k.memory_card_id={};remove_tree(folder);
         }
         k.internal_memory_card=true;check(stops(0),"an internal memory card leaves the selection open");k.internal_memory_card=false;
         k.media_empty.reset();k.emmc_absent.reset();
@@ -7511,7 +7545,6 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     Machine clock_query;Cpu clock_cpu;clock_query.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x47f6de49,"unresolved"});
     clock_cpu.r[15]=0x3000;clock_cpu.r[1]=0x12345678;clock_query.service(clock_cpu);auto low_ticks=clock_cpu.r[0];std::this_thread::sleep_for(std::chrono::milliseconds(1));
     clock_cpu.r[15]=0x3000;clock_query.service(clock_cpu);check(clock_cpu.r[0]>low_ticks&&clock_cpu.r[1]==0x12345678,"audited 3.74 user low timer advances and preserves the second return register");
-#ifdef _WIN32
     Machine stdio;stdio.map(0x1000,4096,6);Cpu stream;
     stdio.imports.emplace(0x3000,Import{0x3000,1,1,"sceKernelGetStdout"});
     stdio.imports.emplace(0x3010,Import{0x3010,1,2,"sceIoWrite"});
@@ -7523,6 +7556,5 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     stdio.imports.emplace(0x3020,Import{0x3020,1,3,"sceKernelGetExtraTty"});stream.r[15]=0x3020;stdio.service(stream);
     check(stream.r[0]==0xffffffffu,"unconfigured extra TTY retains the actual -1 process slot");
     stdio.kernel_objects->processes.at(1).extra_tty=0x1234;stream.r[15]=0x3020;blocked=false;try{stdio.service(stream);}catch(const Fault&){blocked=true;}check(blocked,"extra TTY cannot invent a stream descriptor");
-#endif
     std::cout<<"CPU flags, bank aliases and memory contracts passed\n";
 }

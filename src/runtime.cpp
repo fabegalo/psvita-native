@@ -1024,6 +1024,8 @@ static void set_foreground(KernelObjects& k,int32_t application){
         if(entry&&entry->id==uint32_t(k.back_render_port))back=entry->pid;
     k.foreground={shell,back,application,owner,k.impose_input?1:0,-1,int32_t(k.impose_mute)};
     k.display_owner.fill({back,shell});
+    // 0x81028a5c assigns the controls: Ctrl 3.74 0x81005a6a remembers it for the process.
+    if(const auto process=k.processes.find(owner);process!=k.processes.end())process->second.owned_input=true;
 }
 // 0x81006f18 selects the application, 0x81006f44 only deselects it: the back render port keeps its owner.
 static void enter_foreground(KernelObjects& k,const KernelObjects::Application& app){
@@ -2582,6 +2584,7 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
         h->pointer_events.clear();
         if(!h->window->poll(h->pointer_events))running=false;
         h->keys=h->window->buttons();
+        kernel_objects->sticks=h->window->sticks();
         for(const auto& event:h->pointer_events){
             using Kind=host::PointerEvent::Kind;
             if(event.kind==Kind::release)h->pointer.release(*kernel_objects,microseconds);
@@ -2590,7 +2593,7 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
         }
     }
     buttons=h->keys;
-    if(!input_replay.empty()){buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
+    if(!input_replay.empty()){kernel_objects->sticks.fill(128);buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
     for(auto& k=*kernel_objects;k.touch_replayed<k.touch_replay.size()&&k.touch_replay[k.touch_replayed].at<=microseconds;k.touch_replayed++){
         const auto& point=k.touch_replay[k.touch_replayed].point;
         if(point)h->pointer.update(k,microseconds,!h->pointer.down,point->first,point->second,960,544);
@@ -9143,7 +9146,16 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             if(process.pending_button_intercept.value_or(false))keys|=0x10000u;
             else if(process.button_intercept&&n!="sceCtrlPeekBufferPositiveExt2")keys=0x10000u|(keys&0x20000u);
         }
-        write(a+8,n=="sceCtrlPeekBufferPositive"?keys:(keys&~0x300u)|((keys&0x300u)<<2),4);for(int j=12;j<16;j++)write(a+j,128,1);input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}}
+        write(a+8,n=="sceCtrlPeekBufferPositive"?keys:(keys&~0x300u)|((keys&0x300u)<<2),4);
+        // Ctrl 3.74 0x81003f84: the digital mode reports centred sticks. Modes 1 and 2 read two calibrations of the same
+        // position, which are equal in the oldest sample formats (0x8100266a). 0x8100168a also centres them for the muted
+        // owner and for a system program that waits for its first turn with the controls; hidden keys do not (0x810040cc).
+        const auto& reader=k.processes.at(int(process_id(*this,c)));
+        const uint32_t mode=n=="sceCtrlPeekBufferPositiveExt2"?reader.extended_sampling_mode:uint32_t(sampling_mode);
+        const bool centred=!mode||(owns&&k.foreground[6])||
+            (owner!=-1&&!owns&&!reader.owned_input&&is_system_program(*this,c,im.nid));
+        for(unsigned j=0;j<4;j++)write(a+12+j,centred?128:k.sticks[j],1);
+        input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}}
     else if(im.library==0xf8dc61a3u&&im.nid==0x1dfe7698u){
         // AudioIn 3.74 0x81004684: commands 1 and 2 return the updated
         // flags at 0x8100e058 (atomic OR/AND). Other arguments pass through.
@@ -9998,12 +10010,14 @@ void expire_timers(Machine& machine){
     auto& kernel=*machine.kernel_objects;
     sample_ps_button(machine);
     // The control sampler (Ctrl 3.74 0x8100246c) and the touch driver (0x81001842) call ksceKernelPowerTick(0) for keys inside
-    // the idle-cancel masks and for a front contact. The sticks are always centred here.
+    // the idle-cancel masks, for a stick beyond its distance (0x810024b4) and for a front contact.
     {
         const auto& masks=kernel.idle_cancel_keys;const unsigned pair=(machine.buttons>>17)&1?2:0;
         const uint32_t keys=((machine.buttons^kernel.idle_keys)&masks[pair])|(machine.buttons&masks[pair+1]);
         kernel.idle_keys=machine.buttons;
-        if((keys&0x743fffffu)||kernel.front_contact){
+        const uint32_t distance=kernel.idle_cancel_threshold[pair/2];
+        const bool tilted=std::ranges::any_of(kernel.sticks,[&](int value){value=std::abs(value-128);return uint32_t(value==127?128:value)>distance;});
+        if((keys&0x743fffffu)||tilted||kernel.front_contact){
             for(auto& slot:kernel.pending_idle_activity)if(!slot)slot=machine.microseconds;
             ++kernel.power_ticks;
         }

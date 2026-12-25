@@ -53,7 +53,7 @@ python scripts/session.py play PCSB00000
 <details>
 <summary>Controls and local files</summary>
 
-With the window focused, use arrows for the D-pad, Z/X/C/V for Cross/Circle/Square/Triangle, Enter for Start, Space for Select, Q/E for L/R and Home for the PS button. The optional `--input-replay file` accepts ordered `milliseconds button_mask` pairs; an optional `@x,y` after a pair touches that point of the 960x544 screen until the next pair.
+A game controller works as soon as it is connected. On the keyboard, with the window focused, use WASD and IJKL for the sticks, arrows for the D-pad, Z/X/C/V for Cross/Circle/Square/Triangle, Enter for Start, Space for Select, Q/E for L/R and Home for the PS button. The optional `--input-replay file` accepts ordered `milliseconds button_mask` pairs; an optional `@x,y` after a pair touches that point of the 960x544 screen until the next pair.
 
 Keep your authorized inputs and state in `content/`, `firmware/`, `keys/` and `saves/`. The repository excludes firmware, games, keys, personal data and generated translations.
 

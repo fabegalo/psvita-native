@@ -40,7 +40,6 @@
   "Check setup": "Verificar configuração",
   "Checking the chosen files": "Conferindo os arquivos escolhidos",
   "Checking tools…": "Verificando ferramentas…",
-  "Checking tools…": "Verificando ferramentas…",
   "Checking…": "Verificando…",
   "Choose automatically": "Escolher automaticamente",
   "Choose files": "Escolher arquivos",
@@ -155,7 +154,6 @@
   "Japan": "Japão",
   "Keeps a library of your own packages, installed games and homebrew, referenced where they are. Originals are only read.": "Mantém uma biblioteca dos seus pacotes, jogos instalados e homebrew, no lugar onde estão. Os originais só são lidos.",
   "Keyboard and mouse": "Teclado e mouse",
-  "Keys of the console window": "Teclas da janela do console",
   "L trigger": "Gatilho L",
   "Language": "Idioma",
   "Last played": "Jogado por último",
@@ -314,7 +312,7 @@
   "The importer did not accept this file.": "O importador não aceitou este arquivo.",
   "The importer did not report this file": "O importador não informou este arquivo",
   "The installation was cancelled": "A instalação foi cancelada",
-  "The keys are fixed for now. Analog sticks, the rear touch pad and game controllers are not connected yet.": "Por enquanto as teclas são fixas. Os analógicos, o painel de toque traseiro e os controles ainda não estão ligados.",
+  "The controls are fixed for now, and the rear touch pad is not connected yet.": "Por enquanto os controles são fixos, e o painel de toque traseiro ainda não está ligado.",
   "The library could not be saved": "Não foi possível salvar a biblioteca",
   "The module is over the import budget": "O módulo é grande demais",
   "The native runtime is not built yet": "O runtime nativo ainda não foi compilado",
@@ -356,5 +354,10 @@
   "Who draws the picture": "Quem desenha a imagem",
   "Your library is up to date": "Sua biblioteca está em dia",
   "missing": "ausente",
-  "touch the game's icon on the home screen": "toque no ícone do jogo na tela inicial"
+  "touch the game's icon on the home screen": "toque no ícone do jogo na tela inicial",
+  "Keys and buttons of the console window": "Teclas e botões da janela do console",
+  "Left stick": "Analógico esquerdo",
+  "Right stick": "Analógico direito",
+  "Game controller": "Controle",
+  "Xbox, PlayStation, 8BitDo and similar controllers work as soon as they are connected, also during a game. The buttons keep their places on the console: the lower one is Cross. L1 and L2 are both L, R1 and R2 are both R, and the central button is PS.": "Controles de Xbox, PlayStation, 8BitDo e parecidos funcionam assim que são conectados, inclusive durante o jogo. Os botões ficam nos mesmos lugares do console: o de baixo é o X. L1 e L2 são o L, R1 e R2 são o R, e o botão central é o PS."
 }

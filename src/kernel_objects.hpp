@@ -103,6 +103,7 @@ struct KernelObjects {
         // SceTouch 3.74 clears the process record at 0x81001384.
         // SceCtrl 3.74 process record +0x2c and, for a change that waits until every button is up, +0x28 and +0x2d.
         uint32_t extended_sampling_mode=0; // Ctrl record +12
+        bool owned_input=false; // Ctrl record +24: the process has received the controls before
         bool button_intercept=false;std::optional<bool> pending_button_intercept{};
         // SceAvcodec 3.74 per-process ATRAC9 decoders (PLS +0x180): one slot per channel that sceAudiodecInitLibrary asked for.
         struct At9Decoder {
@@ -283,6 +284,7 @@ struct KernelObjects {
     std::array<uint32_t,4> idle_cancel_keys{0x343fffff,0x0431ffff,0x700e0000,0};
     std::array<uint32_t,2> idle_cancel_threshold{0x20,0x20};
     uint32_t idle_keys=0;
+    std::array<uint8_t,4> sticks{128,128,128,128}; // left x and y, right x and y
     uint64_t power_ticks=0;
     struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;bool fired=false;}; // counter in half seconds
     std::optional<RtcAlarm> rtc_alarm;

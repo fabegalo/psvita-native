@@ -2368,6 +2368,9 @@ installer, administrator rights or change to the system.
 - The runtime and the translator are built from the checkout's sources into `.local/native`,
   named by the hash of their inputs, and again when those change. CMake keeps building the same
   sources for the tests; a repository test compares both lists.
+- Any controller SDL knows plays the buttons by position, and both of its trigger pairs are L
+  and R. SDL gives one stick position, so the two calibrations of Ctrl 3.74 (modes 1 and 2)
+  report the same values, as with the oldest sample formats. A tenth of the travel is rest.
 - `src/host.cpp` is the only window, input and audio code. It loads SDL2 2.32.10 (zlib) at run
   time from beside the prepared program. Only the sleep period of Windows stays outside it.
 - The launcher needs Python 3.11 or newer. Without one it downloads the pinned

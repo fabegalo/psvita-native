@@ -5050,6 +5050,24 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               ipc.read(0x1708,4)==7,"PCH-1000 has no extra controller ports and rejects invalid buffers without sampling");
     }
     ipc.input_replay.clear();ipc.buttons=0;
+    {
+        auto& k=*ipc.kernel_objects;const int pid=k.thread_process.at(ipc.current);
+        const auto foreground=k.foreground;const auto saved=k.processes.at(pid);auto& process=k.processes.at(pid);
+        ipc.imports.emplace(0x3220,Import{0x3220,1,1,"sceCtrlPeekBufferPositiveExt2"});
+        auto sticks=[&](uint32_t service){endpoint.r[15]=service;endpoint.r[0]=0;endpoint.r[1]=0x1700;endpoint.r[2]=1;ipc.service(endpoint);return ipc.read(0x170c,4);};
+        k.sticks={0,128,200,255};k.foreground.fill(-1);k.foreground[4]=k.foreground[6]=0;
+        const int mode=std::exchange(ipc.sampling_mode,0);process.extended_sampling_mode=2;
+        check(sticks(0x3218)==0x80808080u&&sticks(0x3220)==0xffc88000u,"the digital mode centres the sticks and the extended reads have their own mode");
+        ipc.sampling_mode=1;const bool analog=sticks(0x3218)==0xffc88000u;ipc.sampling_mode=2;
+        check(analog&&sticks(0x321c)==0xffc88000u,"both analog modes report the sticks");
+        k.foreground[0]=k.foreground[3]=pid;k.foreground[6]=1;
+        check(sticks(0x3218)==0x80808080u,"a muted owner sees centred sticks");
+        k.foreground[6]=0;k.foreground[0]=k.foreground[3]=pid+1;process.capability.emplace();(*process.capability)[0]=0x40;process.owned_input=false;
+        const bool waiting=sticks(0x3218)==0x80808080u;process.owned_input=true;
+        const bool returned=sticks(0x3218)==0xffc88000u;process.owned_input=false;(*process.capability)[0]=0;
+        check(waiting&&returned&&sticks(0x3218)==0xffc88000u,"only a system program that never had the controls sees centred sticks without them");
+        ipc.sampling_mode=mode;k.foreground=foreground;process=saved;k.sticks.fill(128);
+    }
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
     check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
     ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");
@@ -6152,6 +6170,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto active=[&](uint32_t buttons){++av_query.microseconds;av_query.buttons=buttons;expire_timers(av_query);return av_kernel.idle_epoch[1]==av_query.microseconds;};
         check(!active(0)&&active(0x4000)&&active(0x4000)&&active(0)&&!active(0),"held and changed keys count as user activity");
         check(!idle(0x8e7f67f1,{0x310000,0x310000,0,0})&&!active(0x4000)&&!active(0)&&!idle(0x8e7f67f1,{0x4000,0,0,0})&&active(0x4000)&&!active(0x4000)&&active(0),"the idle-cancel masks select changed and held keys");
+        av_kernel.sticks={128,95,128,128};check(active(0)&&active(0),"a stick beyond its distance counts as user activity while it is held");
+        av_kernel.sticks={96,160,128,128};check(!active(0),"a stick within its distance is no activity");av_kernel.sticks.fill(128);
         check(!idle(0xaba88997,{0x80,0xffffffff,0,0})&&av_kernel.idle_cancel_threshold==std::array<uint32_t,2>{0x80,0x81}&&idle(0xaba88997,{0x81,0,0,0})==0x80340001u&&av_kernel.idle_cancel_threshold[0]==0x80,"stick distances are bounded");
         av_query.imports.erase(0x3f3c);
     }

@@ -53,7 +53,7 @@ python scripts/session.py play PCSB00000
 <details>
 <summary>Controles e arquivos locais</summary>
 
-Com a janela em foco, use as setas para o direcional, Z/X/C/V para Cruz/Círculo/Quadrado/Triângulo, Enter para Start, Espaço para Select, Q/E para L/R e Home para o botão PS. A opção `--input-replay arquivo` aceita pares de tempo em milissegundos e máscara de botões, em ordem cronológica.
+Um controle funciona assim que é conectado. No teclado, com a janela em foco, use WASD e IJKL para os analógicos, as setas para o direcional, Z/X/C/V para Cruz/Círculo/Quadrado/Triângulo, Enter para Start, Espaço para Select, Q/E para L/R e Home para o botão PS. A opção `--input-replay arquivo` aceita pares de tempo em milissegundos e máscara de botões, em ordem cronológica.
 
 Mantenha os arquivos autorizados e os dados pessoais em `content/`, `firmware/`, `keys/` e `saves/`. O repositório exclui firmware, jogos, chaves, dados pessoais e traduções de código geradas localmente.
 

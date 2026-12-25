@@ -1,0 +1,144 @@
+name: Release package
+
+# A tag v<computed version>[-preview|alpha|beta|rc.N] on main builds, tests, packages and publishes Windows x64, the only
+# distribution-qualified platform. The archive is installed into a clean folder before it goes to a draft, and the draft
+# becomes public only after its stored bytes match. A manual run does everything except publishing, as <computed>-ci.<run>.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build, test and install (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Take the version from the commits, and require a tag to match it, main and its notes
+        id: version
+        shell: bash
+        run: |
+          computed="$(python scripts/compute_version.py)"
+          version="$computed-ci.$GITHUB_RUN_NUMBER"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            [[ "$version" == "$computed" || "$version" == "$computed"-* ]] || { echo "Tag $GITHUB_REF_NAME differs from the computed version $computed"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            case "$version" in
+              *-preview.*) channel="Technical Preview" ;;
+              *-alpha.*) channel="Alpha Release" ;;
+              *-beta.*) channel="Beta Release" ;;
+              *-rc.*) channel="Release Candidate" ;;
+              *-*) echo "Unknown channel: $version"; exit 1 ;;
+              *) channel="Stable Release" ;;
+            esac
+            test -f "docs/releases/$version.pt-BR.md"
+            test "$(head -n 1 "docs/releases/$version.md")" = "# psvita-native v$version — $channel"
+          fi
+          printf '%s\n' "$version" > VERSION
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Qt 6.8.3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $repository = "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683"
+          $qt = Join-Path $env:RUNNER_TEMP "qt"
+          foreach ($module in "qtbase", "qtdeclarative", "qtsvg", "qtimageformats") {
+            $package = if ($module -eq "qtimageformats") { "qt.qt6.683.addons.qtimageformats.win64_msvc2022_64" } else { "qt.qt6.683.win64_msvc2022_64" }
+            $url = "$repository/$package/6.8.3-0-202503201308$module-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z"
+            $file = Join-Path $env:RUNNER_TEMP "$module.7z"
+            Invoke-WebRequest -Uri $url -OutFile $file
+            Invoke-WebRequest -Uri "$url.sha1" -OutFile "$file.sha1"
+            $expected = (Get-Content -LiteralPath "$file.sha1" -Raw).Trim().Split(" ")[0]
+            if ($expected -notmatch '^[0-9a-fA-F]{40}$' -or (Get-FileHash -Algorithm SHA1 $file).Hash -ne $expected) { throw "SHA-1 mismatch: $url" }
+            & 7z x -y -bd "-o$qt" $file | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Cannot extract $file" }
+          }
+          "QT_PREFIX=$((Get-ChildItem $qt -Recurse -Filter windeployqt.exe | Select-Object -First 1).Directory.Parent.FullName -replace '\\', '/')" >> $env:GITHUB_ENV
+
+      - name: Enter the C++ environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
+          foreach ($name in "INCLUDE", "LIB", "LIBPATH", "PATH") { "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV }
+
+      - name: Build the runtime, tools and launcher
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl \
+            -DPSVITA_NATIVE_LAUNCHER=ON "-DCMAKE_PREFIX_PATH=$QT_PREFIX"
+          cmake --build build --parallel 4
+
+      - name: Run every test
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 600
+
+      - name: Package
+        run: python scripts/package.py build --build build --output "${{ runner.temp }}/out" --cache "${{ runner.temp }}/qt-sources"
+
+      - name: Install the archive into a clean folder and use it
+        run: python tests/package_smoke.py "${{ runner.temp }}/out/psvita-native-${{ steps.version.outputs.version }}-windows-x64.zip" "${{ runner.temp }}/clean"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package
+          path: ${{ runner.temp }}/out/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Verify and publish
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package
+          path: assets
+
+      - name: Publish a draft, compare its stored bytes, then make it visible
+        run: |
+          archive="assets/psvita-native-$VERSION-windows-x64.zip"
+          python3 scripts/package.py verify "$archive" --version "$VERSION" --commit "$GITHUB_SHA"
+          flags=(--latest)
+          case "$VERSION" in *-*) flags=(--prerelease --latest=false) ;; esac
+          notes="docs/releases/$VERSION.md"
+          title="$(head -n 1 "$notes" | sed 's/^# //')"
+          tail -n +2 "$notes" > body.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$title" --notes-file body.md "${flags[@]}" "$archive"
+          gh release download "$GITHUB_REF_NAME" --dir stored
+          test "$(ls stored)" = "$(basename "$archive")"
+          cmp "$archive" "stored/$(basename "$archive")"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

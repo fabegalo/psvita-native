@@ -66,7 +66,9 @@ files and transitive licenses in an upstream project.
 
 The desktop launcher (D50) is own code. It links Qt 6 (Core, Gui, Network, Qml, Quick, Quick Controls 2,
 Svg) dynamically under the LGPL-3.0. Qt is installed by whoever builds it and the libraries can
-be replaced; no Qt file is part of this repository.
+be replaced; no Qt file is part of this repository. Release packages contain unmodified Qt 6.8.3
+libraries with their license texts, notices and source addresses under `licenses/Qt`, pinned in
+`deps.lock.json`, and the redistributable Microsoft C++ runtime.
 
 The tools a preparation installs by itself (D52) come unmodified from their official releases, pinned
 in `scripts/toolchain.json`, and are not redistributed here: LLVM 23.1.7 (Apache-2.0 with LLVM

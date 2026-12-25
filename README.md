@@ -16,6 +16,10 @@ The original Vita shell reaches the home screen and **LiveArea** through direct 
 
 On Windows x64, two VitaSDK homebrews exercise controller input, framebuffer output and PCM audio. Both exit cleanly. A separate GXM sample draws a triangle through its original shaders. See [tested software and current limits](docs/compatibility.md).
 
+## Download
+
+The [releases page](https://github.com/fabegalo/psvita-native/releases) has a technical preview for 64-bit Windows 10 and 11. Extract it to a folder where you can write and open `psvita-native.exe`; the launcher downloads its tools and guides you through the rest. Bring your own firmware files and games.
+
 ## Build and run
 
 To develop, use CMake 3.24+, Ninja, Python 3.11+ and a C++20 toolchain; on Windows, a developer shell with `clang-cl` on PATH. From the checkout, build the tests and run them.

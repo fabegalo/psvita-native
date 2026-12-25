@@ -101,9 +101,10 @@ class RepositoryChecks(unittest.TestCase):
                 path=(ROOT/source['path']).resolve()
                 self.assertTrue(path.is_relative_to(ROOT))
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),source['sha256'])
-        workflow = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
-        for tool in lock["tooling"]:
-            self.assertIn(f'{tool["repository"]}@{tool["revision"]}', workflow)
+        used = {path.relative_to(ROOT).as_posix(): set(re.findall(r"uses: (\S+)", path.read_text(encoding="utf-8")))
+                for path in (ROOT / ".github/workflows").glob("*.yml")}
+        pinned = {name: {f'{tool["repository"]}@{tool["revision"]}' for tool in lock["tooling"] if name in tool["workflow"]} for name in used}
+        self.assertEqual(used, pinned)
 
     def test_mutable_pin_rejected(self):
         lock = {"schema_version": 1, "references": [], "dependencies": [],

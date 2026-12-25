@@ -9,6 +9,11 @@ test `test_service_dispatch_stays_within_msvc_nesting` therefore fails when any
 brace scope in `src/*.cpp` reaches 64 `else` links. `service_call` reached 152 at
 0fb3615, which caused C1061.
 
+A release package is built with `python scripts/package.py build --build build --output <folder>`
+and installed and used with `python tests/package_smoke.py <archive> <empty folder>`, which
+downloads about 1 GB. The release workflow does both. Start it by hand to test a candidate; only a
+version tag publishes.
+
 `python -m unittest discover -s tests -v` checks repository/dependency hashes,
 links and strict ELF/SELF boundaries, including inventory-only unsupported flags
 and variable imports. `cmake --build build --parallel 3` and

@@ -50,11 +50,11 @@ Unblended constant-color triangles now fill exact scanline spans. Against b3d882
 PCH-1000 is the initial semantic target. PCH-2000, PS TV and physical reset have not
 been validated. Homebrews use direct module entry and HLE without firmware boot.
 
-Hosts on 2026-12-24, with the self-installed tools (D52). No host is distribution-qualified.
+Hosts on 2026-12-24, with the self-installed tools (D52). Release packages exist only for Windows x64.
 
 | Host | State | Evidence |
 | --- | --- | --- |
-| Windows x64 | Interactive | The launcher installed every tool in an empty folder, without Python or a compiler in reach, and converted the firmware. The Shell started LEGO The Hobbit, compiled by LLVM 23.1.7, and scripted touches walked and fought through its first level. Two runs of 150 seconds there on an 8-core host with a discrete GPU: one held 30 frames per second in every ten-second interval with 19% to 37% of the time idle; the other fell to between 27.7 and 29.8 in its last 50 seconds, for a cause not established |
+| Windows x64 | Interactive, distribution-qualified | The release workflow installs each package in a clean folder and runs an own module there (`tests/package_smoke.py`). From a checkout, the launcher installed every tool in an empty folder, without Python or a compiler in reach, and converted the firmware. The Shell started LEGO The Hobbit, compiled by LLVM 23.1.7, and scripted touches walked and fought through its first level. Two runs of 150 seconds there on an 8-core host with a discrete GPU: one held 30 frames per second in every ten-second interval with 19% to 37% of the time idle; the other fell to between 27.7 and 29.8 in its last 50 seconds, for a cause not established |
 | Linux x64 | Interactive | From the command line, in WSL 2 with WSLg and the llvmpipe software Vulkan driver: tools, three homebrews, firmware setup, LEGO installed from its package, the original InitialSetup by touch, home screen, LiveArea, save slot by keyboard and the introduction video of the first level. SIGTERM ended the session with its state and save kept. The launcher was not built there, and no hardware GPU or sound device was used |
 | macOS x64/ARM64, Linux ARM64, Windows ARM64 | Compiled | Runtime and translator compile for each, and the translator links. Nothing was executed. Games are refused on Windows ARM64 for lack of a pinned SDL2 |
 
@@ -120,8 +120,8 @@ An earlier 25-second square-wave session produced 293,120 PCM frames and
 playback in this chat. A neutral-input audio session produced zero nonzero samples.
 No host tone generator replaces the original guest waveform code. Framebuffer
 bytes, counters and fault evidence stay local in .local/prepared/<input-sha256>/.
-Input evidence is virtual replay; reliable physical keyboard/controller acceptance
-has not been established. A bounded session ending is not guest completion.
+Input evidence is virtual: replay, and an SDL virtual controller whose stick and buttons moved,
+fought and used objects in LEGO The Hobbit. Physical keyboard/controller acceptance has not been established. A bounded session ending is not guest completion.
 
 ## Original library execution
 

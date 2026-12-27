@@ -1,14 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <!-- psvita-native launcher icon: original artwork, BSD-3-Clause. -->
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1a2236"/>
-      <stop offset="1" stop-color="#05070d"/>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#1a244d"/><stop offset="1" stop-color="#080c1e"/>
+    </linearGradient>
+    <linearGradient id="screen" x2=".7" y2="1">
+      <stop stop-color="#44e4ff"/><stop offset=".55" stop-color="#2977ff"/><stop offset="1" stop-color="#6442ff"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="62" fill="url(#tile)" stroke="#1a8cff" stroke-opacity="0.75" stroke-width="6"/>
-  <rect x="30" y="86" width="196" height="84" rx="42" fill="#0b0f17" stroke="#c9d6ea" stroke-width="6"/>
-  <rect x="78" y="100" width="100" height="56" rx="6" fill="#1a8cff"/>
-  <circle cx="54" cy="128" r="8" fill="#c9d6ea"/>
-  <circle cx="202" cy="128" r="8" fill="#c9d6ea"/>
+  <rect x="8" y="8" width="240" height="240" rx="62" fill="url(#tile)" stroke="#429fff" stroke-width="6"/>
+  <rect x="26" y="72" width="204" height="112" rx="52" fill="#070d1e" stroke="#d7edff" stroke-width="6"/>
+  <rect x="78" y="92" width="100" height="72" rx="7" fill="url(#screen)"/>
+  <path d="M100 105h14l14 30 14-30h14l-23 46h-10Z" fill="white"/>
+  <path d="M43 113h23m-11-12v24" stroke="#cbe8ff" stroke-width="8" stroke-linecap="round"/>
+  <g fill="#cbe8ff">
+    <circle cx="200" cy="101" r="4.5"/><circle cx="200" cy="125" r="4.5"/>
+    <circle cx="188" cy="113" r="4.5"/><circle cx="212" cy="113" r="4.5"/>
+  </g>
+  <g fill="#344474" stroke="#8ab9ff" stroke-width="4">
+    <circle cx="59" cy="151" r="11"/><circle cx="197" cy="151" r="11"/>
+  </g>
 </svg>

@@ -979,10 +979,10 @@ no external power and no critical condition. PS TV (0x20000) starts with
 external power and no battery. Other model classes have no profile and stop
 at registration. ScePower 3.74 0x8100024c builds the status word from the
 same inputs: 0x100 for a battery and 0x1000 for external power. Other bits
-change only on Syscon events. Module start 0x810006e6 sets the global enable
+change only on the events below. Module start 0x810006e6 sets the global enable
 mask to all ones; registration (0x810008ac) notifies status AND that mask AND
 the caller class mask. The run-local `--power-callback-state` measurement is
-retired. Charging, low battery, suspend and resume events are never generated.
+retired. Charging and low battery events are never generated.
 [VitaSDK](https://github.com/vitasdk/vita-headers/blob/c00157c2abd6dfa05c126e7f2f4efb29e8431ba6/include/psp2common/power.h)
 names the bits and both permission masks. The virtual handheld starts at
 100% charge and uses the ScePower software scale (3.74 0x81007800 and
@@ -1002,9 +1002,19 @@ The Shell answers a press by suspending the foreground application (see
 Idle time runs on the guest clock for the suspend, dim and display-off slots. The
 registry's `/CONFIG/POWER_SAVING/suspend_interval` and the original AVConfig calls set
 the intervals: 195, 60 and 180 s by default, and 15 s each on the lock screen. Input and
-power ticks restart them. Expired dimming changes nothing. An expired display-off
-or suspend stops the session by name, because their transitions and resume are
-not implemented.
+power ticks restart them. Expired dimming changes nothing. Expired display-off
+makes the panel dark, or turns it off with the controls and touch masked when bit 2 of
+the power switch mode is set (0x8100644c). Programs see 0x400000 in the status and then
+0x800000 as an event. Expired suspend waits until no process holds a power lock and every
+callback has taken 0x10000, then stops all guest threads and their clock while the console
+clock goes on. 0x20000 and 0x40000 announce the wake-up. The host window has no power
+button, so any key or click on the dark window presses it, and the PS button also wakes.
+Not hardware-verified: the 100 ms between both wake-up events and a system time that
+continues where it stopped. An RTC alarm does not wake the console. A standby request ends
+the session. Brightness is stored for the Shell and does not change the host screen.
+
+Flight mode, Wi-Fi and Bluetooth switch at once and keep their original registry values.
+The virtual radio never finds a network or device.
 
 ### D30 — Read-only vs0 resources (approved 2026-12-14)
 
@@ -1141,8 +1151,10 @@ AOT code is bound to its address, so an unloaded module keeps it. Its segments
 return to their prepared bytes, it loses its UID and an entry into it stops. A later load
 starts from that fresh image. A module_stop that refuses (returns 1) stops the run.
 
-Entry flag bits 2–5, record flag bits 2, 3 and 5–8, records 6 and 0x26, and
-internal IDs requested through the public loader are not audited, so they stop.
+Entry flag bit 2 reserves an ID for system and non-game programs; the public loader
+answers 0xc05a1000 to any other. Entry flag bits 3–5, record flag bits 2, 3 and 5–8,
+records 6 and 0x26, and internal IDs requested through the public loader are not
+audited, so they stop.
 
 `--firmware-closure` adds, transitively, every inventory user module that exports
 an import of a prepared module. It excludes libgxm_es4 and libgpu_es4, the shared

@@ -21,6 +21,9 @@
 #endif
 
 namespace psvn {
+static bool idle_panel_slot(size_t slot);
+static void mark_activity(Machine&);
+static void switch_panel(Machine&,bool on);
 static bool registry_path(const std::string& path){
     return path.size()>1&&path.size()<=256+26&&path[0]=='/'&&path.back()!='/'&&
         std::all_of(path.begin(),path.end(),[](char c){return std::isalnum(static_cast<unsigned char>(c))||c=='_'||c=='/';});
@@ -126,6 +129,12 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
     if(enabled!=kernel.registry.end()&&flight!=kernel.registry.end()&&config!=kernel.registry.end()){
         const unsigned mode=(config->second&1u)?0x80u:enabled->second?0x09u:0u;
         kernel.bt_boot_configuration=uint8_t(mode|(flight->second?2u:0u));
+        // SceWlanBt 3.74 0x81008388 reads its own four. wifi_config remembers Wi-Fi switched off by flight mode.
+        const auto setting=[&](const char* key,int64_t otherwise){const auto found=kernel.registry.find(key);return found==kernel.registry.end()?otherwise:int64_t(found->second);};
+        auto& wlan=kernel.wlan.emplace();
+        wlan.wanted=(setting("/CONFIG/NET/wifi_flag",0)?1u:0u)|(flight->second?2u:0u);
+        wlan.power_save=setting("/CONFIG/NET/wifi_power_save",1)!=0;
+        if(wlan.wanted==3u&&setting("/CONFIG/NET/wifi_config",0)){wlan.wanted=2;wlan.flight=2;}
     }
 }
 // Runtime form written by psvn.py after hash checks: "psvn-idstorage 1", then "<leaf> absent|<1024 hex>" lines.
@@ -187,6 +196,22 @@ static void load_identity(Machine& m,std::optional<std::array<uint8_t,16>>& iden
 }
 void load_open_psid(Machine& m,const std::string& file){load_identity(m,m.kernel_objects->open_psid,file,"OpenPSID");}
 void load_console_id(Machine& m,const std::string& file){load_identity(m,m.kernel_objects->console_id,file,"ConsoleId");}
+// SceError 3.74 0x8100035c: groups, then the codes. The original leaves its table empty when a limit is exceeded.
+static void load_error_table(KernelObjects& kernel,const std::filesystem::path& path){
+    std::ifstream file(path,std::ios::binary);
+    const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+    const auto half=[&](size_t at){if(at+2>bytes.size())throw Fault("truncated firmware error table");return uint16_t(bytes[at]|bytes[at+1]<<8);};
+    KernelObjects::ErrorTable table;
+    const size_t groups=half(4),codes=8+groups*8;table.numbered=half(6);
+    table.first_number=half(codes);const size_t count=half(codes+2);
+    if(!file||groups>32||count>20000||bytes.size()<codes+4+count*4)throw Fault("invalid firmware error table");
+    for(size_t at=8;at<codes;at+=8){
+        const std::string name(reinterpret_cast<const char*>(bytes.data()+at+4),4);
+        table.groups.push_back({half(at),half(at+2),name.substr(0,name.find('\0'))});
+    }
+    for(size_t at=codes+4;table.codes.size()<count;at+=4)table.codes.push_back(half(at)|uint32_t(half(at+2))<<16);
+    kernel.error_table=std::move(table);
+}
 void load_system_version(Machine& m,const std::string& file){load_installed_version(m,file,nullptr);}
 void load_sa0_version(Machine& m,const std::string& file,const std::string& mount){
     const std::filesystem::path path(mount);load_installed_version(m,file,&path);
@@ -997,8 +1022,30 @@ static bool registered_shell(const KernelObjects& k,int pid){
     return k.processes.at(pid).auth_id==0x2800000000000001ull&&k.shell_pid==pid&&
            k.applications[0]&&k.applications[0]->pid==pid;
 }
+// SceError 3.74 0x810001b8: the code shown to the user.
+static std::array<char,16> error_text(Machine& m,Cpu& c,uint32_t nid,uint32_t code){
+    const auto& table=m.kernel_objects->error_table;std::array<char,16> text{};
+    if(!table)m.fault(c.r[15],nid,"error codes require the firmware's error table");
+    const auto found=std::find(table->codes.begin(),table->codes.end(),code);
+    const auto index=uint32_t(found-table->codes.begin());
+    if(found==table->codes.end())std::snprintf(text.data(),text.size(),"E-%08x",code);
+    else if(index>table->numbered)std::snprintf(text.data(),text.size(),"*-%08x",code);
+    else{
+        const uint32_t facility=code>>16&0xfffu,number=table->first_number+index;uint32_t digits=0;
+        for(uint32_t rest=number;rest;rest/=10)digits+=rest%10;
+        std::string name="NS";
+        if(facility-0x200u>0xffu){
+            const auto group=std::find_if(table->groups.begin(),table->groups.end(),[&](const auto& g){return facility>=g.first&&facility<uint32_t(g.first)+g.count;});
+            if(group==table->groups.end())m.fault(c.r[15],code,"error code outside the facility groups");
+            name=group->name;
+        }
+        std::snprintf(text.data(),text.size(),"%s-%u-%1u",name.c_str(),number,digits%10);
+    }
+    return text;
+}
+// An entry only reserved for an address (0x301, no process) owns no display, input or audio.
 static bool has_other_applications(const KernelObjects& k){
-    return std::any_of(k.applications.begin()+1,k.applications.end(),[](const auto& app){return app.has_value();})||
+    return std::any_of(k.applications.begin()+1,k.applications.end(),[](const auto& app){return app&&app->type!=0x301;})||
            std::any_of(k.running_applications.begin()+1,k.running_applications.end(),[](const auto& app){return app.has_value();});
 }
 // AppMgr 3.74 0x81013d80: a FIFO of 180 entries. 0x81013bea keeps one pending application-state event (0x12).
@@ -1020,7 +1067,7 @@ static void set_foreground(KernelObjects& k,int32_t application){
     // Without an application, the Shell is also the owner of motion and controls (+0xc).
     const int32_t shell=*k.shell_pid,owner=application>0?application:shell;
     int32_t back=-1;
-    if(k.back_render_port>=0)for(const auto& entry:k.running_applications)
+    if(k.back_render_port>=0&&!k.power_save_mode)for(const auto& entry:k.running_applications)
         if(entry&&entry->id==uint32_t(k.back_render_port))back=entry->pid;
     k.foreground={shell,back,application,owner,k.impose_input?1:0,-1,int32_t(k.impose_mute)};
     k.display_owner.fill({back,shell});
@@ -1076,7 +1123,7 @@ static bool known_audio_routing(const KernelObjects& k,bool allow_activation){
         if(i==k.path_launch->slot){
             if(!app||!entry||app->type!=(preload?(app->main_started?0x12u:0x32u):suspended?0x21u:0x31u)||app->pid!=pid||
                entry->pid!=pid||entry->id!=app->id||entry->flags!=unsigned(preload))return false;
-        }else if(app||entry)return false;
+        }else if((app&&app->type!=0x301)||entry)return false;
     }
     return true;
 }
@@ -1196,6 +1243,10 @@ static void application_status(Machine& m,Cpu& c,uint32_t nid,size_t slot,std::a
     }else if(slot==1&&k.direct_application&&app.pid==1&&!app.suspended){
         // A direct entry has no launcher: +0xab8 and +0xabc keep the zeroes of the entry reset 0x81002968.
         put(0x3c,app.main_started);put(0x48,infobar);put(0x4c,app.option_34);status[0x71]=uint8_t(app.application_class);
+    }else if(slot&&app.type==0x301&&k.applications[0]){
+        // Reserved by 0x8100dcf4 for the Shell to start.
+        put(0,uint32_t(k.applications[0]->pid));put(4,app.launch_flags);put(0x44,k.applications[0]->id);
+        put(0x48,infobar);put(0x4c,app.option_34);status[0x71]=uint8_t(app.application_class);
     }else m.fault(c.r[15],nid,"AppMgr status layout/lifecycle is not implemented for this slot");
     std::memcpy(status.data()+0xc,app.name.data(),std::min<std::size_t>(app.name.size(),0x20));
     put(0x30,app.id);put(0x34,uint32_t(app.pid));put(0x38,(app.type&0xf)==2);
@@ -1550,6 +1601,44 @@ static bool run_callback(Machine& m,Cpu& c,std::function<void(Machine&,Cpu&,int)
         return true;
     }
     return false;
+}
+// SceBt 3.74 0x810024c8.
+static void raise_bt_event(Machine& m,uint32_t event,uint32_t value){
+    auto& k=*m.kernel_objects;
+    for(auto& listener:k.bt_listeners)if(listener&&(((uint64_t(listener->extra)<<32|listener->options)>>event)&1)){
+        const auto found=k.callbacks.find(listener->uid);
+        if(!k.thread_process.contains(listener->thread)||found==k.callbacks.end()){listener.reset();continue;}
+        if(listener->events.size()<16)listener->events.push_back({event,value,0,0});else listener->lost=true;
+        notify_callback(m,found->second,0);
+    }
+}
+// sceWlanSetConfiguration, SceWlanBt 3.74 0x810098ac.
+static uint32_t configure_wlan(Machine& m,uint32_t command){
+    auto& k=*m.kernel_objects;auto& w=*k.wlan;
+    switch(command){
+    case 0: w.flight=0;w.wanted&=~1u;break;
+    case 1: if(w.stop)return 0x80418001u;w.flight=0;w.wanted|=1u;break;
+    case 2: w.wanted&=~2u;if(w.flight==2)w.wanted|=1u;w.flight=0;break;
+    case 3: w.flight=w.wanted&1u?2:1;w.wanted=(w.wanted&~1u)|2u;break;
+    case 4: w.stop=w.wanted&1u?1:2;w.wanted&=~1u;w.held=true;break;
+    case 6: w.power_save=false;break;
+    case 7: w.power_save=true;break;
+    case 9: if(w.stop==1)w.wanted|=1u;w.stop=0;break;
+    case 10: w.held=true;break;
+    case 11: w.held=false;break;
+    default: break;
+    }
+    // 0x81009e2c stores this when the console goes down. A session can end at any moment, so it is stored at once.
+    const auto saved=k.registry.find("/CONFIG/NET/wifi_config");
+    if(const uint32_t value=w.flight==2;saved!=k.registry.end()&&saved->second!=value){
+        saved->second=value;
+        if(k.registry_store)persist_registry_value(*k.registry_store,saved->first,value);
+    }
+    for(auto& listener:w.listeners)if(listener){ // 0x81000a00
+        const auto found=k.callbacks.find(listener->callback);
+        if(found==k.callbacks.end())listener.reset();else notify_callback(m,found->second,w.configuration());
+    }
+    return 0;
 }
 // RTC 3.74 passes its callback whether the Syscon alarm signal is up and the alarm tick has been reached.
 static void notify_rtc_callback(Machine& m){
@@ -2576,10 +2665,20 @@ static const KernelObjects::AddressSpace* inactive_space(const KernelObjects& k,
     if(threads.contains(current)){auto&r=threads.at(current).cpu.r;for(unsigned j=0;j<4;j++)std::cerr<<"r"<<j<<"=0x"<<std::hex<<r[j]<<" ";std::cerr<<"sp=0x"<<r[13]<<" lr=0x"<<r[14]<<std::dec<<" instructions="<<threads.at(current).cpu.instructions<<"\n";}
     throw Fault(why);
 }
-void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count();
+void Machine::poll(){auto h=static_cast<Host*>(host);const uint64_t elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-h->started).count();
+    auto& kernel=*kernel_objects;const bool asleep=kernel.sleep==KernelObjects::Sleep::asleep;
+    if(asleep){
+        // ScePower 3.74 hands the system time of the moment it falls asleep to the resume (0x810015d0). Only the Syscon clock goes on.
+        // inferred, not hardware-verified: the system time continues from there.
+        const uint64_t pause=elapsed-microseconds;
+        h->started+=std::chrono::microseconds(pause);
+        if(kernel.rtc_base_tick)*kernel.rtc_base_tick+=pause;
+        if(kernel.rtc_counter)*kernel.rtc_counter+=pause;
+    }else microseconds=elapsed;
+    const bool unlit=kernel.panel==KernelObjects::Panel::off||asleep;
     // Guest threads that sleep for microseconds poll far more often than host keys or window events can matter, and asking
     // for the keys takes the host longer than many services. The guest samples its pad once per 16.7 ms frame.
-    if(h->window&&microseconds-h->events_read>=4000){
+    if(h->window&&(asleep||microseconds-h->events_read>=4000)){
         h->events_read=microseconds;
         h->pointer_events.clear();
         if(!h->window->poll(h->pointer_events))running=false;
@@ -2587,16 +2686,22 @@ void Machine::poll(){auto h=static_cast<Host*>(host);microseconds=std::chrono::d
         kernel_objects->sticks=h->window->sticks();
         for(const auto& event:h->pointer_events){
             using Kind=host::PointerEvent::Kind;
-            if(event.kind==Kind::release)h->pointer.release(*kernel_objects,microseconds);
+            if(unlit)kernel.power_button|=event.kind==Kind::press;
+            else if(event.kind==Kind::release)h->pointer.release(*kernel_objects,microseconds);
             else if(event.kind==Kind::press||h->pointer.down)
                 h->pointer.update(*kernel_objects,microseconds,event.kind==Kind::press,event.x,event.y,event.width,event.height);
         }
     }
     buttons=h->keys;
     if(!input_replay.empty()){kernel_objects->sticks.fill(128);buttons=0;for(auto [at,mask]:input_replay){if(at>microseconds)break;buttons=mask;}}
+    constexpr uint32_t ps=0x10000;
+    if(unlit){kernel.power_button|=(buttons&~kernel.keys_before&~ps)!=0;kernel.keys_hidden|=buttons&~ps;}
+    else kernel.keys_hidden&=buttons;
+    kernel.keys_before=buttons;buttons&=~kernel.keys_hidden;
     for(auto& k=*kernel_objects;k.touch_replayed<k.touch_replay.size()&&k.touch_replay[k.touch_replayed].at<=microseconds;k.touch_replayed++){
         const auto& point=k.touch_replay[k.touch_replayed].point;
-        if(point)h->pointer.update(k,microseconds,!h->pointer.down,point->first,point->second,960,544);
+        if(unlit)k.power_button|=point.has_value();
+        else if(point)h->pointer.update(k,microseconds,!h->pointer.down,point->first,point->second,960,544);
         else if(h->pointer.down)h->pointer.release(k,microseconds);
     }
 }
@@ -2795,7 +2900,7 @@ static bool update_panel(Machine& m){
 bool compose_panel(Machine& m){const bool changed=update_panel(m);unpack_scanout(m);return changed;}
 void Machine::present(){auto h=static_cast<Host*>(host);
     latch_overlays(*this);
-    if(!framebuffer){
+    if(!framebuffer||!kernel_objects->panel_lit()){
         h->repaint=true;
         if(h->window)h->window->present(nullptr,0,0,0);
         return;
@@ -3625,6 +3730,13 @@ struct Machine::ServiceCall {Import& import;std::array<std::string,2> io_path{};
 #define PSVN_SERVICE_LOCALS [[maybe_unused]] auto& im=call.import;[[maybe_unused]] const ServiceName n{im.name};[[maybe_unused]] auto& r=c.r;\
     [[maybe_unused]] uint32_t& result=call.result;[[maybe_unused]] auto& io_path=call.io_path;[[maybe_unused]] auto& io_terminated=call.io_terminated;\
     [[maybe_unused]] auto user_path=[&](unsigned k){return r[k]?call.io_path[k]:string(r[k]);};
+// SceSysmodule 3.74 0x81000130: flag 4 admits system and non-game programs only.
+static bool system_module_denied(Machine& m,Cpu& c,uint32_t nid,uint32_t flags){
+    if(!(flags&4u)||is_system_program(m,c,nid))return false;
+    const auto auth=m.kernel_objects->processes.at(int(process_id(m,c))).auth_id;
+    if(!auth)m.fault(c.r[15],nid,"process has no verified original SELF metadata");
+    return (uint32_t(*auth>>32)&0xfff00000u)!=0x2f000000u;
+}
 // Service group 1/8: registry system parameters, SceSysmodule, GXM, libkernel registration, ModuleMgr and process parameters.
 bool Machine::services_modules(Cpu& c,ServiceCall& call){
     PSVN_SERVICE_LOCALS
@@ -3656,6 +3768,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
         char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",r[0]);
         if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
         if(!internal&&((entry->second.flags&2)||(request&0x80000000u)))fault(r[15],im.nid,"internal system module requested through the public loader is not audited");
+        if(!internal&&system_module_denied(*this,c,im.nid,entry->second.flags)){result=0xc05a1000u;return true;}
         KernelObjects::ModuleStart load;load.caller=current;load.system=true;load.system_id=key;
         if(with_argument){
             // SceSysmodule 3.74 0x81000c40 accepts only flag 0x10 and hands it to ModuleMgr. shortcut: the prepared
@@ -3688,7 +3801,8 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
             if(r[1]>65536)fault(r[15],im.nid,"module stop arguments exceed copy budget");
             if(r[1]){auto bytes=ptr(r[2],r[1]);unload.arguments.assign(bytes,bytes+r[1]);}
         }
-        if(!entry->second.references)result=0xc05a1001u;
+        if(!internal&&system_module_denied(*this,c,im.nid,entry->second.flags))result=0xc05a1000u;
+        else if(!entry->second.references)result=0xc05a1001u;
         else if(--entry->second.references){if(unload.result_address)write(unload.result_address,0,4);}
         else{
             unload.remaining.assign(entry->second.modules.rbegin(),entry->second.modules.rend());
@@ -3697,7 +3811,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceSysmoduleIsLoaded"||n=="sceSysmoduleIsLoadedInternal"){
         // SceSysmodule 3.74 0x81000bec keeps the low 16 bits, so the request is public. 0x81000a2c: an ID
-        // above 0x55 is 0xc05a1000. Prepared IDs carry no flag in 0x3c; with flag 1 alone, the process-local
+        // above 0x55 is 0xc05a1000. Prepared IDs carry no flag in 0x38; with flag 1 alone, the process-local
         // entry answers 0 once its list has loaded and 0x805a1001 otherwise. Flag 2 consults AcMgr.
         // The internal form (0x81000c20) sets bit 30, which skips AcMgr for flags 1, 2, 4 and 8; bit 31 selects
         // the internal table, up to 0x29. Flags 0x10 and 0x20 still ask for a system program or development mode.
@@ -6152,8 +6266,11 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         }
         else if(n=="vshPowerSetPowerSwMode"){
             if(r[0]&~7u)result=0x802b0000u;
-            // Fresh idle slots cannot be expired; callback registration/expiry remains unsupported.
-            else kernel_objects->power_switch_mode=r[0];
+            else{
+                // Power 3.74 0x8100252c: bit 2 also turns a panel off that was only dark.
+                kernel_objects->power_switch_mode=r[0];
+                if((r[0]&4u)&&kernel_objects->idle_expired[2])switch_panel(*this,false);
+            }
         }
         else if(n=="_vshRtcSetAlarmTick"){
             if(r[1]!=1)fault(r[15],im.nid,"alternate RTC alarm modes require Syscon wake-up support");
@@ -6280,6 +6397,89 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             result=index<32?((mask>>index)&1u):0u;
             }
         }
+    }
+    else if(im.library==0x5cd2cad1u&&(im.nid==0x70f9d872u||im.nid==0xf16df981u||im.nid==0x6fbe4bdcu||im.nid==0xc88f479eu)){
+        auto& k=*kernel_objects;auto& history=k.error_history;
+        const auto word=[](const auto& record,size_t at){uint32_t value;std::memcpy(&value,record.data()+at,4);return value;};
+        result=0x80010016u;
+        if(im.nid==0x70f9d872u&&r[0]){
+            // _sceErrorHistoryPostError, SceError 3.74 0x81000c9c -> 0x810003f8: the caller's 0x180 bytes rest at +0x30. The
+            // same error of the same title replaces its older record.
+            std::array<uint8_t,432> record{};
+            std::memcpy(record.data()+0x30,ptr(r[0],0x180),0x160);
+            std::erase_if(history,[&](const auto& old){return word(old,0x170)==word(record,0x170)&&word(old,0x174)==word(record,0x174)&&
+                !std::memcmp(old.data()+0x180,record.data()+0x180,10);});
+            if(!k.system_version||!k.rtc_base_tick)fault(r[15],im.nid,"the error history requires the console's version and clock");
+            const auto put=[&](size_t at,const void* data,size_t size){std::memcpy(record.data()+at,data,size);};
+            const uint32_t unnamed=0;const uint64_t tick=*k.rtc_base_tick+microseconds;
+            const auto text=error_text(*this,c,im.nid,word(record,0x170));
+            put(2,&k.error_history_id,1);put(8,&tick,8);put(0x10,text.data(),text.size());
+            put(0x178,&*k.system_version,4);put(0x18c,&unnamed,4);
+            if(k.error_history_format)put(0x17c,&*k.error_history_format,4);
+            if(!++k.error_history_id)k.error_history_id=1;
+            history.push_front(record);if(history.size()>10)history.pop_back();
+            result=0;
+        }else if(im.nid==0xf16df981u&&r[1]){
+            // _sceErrorHistoryGetError, 0x81000d24 -> 0x81000798: the user buffer is written even on an error.
+            std::array<uint8_t,432> record{};
+            if(r[0]<=9){result=0;if(r[0]<history.size())record=history[r[0]];}
+            std::memcpy(ptr(r[1],record.size(),true),record.data(),record.size());
+        }else if(im.nid==0x6fbe4bdcu&&r[0]&&!r[1]){
+            // _sceErrorHistoryUpdateSequenceInfo, 0x81000d84 -> 0x810007e8: a record is known by its number and time.
+            std::array<uint8_t,32> info;std::memcpy(info.data(),ptr(r[0],info.size()),info.size());
+            for(auto& record:history)if(record[2]==info[0]&&!std::memcmp(record.data()+8,info.data()+8,8)){record[1]=info[1];result=0;break;}
+        }else if(im.nid==0xc88f479eu&&!r[0]){history.clear();result=0;} // _sceErrorHistoryClearError, 0x8100098c
+    }
+    else if(im.library==0x5cd2cad1u&&im.nid==0x85747003u){
+        // _sceErrorGetExternalString, SceError 3.74 0x81000c40 -> 0x810001b8: the code shown to the user.
+        if(r[0]){const auto text=error_text(*this,c,im.nid,r[1]);std::memcpy(ptr(r[0],16,true),text.data(),16);}
+        result=0;
+    }
+    else if(im.library==0x79e0f03fu&&(im.nid==0x6aba67f4u||im.nid==0xe0c1b743u)){
+        // sceAVConfigGetDisplayMaxBrightness and SetDisplayBrightness, AVConfig 3.74 0x810019e4 and 0x81001984. ScePower
+        // starts with no lower limit than 0x10000 (0x81006362).
+        constexpr uint32_t limit=0x10000;
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(im.nid==0x6aba67f4u){
+            const bool mapped=r[0]&&std::any_of(memory.begin(),memory.end(),[&](const auto& region){
+                return (region.flags&2)&&r[0]>=region.base&&uint64_t(r[0])+4<=uint64_t(region.base)+region.size;});
+            if(mapped)write(r[0],limit,4);
+            result=mapped?0u:0x803a0102u;
+        }else{
+            initialize_avconfig(*this,c);
+            // 0x8100679c: up to 20 is the old scale of twentieths.
+            const uint32_t value=std::min(r[0],limit);
+            kernel_objects->avconfig->brightness=value<=20?value*0x10000/20:value;result=0;
+        }
+    }
+    else if(im.library==0x79e0f03fu&&(im.nid==0x1dd86805u||im.nid==0x4d0ab59fu||im.nid==0x5910a9cbu)){
+        // sceAVConfigHdmiGetMonitorInfo, GetCecInfo and GetOutScalingRatio, AVConfig 3.74 0x810024e0, 0x8100257c and
+        // 0x81002444: the buffer is read before a console without HDMI refuses.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!r[0])result=0x803a0102u;
+        else{
+            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"HDMI profile for this model is not established");
+            ptr(r[0],im.nid==0x1dd86805u?64:im.nid==0x4d0ab59fu?32:8);result=0x803a0109u;
+        }
+    }
+    else if(im.library==0x79e0f03fu&&im.nid==0x32a0cecfu){
+        // sceAVConfigGetConnectedAudioDevice, AVConfig 3.74 0x81002664, has no caller check. 0x810028ec: the built-in speaker
+        // and microphone (0x100) are always there; no headset, HDMI or Bluetooth device ever is.
+        ptr(r[0],4,true);write(r[0],0x100,4);result=0;
+    }
+    else if(n=="scePowerCancelRequest"){
+        // Power 3.74 0x81002654 returns and forgets the request its worker still holds. Requests here are carried out at once.
+        result=0;
+    }
+    else if(n=="scePowerRequestStandby"){
+        // Power 3.74 0x81001078 leaves the shutdown to its worker. Nothing survives a console switched off, so the session ends.
+        if(is_system_program(*this,c,im.nid)){std::cout<<"console switched off"<<std::endl;running=false;}
+        result=0;
+    }
+    else if(n=="scePowerRequestDisplayOff"||n=="scePowerRequestDisplayOn"){
+        // Power 3.74 0x81002670 and 0x810026b4.
+        if(is_system_program(*this,c,im.nid))switch_panel(*this,n=="scePowerRequestDisplayOn");
+        result=0;
     }
     else return false;
     return true;
@@ -6702,6 +6902,25 @@ bool Machine::services_network(Cpu& c,ServiceCall& call){
         if(r[0]>0xff||(privileged&&!((*capability)[0]&0x40)))result=0x80021001u;
         else result=(kernel_objects->dip_switches[r[0]/32]>>(r[0]%32))&1u;
     }
+    else if(im.library==0x22821ea3u){
+        auto& k=*kernel_objects;
+        if(!k.wlan)fault(r[15],im.nid,"Wi-Fi requires a console registry");
+        auto& listeners=k.wlan->listeners;
+        const auto own=std::find_if(listeners.begin(),listeners.end(),[&](const auto& l){return l&&l->thread==current;});
+        if(im.nid==0x70af9bd6u)result=k.wlan->configuration();
+        else if(im.nid==0xdbe8aef2u)result=configure_wlan(*this,r[0]);
+        else if(im.nid==0x18e6afb2u)result=0xffffffffu; // 0x81009f2c: no process armed a wake-up over Wi-Fi
+        else if(im.nid==0x826dc04fu){if(own!=listeners.end())own->reset();result=0;}
+        else if(im.nid==0xaa2e46f6u){
+            // 0x810007dc: two slots, one per thread.
+            const auto found=k.callbacks.find(int(r[0]));
+            if(found==k.callbacks.end()||k.thread_process.at(found->second.thread)!=int(process_id(*this,c)))result=0x800200d2u;
+            else if(own!=listeners.end())result=0x80418002u;
+            else if(const auto free=std::find(listeners.begin(),listeners.end(),std::nullopt);free==listeners.end())result=0x80418005u;
+            else{*free=KernelObjects::Wlan::Listener{current,int(r[0])};result=0;}
+        }
+        else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
+    }
     else return false;
     return true;
 }
@@ -6902,11 +7121,12 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
     }
     else if(im.library==0x8af17416u&&im.nid==0xb0ecb9c2u){
         // _sceAppMgrSetPowerSaveMode(mode, flag), AppMgr 3.74 0x81009a78: only the declared shell sets the pair at 0x8104f05c,
-        // which starts at zero. A nonzero mode changes the audio and display owners the foreground update picks.
+        // which starts at zero. The Shell sets it while the panel is off. A nonzero mode leaves the back plane without an
+        // owner (0x81005c74), covers the application (0x810115f8) and drops an inactive one from the music port
+        // (0x8100674a), where only active ones count here. The flag matters on PS TV alone (0x8100e546).
         auto& k=*kernel_objects;
         if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201cu;
-        else if(r[0])fault(r[15],r[0],"AppMgr power save mode is not implemented");
-        else result=0;
+        else{k.power_save_mode=r[0];set_foreground(k,k.foreground[2]);result=0;}
     }
     else if(im.library==0x8af17416u&&im.nid==0xd9bcc50cu){
         // sceAppMgrRestoreBgmSettingForShell, AppMgr 3.74 0x81009670: lets the BGM port have an owner again (0x8107dfc0 = 1,
@@ -7100,9 +7320,51 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else{
             initialize_avconfig(*this,c);auto& k=*kernel_objects;
             if(im.nid==0x5023700fu)k.suspend_seconds=r[0];
-            poll();for(auto& slot:k.pending_idle_activity)if(!slot)slot=microseconds;
-            ++k.power_ticks;k.idle_intervals=suspend_intervals(k.suspend_seconds);result=0;
+            poll();mark_activity(*this);k.idle_intervals=suspend_intervals(k.suspend_seconds);result=0;
         }
+    }
+    else if(n=="_sceAppMgrLaunchAppByUri"){
+        // AppMgr 3.74 0x81035570 -> 0x8100dcf4: the entry is only reserved, with the address as its launch string. The Shell
+        // hears about it through event 6 and starts the application that belongs to the address.
+        ptr(r[2],8);std::string address;auto& k=*kernel_objects;
+        if(r[1]&&!copy_application_name(*this,r[1],address,2083))result=0x8002710bu;
+        else{
+            const auto free=std::find(k.applications.begin(),k.applications.end(),std::nullopt);
+            if(free==k.applications.end())fault(r[15],im.nid,"AppMgr launch without a free application entry is not audited");
+            const uint32_t id=(k.application_generation<<16)|uint32_t((free-k.applications.begin()+1)*2);
+            k.application_generation=(k.application_generation+1)&0x7fff;
+            KernelObjects::Application pending{id,0x301,int(id),"",{}};
+            pending.parameters.emplace_back(address.substr(0,0x400));
+            pending.launch_flags=r[0]|0x100000u;pending.application_class=0;
+            *free=std::move(pending);
+            publish_shell_event(*this,{6,id,id});
+            result=id;
+        }
+    }
+    else if((n=="_sceAppMgrPeekLaunchParamForShell"&&im.nid==0x8cc3dc46u)||(n=="sceAppMgrLaunchAppCancel"&&im.nid==0x5369bc0au)){
+        // AppMgr 3.74 0x81035b54 -> 0x81011e38 and 0x810324ac -> 0x8100df0c: the launch string of an entry not started yet,
+        // or the end of that entry.
+        const bool peek=im.nid==0x8cc3dc46u;auto& k=*kernel_objects;if(peek)ptr(r[2],8);
+        const auto entry=std::find_if(k.applications.begin(),k.applications.end(),[&](const auto& app){return app&&app->id==r[0];});
+        std::string address;
+        if(!registered_shell(k,int(process_id(*this,c))))result=0x8080201fu;
+        else if(peek&&!r[1])result=0x80802016u;
+        else if(entry==k.applications.end())result=0x80802012u;
+        else if(((*entry)->type&0xff0)!=0x300)result=0x80802013u;
+        else{
+            result=0;
+            if(!peek)entry->reset();
+            else if((*entry)->parameters.empty())fault(r[15],im.nid,"reserved application without a launch string is not audited");
+            else address=(*entry)->parameters.front();
+        }
+        // The copy to the caller is made after an error too.
+        if(peek&&r[1]){address.resize(std::min<size_t>(address.size()+1,0x400));std::memcpy(ptr(r[1],uint32_t(address.size()),true),address.data(),address.size());}
+    }
+    else if(n=="_sceAppMgrLaunchAppByName2ndStage"&&im.nid==0xdedd2aedu){
+        // AppMgr 3.74 0x81035a18 -> 0x8100d08c starts the reserved entry, as Path4 starts a new one.
+        std::string path;copy_application_name(*this,r[1],path,0x124);
+        fault(r[15],im.nid,(kernel_objects->prepared_images.contains(path)?"AppMgr start of a reserved application is not audited: "+path:
+            "AppMgr requires the prepared image of "+path+", which was opened through an address").c_str());
     }
     else if(n=="sceAVConfigDisplayOn"){
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
@@ -7999,7 +8261,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             // 0x81011602 adds the suspend and resume events for launches with +0x13c bit 1, which Path4 leaves clear.
             if(app.pending_events[3])fault(r[15],im.nid,"the event 0x20000001 in an application state is not audited");
             std::erase_if(app.parameters,[](const auto& text){return text.empty();});
-            state[0]=app.pending_events[2]!=0;state[1]=uint32_t(app.parameters.size());state[2]=k.impose_input!=0;
+            state[0]=app.pending_events[2]!=0;state[1]=uint32_t(app.parameters.size());state[2]=k.impose_input||k.power_save_mode;
         }else result=0x80802012u;
         if(r[0])std::memcpy(ptr(r[0],128,true),state.data(),128);
     }
@@ -8694,6 +8956,39 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         if(!k.bt_boot_configuration)fault(r[15],im.nid,"Bluetooth configuration requires the console boot settings");
         result=*k.bt_boot_configuration;
     }
+    else if(im.library==0x9785db68u&&im.nid==0x26bac23du){
+        // sceBtReadEvent(events, count), SceBt 3.74 0x81002314: the calling thread's own events, oldest first.
+        auto& slots=kernel_objects->bt_listeners;
+        const auto slot=std::find_if(slots.begin(),slots.end(),[&](const auto& s){return s&&s->thread==current;});
+        result=0;
+        if(slot==slots.end())result=0x802f0c03u;
+        else if((*slot)->lost){(*slot)->lost=false;result=0x802f0c04u;}
+        else for(auto& events=(*slot)->events;!events.empty()&&result!=r[1];result++){
+            std::memcpy(ptr(r[0]+result*16,16,true),events.front().data(),16);events.pop_front();
+        }
+    }
+    else if(im.library==0x9785db68u&&im.nid==0x9b1f2964u){
+        // sceBtSetConfiguration, SceBt 3.74 0x81000f74: off, on, end of flight mode, flight mode. Bit 7 remembers a radio that
+        // flight mode switched off. No device is paired, so nothing else changes.
+        auto& k=*kernel_objects;
+        if(!k.bt_boot_configuration)fault(r[15],im.nid,"Bluetooth configuration requires the console boot settings");
+        uint32_t mode=*k.bt_boot_configuration;result=0;
+        if(r[0]==0)mode=(mode&1u?mode&~0x80u:mode)&~1u;
+        else if(r[0]==1)mode=(mode&1u?mode:mode&~0x80u)|1u;
+        else if(r[0]==2)mode=((mode&0x82u)==0x82u?(mode&~0x80u)|1u:mode)&~2u;
+        else if(r[0]==3)mode=((mode&3u)==1u?(mode&~1u)|0x80u:mode)|2u;
+        else result=0x802f1502u;
+        // 0x81002a94: bit 3 is the powered chip. The original also reports the change while it lasts (bits 4 and 5).
+        const uint32_t before=mode&8u;mode=(mode&~8u)|(mode&1u?8u:0u);
+        k.bt_boot_configuration=uint8_t(mode);
+        if((mode&8u)!=before)raise_bt_event(*this,21,mode);
+        // The start reads bit 7 back from bt_config (0x810146da). A session can end at any moment, so it is stored at once.
+        const auto saved=k.registry.find("/CONFIG/BT/bt_config");
+        if(const uint32_t value=mode>>7&1u;saved!=k.registry.end()&&(saved->second&1u)!=value){
+            saved->second=(saved->second&~1u)|value;
+            if(k.registry_store)persist_registry_value(*k.registry_store,saved->first,uint32_t(saved->second));
+        }
+    }
     else if(im.library==0x9785db68u&&(im.nid==0xa23fb154u||im.nid==0x605ef71fu)){
         // SceBt 3.74 0x8100209c/0x810021b0 in guest thread context. These are thread
         // slots (stride 0x130), not a set of callback UIDs. No Bluetooth traffic yet.
@@ -8822,12 +9117,12 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         if(!threads.contains(current))fault(r[15],im.nid,"power tick requires a calling thread");
         auto& process=kernel_objects->processes.at(int(process_id(*this,c)));poll();
         // ScePower 3.74 0x81005d6c..0x81005ede. No callback links.
-        // The handheld panel starts enabled (0x8100636e), allowing slots
-        // 1 and 2 through 0x81006440. Zero visits all eight slots.
+        // Slots 1 and 2 belong to the panel and rest while it is off
+        // (0x81006440). Zero visits all eight slots.
         const uint32_t mask=r[0]?r[0]:0xffu;
         auto& slots=kernel_objects->pending_idle_activity;
         for(size_t i=0;i<slots.size();++i)
-            if((mask&(1u<<i))&&!slots[i])slots[i]=microseconds;
+            if((mask&(1u<<i))&&!slots[i]&&!(kernel_objects->panel==KernelObjects::Panel::off&&idle_panel_slot(i)))slots[i]=microseconds;
         if((mask&1)&&!process.pending_power_activity)process.pending_power_activity=microseconds;
         ++kernel_objects->power_ticks;
     }
@@ -9335,6 +9630,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xa604764au&&im.name=="_sceIoLseek")||
                (im.nid==0xe6c53567u&&im.name=="_sceIoGetstatByFd")||
                (im.nid==0x1d2988f1u&&im.name=="_sceIoIoctl")||
+               // Settings asks for the free space of its partitions, checked against the caller's own access level.
+               (im.nid==0x515ac017u&&im.name=="_sceIoDevctl")||
                (im.nid==0x34efd876u&&im.name=="sceIoWrite")||
                (im.nid==0x9654094bu&&im.name=="_sceIoPwrite")||
                (im.nid==0x49252b9bu&&im.name=="sceIoLseek32")||
@@ -9348,6 +9645,12 @@ static bool private_child_service(const Import& im){
                (im.nid==0x8713d662u&&im.name=="_sceIoDread")||
                (im.nid==0x422a221au&&im.name=="sceIoDclose")||
                (im.nid==0xc70b8886u&&im.name=="sceIoClose");
+    // SceError keeps one history for the console and copies through the caller's own buffers.
+    if(im.library==0x5cd2cad1u)
+        return im.nid==0xf16df981u|| // _sceErrorHistoryGetError
+               im.nid==0x6fbe4bdcu|| // _sceErrorHistoryUpdateSequenceInfo
+               im.nid==0xc88f479eu|| // _sceErrorHistoryClearError
+               im.nid==0x85747003u;  // _sceErrorGetExternalString
     // D36 resolves descriptors against the caller's process node and
     // keeps the loopback interface in the console's SceNetPs instance.
     if(im.library==0x7b13bcf7u)return im.nid==0x5ab126a7u&&im.name=="_sceSblGcAuthMgrAdhocBB224Init";
@@ -9382,7 +9685,11 @@ static bool private_child_service(const Import& im){
                (im.nid==0xc456212du&&im.name=="sceSblQafMgrIsAllowLimitedDebugMenuDisplay")||
                (im.nid==0xa156bbd2u&&im.name=="sceSblQafMgrIsAllowMinimumDebugMenuDisplay")||
                (im.nid==0xb5621615u&&im.name=="sceSblQafMgrIsAllowNonQAPup")||
-               (im.nid==0xf45aa706u&&im.name=="sceSblQafMgrIsAllowRemoteSysmoduleLoad"); // ss_mgr 0x810007e4: a QA flag
+               (im.nid==0xf45aa706u&&im.name=="sceSblQafMgrIsAllowRemoteSysmoduleLoad")|| // ss_mgr 0x810007e4: a QA flag
+               (im.nid==0xa9ebcbacu&&im.name=="sceSblQafMgrIsAllowNpTest");
+    // The radio belongs to the console; its two listeners are callbacks of the calling thread.
+    if(im.library==0x22821ea3u)
+        return im.nid==0x70af9bd6u||im.nid==0xdbe8aef2u||im.nid==0x826dc04fu||im.nid==0xaa2e46f6u;
     // The console clock, its time zone and network offsets are shared; results go to the active mapping.
     if(im.library==0x3503487eu)
         return (im.nid==0x247ee33bu&&im.name=="_sceRtcGetCurrentTick")||
@@ -9401,6 +9708,7 @@ static bool private_child_service(const Import& im){
         return (im.nid==0xb4c5ef9eu&&im.name=="_sceKernelLoadModule")||
                (im.nid==0xf5798c7cu&&im.name=="sceKernelGetModuleIdByAddr")||
                (im.nid==0x36585dafu&&im.name=="sceKernelGetModuleInfo")||
+               (im.nid==0x5182e212u&&im.name=="sceKernelGetSystemSwVersion")||
                (im.nid==0x60647592u&&im.name=="_sceKernelLoadStartModule")||
                (im.nid==0x72cd301fu&&im.name=="_sceKernelStartModule")||
                (im.nid==0x086867a8u&&im.name=="_sceKernelStopModule")||
@@ -9537,6 +9845,7 @@ static bool private_child_service(const Import& im){
         return (im.nid==0x3ce187b6u&&im.name=="scePowerSetConfigurationMode")|| // the caller's own clock requests
                (im.nid==0x04b7766eu&&im.name=="scePowerRegisterCallback")||
                (im.nid==0xdfa8baf8u&&im.name=="scePowerUnregisterCallback")||
+               (im.nid==0xdb62c9cfu&&im.name=="scePowerCancelRequest")||
                (im.nid==0x1b04a1d6u&&im.name=="scePowerGetGpuClockFrequency");
     // Device subscriptions translate the requesting thread or callback
     // back to the registering PID. Only its thread can dispatch a hint.
@@ -9548,7 +9857,12 @@ static bool private_child_service(const Import& im){
                (im.nid==0x34bdfaceu&&im.name=="sceHidKeyboardEnumerate");
     if(im.library==0x9785db68u)
         return (im.nid==0xa23fb154u&&im.name=="sceBtRegisterCallback")||
-               (im.nid==0x605ef71fu&&im.name=="sceBtUnregisterCallback");
+               (im.nid==0x605ef71fu&&im.name=="sceBtUnregisterCallback")||
+               (im.nid==0x9d619f35u&&im.name=="sceBtGetConfiguration")||
+               (im.nid==0x26bac23du&&im.name=="sceBtReadEvent")||
+               (im.nid==0x9b1f2964u&&im.name=="sceBtSetConfiguration");
+    // The console's single audio and video configuration.
+    if(im.library==0x79e0f03fu)return im.nid==0x1dd86805u&&im.name=="sceAVConfigHdmiGetMonitorInfo";
     // Ordinary handheld input. Touch rings belong to the current PID.
     if(im.library==0xd197e3c7u)
         return (im.nid==0xa497b150u&&im.name=="sceCtrlSetSamplingMode")||
@@ -9606,6 +9920,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x2abc41dfu&&im.name=="_sceKernelUnlockLwMutex")||
                (im.nid==0x4b675d05u&&im.name=="sceKernelDelayThread")||
                (im.nid==0xcbe235c7u&&im.name=="sceKernelOpenSema")||
+               (im.nid==0xbc19f8a1u&&im.name=="sceKernelOpenEventFlag")||
                (im.nid==0x9dcb4b7au&&im.name=="sceKernelGetProcessId")||
                (im.nid==0x9c187fadu&&im.name=="_sceKernelCreateSimpleEvent")||
                (im.nid==0x324218cdu&&im.name=="sceKernelSetEvent")||
@@ -9696,11 +10011,11 @@ bool Machine::service_call(Cpu& c){
         for(unsigned k=0;k<2;k++)if(!io_path[k].empty()){
             path_service=true;VfsPath target;
             const bool audited=io_terminated[k]&&(io_path[k].starts_with("vs0:")||io_path[k].starts_with("sa0:")||io_path[k].starts_with("pd0:")||
-                (!parse_vfs_path(io_path[k],target)&&(target.device=="ur0"||target.device=="ux0")));
+                (!parse_vfs_path(io_path[k],target)&&(target.device=="ur0"||target.device=="ux0"||target.device=="ud0")));
             if(!audited)fault(r[15],r[k],("unverified child file path: "+io_path[k]).c_str());
         }
         const int fd=int(r[0]);
-        if(!path_service&&n!="sceIoSetThreadDefaultPriorityForSystem"&&!kernel_objects->asset_handles.contains(fd)&&
+        if(!path_service&&n!="sceIoSetThreadDefaultPriorityForSystem"&&n!="_sceIoDevctl"&&!kernel_objects->asset_handles.contains(fd)&&
            !kernel_objects->writable_handles.contains(fd)&&!kernel_objects->directory_handles.contains(fd)&&
            // The process's own standard streams take writes only.
            !(n=="sceIoWrite"&&static_cast<Host*>(host)->tty[kernel_objects->memory_process].files.contains(fd)))
@@ -9983,12 +10298,81 @@ static void finish_module_starts(Machine& machine){
 // with a 200 us minimum (0x8101a29e).
 // ScePower 3.74 0x81000380: every registered callback receives the status, the events it has not
 // consumed and the new one, inside the global enable mask and its caller class mask.
-static void notify_power(Machine& m,uint32_t event){
+static void notify_power(Machine& m,uint32_t event,uint32_t clear=0,uint32_t set=0){
     auto& k=*m.kernel_objects;
+    if(k.power_state)k.power_state->transition=(k.power_state->transition&~clear)|set;
     for(auto& [uid,callback]:k.callbacks)if(callback.power_mask){
-        callback.power_pending=(callback.notify_count?callback.power_pending:0)|event;
+        callback.power_pending=(callback.notify_count?callback.power_pending&~clear:0)|event;
         notify_callback(m,callback,((k.power_state?k.power_state->status():0)|callback.power_pending)&k.power_callback_enable&callback.power_mask);
     }
+}
+static bool idle_panel_slot(size_t slot){return slot==1||slot==2;}
+static void mark_activity(Machine& m){
+    auto& k=*m.kernel_objects;
+    for(size_t i=0;i<k.pending_idle_activity.size();i++)
+        if(!k.pending_idle_activity[i]&&!(k.panel==KernelObjects::Panel::off&&idle_panel_slot(i)))k.pending_idle_activity[i]=m.microseconds;
+    ++k.power_ticks;
+}
+// ScePower 3.74 0x8100644c.
+static void switch_panel(Machine& m,bool on){
+    using Panel=KernelObjects::Panel;using Power=KernelObjects::PowerState;
+    auto& k=*m.kernel_objects;
+    if((k.panel!=Panel::off)==on)return;
+    if(on){
+        k.panel=Panel::on;
+        notify_power(m,Power::display_on,Power::display_off);
+        mark_activity(m);
+        return;
+    }
+    k.panel=Panel::off;
+    k.front_contact.reset();
+    for(const size_t slot:{1,2}){k.idle_expired[slot]=true;k.pending_idle_activity[slot].reset();}
+    notify_power(m,0,Power::display_on,Power::display_off);
+}
+// The worker 0x81001120 with 0x202. It announces the sleep, then waits in steps of 10 ms until every callback has taken the
+// announcement (0x81000bec) and stops the console. The wake-up runs the same way back.
+static void advance_sleep(Machine& m){
+    using Sleep=KernelObjects::Sleep;using Power=KernelObjects::PowerState;
+    auto& k=*m.kernel_objects;
+    if(k.sleep==Sleep::entering&&m.microseconds>=k.sleep_step){
+        k.sleep_step=m.microseconds+10000;
+        for(const auto& [uid,callback]:k.callbacks)if((callback.power_mask&Power::suspending)&&callback.notify_count){
+            const auto thread=m.threads.find(callback.thread);
+            if(thread!=m.threads.end()&&thread->second.state!=Thread::exited&&!thread->second.suspended)return;
+        }
+        k.sleep=Sleep::asleep;k.power_button=false;
+        m.present();
+    }else if(k.sleep==Sleep::leaving&&m.microseconds>=k.sleep_step){
+        k.sleep=Sleep::awake;
+        notify_power(m,Power::resumed,Power::resuming);
+    }
+}
+static void fall_asleep(Machine& m){
+    auto& k=*m.kernel_objects;
+    k.sleep=KernelObjects::Sleep::entering;k.sleep_step=m.microseconds+10000;
+    notify_power(m,0,0,KernelObjects::PowerState::suspending);
+}
+// Returns whether the console still sleeps.
+// shortcut: an RTC alarm due meanwhile does not wake the console. It goes off once the user does.
+bool keep_asleep(Machine& m){
+    using Sleep=KernelObjects::Sleep;using Power=KernelObjects::PowerState;
+    auto& k=*m.kernel_objects;
+    if(k.sleep!=Sleep::asleep)return false;
+    const bool ps=(m.buttons&0x10000u)&&!(k.ps_button.sample&0x10000u);
+    if(!(m.buttons&0x10000u))k.ps_button={};
+    if(!ps&&!std::exchange(k.power_button,false))return true;
+    // The low seven bits of the factor give the reason. The Shell treats 0 like a wake-up by the user.
+    k.wakeup_factor=0;
+    k.sleep=Sleep::leaving;
+    // inferred, not hardware-verified: the drivers' own resume work, which separates both notifications, is not modeled.
+    k.sleep_step=m.microseconds+100000;
+    if(ps)k.ps_button.waking=true;
+    notify_power(m,0,Power::suspending,Power::resuming);
+    switch_panel(m,true);
+    mark_activity(m);
+    // Event 0x40000, AppMgr 0x81000b42: the running application receives 0x10000003.
+    for(auto& app:k.applications)if(app&&app->pid==k.foreground[2]&&app->main_started&&!app->suspended)app->pending_events[2]=1;
+    return false;
 }
 static void sample_ps_button(Machine& m){
     using Ps=KernelObjects::PsButton;
@@ -9998,16 +10382,25 @@ static void sample_ps_button(Machine& m){
     if(sample!=button.sample){
         // 0x81000d30 updates the START mask on every PS change, before the thread runs.
         if((sample^button.sample)&ps)button.start_hidden=sample==ps;
+        if(sample&~button.sample&ps){
+            button.waking|=m.kernel_objects->panel==KernelObjects::Panel::off;
+            if(button.waking)switch_panel(m,true);
+        }
         button.sample=sample;
+        const bool waking=button.waking;
+        if(!(sample&ps))button.waking=false;
         if(button.state==Ps::latched&&sample)return;
         if(sample==(ps|start)){button.state=Ps::latched;notify_power(m,0x04000000);}
-        else if(button.state==Ps::timing){button.state=Ps::armed;if(!(sample&ps))notify_power(m,0x20000000);}
+        else if(button.state==Ps::timing){button.state=Ps::armed;if(!(sample&ps)&&!waking)notify_power(m,0x20000000);}
         else if(sample&ps){button.state=Ps::timing;button.deadline=m.microseconds+KernelObjects::ps_push_time;}
         else button.state=Ps::armed;
     }else if(button.state==Ps::timing&&m.microseconds>=button.deadline){button.state=Ps::latched;notify_power(m,0x10000000);}
 }
 void expire_timers(Machine& machine){
     auto& kernel=*machine.kernel_objects;
+    // 0x81001d08: a dark panel takes the power button for itself.
+    if(std::exchange(kernel.power_button,false))switch_panel(machine,true);
+    advance_sleep(machine);
     sample_ps_button(machine);
     // The control sampler (Ctrl 3.74 0x8100246c) and the touch driver (0x81001842) call ksceKernelPowerTick(0) for keys inside
     // the idle-cancel masks, for a stick beyond its distance (0x810024b4) and for a front contact.
@@ -10017,10 +10410,8 @@ void expire_timers(Machine& machine){
         kernel.idle_keys=machine.buttons;
         const uint32_t distance=kernel.idle_cancel_threshold[pair/2];
         const bool tilted=std::ranges::any_of(kernel.sticks,[&](int value){value=std::abs(value-128);return uint32_t(value==127?128:value)>distance;});
-        if((keys&0x743fffffu)||tilted||kernel.front_contact){
-            for(auto& slot:kernel.pending_idle_activity)if(!slot)slot=machine.microseconds;
-            ++kernel.power_ticks;
-        }
+        // 0x8100644c takes the buttons 0x400ffff out of that mask while the panel is off.
+        if((keys&(kernel.panel==KernelObjects::Panel::off?0x703f0000u:0x743fffffu))||tilted||kernel.front_contact)mark_activity(machine);
     }
     // ScePower 0x81000712..716 registers slots 1, 2 and 0. The worker
     // (0x81005ba6) consumes pending activity before testing elapsed time.
@@ -10029,11 +10420,27 @@ void expire_timers(Machine& machine){
         for(size_t i=0;i<kernel.idle_epoch.size();++i){
             auto& pending=kernel.pending_idle_activity[i];
             auto& epoch=kernel.idle_epoch[i];
-            if(pending){epoch=*pending;pending.reset();kernel.idle_expired[i]=false;continue;}
+            if(pending){
+                epoch=*pending;pending.reset();kernel.idle_expired[i]=false;
+                if(idle_panel_slot(i)&&kernel.panel==KernelObjects::Panel::dark){
+                    kernel.panel=KernelObjects::Panel::on;
+                    notify_power(machine,KernelObjects::PowerState::display_on,KernelObjects::PowerState::display_off);
+                }
+                continue;
+            }
             const uint64_t interval=kernel.idle_intervals?(*kernel.idle_intervals)[i]:0;
             if(!interval||kernel.idle_expired[i]||machine.microseconds<epoch||machine.microseconds-epoch<interval)continue;
-            if(i!=1)machine.fault(0,uint32_t(i),((i?"display off":"console suspend")+(" after "+std::to_string(interval/1000000))+" s without user activity is not implemented").c_str());
+            // The suspend request waits until no process holds a power lock.
+            if(!i&&(kernel.power_locks||kernel.sleep!=KernelObjects::Sleep::awake))continue;
             kernel.idle_expired[i]=true;
+            if(!i)fall_asleep(machine);
+            else if(i==2){
+                if(kernel.power_switch_mode&4u)switch_panel(machine,false);
+                else{
+                    kernel.panel=KernelObjects::Panel::dark;
+                    notify_power(machine,0,KernelObjects::PowerState::display_on,KernelObjects::PowerState::display_off);
+                }
+            }
         }
     }
     // The Syscon counter reaching its compare value raises the alarm; the RTC interrupt 0x81000020 notifies with 1.
@@ -10715,6 +11122,11 @@ static void run_native(Machine& machine,Thread& thread,unsigned budget){
 }
 static void run_ready(Machine& machine,unsigned budget){
     machine.poll();
+    if(keep_asleep(machine)){
+        machine.present();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        return;
+    }
     if(machine.kernel_objects->process_end)finish_process_end(machine);
     advance_process_transitions(machine);
     check_shell_watchdog(machine,machine.microseconds);
@@ -10840,7 +11252,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     write_frame(*this);
 }
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm","clock-change.txt"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>25)throw Fault("unexpected runtime arguments");
+    if(argc>26)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -10855,6 +11267,7 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
         if(ur0.volume.fat16())throw Fault("ur0 metadata does not describe an exFAT volume (D35)");
         m.kernel_objects->ur0=std::move(ur0);
     }
+    if(argc>25&&argv[25][0])load_error_table(*m.kernel_objects,std::filesystem::path(reinterpret_cast<const char8_t*>(argv[25])));
     if(argc>23&&argv[23][0]){
         if(!m.kernel_objects->media_empty||m.kernel_objects->media_empty->contains("mcd"))throw Fault("the memory card slot is declared empty (D13, D45)");
         auto ux0=WritableMount::open(argv[23],fold_ascii);

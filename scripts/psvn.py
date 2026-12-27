@@ -1273,7 +1273,8 @@ def sysmodule_table(data):
     for identifier,entry in [(i,0x81002488+8*i) for i in range(1,0x56)]+[(0x80000000|i,0x81002848+8*i) for i in range(1,0x2a)]:
         pointer,count,flags=word(entry),half(entry+4),half(entry+6)
         if not pointer and not count and flags==1:table[identifier]=dict(flags=flags,paths=[]);continue
-        if not pointer or not count or flags&0x3c:continue
+        # Flag 4 reserves the ID for system and non-game programs, which the runtime checks.
+        if not pointer or not count or flags&0x38:continue
         paths=[]
         for index in reversed(read(pointer,count)):
             record=0x81002048+8*index;record_flags=half(record+6)
@@ -1839,6 +1840,18 @@ def console_vs0(directory,inventory):
     return str(root)
 
 
+def console_error_table(inventory):
+    """The codes shown to the user: os0:kd/error_table.bin of the selected firmware."""
+    if not inventory:return ''
+    record=json.loads(inventory.read_bytes())
+    entry=next((f for f in record['files'] if f['path']=='os0/kd/error_table.bin'),None)
+    if not entry:return ''
+    path=(Path(record['source'])/entry['path']).resolve(strict=True)
+    if not path.is_relative_to((ROOT/'firmware').resolve()) or hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:
+        raise ContentError('error table does not belong to the selected firmware')
+    return str(path)
+
+
 def console_sa0(directory):
     root=directory.resolve(strict=True)
     if not root.is_relative_to((ROOT/'firmware').resolve()) or root.name!='sa0' or not root.is_dir():
@@ -2295,6 +2308,7 @@ def prepare(args,elf,info):
         command.append(args.application)
         command.append(console_card(args.memory_card,args.media,args.memory_card_sectors))
         command.append(args.renderer)
+        command.append(console_error_table(args.firmware_inventory))
         # Outside Windows a stop reaches the whole process group. The session closes itself; this waits to keep its state.
         previous=signal.signal(signal.SIGTERM,lambda *_:None)
         try:subprocess.run(command,cwd=folder,check=True)

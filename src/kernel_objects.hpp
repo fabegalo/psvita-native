@@ -204,6 +204,8 @@ struct KernelObjects {
     std::vector<int> vblank_callbacks;uint64_t vblank_delivered=0;
     // SceError 3.74 console-wide history format at 0x81002034, present when flag bit 0 is set.
     std::optional<uint32_t> error_history_format;
+    // SceError 3.74 0x81002040: ten records, newest first here. shortcut: vd0:history/data.bin is neither read nor written.
+    std::deque<std::array<uint8_t,432>> error_history;uint8_t error_history_id=1;
     // Syscon hardware-info bits 1, 7 and 4. D6 starts with a retail Wi-Fi PCH-1000, which has no internal memory card.
     bool wwan_present=false;
     bool idu_mode=false;
@@ -242,6 +244,7 @@ struct KernelObjects {
     std::set<int> orphaned_objects;
     uint32_t power_locks=0;
     uint32_t power_switch_mode=0;
+    uint32_t power_save_mode=0; // AppMgr 3.74 0x8104f05c
     // D29 virtual console power policy, shared by ScePower and Syscon services:
     // deterministic per model, not certified against physical hardware.
     // Physical transitions (charging, suspend, resume, low battery) are never generated.
@@ -259,8 +262,10 @@ struct KernelObjects {
         }
         // ScePower 3.74 0x8100024c: the status word starts empty and gains 0x100 when the
         // Syscon battery query returns 1 and 0x1000 with external power. Other bits change
-        // only on Syscon events (0x81000380/0x81000a60).
-        uint32_t status() const {return (battery_present?0x100u:0u)|(external_power?0x1000u:0u);}
+        // only on events (0x81000380/0x81000a60): the panel being off, the console going to sleep and waking.
+        static constexpr uint32_t suspending=0x10000,resuming=0x20000,resumed=0x40000,display_off=0x400000,display_on=0x800000;
+        uint32_t transition=0;
+        uint32_t status() const {return (battery_present?0x100u:0u)|(external_power?0x1000u:0u)|transition;}
     };
     std::optional<PowerState> power_state=PowerState::initial(model_info);
     // ScePower 3.74 module_start 0x810006e6 enables every callback bit;
@@ -268,7 +273,18 @@ struct KernelObjects {
     uint32_t power_callback_enable=0xffffffffu;
     // ScePower 3.74 button thread 0x81001c4c: it wakes on changes of PS, power and START. PS held for
     // `ps_push_time` (module start 0x810022ce) is a hold, an earlier release is a press.
-    struct PsButton {uint32_t sample=0;enum {armed,timing,latched} state=armed;uint64_t deadline=0;bool start_hidden=false;} ps_button;
+    // The press that turns the panel on again only counts if it is held (0x81001f48).
+    struct PsButton {uint32_t sample=0;enum {armed,timing,latched} state=armed;uint64_t deadline=0;bool start_hidden=false,waking=false;} ps_button;
+    // ScePower 3.74 0x8100644c: `off` also masks the controls and the touch panels. Without bit 2 of the power switch mode
+    // the idle panel only loses its brightness (`dark`), and any activity brings it back (0x810065ec, 0x8100667c).
+    enum class Panel {on,dark,off} panel=Panel::on;
+    // The whole console stops while it is asleep: no guest thread runs and its clock stands still.
+    enum class Sleep {awake,entering,asleep,leaving} sleep=Sleep::awake;
+    uint64_t sleep_step=0; // when `entering` or `leaving` may end
+    bool panel_lit()const{return panel==Panel::on&&sleep!=Sleep::asleep;}
+    // The host has no power button: any key or click on the dark window presses it. Keys held then stay hidden until released.
+    bool power_button=false;
+    uint32_t keys_before=0,keys_hidden=0;
     static constexpr uint64_t ps_push_time=1000000;
     std::optional<uint32_t> wakeup_factor;
     // ScePower 3.74 clears all eight slots before registering callbacks for
@@ -286,6 +302,19 @@ struct KernelObjects {
     uint32_t idle_keys=0;
     std::array<uint8_t,4> sticks{128,128,128,128}; // left x and y, right x and y
     uint64_t power_ticks=0;
+    // SceWlanBt 3.74: +0x6f0 bit 0 asks for Wi-Fi and bit 1 is flight mode, +0xb48 what flight mode switched off (2) or
+    // found off (1), +0x734 the same for a temporary stop, and the flags at 0x8100ff90 and 0x8100ff94.
+    // shortcut: the virtual radio follows a request at once and never finds a network.
+    struct Wlan {
+        uint32_t wanted=0,flight=0,stop=0;bool power_save=false,held=false;
+        struct Listener {int thread,callback;};std::array<std::optional<Listener>,2> listeners{};
+        // 0x8100981c. Bit 3 is the powered chip; no association sets bit 2, and nothing is ever in transition (bits 4 and 5).
+        uint32_t configuration()const{
+            const bool on=wanted&1u;
+            return wanted|(on?8u:0u)|(power_save?0x100u:0u)|(stop?0x200u:0u)|(stop==1?1u:0u)|(held?0x400u:0u);
+        }
+    };
+    std::optional<Wlan> wlan;
     struct RtcAlarm {uint64_t tick;uint32_t mode,syscon_counter;bool fired=false;}; // counter in half seconds
     std::optional<RtcAlarm> rtc_alarm;
     std::optional<uint32_t> rtc_callback;
@@ -323,7 +352,8 @@ struct KernelObjects {
         std::deque<std::string> parameters{};
         // Entry +0x1ba8: the information bar that a common dialog asks for (visibility, colour and transparency bytes).
         // Visibility 2, also its reset value, leaves the application's own choice at +0x1ba4 (option_30).
-        uint32_t dialog_infobar=2;};
+        uint32_t dialog_infobar=2;
+        uint32_t launch_flags=0;}; // entry +8
     // AppMgr 3.74 0x810127fc: a separate FIFO with four 64-byte notification requests.
     std::deque<std::array<uint32_t,16>> notification_requests;
     std::deque<std::array<uint32_t,16>> shell_events;
@@ -354,7 +384,8 @@ struct KernelObjects {
     std::array<std::optional<RunningApplication>,20> running_applications;
     std::optional<uint8_t> bt_boot_configuration;
     // SceBt 3.74 allocates one listener per registering thread, with eight slots per console.
-    struct BtListener {int process,thread,uid;uint32_t options,extra;};
+    // `options` and `extra` are the mask of wanted events. Sixteen 16-byte events wait; one more is lost and reported.
+    struct BtListener {int process,thread,uid;uint32_t options,extra;std::deque<std::array<uint32_t,4>> events{};bool lost=false;};
     std::array<std::optional<BtListener>,8> bt_listeners{};
     // SceUsbd host controller listener, independent of the MTP device controller.
     struct UsbListener {int callback,process;uint32_t flags;};
@@ -396,12 +427,19 @@ struct KernelObjects {
     std::array<std::optional<CtrlListener>,16> ctrl_listeners{};
     std::array<std::optional<CtrlListener>,16> bd_rmc_listeners{};
     // D17: AVConfig after the original boot callback phase 0x200, before any display-on request.
+    // SceError 3.74 0x8100035c: os0:kd/error_table.bin. `groups` name a range of facilities; a code's number is its place.
+    struct ErrorTable {
+        struct Group {uint16_t first,count;std::string name;};
+        std::vector<Group> groups;std::vector<uint32_t> codes;uint16_t numbered=0,first_number=0;
+    };
+    std::optional<ErrorTable> error_table;
     struct AvConfig {
         uint32_t mode,volume_limit;bool display_on=false;
         struct Sound {uint32_t main_volume,speaker_mute,avls;};
         int callback=0;
         uint32_t callback_mask=0;
         std::optional<Sound> sound{};
+        uint32_t brightness=0; // shortcut: kept for the Shell only, the host screen keeps its own brightness
     };
     std::optional<AvConfig> avconfig;
     // One console-owned shared GXM parameter allocation; `references` counts its creator and the processes that opened it.

@@ -257,6 +257,22 @@ class BundleChecks(unittest.TestCase):
                 dict(path='vs0/extra.db',size=6,sha256=hashlib.sha256(b'SQLite').hexdigest())])))
             self.assertEqual(psvn.console_vs0(root,inventory),str(root.resolve()))
 
+    def test_error_table_belongs_to_the_firmware(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(psvn,'ROOT',Path(tmp)):
+            table=Path(tmp)/'firmware/revision/os0/kd/error_table.bin'
+            table.parent.mkdir(parents=True);table.write_bytes(b'codes')
+            inventory=Path(tmp)/'inventory.json'
+            entry=dict(path='os0/kd/error_table.bin',size=5,sha256=hashlib.sha256(b'codes').hexdigest())
+            def write(files,source='firmware/revision'):inventory.write_text(json.dumps(dict(source=str(Path(tmp)/source),files=files)))
+            self.assertEqual(psvn.console_error_table(None),'')
+            write([]);self.assertEqual(psvn.console_error_table(inventory),'')
+            write([entry]);self.assertEqual(psvn.console_error_table(inventory),str(table.resolve()))
+            table.write_bytes(b'other')
+            with self.assertRaises(psvn.ContentError):psvn.console_error_table(inventory)
+            outside=Path(tmp)/'elsewhere/os0/kd/error_table.bin'
+            outside.parent.mkdir(parents=True);outside.write_bytes(b'codes');write([entry],'elsewhere')
+            with self.assertRaises(psvn.ContentError):psvn.console_error_table(inventory)
+
     def test_gxp_relative_ranges_and_uniform_move(self):
         words=[0xfa44070000000000,0x38801521c3080000,0xfb275000a0200000]
         valid=fixture(0x190004,2,4,8,words)
@@ -513,13 +529,15 @@ class BundleChecks(unittest.TestCase):
         put(0x81002900,'<4B',1,2,3,2)
         put(0x81002488+8*1,'<IHH',0x81002900,2,1)   # public 1: liba, libb
         put(0x81002488+8*2,'<IHH',0x81002902,1,1)   # public 2: libc (record flag bit 2)
-        put(0x81002488+8*3,'<IHH',0x81002901,1,0x5) # public 3: entry flag bit 2
+        put(0x81002488+8*3,'<IHH',0x81002901,1,0x5) # public 3: for system and non-game programs
         put(0x81002488+8*4,'<IHH',0,0,1)            # public 4: no module to load
+        put(0x81002488+8*6,'<IHH',0x81002903,1,8)   # public 6: an unsupported caller class
         put(0x81002848+8*8,'<IHH',0x81002903,1,0x42) # internal 8: libb
         header=bytearray(52+32);header[:7]=b'\x7fELF\x01\x01\x01';struct.pack_into('<IHHH',header,28,52,0,0,0);struct.pack_into('<H',header,44,1)
         struct.pack_into('<8I',header,52,1,len(header),0x81000000,0x81000000,len(image),len(image),5,0x10)
         table=psvn.sysmodule_table(bytes(header+image))
         self.assertEqual(table,{1:dict(flags=1,paths=['vs0:sys/external/libb.suprx','vs0:sys/external/liba.suprx']),
+                                3:dict(flags=5,paths=['vs0:sys/external/libb.suprx']),
                                 4:dict(flags=1,paths=[]),
                                 0x80000008:dict(flags=0x42,paths=['vs0:sys/external/libb.suprx'])})
         with self.assertRaisesRegex(psvn.ContentError,'not ELF32'):psvn.sysmodule_table(b'own')

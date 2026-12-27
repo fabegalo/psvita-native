@@ -13,7 +13,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void finish_frame_captures(Machine&);bool compose_panel(Machine&);void expire_timers(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_console_id(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void expire_audio_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);void finish_process_end(Machine&);void advance_process_transitions(Machine&);void load_application(Machine&,const std::filesystem::path&);}
+namespace psvn {void latch_overlays(Machine&);void finish_frame_captures(Machine&);bool compose_panel(Machine&);void expire_timers(Machine&);bool keep_asleep(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_console_id(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void expire_audio_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);void finish_process_end(Machine&);void advance_process_transitions(Machine&);void load_application(Machine&,const std::filesystem::path&);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_tls(Machine&,uint32_t,uint32_t,uint32_t);}
@@ -1102,6 +1102,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     cpu.r[0]=4;cpu.r[15]=0x3458;
                     check(machine.service(cpu)&&!cpu.r[0]&&machine.modules.at(4).references==3&&plugin.references==2&&
                           k.system_modules.at(4).references==2,"a second load retains only the public ID");
+                    {
+                        auto& process=machine.kernel_objects->processes.at(int(k.thread_process.at(machine.current)));const auto auth=process.auth_id;const auto capability=process.capability;
+                        machine.kernel_objects->system_modules.at(4).flags=4;process.capability.emplace();
+                        const auto load=[&](uint64_t id){process.auth_id=id;cpu.r[0]=4;cpu.r[15]=0x3458;machine.service(cpu);return cpu.r[0];};
+                        check(load(0x2100000000000001ull)==0xc05a1000u&&k.system_modules.at(4).references==2&&!load(0x2f00000000000002ull)&&
+                              k.system_modules.at(4).references==3,"a game program cannot load an ID reserved for system and non-game programs");
+                        machine.kernel_objects->system_modules.at(4).flags=1;machine.kernel_objects->system_modules.at(4).references=2;process.auth_id=auth;process.capability=capability;
+                    }
                     for(auto id:{0x80000008u,0xc0000008u}){
                         cpu.r[0]=id;cpu.r[15]=0x3458;
                         bool blocked=false;try{machine.service(cpu);}catch(const Fault&){blocked=true;}
@@ -2593,6 +2601,86 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(blocked&&slots[1]->uid==9,"a foreign Bluetooth callback cannot replace a registration");
     }
     {
+        Machine console(StartupContext::direct_entry);Cpu cpu;auto& k=*console.kernel_objects;
+        console.map(0x1000,4096,6);console.threads.try_emplace(1);
+        k.processes.at(1).auth_id=0x2800000000000001ull;
+        k.callbacks.emplace(100,KernelObjects::Callback{"radio",0x8001,0,1});
+        const auto call=[&](uint32_t library,uint32_t nid,const char* name,std::array<uint32_t,4> args){
+            console.imports.insert_or_assign(0x2000,Import{0x2000,library,nid,name});
+            for(unsigned i=0;i<4;i++)cpu.r[i]=args[i];
+            cpu.r[15]=0x2000;console.service(cpu);return cpu.r[0];};
+        const auto stops=[&](auto&& action){try{action();}catch(const Fault&){return true;}return false;};
+        const auto text=[&](uint32_t at,const char* value){std::memcpy(console.ptr(at,uint32_t(std::strlen(value)+1),true),value,std::strlen(value)+1);};
+
+        // Wi-Fi
+        const auto wlan=[&](uint32_t nid,uint32_t value=0){return call(0x22821ea3u,nid,"SceWlan",{value,0,0,0});};
+        constexpr uint32_t wlan_get=0x70af9bd6u,wlan_set=0xdbe8aef2u,wlan_listen=0xaa2e46f6u,wlan_forget=0x826dc04fu;
+        check(stops([&]{wlan(wlan_get);}),"Wi-Fi needs a console registry");
+        k.wlan.emplace().wanted=1;k.registry["/CONFIG/NET/wifi_config"]=0;
+        check(wlan(wlan_get)==9&&!wlan(wlan_listen,100)&&wlan(wlan_listen,100)==0x80418002u&&wlan(wlan_listen,5)==0x800200d2u,"one Wi-Fi listener per thread");
+        check(!wlan(wlan_set,3)&&wlan(wlan_get)==2&&k.registry["/CONFIG/NET/wifi_config"]==1&&k.callbacks.at(100).notify_count==1&&
+              k.callbacks.at(100).notify_argument==2,"flight mode switches Wi-Fi off, remembers it and tells the listener");
+        check(!wlan(wlan_set,2)&&wlan(wlan_get)==9&&!k.registry["/CONFIG/NET/wifi_config"],"the end of flight mode restores Wi-Fi");
+        check(!wlan(wlan_set,0)&&!wlan(wlan_set,3)&&!wlan(wlan_set,2)&&!wlan(wlan_get),"a radio that was off stays off");
+        check(!wlan(wlan_forget)&&!k.wlan->listeners[0]&&!wlan(wlan_forget),"a listener leaves only once");
+
+        // Bluetooth
+        const auto bt=[&](uint32_t nid,uint32_t a0=0,uint32_t a1=0,uint32_t a2=0,uint32_t a3=0){return call(0x9785db68u,nid,"SceBt",{a0,a1,a2,a3});};
+        constexpr uint32_t bt_set=0x9b1f2964u,bt_read=0x26bac23du;
+        k.bt_boot_configuration=9;k.registry["/CONFIG/BT/bt_config"]=0;
+        check(bt(bt_read,0x1000,16)==0x802f0c03u&&!bt(0xa23fb154u,100,0,1u<<21)&&!bt(bt_read,0x1000,16),"Bluetooth events belong to a registered thread");
+        k.callbacks.at(100).notify_count=0;
+        check(!bt(bt_set,3)&&*k.bt_boot_configuration==0x82&&k.registry["/CONFIG/BT/bt_config"]==1&&k.callbacks.at(100).notify_count==1&&
+              bt(bt_read,0x1000,16)==1&&console.read(0x1000,4)==21&&!bt(bt_read,0x1000,16),"flight mode switches Bluetooth off with one event");
+        check(!bt(bt_set,2)&&*k.bt_boot_configuration==9&&!k.registry["/CONFIG/BT/bt_config"]&&bt(bt_set,9)==0x802f1502u,"the end of flight mode restores Bluetooth");
+        for(unsigned i=0;i<9;i++){bt(bt_set,0);bt(bt_set,1);}
+        check(bt(bt_read,0x1000,1)==0x802f0c04u&&bt(bt_read,0x1000,1)==1&&bt(bt_read,0x1000,32)==15,"a lost Bluetooth event is reported once");
+
+        // Display and audio devices
+        const auto av=[&](uint32_t nid,uint32_t value){return call(0x79e0f03fu,nid,"SceAVConfig",{value,0,0,0});};
+        k.processes.at(1).capability.emplace();
+        check(av(0x6aba67f4u,0x1000)==0x80010058u&&av(0xe0c1b743u,1)==0x80010058u&&av(0x1dd86805u,0x1000)==0x80010058u,"display settings need a system program");
+        (*k.processes.at(1).capability)[0]=0x40;
+        check(!av(0x6aba67f4u,0x1000)&&console.read(0x1000,4)==0x10000&&av(0x6aba67f4u,0)==0x803a0102u,"full brightness is available");
+        check(av(0x1dd86805u,0x1000)==0x803a0109u&&av(0x1dd86805u,0)==0x803a0102u,"a handheld has no HDMI monitor");
+        check(!av(0x32a0cecfu,0x1000)&&console.read(0x1000,4)==0x100,"only the built-in speaker and microphone are connected");
+
+        // Error codes and their history
+        const auto code=[&](uint32_t value){call(0x5cd2cad1u,0x85747003u,"SceError",{0x1000,value,0,0});return console.string(0x1000);};
+        check(stops([&]{code(0x80410001u);}),"error codes need the firmware table");
+        auto& table=k.error_table.emplace();table.groups={{0x41,2,"NW"}};table.codes={0x80410001u,0x82000002u,0x80410003u};table.numbered=1;table.first_number=2026;
+        check(code(0x80410001u)=="NW-2026-0"&&code(0x82000002u)=="NS-2027-1"&&code(0x80410003u)=="*-80410003"&&code(0x80410009u)=="E-80410009","an error code shows its group, number and check digit");
+        const auto history=[&](uint32_t nid,uint32_t first,uint32_t second=0){return call(0x5cd2cad1u,nid,"SceErrorHistory",{first,second,0,0});};
+        constexpr uint32_t post=0x70f9d872u,get=0xf16df981u,sequence=0x6fbe4bdcu,forget=0xc88f479eu;
+        k.system_version=0x3740011;k.rtc_base_tick=1000;
+        const auto fail=[&](uint32_t value){std::memset(console.ptr(0x1200,0x180,true),0,0x180);console.write(0x1200+0x140,value,4);return history(post,0x1200);};
+        check(history(post,0)==0x80010016u&&!fail(0x80410001u)&&!fail(0x82000002u)&&!fail(0x80410001u)&&k.error_history.size()==2,"the same error of a title is kept once");
+        check(!history(get,0,0x1400)&&console.read(0x1402,1)==3&&console.string(0x1410)=="NW-2026-0"&&console.read(0x1400+0x178,4)==0x3740011&&
+              !history(get,1,0x1400)&&console.string(0x1410)=="NS-2027-1"&&!history(get,5,0x1400)&&!console.read(0x1402,1)&&
+              history(get,10,0x1400)==0x80010016u,"the error history starts at the newest record");
+        history(get,1,0x1400);console.write(0x1600,console.read(0x1402,1)|0x700u,4);console.write(0x1608,console.read(0x1408,4),4);console.write(0x160c,console.read(0x140c,4),4);
+        check(!history(sequence,0x1600)&&k.error_history[1][1]==7&&history(sequence,0x1600,1)==0x80010016u,"a record is found again by its number and time");
+        for(uint32_t i=0;i<12;i++)fail(0x80500000u+i);
+        check(k.error_history.size()==10&&!history(forget,0)&&k.error_history.empty()&&history(forget,1)==0x80010016u,"ten records are kept until they are cleared");
+
+        // An application opened through an address
+        k.shell_pid=1;k.applications[0]=KernelObjects::Application{0x1002,0x12,1,"shell",{}};
+        k.running_applications[0]=KernelObjects::RunningApplication{0x1002,1,"shell",1};
+        const auto app=[&](const char* name,uint32_t nid,uint32_t a0,uint32_t a1,uint32_t a2=0){return call(0x8af17416u,nid,name,{a0,a1,a2,0x1800});};
+        text(0x1700,"wbapp0:");std::memset(console.ptr(0x1800,64,true),0,64);
+        const uint32_t id=app("_sceAppMgrLaunchAppByUri",1,0x20000,0x1700,0x1800);
+        check(int32_t(id)>0&&!(id&1)&&k.applications[1]&&k.applications[1]->id==id&&!k.running_applications[1]&&!k.shell_events.empty()&&
+              k.shell_events.back()[0]==6&&k.shell_events.back()[1]==id,"an address only reserves an entry for the Shell");
+        constexpr uint32_t peek=0x8cc3dc46u,cancel=0x5369bc0au;
+        check(!app("_sceAppMgrPeekLaunchParamForShell",peek,id,0x1900,0x1800)&&console.string(0x1900)=="wbapp0:"&&
+              app("_sceAppMgrPeekLaunchParamForShell",peek,id,0,0x1800)==0x80802016u&&app("_sceAppMgrPeekLaunchParamForShell",peek,id+2,0x1900,0x1800)==0x80802012u&&
+              app("_sceAppMgrPeekLaunchParamForShell",peek,0x1002,0x1900,0x1800)==0x80802013u,"the Shell reads the address back");
+        check(!app("_sceAppMgrGetStatusByAppId",2,id,0x1a00)&&console.read(0x1a04,4)==0x120000&&console.read(0x1a30,4)==id&&console.read(0x1a44,4)==0x1002,"the reserved entry names its launcher");
+        text(0x1700,"vs0:app/TEST00001/eboot.bin");
+        check(stops([&]{app("_sceAppMgrLaunchAppByName2ndStage",0xdedd2aedu,id,0x1700);}),"an application without a prepared image stops by name");
+        check(!app("sceAppMgrLaunchAppCancel",cancel,id,0)&&!k.applications[1]&&app("sceAppMgrLaunchAppCancel",cancel,id,0)==0x80802012u,"the Shell can give the entry up");
+    }
+    {
         Machine mtp,other;Cpu cpu;auto& k=*mtp.kernel_objects;
         auto call=[&](Machine& console,uint32_t index,bool start=false){
             console.imports.insert_or_assign(0x2000,Import{0x2000,0x5efa4138u,start?0x1624280eu:0x352f61b9u,"SceMtpIf"});
@@ -2767,6 +2855,44 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             power.microseconds=9000000;expire_timers(power);
             check(cb.notify_count==2&&cb.notify_argument==0x30000100,"an event not yet consumed stays in the next argument");
             power.buttons=0;expire_timers(power);
+        }
+        {
+            using Panel=KernelObjects::Panel;using Sleep=KernelObjects::Sleep;
+            auto clear=[&]{cb.notify_count=0;cb.notify_argument=0;cb.power_pending=0;};
+            auto at=[&](uint64_t time,uint32_t buttons=0){clear();power.microseconds=time;power.buttons=buttons;expire_timers(power);
+                return cb.notify_count?cb.notify_argument&~0x100u:0u;};
+            auto request=[&](const char* name,uint32_t value=0){clear();power.imports.insert_or_assign(0x3f40,Import{0x3f40,1,1,name});
+                cpu.r[0]=value;cpu.r[15]=0x3f40;power.service(cpu);return cb.notify_count?cb.notify_argument&~0x100u:0u;};
+            power.threads.try_emplace(power.current);at(20000000);
+            check(request("scePowerRequestDisplayOff")==0x400000&&k.panel==Panel::off&&!k.panel_lit()&&!request("scePowerRequestDisplayOff"),"switching the panel off is reported once");
+            k.idle_intervals=std::array<uint64_t,3>{0,0,1000000};k.idle_epoch.fill(power.microseconds);for(auto& slot:k.pending_idle_activity)slot.reset();
+            check(!at(20100000,0x4000)&&k.panel==Panel::off,"ordinary buttons do nothing on a panel that is off");
+            check(at(20200000,0x10000)==0x800000&&k.panel==Panel::on&&!at(20300000),"the PS press that lights the panel is no other event");
+            request("scePowerRequestDisplayOff");
+            check(at(20400000,0x10000)==0x800000&&at(21400000,0x10000)==0x10000000&&!at(21500000),"held on, that press still opens the quick menu");
+            request("scePowerRequestDisplayOff");k.power_button=true;
+            check(at(21600000)==0x800000&&!k.power_button,"the power button lights the panel");
+            check(request("scePowerRequestDisplayOn")==0,"a lit panel is not reported again");
+            k.power_switch_mode=0;for(auto& slot:k.pending_idle_activity)slot.reset();k.idle_epoch.fill(power.microseconds);k.idle_expired={};
+            check(at(22600000)==0x400000&&k.panel==Panel::dark&&at(22700000,0x4000)==0x800000&&k.panel==Panel::on,"any button lights an idle dark panel");
+            at(22800000);at(23800000);
+            k.power_switch_mode=4;for(auto& slot:k.pending_idle_activity)slot=power.microseconds;
+            at(23900000);for(auto& slot:k.pending_idle_activity)slot.reset();
+            check(at(24900000)==0x400000&&k.panel==Panel::off,"bit 2 of the switch mode turns an idle panel off");
+            k.idle_intervals=std::array<uint64_t,3>{1000000,0,0};k.idle_expired={};k.idle_epoch.fill(25000000);k.power_locks=1;
+            check(!at(26000000)&&k.sleep==Sleep::awake,"a power lock keeps the console awake");
+            k.power_locks=0;
+            check(at(26000001)==0x410000&&k.sleep==Sleep::entering&&!keep_asleep(power),"sleep is announced first");
+            const auto pending=cb.notify_count;
+            power.microseconds=26010001;expire_timers(power);
+            check(pending==1&&k.sleep==Sleep::entering,"an announcement not taken yet delays the sleep");
+            clear();power.microseconds=26020001;expire_timers(power);
+            check(k.sleep==Sleep::asleep&&!k.panel_lit()&&keep_asleep(power),"the console sleeps once its callbacks know");
+            power.buttons=0x4000;check(keep_asleep(power),"a console button does not wake the console");
+            power.buttons=0x10000;clear();
+            check(!keep_asleep(power)&&k.sleep==Sleep::leaving&&k.panel==Panel::on&&k.wakeup_factor==0&&(cb.notify_argument&~0x100u)==0x820000,"the PS button wakes it and lights the panel");
+            check(at(26120001,0)==0x40000&&k.sleep==Sleep::awake,"the end of the wake-up is announced");
+            k.idle_intervals.reset();k.power_switch_mode=0;k.idle_expired={};for(auto& slot:k.pending_idle_activity)slot.reset();k.ps_button={};
         }
         k.callbacks.emplace(13,KernelObjects::Callback{"unprofiled",0x3001,0,power.current});
         k.power_state.reset();
@@ -4904,8 +5030,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               !app_call(impose,2)&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,0,-1,1}&&apps.input_owner()==1&&!app_call(app_mgr_state,0x1500)&&!ipc.read(0x1504,4)&&ipc.read(0x1514,4)==1&&
               app_call(impose,3)==0x80802002u&&apps.impose_mute&&!app_call(impose,0)&&apps.foreground==std::array<int32_t,7>{1,-1,-1,1,0,-1,0},"the impose states steer the foreground's touch and controls");
         check(!app_call(0xd16b91b5,5)&&apps.impose_input==5&&apps.foreground[4]==1&&!app_call(0xd16b91b5,0)&&!apps.impose_input,"the first impose service stores the raw word");
-        blocked=false;try{app_call(0xb0ecb9c2,1);}catch(const Fault&){blocked=true;}
-        check(!app_call(0xd9bcc50c,0)&&!app_call(0xb0ecb9c2,0)&&blocked,"power save mode 0 is the shell's initial mode and any other stops");
+        apps.back_render_port=0x1002;apps.running_applications[0]=KernelObjects::RunningApplication{0x1002,1,"shell",1};
+        check(!app_call(0xd9bcc50c,0)&&!app_call(0xb0ecb9c2,0)&&apps.foreground[1]==1&&!app_call(0xb0ecb9c2,1)&&apps.power_save_mode==1&&
+              apps.foreground[1]==-1&&!app_call(0xb0ecb9c2,0)&&apps.foreground[1]==1,"power save mode takes the back plane from its owner");
+        apps.back_render_port=-1;app_call(0xb0ecb9c2,0);
         {const auto auth=apps.processes.at(1).auth_id;apps.processes.at(1).auth_id=0x2800000000000002ull;
          check(app_call(0xb0ecb9c2,0)==0x8080201cu&&app_call(0xd9bcc50c,0)==0x8080201cu,"only the shell sets the power save mode");apps.processes.at(1).auth_id=auth;}
         apps.running_applications[1]=KernelObjects::RunningApplication{0x1003,2,"other",0};blocked=false;
@@ -6144,8 +6272,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(av_kernel.idle_epoch==std::array<uint64_t,3>{42,0,0}&&!av_kernel.pending_idle_activity[0],
           "worker consumes activity for the suspend slot alone");
     av_query.microseconds=599999999;expire_timers(av_query);
-    av_query.microseconds=600000000;blocked=false;try{expire_timers(av_query);}catch(const Fault&){blocked=true;}
-    check(blocked,"a display deadline must not fabricate a successful power callback");
+    av_query.microseconds=600000000;expire_timers(av_query);
+    check(av_kernel.sleep==KernelObjects::Sleep::awake,"the suspend interval counts from the last activity");
+    av_query.microseconds=600000042;expire_timers(av_query);
+    check(av_kernel.sleep==KernelObjects::Sleep::entering,"the suspend interval sends the console to sleep");
+    av_kernel.sleep=KernelObjects::Sleep::awake;av_kernel.panel=KernelObjects::Panel::on;av_kernel.idle_expired={};
     check(!av_call(auto_suspend,0)&&*av_kernel.idle_intervals==std::array<uint64_t,3>{},"zero disables all three intervals");
     {
         using Intervals=std::array<uint64_t,3>;const auto before=av_kernel.idle_epoch;
@@ -6158,8 +6289,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(av_kernel.idle_expired==std::array<bool,3>{false,true,false},"the panel dims first");
         for(auto& slot:av_kernel.pending_idle_activity)slot=av_query.microseconds;
         expire_timers(av_query);check(!av_kernel.idle_expired[1],"activity ends the dimming");
-        av_query.microseconds+=180000000;blocked=false;try{expire_timers(av_query);}catch(const Fault& e){blocked=std::string(e.what()).find("display off")!=std::string::npos;}
-        check(blocked,"turning the panel off stops");
+        av_query.microseconds+=180000000;expire_timers(av_query);
+        check(av_kernel.panel==KernelObjects::Panel::dark&&av_kernel.idle_expired[2],"without the power switch mode the idle panel only goes dark");
+        for(auto& slot:av_kernel.pending_idle_activity)slot=av_query.microseconds;
+        expire_timers(av_query);check(av_kernel.panel==KernelObjects::Panel::on,"activity lights a dark panel");
         check(!av_call(0x5023700f,60)&&*av_kernel.idle_intervals==Intervals{75000000,45000000,60000000}&&!av_call(0x5023700f,0)&&*av_kernel.idle_intervals==Intervals{},"one minute and never have their own intervals");
         av_query.microseconds=start;av_kernel.idle_epoch=before;for(auto& slot:av_kernel.pending_idle_activity)slot.reset();av_kernel.idle_expired={};
     }

@@ -430,14 +430,16 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         vkUpdateDescriptorSets(gpu,count,writes.data(),0,nullptr);
         return set;
     }
-    VkSampler sampler(bool linear,bool repeat_u,bool repeat_v,uint32_t levels,float bias){
-        const uint32_t key=uint32_t(linear)|uint32_t(repeat_u)<<1|uint32_t(repeat_v)<<2|levels<<3|uint32_t(int(bias*8)+64)<<8;
+    VkSampler sampler(bool linear,bool mixed,bool repeat_u,bool repeat_v,uint32_t levels,float bias){
+        const uint32_t key=uint32_t(linear)|uint32_t(repeat_u)<<1|uint32_t(repeat_v)<<2|levels<<3|uint32_t(int(bias*8)+64)<<8|uint32_t(mixed)<<16;
         auto& found=samplers[key];if(found)return found;
-        VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};info.magFilter=info.minFilter=linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
+        VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};info.minFilter=linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST;info.magFilter=linear!=mixed?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
         info.mipmapMode=levels>1?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
         info.addressModeU=repeat_u?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeV=repeat_v?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;info.mipLodBias=bias;info.maxLod=float(levels-1);
+        // The clamped level selects the filter: a quarter level still reads the only one.
+        if(mixed&&levels==1)info.maxLod=0.25f;
         check(vkCreateSampler(gpu,&info,nullptr,&found),"sampler creation");
         return found;
     }
@@ -468,7 +470,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         target.loadOp=depth?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.renderArea.extent={to.width,to.height};info.layerCount=1;
         if(depth)info.pDepthAttachment=info.pStencilAttachment=&target;else{info.colorAttachmentCount=1;info.pColorAttachments=&target;}
-        const std::array<uint64_t,3> image{fragment_textures,std::bit_cast<uint64_t>(from),std::bit_cast<uint64_t>(sampler(false,false,false,1,0))};
+        const std::array<uint64_t,3> image{fragment_textures,std::bit_cast<uint64_t>(from),std::bit_cast<uint64_t>(sampler(false,false,false,false,1,0))};
         const auto set=descriptor_set(zeros.buffer,{&image,1});
         vkCmdBeginRendering(commands(),&info);
         vkCmdBindPipeline(commands(),VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);bound=VK_NULL_HANDLE;
@@ -829,7 +831,7 @@ public:
             slot->image=make_image(formats[source.format],source.width,source.height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
                 (source.format==GpuTextureSource::r32f?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:0),VK_SAMPLE_COUNT_1_BIT,source.levels,source.faces,source.order);
             slot->bytes=size_t(source.width)*source.height*source.faces*bits[source.format]/8*4/3;texture_bytes+=slot->bytes;
-            slot->sampler=sampler(source.linear&&!source.red_only,source.repeat_u,source.repeat_v,source.levels,source.bias);
+            slot->sampler=sampler(source.linear&&!source.red_only,source.mixed&&!source.red_only,source.repeat_u,source.repeat_v,source.levels,source.bias);
         }
         slot->source=std::move(source);slot->last_use=scene_count;fill(m,*slot);
         slot->source.fill=nullptr;
@@ -899,7 +901,7 @@ public:
             if(!t)return decline(reason,"a program reads an undeclared texture unit");
             if((t->source.faces==6)!=bool(p->cubes>>unit&1))return decline(reason,"texture type");
             const bool gathered=p->gathers>>unit&1,sampled=!gathered||p->sampled_gathers>>unit&1;
-            if((t->source.red_only&&sampled)||(t->source.levels>1&&(gathered||p==vertex)))return decline(reason,"texture read form");
+            if((t->source.red_only&&sampled)||((t->source.levels>1||t->source.mixed)&&(gathered||p==vertex)))return decline(reason,"texture read form");
             images[image_count++]={(p==vertex?vertex_textures:fragment_textures)+unit,std::bit_cast<uint64_t>(t->image.view),std::bit_cast<uint64_t>(t->sampler)};
         }
         // Streams: attributes that interleave share one copy.

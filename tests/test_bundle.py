@@ -120,8 +120,8 @@ class BundleChecks(unittest.TestCase):
                 entries=[dict(path=relative,elf_sha256=digest(elf),original_sha256=digest(original)),
                          dict(path='vs0/system/provider.suprx',elf_sha256=digest(provider))]
                 inventory.write_text(json.dumps(dict(source=str(root),pup_sha256='ab'*32,modules=entries)))
-            def select(value=path,main='cd'*32,supplied=()):
-                return psvn.linked_firmware_image(inventory,value,dict(profile='PCH-1000',sha256=main),supplied)[0]
+            def select(value=path,main='cd'*32,supplied=(),offered=()):
+                return psvn.linked_firmware_image(inventory,value,dict(profile='PCH-1000',sha256=main),supplied,offered)[0]
             record()
             first=select()
             self.assertEqual(first['path'],path)
@@ -149,6 +149,13 @@ class BundleChecks(unittest.TestCase):
             self.assertEqual(supplied[0]['relocated_sha256'],first['dependencies'][0]['relocated_sha256'])
             self.assertEqual([d['firmware_path'] for d in supplied],['vs0:system/provider.suprx','vs0:system/loaded.suprx'])
             with self.assertRaisesRegex(psvn.ContentError,'missing from the firmware inventory'):select(supplied=['vs0:system/absent.suprx'])
+            # A module prepared for the main program also belongs to each program that names its path.
+            offered=['vs0:system/loaded.suprx'];self.assertEqual(select(offered=offered)['dependencies'],first['dependencies'])
+            name=b'\0vs0:system/loaded.suprx\0';elf.write_bytes(plain[:128+300]+name+plain[128+300+len(name):])
+            manifest['modules'][0]['elf_sha256']=digest(elf);inventory.write_text(json.dumps(manifest))
+            self.assertEqual([d['firmware_path'] for d in select(offered=offered)['dependencies']],['vs0:system/provider.suprx','vs0:system/loaded.suprx'])
+            self.assertEqual(len(select()['dependencies']),1)
+            elf.write_bytes(plain)
             loaded.unlink();inventory.write_bytes(original_manifest)
             self.assertIsNone(psvn.linked_application_sfo(inventory,first))
             sfo=original.parent/'sce_sys/param.sfo';sfo.parent.mkdir()
@@ -234,6 +241,38 @@ class BundleChecks(unittest.TestCase):
         with self.assertRaisesRegex(psvn.ContentError,'unknown linked preload'):ordered()
         with self.assertRaises(psvn.ContentError):
             psvn.image_symbols(image('-'),primary=False)
+
+    def test_firmware_modules_are_translated_once(self):
+        def program(digit,entries):
+            segment=dict(address=0x81000000,flags=5,offset=0,size=4,filesz=4)
+            root=dict(sha256=digit*64,entry=0x81000001,imports=[],exports=[],segments=[segment],tls=dict(size=0))
+            library=dict(root,sha256='e'*64,relocated_sha256='f'*64,shared=True,segments=[dict(segment,address=0x82000000)],
+                         firmware_path='vs0:sys/external/library.suprx',lifecycle='preload',
+                         aot_discovery=dict(entries=entries))
+            return [(b'ABCD',root),(b'EFGH',library)]
+        first,second=program('a',[0x82000001]),program('b',[0x82000001,0x82000003])
+        names=[psvn.image_symbols(modules,primary=primary)[1] for modules,primary in ((first,True),(second,False))]
+        self.assertEqual(names[0][1],names[1][1]);self.assertNotEqual(names[0][0],names[1][0])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);seen={}
+            def translate(command,check):
+                seen[command[4]]=Path(command[5]).read_text(encoding='utf-8').split();Path(command[3]).write_text('',encoding='utf-8')
+            programs=[]
+            for modules,symbols,name in zip((first,second),names,'ab'):
+                directory=folder/name;directory.mkdir()
+                for index in range(2):
+                    (directory/f'entries_{index}.txt').write_text('0x81000001\n',encoding='utf-8')
+                    (directory/f'relocations_{index}.txt').write_text('',encoding='utf-8')
+                programs.append((modules,directory,symbols))
+            with patch.object(psvn.subprocess,'run',translate):
+                self.assertEqual([psvn.translate_image(*program,'aot') for program in programs],[['native_81000000']]*2)
+                sources=psvn.translate_shared(programs,folder,'aot')
+            self.assertEqual(sources,['shared/ffffffffffffffff/native_82000000','shared/ffffffffffffffff/data'])
+            self.assertEqual(seen[names[0][1]],['0x82000001','0x82000003'])
+            self.assertIn('{69,70,71,72}',(folder/(sources[1]+'.cpp')).read_text(encoding='utf-8'))
+        for modules,symbols in zip((first,second),names):
+            code='\n'.join(psvn.process_loader(modules,{},[],None,{},{},'load',symbols))
+            self.assertIn(f'extern const uint8_t {psvn.shared_data(modules[1][1],0)}[];',code)
 
     def test_vs0_inventory(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(psvn,'ROOT',Path(tmp)):
@@ -476,6 +515,23 @@ class BundleChecks(unittest.TestCase):
             struct.pack_into('<I',dependency,52+24,0x08000007)
             with self.assertRaisesRegex(psvn.ContentError,'executable permissions'):psvn.inspect(dependency)
 
+    def test_firmware_module_keeps_its_address_in_every_program(self):
+        data,info=self.root(imports=(2,2))
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name).resolve();paths=[root/'vs0'/'a.suprx.elf',root/'vs0'/'b.suprx.elf',root/'own.elf']
+            paths[0].parent.mkdir()
+            for path,symbol in zip(paths,(1,2,3)):path.write_bytes(module(symbol,symbol))
+            (root/'inventory.json').write_text(json.dumps(dict(modules=[
+                dict(path='vs0/b.suprx'),dict(path='vs0/a.suprx'),dict(path='vs0/app/eboot.bin'),dict(path='vs0/absent.suprx')])),encoding='utf-8')
+            layout=psvn.firmware_layout(root)
+            self.assertEqual(layout,{paths[0]:0x82000000,paths[1]:0x82010000,None:0x82020000})
+            alone,bindings=psvn.bundle(data,info,[paths[1]],None,layout)
+            self.assertEqual(bindings,{0x1000:0x82010001})
+            both,_=psvn.bundle(data,info,[paths[2],paths[1],paths[0]],None,layout)
+            place=lambda modules:{Path(m['source']).name:(m['segments'][0]['address'],m.get('shared',False)) for _,m in modules[1:]}
+            self.assertEqual(place(alone),{'b.suprx.elf':(0x82010000,True)})
+            self.assertEqual(place(both),{'own.elf':(0x82020000,False),'b.suprx.elf':(0x82010000,True),'a.suprx.elf':(0x82000000,True)})
+
     def test_velf_rx_reservation_precedes_next_module(self):
         data,info=self.root(imports=(2,2))
         with tempfile.TemporaryDirectory() as name:
@@ -693,6 +749,10 @@ class BundleChecks(unittest.TestCase):
         internal=bytearray(code);struct.pack_into('<HHHH',internal,0x40,0x2212,0xbf00,0xf2c8,0x0200)
         self.assertEqual(psvn.requested_system_modules(bytes(internal),dict(info,imports=[load,dict(load,nid=0xc3c26339,address=stub+16)])),{1,4,0x80000012})
         self.assertEqual(psvn.requested_system_modules(bytes(internal),info),{1,4})
+        # A list on the stack for an internal loader: `movs r0,#0x19` and `str r0,[sp,#20]` before the call, not `movs r0,#3`.
+        listed=dict(info,imports=[dict(load,nid=0x2399bf45)]);plain,code=code,bytearray(0x110)
+        struct.pack_into('<HHHH',code,0,0x2019,0x9005,0x2003,0x68f0);branch(base+8,stub,False)
+        self.assertEqual(psvn.requested_system_modules(bytes(code),listed),{0x19});code=plain
         self.assertEqual(psvn.requested_dialogs(dict(imports=[dict(library=0xe537816c,nid=0x755ff270),dict(library=1,nid=0x1e7043bf)])),
                          ['vs0:sys/external/libcdlg_msg.suprx'])
         with tempfile.TemporaryDirectory() as folder:

@@ -208,8 +208,9 @@ continuation. Repeatable `prepare --entry [N:]<PC>` adds an exact address/mode t
 separate artifact variant, in the main process or in the Nth linked process
 (the `--firmware-process` images, then the `--linked-application` ones).
 Hand-written ARM code may have no EHABI row of its own. An explicit ARM entry there is
-followed as ARM up to the next indexed function. `--linked-module N:vs0:PATH` adds a
-module that the Nth process loads by system module ID or path. Discovery follows direct branches, supported PC-relative
+followed as ARM up to the next indexed function. The firmware closure of a process
+includes the modules it requests by constant system module ID and the `--module` images whose
+path it names; `--linked-module N:vs0:PATH` adds another one that the Nth process loads by path. Discovery follows direct branches, supported PC-relative
 tables/literals, reached relocation references and exact original function bindings
 across modules until entry sets converge. Reached pointer runs prepare initializer
 arrays and version-prefixed callback tables, including pointers across modules.
@@ -248,6 +249,18 @@ before the first unrelocated row. Other layouts of a library can
 still require explicit entry additions. The main image of a process also prepares every
 relocated data pointer to the exact start of one of its indexed functions, such as the
 callbacks of a game's script command table.
+An original firmware program (the Shell and the `--firmware-process` images) also
+prepares every function that its images index as Thumb code and every import stub. For
+Settings this replaced 2,198 of 2,205 explicit entries for 8% more translated code. A
+word-aligned even index start proves no ISA and still needs evidence or an explicit entry.
+Applications keep reachability alone.
+
+Every user module of a firmware has one address, assigned in path order from 0x82000000
+(203 modules of 3.74 take 62 MB). A module therefore relocates to the same bytes in each
+process that loads it, and is translated, compiled and stored once under `shared/`, with
+the union of the entries those processes need. Loaders map that one constant image as the
+initial content of the private pages of their own process. The programs themselves, the
+modules of a package and the libraries of a program that reaches 0x82000000 stay separate.
 Unreferenced public exports are not
 unconditionally translated. Coverage can require further offline preparation. CPU, memory,
 kernel, GPU and synchronization remain in the same shared runtime. No per-title
@@ -768,8 +781,10 @@ submission. With sync 1, a null descriptor disables that plane at the next
 vblank and preserves the last descriptor. Immediate flips stop.
 
 A single active plane supports mode 2, alpha 256, full-range RGB and optional
-inversion. Assigning an idle plane to a process leaves the visible plane
-unchanged. Full-range RGB is a compatibility choice pending panel calibration.
+inversion. A change of owner (0x810028f0) shows the last frame that the new owner set on
+the plane from the next vblank, or nothing. A frame for a plane of another owner only
+updates its process's record, which is also what AppMgr's capture reads. Full-range RGB
+is a compatibility choice pending panel calibration.
 With both planes active and merge configuration {2, 256}, the overlay covers the base.
 An all-zero overlay pixel, with which the Shell clears its plane to reveal the application,
 shows the base. Any other translucent pixel or another size stops. Other merge modes, additional color matrices and external output
@@ -1940,7 +1955,8 @@ Implementation:
     2 share the 0x800-byte pool and copy the caller's buffers in (0x8100c15a).
     After every lookup succeeds, buffers return in descriptor order. The
     complete descriptor list returns last (0x8100c064, 0x8100c028), even if
-    an output overlaps the list. Binary writes via SetKeyBin and SetKeys stop.
+    an output overlaps the list. SetKeys writes binary entries like strings, without
+    the NUL check (0x81004708). SetKeyBin stops.
 - **RAM-cached keys.** Record field 2 selects a cache kind (rec+0x15), and
   rec+0x12 bit 0x20 marks the copy valid.
   - String and binary keys get a slot in the 0x800-byte pool at 0x8101a690.
@@ -2528,12 +2544,14 @@ A started Path4 application ends by itself (`sceKernelExitProcess`) or through
   0x8100aa10). A caller in another process then resumes.
 
 - ScePower's exit and kill handlers return the pid's suspend locks (0x810025a4).
+- IoFileMgr's handlers (0x810002c4, 0x81000354) run before AppMgr's: every descriptor left
+  open gets the ordinary close (0x8100b080), and only then are the drives unmounted.
 - A published object that another process has open outlives its creator until the
   last close, because delete and close are the same kscePUIDClose (0x8102c2bc).
   Opening such an object by name again stops.
 
 Anything whose fate is not audited stops the run: a mutex held by a dead thread
-that another process uses, a thread another process waits for, open writable files, timers.
+that another process uses, a thread another process waits for, timers.
 
 Application switching. `sceAppMgrDeactivateApp` (AppMgr 0x8100e5e0) gives the
 input to the Shell at once. `sceAppMgrActivateApp` (0x8100e764) selects the
@@ -2578,9 +2596,11 @@ use the same deadline and write-back scheme:
 - Expiry writes 0, stores the pattern at expiry in the output (wake hook
   0x8100ef70) and returns 0x80028005, with no rescan.
 - Deletion reports the pattern at deletion (destructor 0x8100efc4) and the time
-  left.
-- A zero timeout stops: its immediate path keeps the single-waiter ownership,
-  and the boundary case depends on the sysroot version.
+  left. `_sceKernelCancelEventFlag` (core 0x8100fd04) sets the pattern, ends the waits
+  the same way with 0x80028007 and reports their number.
+- A deadline already reached when the wait would block (a zero timeout, or time spent in
+  a callback) follows the semaphore rule. It reports the pattern and, on a single-waiter
+  flag, leaves the thread as its owner until the thread ends (0x8101041e, 0x8100f584).
 
 CreateMsgPipe (core 0x81015d10) accepts user attributes within 0x98f
 (0x81015d52); other bits return 0x8002000e. The attributes live only in
@@ -2650,15 +2670,16 @@ The following stop because they are not modelled:
 How a service call is dispatched. `Machine::service_call` resolves bindings
 first, then the import at the PC, keeping its library and NID identity. It
 copies the D39 user paths and resolves them through FIOS once. It then offers
-the call to eight service groups, in the original branch order:
+the call to nine service groups, in the original branch order:
 1. modules;
 2. ThreadMgr objects;
 3. ThreadMgr scheduling;
 4. profile;
 5. network;
-6. AppMgr and RegMgr;
-7. libkernel and I/O;
-8. process and devices.
+6. application launches;
+7. AppMgr and RegMgr;
+8. libkernel and I/O;
+9. process and devices.
 
 Each group is a contiguous segment of the former single chain, moved verbatim.
 Branches that share an import name with extra conditions (`sceIoOpen`, for
@@ -2897,6 +2918,7 @@ longer screen-space derivative: exactly at the pixel for an iterated query, from
 quad's coordinate differences for one dependent read, or from the F32 level a program
 supplies (replaced LOD), the only form a vertex program may use on a chain. The level's
 precision is not hardware-verified. The texture's LOD bias counts eighths of a level (inferred).
+The same level selects between the magnification and the reduction filter when they differ.
 Minimum LOD, F16 coordinates or a bias with a replaced LOD, a chain without the mip filter,
 paletted or non-power-of-two chains and a second dependent mip read stop.
 Textures may be linear, strided or swizzled, and UBC1-3 blocks are decoded. Tiled F32M shadow

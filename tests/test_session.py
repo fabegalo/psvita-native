@@ -53,7 +53,7 @@ class SessionTests(unittest.TestCase):
         shell = session.profile()
         self.assertRegex(shell['firmware'], '^[0-9a-f]{64}$')
         self.assertEqual(len(shell['modules']), len(set(shell['modules'])))
-        self.assertLessEqual({int(n) for n in shell['entries']}, {0, 1, 2})
+        self.assertLessEqual({int(n) for n in shell['entries']}, set(range(len(shell['processes']) + 1)))
         for lines in shell['entries'].values():
             for pc in ' '.join(lines).split():
                 self.assertRegex(pc, '^[0-9a-f]{8}$')

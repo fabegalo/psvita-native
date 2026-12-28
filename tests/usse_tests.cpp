@@ -890,6 +890,24 @@ int main() {
             quad_level(1,0,0xff000000u);quad_level(4,0,0xff000080u);quad_level(8,0,0xff0000c0u);quad_level(0,4,0xff000080u);
             quad_level(4,8,0xff0000c0u);quad_level(2*std::sqrt(2.f),0,0xff000040u);
             check(stopped([&]{std::array<uint32_t,2> pa{},sa{};gxm.run_shader_primary(gxm.shaders[16].gxp,pa,sa,{});}),"a quad cannot outlive its draw");
+            // One level whose rows repeat: at v=0 POINT reads the black row 0, LINEAR half of the red row 3 too.
+            static uint32_t filters=0;
+            static bool dependent=false; // unit 1 at (u*0.25, v)
+            auto filtered=[](psvn::Machine& m){
+                mip_texture(m);m.write(0x1000+160,(m.read(0x1000+160,4)&~(15u<<17|7u<<3))|filters,4);
+                for(uint32_t x=0;x<32;x++)m.write(0x6800+4*(3*32+x),0xff0000ffu,4);
+                if(!dependent)return;
+                for(unsigned i=0;i<16;i+=4){m.write(0x1000+176+i,m.read(0x1000+160+i,4),4);m.write(0x1000+160+i,0,4);}
+                m.write(0x6000,0x3e800000,4);m.write(0x6004,0x3f800000,4);
+            };
+            down=0;
+            for(auto [bits,magnified,reduced]:{std::array<uint32_t,3>{1u<<10,0xff000000u,0xff000080u},{1u<<12,0xff000080u,0xff000000u}}){
+                filters=bits;
+                for(auto [u,color]:{std::pair{0.25f,magnified},{0.5f,magnified},{2.f,reduced}}){
+                    dependent=false;across=u;check_packed_draw(ramp,gxm.shaders[12],color,0,0,filtered);
+                    dependent=true;across=4*u;check_packed_draw(ramp,gxm.shaders[16],color,0,0,filtered);
+                }
+            }
             across=1;down=0;
             // A bias of eight eighths from 31 moves one level either way.
             check_packed_draw(ramp,gxm.shaders[12],0xff0000c0u,0,0,[](psvn::Machine& m){mip_texture(m);m.write(0x1000+160,m.read(0x1000+160,4)+(8u<<21),4);});

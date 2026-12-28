@@ -136,7 +136,9 @@ struct Texture {
     std::array<std::array<uint8_t,4>,256> colors{};
     std::vector<uint8_t> copy{};
     std::vector<Texture> mips{}; // levels 1 and up
-    double bias=0; // added to the level of a mip chain
+    double bias=0; // added to the level
+    bool mixed=false; // a magnified sample uses the filter that `linear` does not name
+    bool levelled() const {return mixed||!mips.empty();} // the level of a sample decides its result
     std::vector<Texture> faces{}; // a cube map's faces after the first
     // YUV420 in two planes: this texture is the luma, and one of half the size holds Cb and Cr. Rows of R, G and B
     // from Y, Cb, Cr and one.
@@ -283,15 +285,16 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     if(w0&0x7801c001u||w2&3||w3&0x0c000000u)stop("GXM texture gamma or unaudited control bits are not implemented");
     const uint32_t levels=(w0>>17)&15;
     // sceGxmTextureInitLinear encodes one level as 0, no mip chain as 15.
-    // LOD bias cannot change a single-level sample with a shared filter.
+    // LOD bias cannot change a single-level sample with a shared filter; otherwise it moves the change of filters.
     const uint32_t extra=strided||levels==15?0:levels;
     if(!strided&&w0&6)stop("GXM texture minimum LOD is not implemented");
     if(extra&&!(w0&0x200))stop("GXM texture mip chains without the mip filter are not implemented");
     const uint32_t mag=(w0>>12)&3,min=strided?mag:(w0>>10)&3;
-    if(min!=mag||min>1)stop("GXM texture filters other than one shared POINT or LINEAR are not implemented");
+    if(min>1||mag>1)stop("GXM texture filters other than POINT and LINEAR are not implemented");
+    if(min!=mag&&(cube||tiled))stop("GXM cube and tiled textures with two filters are not implemented");
     Texture t{swizzled?1u<<(w1>>16&15):(w1>>12&0xfff)+1,swizzled?1u<<(w1&15):(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1};
     // shortcut (inferred, not hardware-verified): the field counts eighths of a level from 31, its initial value.
-    if(extra)t.bias=(int(w0>>21&63)-31)/8.0;
+    t.mixed=min!=mag;if(extra||t.mixed)t.bias=(int(w0>>21&63)-31)/8.0;
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
     const uint32_t base=format&~0x7000u;
     const bool nibbles=base==0x94000000u,indexed=nibbles||base==0x95000000u,half_single=base==0x0b000000u,single=base==0||half_single;
@@ -418,7 +421,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
 // and the result are evaluated in double. The hardware filter's fixed-point weight
 // precision is not reproduced; the value is then rounded to the query's F16 or F32 store.
 // F16 texels are exact in double and filtered the same way (shortcut: not hardware-verified).
-std::array<double,4> sample_plane(const Texture& t,double u,double v){
+std::array<double,4> sample_plane(const Texture& t,double u,double v,bool linear){
     if(t.red_only)throw Fault("GXM one-component texture swizzle R is implemented for gathers only");
     auto wrap=[](int64_t i,uint32_t size,uint32_t mode){
         if(mode==2)return uint32_t(std::clamp<int64_t>(i,0,int64_t(size)-1));
@@ -431,7 +434,7 @@ std::array<double,4> sample_plane(const Texture& t,double u,double v){
     if(!(std::abs(x)<0x1p62&&std::abs(y)<0x1p62))throw Fault("GXM texture coordinate outside the supported range");
     auto floor=[](double value){const auto i=int64_t(value);return i-(double(i)>value);};
     std::array<double,4> out;
-    if(!t.linear){
+    if(!linear){
         const auto p=t.lanes(wrap(floor(x),t.width,t.u_mode),wrap(floor(y),t.height,t.v_mode));
         for(unsigned k=0;k<2;k++)(p[k]/scale).store(out.data()+2*k);
         return out;
@@ -452,11 +455,11 @@ std::array<double,4> sample_plane(const Texture& t,double u,double v){
         (((p00[k]*u0+p10[k]*u1)*v0+(p01[k]*u0+p11[k]*u1)*v1)/scale).store(out.data()+2*k);
     return out;
 }
-std::array<double,4> sample(const Texture& t,double u,double v){
+std::array<double,4> sample_level(const Texture& t,double u,double v,bool linear){
     if(!t.faces.empty())throw Fault("GXM cube map read with two coordinates is not implemented");
-    auto out=sample_plane(t,u,v);
+    auto out=sample_plane(t,u,v,linear);
     if(!t.chroma.empty()){
-        const double y=out[0];const auto c=sample_plane(t.chroma.front(),u,v);
+        const double y=out[0];const auto c=sample_plane(t.chroma.front(),u,v,linear);
         for(unsigned k=0;k<3;k++)out[k]=std::clamp(t.to_rgb[k][0]*y+t.to_rgb[k][1]*c[0]+t.to_rgb[k][2]*c[1]+t.to_rgb[k][3],0.0,1.0);
     }
     return out;
@@ -472,12 +475,15 @@ std::array<double,4> sample_cube(const Texture& t,const std::array<double,3>& at
     const bool negative=at[axis]<0;
     const double u=axis==0?(negative?at[2]:-at[2]):axis==1?at[0]:(negative?-at[0]:at[0]),v=axis==1?(negative?-at[2]:at[2]):-at[1];
     const unsigned face=2*axis+negative;
-    return sample_plane(face?t.faces[face-1]:t,(u/length+1)/2,(v/length+1)/2);
+    return sample_plane(face?t.faces[face-1]:t,(u/length+1)/2,(v/length+1)/2,t.linear);
 }
-// Trilinear: blends the two levels around the biased `lod`, clamped to the chain. A magnified sample uses the base level.
+std::array<double,4> sample(const Texture& t,double u,double v){return sample_level(t,u,v,t.linear);}
+// Trilinear: blends the two levels around the biased `lod`, clamped to the chain. A magnified sample uses the base level
+// and the magnification filter.
 std::array<double,4> sample(const Texture& t,double u,double v,double lod){
     lod+=t.bias;
-    if(t.mips.empty()||!(lod>0))return sample(t,u,v);
+    if(!(lod>0))return sample_level(t,u,v,t.linear!=t.mixed);
+    if(t.mips.empty())return sample(t,u,v);
     lod=std::min(lod,double(t.mips.size()));
     const auto lower=size_t(lod);const double weight=lod-double(lower);
     auto out=sample(lower?t.mips[lower-1]:t,u,v);
@@ -652,7 +658,7 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
         GpuTextureSource source;
         source.ranges=std::move(peek.ranges);if(palette)source.ranges.push_back(colors);
         source.width=t.width;source.height=t.height;source.levels=uint32_t(t.mips.size())+1;source.faces=uint32_t(t.faces.size())+1;
-        source.linear=t.linear;source.repeat_u=t.u_mode==0;source.repeat_v=t.v_mode==0;source.red_only=t.red_only;source.bias=float(t.bias);
+        source.linear=t.linear;source.mixed=t.mixed;source.repeat_u=t.u_mode==0;source.repeat_v=t.v_mode==0;source.red_only=t.red_only;source.bias=float(t.bias);
         const bool block=t.kind>=Texture::ubc1,word=t.kind==Texture::bytes&&t.texel_bytes==4,plain=t.mips.empty()&&t.faces.empty()&&!t.placed;
         const bool whole=word||(t.kind==Texture::halves&&t.texel_bytes==8)||(block&&gpu.compressed);
         if(t.kind==Texture::floats){source.format=GpuTextureSource::r32f;source.first=t.placed;source.pitch=(t.width+31)/32*128;}
@@ -824,7 +830,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if((units>>(4*unit))&2){
             if(on_gpu){gpu_draw.fragment_textures[unit]=gpu_texture(m,c,ctx+160+16*unit,ctx);continue;}
             samplers.units[unit]=texture(m,c,ctx+160+16*unit,ctx);
-            samplers.mips|=!samplers.units[unit]->mips.empty();
+            samplers.mips|=samplers.units[unit]->levelled();
         }
     for(uint32_t i=0,pa=0;i<inputs;i++){
         // Descriptor: attribute word, sampler resource, register sizes (bits 4-5 iterator,
@@ -1476,7 +1482,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 std::array<double,3> at{};
                 for(unsigned k=0;k<(query.cube?3u:2u);k++)at[k]=(l0*terms.corner[k][0]+l1*terms.corner[k][1]+l2*terms.corner[k][2])/q;
                 auto lod=[&]{
-                    if(query.texture.mips.empty())return 0.0;
+                    if(!query.texture.levelled())return 0.0;
                     auto length=[&](unsigned axis){
                         auto derivative=[&](unsigned k){return (terms.delta[k][axis]-at[k]*terms.delta[2][axis])/q;};
                         return std::hypot(derivative(0)*query.texture.width,derivative(1)*query.texture.height);
@@ -1670,7 +1676,7 @@ static std::array<double,4> dependent_sample(unsigned unit,uint32_t u,uint32_t v
     if(!draw||unit>=draw->units.size()||!draw->units[unit])throw Fault("USSE SMP without a bound texture");
     const Texture& texture=*draw->units[unit];
     const double s=std::bit_cast<float>(usse_move_f32(u)),t=std::bit_cast<float>(usse_move_f32(v));
-    if(texture.mips.empty())return sample(texture,s,t);
+    if(!texture.levelled())return sample(texture,s,t);
     if(replaced){
         // The program's F32 LOD stands for the derivative one (the textures have no minimum LOD).
         if(texture.bias)throw Fault("USSE SMP replaced LOD with a texture LOD bias is not audited");

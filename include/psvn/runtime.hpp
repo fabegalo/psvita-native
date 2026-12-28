@@ -142,6 +142,7 @@ struct Machine : NativeMachine {
     bool services_threadmgr_scheduling(Cpu& c,ServiceCall& call);
     bool services_profile(Cpu& c,ServiceCall& call);
     bool services_network(Cpu& c,ServiceCall& call);
+    bool services_appmgr_launch(Cpu& c,ServiceCall& call);
     bool services_appmgr_registry(Cpu& c,ServiceCall& call);
     bool services_libkernel_io(Cpu& c,ServiceCall& call);
     bool services_process_devices(Cpu& c,ServiceCall& call);

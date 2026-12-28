@@ -560,7 +560,29 @@ def application_process(module,inventory):
     return result
 
 
-def bundle(elf,info,paths,application=None):
+MODULE_BASE=0x82000000
+
+
+@functools.lru_cache(maxsize=2)
+def firmware_layout(root):
+    """One address for each user module of a firmware, in path order, whichever program loads it. Its programs then
+    hold the same relocated image of a module and share its translation. The key None is the first free address."""
+    layout={};base=MODULE_BASE
+    try:paths=[entry['path'] for entry in parsed_inventory((root/'inventory.json').read_bytes())['modules']]
+    except (ValueError,KeyError,TypeError) as exc:raise ContentError(f'invalid firmware inventory: {exc}') from exc
+    for path in sorted(paths):
+        file=root/(path+'.elf')
+        if not path.startswith(('vs0/','os0/us/')) or not path.endswith('.suprx') or not file.is_file():continue
+        elf=file.read_bytes();rows=[struct.unpack_from('<8I',elf,u32(elf,28)+32*i) for i in range(u16(elf,44))]
+        segments={i:dict(address=row[2],size=row[5],flags=row[6]) for i,row in enumerate(rows) if row[0]==1}
+        try:_,end=relocation.placement(elf,segments,base)
+        except relocation.RelocationError:continue
+        layout[file.resolve()]=base;base=(end+65535)&~65535
+    layout[None]=base
+    return layout
+
+
+def bundle(elf,info,paths,application=None,layout=None):
     """`application` names the paths of an installed package, which ModuleMgr opens under app0:."""
     variable_blocker='variable/TLS imports require provider binding support'
     # ThreadMgr 3.74 0x81006dbc copies the TLS template of the main module only.
@@ -578,8 +600,12 @@ def bundle(elf,info,paths,application=None):
     checked['relocation_entries']=entries
     info=checked
     modules=[(elf,info)]
-    base=max(0x82000000,(max(relocation.reservation_end(s) for s in info['segments'])+65535)&~65535)
+    base=max(MODULE_BASE,(max(relocation.reservation_end(s) for s in info['segments'])+65535)&~65535)
+    if base>MODULE_BASE:layout=None
+    if layout:free,base=layout[None],None
     for path in paths:
+        if layout:
+            fixed=layout.get(path.resolve());base=free if fixed is None else fixed
         if not path.is_file() or path.stat().st_size>256*1024*1024:raise ContentError('dependency missing or over module budget')
         original=path.read_bytes();data,metadata=inspect(original,inventory=True)
         bad=[b for b in metadata['execution_blockers'] if b not in ('module has no start entry; dependency loading required',variable_blocker)]
@@ -595,9 +621,11 @@ def bundle(elf,info,paths,application=None):
                         relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
         metadata['relocation_entries']=entries+references
         if path.resolve() in (application or {}):metadata['application_path']=application[path.resolve()]
+        if layout and fixed is not None:metadata['shared']=True
         if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
         modules.append((data,metadata))
         base=(max(relocation.reservation_end(s) for s in metadata['segments'])+65535)&~65535
+        if layout and fixed is None:free=base
         if base>0x90000000:raise ContentError('dependency mappings exceed initial module address budget')
     providers={};data_functions=set()
     for index,(_,metadata) in enumerate(modules):
@@ -1114,7 +1142,7 @@ def additional_entries(entries,images):
     return result
 
 
-def discover_entries(modules,bindings,extra,folder,aot):
+def discover_entries(modules,bindings,extra,folder,aot,indexed=False):
     codes=[next(s for s in m['segments'] if s['flags']&1) for _,m in modules]
     def owner(pc):
         return next((i for i,s in enumerate(codes) if s['address']<=(pc&~1)<s['address']+s['filesz'] and (pc&1 or not pc&3)),None)
@@ -1173,6 +1201,13 @@ def discover_entries(modules,bindings,extra,folder,aot):
         starts=set(layouts[0][1])
         entries[0].update(target for source,target,kind in modules[0][1]['relocation_entries']
                           if kind=='data' and target&~1 in starts and target&3!=2 and target not in storage)
+    # An original firmware program prepares each function that its images index as Thumb code, and each import stub:
+    # its pages and plugins are reached through tables that reachability cannot follow. A word-aligned even start
+    # proves no ISA by itself.
+    if indexed:
+        for i,(layout,(_,metadata)) in enumerate(zip(layouts,modules)):
+            if layout:entries[i].update(start|1 for start in layout[2] if start&3 and start&~1<layout[0])
+            entries[i].update(stub['address'] for stub in metadata.get('imports',()) if owner(stub['address'])==i)
     expanded=set();slotted=set()
     for iteration in range(128):
         for i,(_,metadata) in enumerate(modules):
@@ -1288,9 +1323,11 @@ def sysmodule_table(data):
 def requested_system_modules(data,metadata):
     """System module IDs that an image passes as constants to sceSysmoduleLoadModule: the closest `movs r0,#id`
     in the 16 halfwords before each direct Thumb call of the import. An image that imports an internal loader
-    requests an internal ID with `movs rN,#id` and `movt rN,#0x8000`, often through a wrapper of its own. IDs
-    computed at run time are not found, and the runtime names them when they stop."""
-    stubs={im['address'] for im in metadata['imports'] if im['library']==0x03fcf19d and im['nid']==0x79a0160a}
+    requests an internal ID with `movs rN,#id` and `movt rN,#0x8000`, often through a wrapper of its own, and a
+    public one also from a list that it builds on its stack with `movs rN,#id` and `str rN,[sp,#offset]` before the
+    call. IDs computed at run time are not found, and the runtime names them when they stop."""
+    stubs={im['address']:im['nid']!=0x79a0160a for im in metadata['imports'] if im['library']==0x03fcf19d and
+           im['nid'] in (0x79a0160a,0xc3c26339,0x2399bf45)}
     found=set()
     if any(im['library']==0x03fcf19d and im['nid'] in (0xc3c26339,0x2399bf45) for im in metadata['imports']):
         for s in metadata['segments']:
@@ -1314,6 +1351,10 @@ def requested_system_modules(data,metadata):
             offset=(i1<<23|i2<<22|(high&0x3ff)<<12|(low&0x7ff)<<1)-(sign<<24)
             pc=s['address']+2*i+4;target=pc+offset if low&0x1000 else (pc&~3)+offset&~3
             if target not in stubs:continue
+            if stubs[target]:
+                near=words[max(0,i-24):i]
+                found.update(a&0xff for a,b in zip(near,near[1:]) if a&0xff and a>>11==4 and b>>11==0x12 and b>>8&7==a>>8&7)
+                continue
             for word in reversed(words[max(0,i-16):i]):
                 if word>>8==0x20:found.add(word&0xff);break
     return found
@@ -1378,17 +1419,16 @@ def firmware_closure(info,paths,inventory=None,application=None):
             for symbol in library['symbols']:providers.setdefault((library['library'],symbol['nid']),set()).add(elf)
     pending=[info]+[images[path] for path in supplied if path in images];seen=set(supplied)|{Path(info['source']).resolve()};added=[]
     contents={images[path]['sha256'] for path in supplied if path in images}
-    if not found:
-        # A load by ID takes every module of its list, imported by the application or not.
-        table=firmware_system_modules(root,record)
-        def request(metadata,data):
-            wanted={path for i in requested_system_modules(data,metadata) if i in table for path in table[i]['paths']}
-            for path in sorted(((root/(path.replace(':','/')+'.elf')).resolve() for path in wanted|set(requested_dialogs(metadata))),key=aot_cache.path_order):
-                if path in images and path not in seen and images[path]['sha256'] not in contents:
-                    seen.add(path);contents.add(images[path]['sha256']);added.append(path);pending.append(images[path])
+    # A load by ID takes every module of its list, imported by the program or not.
+    table=firmware_system_modules(root,record)
+    def request(metadata,data):
+        wanted={path for i in requested_system_modules(data,metadata) if i in table for path in table[i]['paths']}
+        for path in sorted(((root/(path.replace(':','/')+'.elf')).resolve() for path in wanted|set(requested_dialogs(metadata))),key=aot_cache.path_order):
+            if path in images and path not in seen and images[path]['sha256'] not in contents:
+                seen.add(path);contents.add(images[path]['sha256']);added.append(path);pending.append(images[path])
     while pending:
         metadata=pending.pop();data=Path(metadata['source']).read_bytes()
-        if not found:request(metadata,data)
+        request(metadata,data)
         for im in metadata['imports']+metadata['variable_imports']:
             choices=sorted(providers.get((im['library'],im['nid']),()),key=aot_cache.path_order)
             if len(choices)>1:
@@ -1944,32 +1984,66 @@ def image_symbols(modules,*,primary):
     identity=modules[0][1]['sha256']
     if not re.fullmatch('[0-9a-f]{64}',identity):raise ContentError('invalid process image identity')
     prefix='native_' if primary else f'native_{identity}_'
-    return f'load_image_{identity}',[f'{prefix}{next(s["address"] for s in m["segments"] if s["flags"]&1):08x}' for _,m in modules]
+    symbols=[]
+    for _,m in modules:
+        address=next(s['address'] for s in m['segments'] if s['flags']&1)
+        symbols.append((f'native_{m["relocated_sha256"]}_' if m.get('shared') else prefix)+f'{address:08x}')
+    return f'load_image_{identity}',symbols
+
+
+def translate_module(image,metadata,index,folder,symbol,translator):
+    if index and metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
+    code=next(s for s in metadata['segments'] if s['flags']&1)
+    raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
+    # Each image has its own source directory. Keep filenames short even
+    # when a linked symbol includes the entire process identity.
+    stem=f'native_{code["address"]:08x}'
+    entry_file=folder/f'entries_{index}.txt'
+    generated=[folder/f'{stem}.cpp']
+    if code['filesz']>262144:
+        generated.extend(folder/f'{stem}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
+    before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
+    # Translation repeats discovery under the same executable-text evidence.
+    evidence=folder/f'relocations_{index}.txt'
+    subprocess.run([str(translator),str(raw),hex(code['address']),str(generated[0]),symbol,str(entry_file)]+
+                   (['-',str(evidence)] if evidence.is_file() else []),check=True)
+    for path,(digest,stamp) in before.items():
+        if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
+    return [path.stem for path in generated]
 
 
 def translate_image(modules,folder,symbols,translator):
+    """The modules that belong to this program alone; translate_shared has the others."""
+    return [name for index,(image,metadata) in enumerate(modules) if not metadata.get('shared')
+            for name in translate_module(image,metadata,index,folder,symbols[index],translator)]
+
+
+def segment_bytes(image,segment):
+    return '{'+(','.join(map(str,span(image,segment['offset'],segment['filesz']))) or '0')+'}'
+
+
+def shared_data(metadata,index):
+    return f'data_{metadata["relocated_sha256"]}_{index}'
+
+
+def translate_shared(programs,folder,translator):
+    """One translation of each firmware module, with the entries that any of its programs (modules, folder, symbols) needs."""
+    found={}
+    for modules,directory,symbols in programs:
+        for index,(image,metadata) in enumerate(modules):
+            if not metadata.get('shared'):continue
+            record=found.setdefault(metadata['relocated_sha256'],(image,metadata,symbols[index],directory/f'relocations_{index}.txt',set()))
+            record[4].update(metadata['aot_discovery']['entries'])
     sources=[]
-    for index,(image,metadata) in enumerate(modules):
-        if index and metadata['tls']['size']:raise ContentError('static module TLS templates require explicit provider binding; not implemented yet')
-        code=next(s for s in metadata['segments'] if s['flags']&1)
-        raw=folder/f'code_{index}.bin';raw.write_bytes(span(image,code['offset'],code['filesz']))
-        symbol=symbols[index]
-        # Each image has its own source directory. Keep filenames short even
-        # when a linked symbol includes the entire process identity.
-        stem=f'native_{code["address"]:08x}'
-        native=folder/f'{stem}.cpp';sources.append(stem)
-        entry_file=folder/f'entries_{index}.txt'
-        generated=[native]
-        if code['filesz']>262144:
-            generated.extend(folder/f'{stem}_part{part}.cpp' for part in range((code['filesz']+262143)//262144))
-            sources.extend(path.stem for path in generated[1:])
-        before={path:(hashlib.sha256(path.read_bytes()).digest(),path.stat().st_mtime_ns) for path in generated if path.is_file()}
-        # Translation repeats discovery under the same executable-text evidence.
-        evidence=folder/f'relocations_{index}.txt'
-        subprocess.run([str(translator),str(raw),hex(code['address']),str(native),symbol,str(entry_file)]+
-                       (['-',str(evidence)] if evidence.is_file() else []),check=True)
-        for path,(digest,stamp) in before.items():
-            if hashlib.sha256(path.read_bytes()).digest()==digest:os.utime(path,ns=(stamp,stamp))
+    for digest,(image,metadata,symbol,evidence,entries) in sorted(found.items()):
+        unit=f'shared/{digest[:16]}';directory=folder/unit;directory.mkdir(parents=True,exist_ok=True)
+        (directory/'entries_1.txt').write_text(''.join(f'{pc:#x}\n' for pc in sorted(entries)),encoding='utf-8')
+        (directory/'relocations_1.txt').write_bytes(evidence.read_bytes())
+        lines=['#include <cstdint>']
+        for i,s in enumerate(metadata['segments']):
+            if s['size']:lines.append(f'extern const uint8_t {shared_data(metadata,i)}[];const uint8_t {shared_data(metadata,i)}[]={segment_bytes(image,s)};')
+        (directory/'data.cpp').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+        sources+=[f'{unit}/{name}' for name in translate_module(image,metadata,1,directory,symbol,translator)]+[f'{unit}/data']
     return sources
 
 
@@ -2016,10 +2090,10 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
                 # A LOAD segment without memory (audiocodec, jpegencarm data) maps nothing.
                 if s['filesz']:raise ContentError(f'{metadata["name"]}: segment file bytes exceed its memory size')
                 continue
-            data=span(image,s['offset'],s['filesz']);name=f'data{index}_{i}'
-            lines.append(f'static const uint8_t {name}[]={{'+(','.join(map(str,data)) or '0')+'};')
-            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{len(data)}u);')
-            if index:lines.append(f'm.modules.back().segments.push_back({{{s["address"]}u,{s["size"]}u,{name},{len(data)}u}});')
+            name=shared_data(metadata,i) if metadata.get('shared') else f'data{index}_{i}'
+            lines.append(f'extern const uint8_t {name}[];' if metadata.get('shared') else f'static const uint8_t {name}[]={segment_bytes(image,s)};')
+            lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{s["filesz"]}u);')
+            if index:lines.append(f'm.modules.back().segments.push_back({{{s["address"]}u,{s["size"]}u,{name},{s["filesz"]}u}});')
         for im in metadata['imports']:
             name=names.get((im['library'],im['nid']),'unresolved')
             lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
@@ -2044,7 +2118,7 @@ def image_lifecycle(modules):
     return parameters,inhibit,systems
 
 
-def linked_firmware_image(inventory,path,root,supplied=()):
+def linked_firmware_image(inventory,path,root,supplied=(),offered=()):
     # Require the exact guest path, not a filename search or a host path.
     if not inventory or not re.fullmatch(r'vs0:(?:[A-Za-z0-9_-]+/)*(?:[A-Za-z0-9_-]+\.self|eboot\.bin)',path):
         raise ContentError('linked firmware process requires an exact vs0: executable path and inventory')
@@ -2072,9 +2146,20 @@ def linked_firmware_image(inventory,path,root,supplied=()):
     selected=firmware_module(info)
     if not selected or selected[2]/'inventory.json'!=inventory or selected[0]!=relative:
         raise ContentError('linked process and closure must use the same firmware inventory')
-    extra=linked_modules(inventory,supplied)
+    extra=linked_modules(inventory,supplied);paths=firmware_closure(info,extra)
+    # A module that the program or one of its modules names by path is loaded into this process, not into the main one.
+    while named:=named_modules([source,*paths],[file for file in linked_modules(inventory,offered) if file not in paths]):
+        extra+=named;paths=firmware_closure(info,extra)
     # Appended, so that supplying one does not move the images already chosen.
-    return linked_image(path,elf,info,process,firmware_closure(info,extra)[len(extra):]+extra)
+    return linked_image(path,elf,info,process,paths[len(extra):]+extra,layout=firmware_layout(inventory.parent))
+
+
+def named_modules(files,offered):
+    text=b'\0'.join(Path(file).read_bytes() for file in files) if offered else b''
+    def path(file):
+        parts=file.with_suffix('').parts;at=max(i for i,part in enumerate(parts) if part in ('vs0','os0'))
+        return parts[at].encode(),'/'.join(parts[at+1:]).encode()
+    return [file for file in offered if any(b'%s:%s%s\0'%(path(file)[0],slash,path(file)[1]) in text for slash in (b'',b'/'))]
 
 
 def linked_modules(inventory,supplied):
@@ -2101,8 +2186,8 @@ def linked_application_image(inventory,directory,root,supplied=()):
     return linked_image(f'ux0:app/{folder["title_id"]}/eboot.bin',elf,info,application_process(main,inventory),paths+extra,application)
 
 
-def linked_image(path,elf,info,process,paths,application=None):
-    digest=info['sha256'];modules,bindings=bundle(elf,info,paths,application)
+def linked_image(path,elf,info,process,paths,application=None,layout=None):
+    digest=info['sha256'];modules,bindings=bundle(elf,info,paths,application,layout)
     parameters,inhibit,systems=image_lifecycle(modules)
     deps=[{k:m[k] for k in ('sha256','relocated_sha256','firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]]
     identity=dict(path=path,module=digest,process_metadata=process,dependencies=deps,preload_inhibit=inhibit,
@@ -2212,7 +2297,7 @@ def native_object_options(identity,sources):
     common={k:identity[k] for k in ('compiler_sha256','headers_sha256','flags','target')}
     shader=dict(common,flags=['-O2' if flag=='-O0' else flag for flag in common['flags']])
     native=dict(shader,headers_sha256=identity['native_header_sha256'])
-    return {name:native if re.fullmatch(r'(?:linked\d*/)?native_[0-9a-f]{8}(_part[0-9]+)?',name) else
+    return {name:native if re.fullmatch(r'(?:linked\d*/|shared/[0-9a-f]{16}/)?native_[0-9a-f]{8}(_part[0-9]+)?',name) else
             shader if re.fullmatch(r'gxp(?:_data)?[0-9]+',name) else common for name in sources}
 
 
@@ -2228,10 +2313,11 @@ def host_identity():
 
 def prepare(args,elf,info):
     if args.command=='prepare':toolchain.prepare()
-    translator=toolchain.translator()[0]
+    runtime,translator=toolchain.runtime()[0],toolchain.translator()[0]
     supplied=args.module+list(args.application_modules)
     if args.firmware_closure:supplied=firmware_closure(info,supplied,args.firmware_inventory,args.application_modules)
-    modules,bindings=bundle(elf,info,supplied,args.application_modules)
+    original=firmware_module(info)
+    modules,bindings=bundle(elf,info,supplied,args.application_modules,firmware_layout(original[2]) if original else None)
     parameters,inhibit,systems=image_lifecycle(modules)
     registry=registry_manifest(args.registry_defaults,args.product_code)
     elf,info=modules[0]
@@ -2241,7 +2327,11 @@ def prepare(args,elf,info):
     images=[(linked_firmware_image,path) for path in args.firmware_process or []]+[(linked_application_image,path) for path in args.linked_application or []]
     if any(process>len(images) for process,_ in args.linked_module):raise ContentError('linked module names a missing linked process')
     for number,(link,path) in enumerate(images,1):
-        linked.append(link(args.firmware_inventory,path,info,[module for process,module in args.linked_module if process==number]))
+        extra=[module for process,module in args.linked_module if process==number]
+        if link is linked_firmware_image:
+            offered=[found[0].replace('/',':',1) for module in modules[1:] if (found:=firmware_module(module[1])) and Path(module[1]['source']).resolve() in {Path(name).resolve() for name in args.module}]
+            linked.append(link(args.firmware_inventory,path,info,extra,offered))
+        else:linked.append(link(args.firmware_inventory,path,info,extra))
         description=linked[-1][0]
         if description['process_metadata']['inventory_sha256']!=process['inventory_sha256']:
             raise ContentError('linked processes must use the same firmware inventory')
@@ -2263,7 +2353,7 @@ def prepare(args,elf,info):
     if len(modules)>1:
         identity['module_lifecycle']=dict(preload_inhibit=inhibit,modules=[{k:m[k] for k in ('firmware_path','firmware_revision','lifecycle')} for _,m in modules[1:]],
                                           system_modules={f'{k:#x}':v for k,v in sorted(systems.items())})
-    identity.update(discovery='offline-reachability-v1',extra_entries=extra)
+    identity.update(discovery='offline-index-v1' if original else 'offline-reachability-v1',extra_entries=extra)
     if shaders:
         identity['shaders']=[record for _,record in shaders]
     if registry:identity.update(registry_defaults=registry['sha256'],registry_product_code=registry['product_code'])
@@ -2351,7 +2441,12 @@ def prepare(args,elf,info):
     (folder/'shaders.txt').write_text(''.join(line+'\n' for line in report),encoding='utf-8')
     (folder/'gxp_blocked.cpp').write_text(usse.blocked_source(blocked),encoding='utf-8')
     print(f'GXP images: {len(report)-stopped-len(blocked)} prepared, {len(blocked)} blocked (shaders.txt)')
-    discover_entries(modules,bindings,extra,folder,translator)
+    programs=[(modules,folder,image_symbols(modules,primary=True)[1])]
+    discover_entries(modules,bindings,extra,folder,translator,original is not None)
+    for index,(description,images,links,*_) in enumerate(linked):
+        directory=folder/f'linked{index or ""}';directory.mkdir(exist_ok=True)
+        programs.append((images,directory,image_symbols(images,primary=False)[1]))
+        discover_entries(images,links,description.get('extra_entries',()),directory,translator,not description['path'].startswith('ux0:'))
     names={}
     if db.is_dir():
         for path in db.glob('*.yml'):
@@ -2369,7 +2464,7 @@ def prepare(args,elf,info):
     if registry:lines.append('namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);}')
     loader,symbols=image_symbols(modules,primary=True)
     sources=list(shader_sources.values())+['gxp_blocked']+shader_batches
-    sources.extend(translate_image(modules,folder,symbols,translator))
+    sources.extend(translate_image(modules,folder,symbols,translator)+translate_shared(programs,folder,translator))
     body=process_loader(modules,bindings,parameters,process,systems,names,loader,symbols)
     if application_sfo:
         declaration,statements=application_information(application_sfo)
@@ -2379,9 +2474,8 @@ def prepare(args,elf,info):
     for index,(process,sfo) in enumerate(zip(linked,applications if linked else [])):
         description,images,links,params,ids=process
         unit=f'linked{index or ""}'
-        directory=folder/unit;directory.mkdir(exist_ok=True)
+        directory=folder/unit
         child,targets=image_symbols(images,primary=False)
-        discover_entries(images,links,description.get('extra_entries',()),directory,translator)
         sources.extend(f'{unit}/{name}' for name in translate_image(images,directory,targets,translator))
         body=process_loader(images,links,params,description['process_metadata'],ids,names,child,targets,ordered_preload=True)
         if sfo:
@@ -2426,7 +2520,7 @@ def prepare(args,elf,info):
     if header_digest()!=identity['headers_sha256']:raise ContentError('public runtime ABI changed during preparation')
     (folder/'objects.json').write_text(json.dumps(dict(identity=options['load'],objects=dict(zip(sources,objects))),sort_keys=True),encoding='utf-8')
     print(f'Verified native object reuse: {sum(item["cache_hit"] for item in objects)}/{len(objects)}',flush=True)
-    toolchain.link([folder/(source+'.obj') for source in sources],artifact,[toolchain.runtime()[0]])
+    toolchain.link([folder/(source+'.obj') for source in sources],artifact,[runtime])
     library,name=toolchain.display_library()
     aot_cache.replace_link(library,folder/name)
     recorded={'identity':identity,'content':info,'modules':[m for _,m in modules],

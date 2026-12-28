@@ -220,14 +220,9 @@ def patch_instruction(original, code, value, place):
     raise RelocationError(f'unsupported ARM relocation code {code}')
 
 
-def relocate(elf, info, new_base):
-    old_base=image_base(info);delta=new_base-old_base
-    if delta%4096:raise RelocationError('module slide must be page aligned')
-    phoff=word(elf,28)
-    if not 0<=new_base<=0xffffffff:raise RelocationError('module base outside address space')
-    if sum(reservation_end(s)-s['address'] for s in info['segments'])>512*1024*1024:
-        raise RelocationError('module exceeds PCH-1000 memory budget')
-    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
+def placement(elf,segments,new_base):
+    """The address of each LOAD segment of a module based at new_base, and the end of the last one."""
+    phoff=word(elf,28);delta=new_base-image_base(dict(segments=list(segments.values())))
     # Modulemgr 3.74 0x8100018e..196, 0x81000350..36c: allocate extra
     # pages after the rounded LOAD, retaining its in-page offset.
     addresses={}
@@ -246,6 +241,18 @@ def relocate(elf, info, new_base):
         addresses[i]=address
         end=address+reservation_end(s)-s['address']
         if end>0x100000000:raise RelocationError('relocated LOAD address overflow')
+    return addresses,end
+
+
+def relocate(elf, info, new_base):
+    old_base=image_base(info);delta=new_base-old_base
+    if delta%4096:raise RelocationError('module slide must be page aligned')
+    phoff=word(elf,28)
+    if not 0<=new_base<=0xffffffff:raise RelocationError('module base outside address space')
+    if sum(reservation_end(s)-s['address'] for s in info['segments'])>512*1024*1024:
+        raise RelocationError('module exceeds PCH-1000 memory budget')
+    segments={s['program_header']:dict(s,data=bytes(elf[s['offset']:s['offset']+s['filesz']])) for s in info['segments']}
+    addresses,_=placement(elf,segments,new_base)
     rows=[]
     for section in info['relocations']:
         if section['flags'] not in (0,0x10000):raise RelocationError(f'unsupported relocation section flags {section["flags"]:#x}')

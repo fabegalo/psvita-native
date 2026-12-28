@@ -35,7 +35,7 @@ struct GpuTextureSource {
     enum Format {rgba8,bc1,bc2,bc3,rgba16f,r32f} format=rgba8;
     uint32_t width=0,height=0,levels=1,faces=1;
     std::array<uint8_t,4> order{0,1,2,3}; // which stored component each of R, G, B and A reads; 4 one, 5 zero
-    bool linear=false,repeat_u=false,repeat_v=false,red_only=false;
+    bool linear=false,mixed=false,repeat_u=false,repeat_v=false,red_only=false;
     float bias=0;
     std::vector<GpuRange> ranges;
     // The first texel and bytes per row of one plain linear level, or per row of tiles; without a pitch no surface can

@@ -648,6 +648,16 @@ with tempfile.TemporaryDirectory() as directory:
     psvn.discover_entries([module],{},[],folder,Path(sys.argv[1]))
     sites={int(l.split()[1]) for l in (folder/'discovery_0.txt').read_text().splitlines() if l.startswith('code ')}
     assert {0x1001,0x1011,0x1015}<=sites and not {0x1003,0x1004}&sites,sites
+    # An original firmware program also prepares what nothing names: its indexed Thumb functions and import stubs. A
+    # word-aligned even start proves no ISA and stays with reachability.
+    data=bytes.fromhex('704700bf704700bf')+struct.pack('<4I',0xe12fff1e,0xe3e00000,0xe12fff1e,0xe1a00000)
+    data=data.ljust(0x60,b'\0')+b''.join(struct.pack('<2I',(start-(0x1060+8*k))&0x7fffffff,1) for k,start in enumerate((0x1001,0x1005,0x1008)))
+    for indexed in (True,False):
+        module=image(0x1000,0x1001,data)
+        module[1]['segments'][0]['program_header']=0
+        module[1]['unwind']=dict(segment=0,module_info=0x40,exidx=[0x60,0x78]);module[1]['imports']=[dict(library=1,nid=2,address=0x100c)]
+        psvn.discover_entries([module],{},[],folder,Path(sys.argv[1]),indexed)
+        assert set(module[1]['aot_discovery']['entries'])==({0x1001,0x1005,0x100c} if indexed else {0x1001}),module[1]['aot_discovery']
     # Switch tables named by ADR.W ahead of or behind the jump (whose offset uses the imm3 field) and by an ARM
     # LDR PC,[PC,r0,LSL #2]. Only relocated slots are targets.
     for at,entry,table,jump in ((0,0x1001,0x110,struct.pack('<4H',0xf20f,0x130c,0xf853,0xf020)),

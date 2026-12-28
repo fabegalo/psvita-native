@@ -90,12 +90,16 @@ struct KernelObjects {
         std::array<uint32_t,2> set_frame_vcount{}; // record +0x28 of plane 0: the vblank at which its last frame shows
         // Display +0x09c4 clears the process record including both heads and planes.
         std::array<std::array<std::array<uint32_t,7>,2>,2> display_frames{};
+        std::array<std::array<bool,2>,2> display_shown{}; // record +0x20, the pixel format: zero until a frame is set and after a disable
         std::optional<uint32_t> compiled_sdk; // ProcessMgr 3.74 +0x148, captured from the main process parameter.
         // ProcessMgr 3.74 list at proc+0x2c8, newest first: callbacks notified with the pid when the process object is destroyed.
         std::vector<int> termination_callbacks;
         // ProcessMgr 3.74 +0x20: the clock counts from the creation of the process (0x810036de) and stands still from
         // 0x810024c2 to 0x81003e94. suspended_time is the system time that it does not count.
         uint64_t suspended_at=0,suspended_time=0;
+        // AppMgr 3.74 process-local record 0x8104f024: the safe memory of a system application, its file, and the word
+        // +0x18 that a save sets (see prepare_safe_memory).
+        std::vector<uint8_t> safe_memory;std::string safe_memory_path;bool safe_memory_changed=false;
         // SceTouch 3.74 +0x28, eight 16-byte regions per panel. 0x8100146e..14bc activates region zero over
         // the panel's active area.
         struct TouchRegion {bool active=false;std::array<int16_t,4> rect{};uint32_t attribute=0;}; // x, y, width, height
@@ -366,7 +370,8 @@ struct KernelObjects {
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
         uint32_t application_class=1,option_30=0,option_34=1,status=0; // status: guest block of launch option +0x28
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
-        int activation_caller=0,preload_thread=0;size_t preload_module=0;};
+        int activation_caller=0,preload_thread=0;size_t preload_module=0;
+        std::optional<size_t> reserved{};}; // the entry of a launch by name, reserved before
     std::optional<PathLaunch> path_launch;
     // ProcessMgr 3.74 ends a process in its own worker. The scheduler does it once no native batch
     // holds the image; `caller` waits there when another process asked.
@@ -399,6 +404,7 @@ struct KernelObjects {
         std::vector<uint8_t> arena;
         uint32_t events=0;
         std::set<int> connection_waiters;
+        std::map<int,uint32_t> state_waiters; // thread and the bus flags that it waits for
         uint32_t udcd_state=0; // Bus 2 state while the driver is started.
     } usb_mtp;
     std::optional<int> shell_pid;
@@ -415,7 +421,7 @@ struct KernelObjects {
     // Display 3.74 per head/plane viewport {x,y,w,h}; empty is the full 960x544 identity.
     std::array<std::array<std::optional<std::array<uint32_t,4>>,2>,2> display_viewport{};
     bool display_color_configured=false;
-    struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;};
+    struct Overlay {int owner;uint32_t base,pitch,width,height;uint64_t latch;bool assigned=false;}; // assigned: by a change of owner
     std::array<std::optional<Overlay>,2> pending_overlay,active_overlay,pending_base,active_base;
     // Threads waiting for the vblank at which their IFTU capture of one plane is taken.
     struct FrameCapture {int owner;unsigned plane;uint32_t base,pitch,width,height;};
@@ -688,7 +694,8 @@ struct KernelObjects {
     // ThreadMgr 3.74 thread signals: the pending bit 0x10 and the waiters (true once a send ended the wait).
     std::set<int> pending_signals;
     std::map<int,bool> signal_waits;
-    struct EventFlag {std::string name;uint32_t attributes,initial,pattern,creator;std::vector<EventWait> waiting{};uint32_t opens=0;};
+    struct EventFlag {std::string name;uint32_t attributes,initial,pattern,creator;std::vector<EventWait> waiting{};uint32_t opens=0;
+        int holder=0;}; // the thread whose wait on a single-waiter flag expired at once: it keeps the flag until it ends
     std::map<int,EventFlag> event_flags;
     // A ThreadMgr simple event carries a 64-bit payload. It is not a
     // bit-pattern EventFlag and is addressed through a distinct UID.
@@ -712,6 +719,8 @@ struct KernelObjects {
         uint32_t power_mask=0,power_pending=0;};
     // Hid 3.74 0x81003480 scans at most eight slots. No host HID attached.
     std::array<std::optional<uint32_t>,8> keyboards{};
+    // The processes that keep keyboard reports from the others (byte 0x191 of the record 0x81004218 creates, clear at first).
+    std::set<int> keyboard_intercept;
     std::map<int,Callback> callbacks;
     // Thread event handlers in registration order; thread 0x10027 names every user thread of the process.
     struct ThreadEventHandler {int pid;uint32_t thread,mask,function,argument;};

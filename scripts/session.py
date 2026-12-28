@@ -391,8 +391,6 @@ def shell_arguments(command, title, console, renderer='auto', seconds=0):
         arguments += ['--linked-application', str(installed_root() / title)]
     for module in shell['modules']:
         arguments += ['--module', converted(module)]
-    for number, modules in shell['linked_modules'].items():
-        arguments += [f'--linked-module={number}:{module}' for module in modules]
     for number, lines in shell['entries'].items():
         prefix = '' if number == '0' else number + ':'
         arguments += [f'--entry={prefix}0x{pc}' for line in lines for pc in line.split()]

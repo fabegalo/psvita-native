@@ -1,22 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="tile" x2=".25" y2="1">
-      <stop stop-color="#1a244d"/><stop offset="1" stop-color="#080c1e"/>
+    <radialGradient id="glass" cx=".36" cy=".19" r=".88">
+      <stop stop-color="#38cbff"/><stop offset=".36" stop-color="#0873ed"/><stop offset=".68" stop-color="#0731ba"/><stop offset=".89" stop-color="#07157a"/><stop offset="1" stop-color="#508cf8"/>
+    </radialGradient>
+    <linearGradient id="ribbon" x1="0" y1=".2" x2="1" y2=".85">
+      <stop stop-color="#12bbff"/><stop offset=".53" stop-color="#4dfbff"/><stop offset="1" stop-color="#3269ff"/>
     </linearGradient>
-    <linearGradient id="screen" x2=".7" y2="1">
-      <stop stop-color="#44e4ff"/><stop offset=".55" stop-color="#2977ff"/><stop offset="1" stop-color="#6442ff"/>
+    <linearGradient id="peel" x1="0" y1="1" x2=".83" y2=".18">
+      <stop stop-color="#a4deff"/><stop offset=".64" stop-color="#ffffff"/><stop offset="1" stop-color="#76c5ff"/>
+    </linearGradient>
+    <linearGradient id="shine" x1=".4" y1="0" x2=".6" y2="1">
+      <stop stop-color="#fff" stop-opacity=".65"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="62" fill="url(#tile)" stroke="#429fff" stroke-width="6"/>
-  <rect x="26" y="72" width="204" height="112" rx="52" fill="#070d1e" stroke="#d7edff" stroke-width="6"/>
-  <rect x="78" y="92" width="100" height="72" rx="7" fill="url(#screen)"/>
-  <path d="M100 105h14l14 30 14-30h14l-23 46h-10Z" fill="white"/>
-  <path d="M43 113h23m-11-12v24" stroke="#cbe8ff" stroke-width="8" stroke-linecap="round"/>
-  <g fill="#cbe8ff">
-    <circle cx="200" cy="101" r="4.5"/><circle cx="200" cy="125" r="4.5"/>
-    <circle cx="188" cy="113" r="4.5"/><circle cx="212" cy="113" r="4.5"/>
-  </g>
-  <g fill="#344474" stroke="#8ab9ff" stroke-width="4">
-    <circle cx="59" cy="151" r="11"/><circle cx="197" cy="151" r="11"/>
-  </g>
+  <circle cx="128" cy="128" r="120" stroke="#a1dbff" stroke-width="4" fill="url(#glass)"/>
+  <path d="M18 100C43 11 157 2 205 56C154 32 108 99 18 100Z" fill="url(#shine)"/>
+  <path d="M16 156C79 221 148 145 241 164C154 158 90 256 16 156Z" fill="#6237ff"/>
+  <path d="M15 155C98 202 161 129 245 134C143 153 100 238 15 155Z" fill="url(#ribbon)"/>
+  <path d="M19 165C98 221 151 151 242 148" stroke="#b8fcff" stroke-width="2.5" fill="none" opacity=".9"/>
+  <path d="M149 13Q183 74 238 83L216 43Z" fill="#001561" opacity=".65"/>
+  <path d="M147 10A120 120 0 0 1 237 78Q157 96 147 10Z" fill="url(#peel)"/>
+  <path d="M147 10Q191 19 220 50Q232 65 237 78Z" fill="#5aafff"/>
+  <path d="M39 99H56L76 141 96 99H172M111 114V149M148 99V149M167 149 191 99 215 149" stroke="#001655" stroke-opacity=".65" stroke-width="12" fill="none" stroke-linejoin="round"/>
+  <path d="M39 96H56L76 138 96 96H172M111 111V146M148 96V146M167 146 191 96 215 146" stroke="#fff" stroke-width="11" stroke-linejoin="round" fill="none"/>
 </svg>

@@ -59,6 +59,10 @@ Rectangle {
                 spacing: 1
                 Text {
                     text: Launcher.brand.name
+                    width: parent.width
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: 11
+                    elide: Text.ElideRight
                     color: Theme.text
                     font.pixelSize: 18
                     font.weight: Font.Bold

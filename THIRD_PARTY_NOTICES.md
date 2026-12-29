@@ -34,7 +34,7 @@ They are unchanged and compiled into the GPU renderer (D49). The Vulkan loader a
 are the host's own: they are opened at run time and nothing of them is distributed.
 
 The sixth is the function name database of firmware 3.60 (`db/360`) of vita-headers at
-`c00157c2abd6dfa05c126e7f2f4efb29e8431ba6`, copyright 2017 vitasdk, under the
+`727e7aaf4ae9521e731fbdae89710dc454d0b2b8`, copyright 2017 vitasdk, under the
 [MIT notice](third_party/vita-headers/LICENSE.md). Only line endings were changed. The offline
 preparation reads it (D51); no header is included.
 
@@ -92,7 +92,7 @@ They remain local development/corpus inputs, with source and tool identities in
 [testing](docs/testing.md). No SDK or generated guest translations are bundled.
 
 Firmware preparation also used external `sceutils` 0.1.0, MIT (molecule, 2018),
-including its bundled `unarzl`, and PyCryptodomex 3.23.0, BSD-2-Clause/public domain.
+including its bundled `unarzl`, and PyCryptodomex 3.24.2, BSD-2-Clause/public domain.
 The wheels are pinned and byte-verified before use. They and all key data
 remain local; none is an execution dependency or redistributed here. Our firmware
 inventory driver invokes the separately supplied tool only during preparation.

@@ -2010,7 +2010,7 @@
     },
     {
       "repository": "vitasdk/vita-headers",
-      "revision": "c00157c2abd6dfa05c126e7f2f4efb29e8431ba6",
+      "revision": "727e7aaf4ae9521e731fbdae89710dc454d0b2b8",
       "license": "MIT",
       "license_path": "third_party/vita-headers/LICENSE.md",
       "license_sha256": "57cfaa2b34577e7d1afe314dca63bfa4e7a3326080b59f21fd1c50048268c160",
@@ -2758,7 +2758,7 @@
         },
         {
           "path": "third_party/vita-headers/db/360/SceUsbSerial.yml",
-          "sha256": "96db1977997212efbdd1115f29e8e3de93e8a1f33fbdf2d4d8a7a245ff4a854b",
+          "sha256": "c02483bb79fde2c3d1cee304ba5fe11ae67d6065aec197690385337ad807bcef",
           "upstream_path": "db/360/SceUsbSerial.yml"
         },
         {

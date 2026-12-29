@@ -4381,7 +4381,18 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               k.applications[0]->parameters.size()==1,"application state counts events and launch strings and drops empty strings");
         k.applications[0]->parameters.clear();k.applications[0]->pending_events={};k.impose_input=0;
         check(!state(0x1500)&&!ipc.read(0x1500,4)&&!ipc.read(0x1504,4)&&!ipc.read(0x1508,4),"an idle application has an empty state");
-        k.applications[0]->pid=7;check(parameter(0x1500)==0x80802012u&&state(0x1500)==0x80802012u,"a process outside AppMgr's entries has no parameter queue");
+        // _sceAppMgrReceiveSystemEvent 0x81032f60 -> 0x81012d14.
+        ipc.imports.emplace(0x3eec,Import{0x3eec,0x8af17416,0x7240375b,"_sceAppMgrReceiveSystemEvent"});
+        auto system_event=[&](uint32_t out){std::memset(ipc.ptr(0x1500,0x44,true),0xaa,0x44);endpoint.r[15]=0x3eec;endpoint.r[0]=out;ipc.service(endpoint);return endpoint.r[0];};
+        k.applications[0]->pending_events={1,1,1,0,1,2,1};
+        check(system_event(0)==0x80802016u&&!system_event(0x1500)&&ipc.read(0x1500,4)==0x10000003&&!ipc.read(0x1504,4)&&!ipc.read(0x153c,4)&&
+              ipc.read(0x1540,4)==0xaaaaaaaau&&k.applications[0]->pending_events==std::array<uint8_t,7>{1,1,0,0,1,2,1},
+              "a program takes its resume event once and leaves the Shell's own events");
+        check(system_event(0x1500)==0x80802013u&&!ipc.read(0x1500,4)&&!state(0x1500)&&!ipc.read(0x1500,4),"no further system event clears the output");
+        k.applications[0]->pending_events={0,0,0,1,0,0,0};
+        try{system_event(0x1500);check(false,"system event 0x20000001");}catch(const Fault&){}
+        k.applications[0]->pending_events={};
+        k.applications[0]->pid=7;check(system_event(0x1500)==0x80802012u&&parameter(0x1500)==0x80802012u&&state(0x1500)==0x80802012u,"a process outside AppMgr's entries has no parameter queue");
         k.applications[0].reset();k.shell_pid.reset();owner.capability=saved;
     }
     {

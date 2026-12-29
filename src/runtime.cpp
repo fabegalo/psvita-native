@@ -7366,6 +7366,21 @@ bool Machine::services_appmgr_launch(Cpu& c,ServiceCall& call){
             }
         }
     }
+    else if(im.library==0x8af17416u&&im.nid==0x7240375bu){
+        // _sceAppMgrReceiveSystemEvent, AppMgr 3.74 0x81032f60 -> 0x81012d14: any program takes the next event of its own
+        // application. The wrapper copies its cleared 64 bytes even on error. As in __sceAppMgrGetAppState, activation
+        // (+0xad4) and deactivation (+0xad0) need +0x13c bit 1, which Path4 leaves clear, and stay pending; 0x20000001 is
+        // for non-game programs; 0x10000004..6 (+0xae8..+0xaf0) are never raised.
+        std::array<uint32_t,16> event{};
+        if(!r[0])result=0x80802016u;
+        else if(auto slot=application_slot(*this,c,0xfffffffeu)){
+            auto& pending=kernel_objects->applications[*slot]->pending_events;
+            if(pending[3])fault(r[15],im.nid,"the system event 0x20000001 is not audited");
+            if(pending[2]){event[0]=0x10000003;pending[2]=0;}
+            else result=0x80802013u;
+        }else result=0x80802012u;
+        if(r[0])std::memcpy(ptr(r[0],sizeof(event),true),event.data(),sizeof(event));
+    }
     else if(n=="_sceAppMgrDrmOpen"||n=="_sceAppMgrDrmClose"){
         // AppMgr 3.74 0x81032e98 and 0x81034be4: {0x28, name of the content, ..., drive at +0x18}, and its size at r1. The
         // launch attaches addcont0: only to a title with "ux0:addcont/<title>" (0x8101e7b8). Without that drive the open
@@ -10292,6 +10307,7 @@ static bool private_child_service(const Import& im){
                // 0x81012324 and 0x8101b4c0 look up the caller's own application slot; the status needs the system attribute.
                (im.nid==0x258c3e3cu&&im.name=="_sceAppMgrGetAppParam")||
                (im.nid==0x210c0046u&&im.name=="__sceAppMgrGetAppState")||
+               (im.nid==0x7240375bu&&im.name=="_sceAppMgrReceiveSystemEvent")||
                (im.nid==0xeefbc756u&&im.name=="_sceAppMgrGetBootParam")||
                (im.nid==0x79689a1du&&im.name=="_sceAppMgrSaveDataSlotInit")||
                // Slots of the caller's own savedata0: (0x81033610..0x81033760).

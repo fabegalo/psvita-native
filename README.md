@@ -5,9 +5,10 @@
 psvita-native compiles PlayStation Vita ARM and Thumb code ahead of time to run the original software on a PC.
 
 <p align="center">
-  <img src="docs/assets/sceshell-374.png" width="740" alt="Sony Interactive Entertainment wordmark during PS Vita startup" />
+  <img src="docs/assets/lego-the-hobbit.png" width="49%" alt="The first level of LEGO The Hobbit" />
+  <img src="docs/assets/home-screen.png" width="49%" alt="Original PS Vita home screen with application icons" />
   <br />
-  <sub>Original SceShell from firmware 3.74 running on Windows x64. The software GPU produced this 960 × 544 frame.</sub>
+  <sub>LEGO The Hobbit and the PS Vita home screen on Windows x64.</sub>
 </p>
 
 ## What runs today

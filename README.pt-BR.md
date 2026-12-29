@@ -5,9 +5,10 @@
 O psvita-native recompila código ARM e Thumb do PlayStation Vita antes da execução para rodar o software original no PC.
 
 <p align="center">
-  <img src="docs/assets/sceshell-374.png" width="740" alt="Logotipo da Sony Interactive Entertainment na inicialização do PS Vita" />
+  <img src="docs/assets/lego-the-hobbit.png" width="49%" alt="Primeira fase de LEGO O Hobbit" />
+  <img src="docs/assets/home-screen.png" width="49%" alt="Tela inicial original do PS Vita com os ícones dos aplicativos" />
   <br />
-  <sub>SceShell original do firmware 3.74 em execução no Windows x64. Captura de 960 × 544 pela GPU em software.</sub>
+  <sub>LEGO The Hobbit e a tela inicial do PS Vita no Windows x64.</sub>
 </p>
 
 ## O que já funciona

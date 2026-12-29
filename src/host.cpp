@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -99,6 +100,20 @@ uint32_t read_controller(void* pad,std::array<int,4>& axes){
 
 void library_folder(const std::filesystem::path& path){folder()=path;}
 
+void rest(unsigned microseconds){
+#ifdef _WIN32
+    // timeBeginPeriod alone is not enough: Windows 11 goes back to 15.6 ms steps for a program whose window is covered or
+    // minimized. These timers keep their precision; Windows before 10 1803 has none.
+    struct Timer {
+        HANDLE handle=CreateWaitableTimerExW(nullptr,nullptr,0x2,SYNCHRONIZE|TIMER_MODIFY_STATE); // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        ~Timer(){if(handle)CloseHandle(handle);}
+    };
+    static thread_local Timer timer;
+    LARGE_INTEGER due;due.QuadPart=-10ll*microseconds;
+    if(timer.handle&&SetWaitableTimer(timer.handle,&due,0,nullptr,nullptr,FALSE)&&WaitForSingleObject(timer.handle,INFINITE)==WAIT_OBJECT_0)return;
+#endif
+    std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+}
 bool linked(const std::filesystem::path& path){
 #ifdef _WIN32
     const auto attributes=GetFileAttributesW(path.c_str());

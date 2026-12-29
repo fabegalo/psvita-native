@@ -76,10 +76,21 @@ field means RRX, and logical flag-setting forms take C from the shifter or from 
 rotated immediate.
 
 Translated units include only `include/psvn/native.hpp`. Their loads and stores go
-through per-page host pointers that `Machine::ptr` fills; `Machine::unmap` is the only
-way to drop a mapping and clears them. Stores leave that path while any thread holds an
-exclusive monitor. The end of a scheduling slice can fall between any two instructions.
-The guest page cache of translated code belongs to its address space and survives process switches; unmapping drops it.
+through a table with one host pointer for each guest page, which `Machine::ptr` fills.
+A mapping always covers whole 4 KiB pages, as under the MMU, so small segments have pointers too.
+`Machine::unmap` is the only way to drop a mapping and clears its pages. Stores leave that
+path while any thread holds an exclusive monitor. The end of a scheduling slice can fall between any two instructions:
+a straight-line run executes as one only while more instructions than it has are left.
+A block is one function made of such runs, which start wherever offline discovery finds an entry, and a second one
+with its exact code, one instruction at a time. In a run, an access to a page without a pointer,
+an unusual floating-point value or a stop goes over to the exact code of its instruction, which
+goes back at the next run, so guest registers stay in host registers. `GuestWord` keeps guest memory and the CPU state apart for the compiler;
+only translated units are built with strict aliasing.
+The page tables belong to their address space and survive process switches.
+Translated blocks are 1 KiB of code. A block continues in the next one by a tail call
+while instructions are left, and returns to the dispatcher at the import stubs of its own
+module, which the preparation lists. Only a 1 KiB range with a stub that its translation
+does not know runs one instruction at a time.
 A stop inside a block reports the instruction count of the block's entry, with the exact PC.
 
 Resolve functions, variables and TLS by library/module identity, NID, firmware
@@ -259,8 +270,9 @@ Every user module of a firmware has one address, assigned in path order from 0x8
 (203 modules of 3.74 take 62 MB). A module therefore relocates to the same bytes in each
 process that loads it, and is translated, compiled and stored once under `shared/`, with
 the union of the entries those processes need. Loaders map that one constant image as the
-initial content of the private pages of their own process. The programs themselves, the
-modules of a package and the libraries of a program that reaches 0x82000000 stay separate.
+initial content of the private pages of their own process. The modules of a package follow
+the firmware's, at equal addresses in each of its programs, and are shared in the same way.
+The programs themselves and the libraries of a program that reaches 0x82000000 stay separate.
 Unreferenced public exports are not
 unconditionally translated. Coverage can require further offline preparation. CPU, memory,
 kernel, GPU and synchronization remain in the same shared runtime. No per-title
@@ -2158,7 +2170,8 @@ dialog threads, name core 3. A fourth virtual core serves the threads that
 name it alone, such as a dialog's worker; a mask that also names other cores
 runs only on them (the Shell uses 0xf0000). The greedy core assignment is
 inferred. ThreadMgr keeps a run queue per core, and its migration rules are
-not modelled.
+not modelled. Signalling a lightweight condition only wakes its waiter, which then competes
+for the mutex again, so the signaller can take the mutex first.
 
 Reason: InitialSetup's ScePafJobDefault (priority 160) never ran while its
 main thread (147) rendered without blocking, so Paf's fade never advanced.
@@ -2214,6 +2227,8 @@ no keys, license decrypter or PFS cipher, and pd0 titles still need D43.
   nor an entitlement is verified.
 - The item table digest, the `files.db` tree and every file sector are checked
   before anything is published. Publication is all-or-nothing.
+- A program finds packaged names without regard to case, as in the package itself: the
+  names of PCSF00438's `files.db` tree are in order only when compared in upper case.
 - The tree keeps the console's paths under `<ux0>/app`, `patch`, `addcont` and
   `license`. Converted ELFs, the receipt and `sce_pfs` stay outside it, in
   `<ux0>.records`. No key is written there.
@@ -2257,8 +2272,8 @@ measured card. `mcd empty` still means a console without a card.
 - AppDataMount 0x64, 0x69 and 0x6d mount `ux0:picture`, `ux0:music` and `ux0:video`
   as `photo0:`, `music0:` and `video0:` (mode 0x16). WorkDirMount 0xca mounts
   `ux0:pspemu` as `ms0:` (mode 0x15) for the programs ACMgr lists (0x81001001).
-- The other raw card partitions and rewriting an existing save's parameters
-  (AppMgr 0x81017c74) still stop.
+- The other raw card partitions, and an update of a save that keeps its own `param.sfo`
+  (AppMgr 0x81017c74), still stop.
 
 ### D46 — Games launched by the original Shell (approved 2026-12-22)
 
@@ -2269,7 +2284,11 @@ server. A game that needs them is prepared with the original Shell
 - `ur0_volume.py install` places the imported package (D44) on the virtual card
   (D45): `ux0:app/<title>`, `ux0:license/app/<title>` and `ux0:appmeta/<title>`.
   File data is hard-linked and copied on the first write.
-- The Shell finds the game through its own database rebuild.
+- The Shell finds the game through its own database rebuild. An installation removes the
+  card's `id.dat`, so that the next start sees another card and registers its games again.
+- The other programs in the root of the package, those that export process parameters, are
+  prepared with it. AppMgr LoadExec (3.74 0x8100f97c) ends the caller and starts one of
+  them, with its arguments, in the same application entry.
 - The package is mounted as `app0:` of the game's process, a D39 redirect drive of
   mode 2. It is read-only; `sce_sys` still stops for applications.
 - A license file must exist, and AppMgr reads only its plain header. Its signature,
@@ -2289,6 +2308,13 @@ by the pinned MIT LibAtrac9 decoder.
 - Other codecs and multi-frame calls stop; AAC is D48. A damaged frame
   stops when the decoder reports it, because the codec processor's error codes are not
   known. LibAtrac9 does not check every field, so damaged data can also read out of bounds.
+
+`src/ngs.cpp` is the mixer of SceNgs 3.74, whose own processing runs on the codec processor.
+Handles, sizes, parameter blocks, checks and errors follow the original library, and its
+player, envelope, mixer and output values were compared with that library's own code.
+Reverb, compressor, filter design and curved envelope segments follow the documented meaning
+of their parameters, not the original arithmetic. The generator, pitch shift and delay
+modules stop. So does ATRAC9 data that D47 does not decode.
 
 ### D48 — H.264 with OpenH264 and AAC with libxaac (approved 2026-12-23)
 
@@ -2324,6 +2350,9 @@ itself when the GPU renderer declines it. A session uses it when the host has a 
   newer, and `Machine::ptr` brings them back before anyone else reads or writes them. Pages
   behind a texture are watched, so a write makes its image stale. A stored depth surface
   stays on the GPU for the scene that loads it; S8D24 depth is rounded to its 24 bits there.
+- One host helper thread, no guest core, records and submits the driver commands in the order of
+  the draws, and copies their vertices and indices as the GPU would read them: before the end of
+  the scene, a mid-scene flush, an unmap or the end of the process returns.
 - Declined draws move the scene's samples, depth and stencil to the host and finish there:
   programs without a SPIR-V form, native color programs, two inputs routed to one output.
   `session.txt` counts them and names the first reason.
@@ -2400,7 +2429,8 @@ installer, administrator rights or change to the system.
   and R. SDL gives one stick position, so the two calibrations of Ctrl 3.74 (modes 1 and 2)
   report the same values, as with the oldest sample formats. A tenth of the travel is rest.
 - `src/host.cpp` is the only window, input and audio code. It loads SDL2 2.32.10 (zlib) at run
-  time from beside the prepared program. Only the sleep period of Windows stays outside it.
+  time from beside the prepared program. It also holds the short waits of an idle
+  session: covered windows of Windows 11 lose the 1 ms timer period, so they use a high-resolution timer.
 - The launcher needs Python 3.11 or newer. Without one it downloads the pinned
   python-build-standalone release itself, then has `session.py setup` install the rest at its
   first start. Firmware files given meanwhile are converted afterwards.
@@ -2879,7 +2909,10 @@ is still named by a pending display queue entry (old or new buffer) holds the ca
 BeginScene until that entry flips, in place of the GPU-side wait. The display queue runs as a
 guest-scheduled driver thread (priority 64, 4096-byte stack) that calls the guest
 callback and holds the caller when all slots are busy. Asynchronous transfer sync,
-notifications, two-sided depth state, depth surface force load or store and other formats stop.
+depth surface force load or store and other formats stop. With two-sided state the
+front of a triangle is its counterclockwise side on the surface, inferred from the shadow
+volumes of PCSF00438. Lines are drawn with polygon mode LINE; their last pixel and
+other polygon modes stop. A precomputed draw replays its recorded state through the same path.
 Offline USSE preparation (`scripts/usse.py`) decodes each primary word into its
 fields, then lowers the program to straight-line C++ over the PA, SA and output
 register files, four 4xF32 internal registers and temporaries. VMAD (vec4) and

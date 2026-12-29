@@ -13,7 +13,7 @@
 using namespace psvn;
 namespace psvn {void initialize_registry_parameter(Machine&,uint32_t,const char*);void load_registry_store(Machine&,const std::string&,const std::string&);}
 namespace psvn {void initialize_process_auth(Machine&,uint64_t);void register_module_path(Machine&,uint32_t,const char*,bool);void register_system_module(Machine&,uint32_t,uint32_t,const uint32_t*,uint32_t);}
-namespace psvn {void latch_overlays(Machine&);void finish_frame_captures(Machine&);bool compose_panel(Machine&);void expire_timers(Machine&);bool keep_asleep(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_console_id(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void expire_audio_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);void finish_process_end(Machine&);void advance_process_transitions(Machine&);void load_application(Machine&,const std::filesystem::path&);}
+namespace psvn {void latch_overlays(Machine&);void finish_frame_captures(Machine&);bool compose_panel(Machine&);void expire_timers(Machine&);bool keep_asleep(Machine&);void expire_semaphore_waits(Machine&);void expire_cond_waits(Machine&);void notify_callback(Machine&,KernelObjects::Callback&,uint32_t,uint32_t,uint32_t);void load_system_version(Machine&,const std::string&);void load_open_psid(Machine&,const std::string&);void load_console_id(Machine&,const std::string&);void load_sa0_version(Machine&,const std::string&,const std::string&);void expire_pipe_waits(Machine&);void expire_mutex_waits(Machine&);void expire_event_flag_waits(Machine&);void expire_audio_waits(Machine&);void check_shell_watchdog(Machine&,uint64_t);void app_mount_teardown(Machine&,Cpu&,uint32_t,int);void finish_process_end(Machine&);void run_ready(Machine&,unsigned);void advance_process_transitions(Machine&);void load_application(Machine&,const std::filesystem::path&);}
 namespace psvn {void initialize_process_capability(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_attribute(Machine&,const std::array<uint8_t,32>&);}
 namespace psvn {void initialize_process_tls(Machine&,uint32_t,uint32_t,uint32_t);}
@@ -115,6 +115,8 @@ static void check_audio_ports(Machine& m,int pid){
           "type, rate and mode are checked");
     auto extended=[&](uint32_t frames,uint32_t mode){return call(0x369c,0x6184b939,"sceAudioOutOpenExtPort",frames,mode);};
     check(extended(1000,1)==0x80260006u&&extended(0,1)==0x80260006u&&extended(1024,2)==0x80260007u,"the extended port checks its frames and mode");
+    auto rest=[&](uint32_t port){return call(0x3684,0x9a5370c4,"sceAudioOutGetRestSample",port);};
+    check(rest(0x300)==0x8026000au&&rest(9)==0x80260003u&&rest(7)==0xc0260001u,"the remaining samples need an open port of the process");
     for(uint32_t type:{1u,3u}){bool stopped=false;try{open(type,1024,type==1?44184:48000,1);}catch(const Fault&){stopped=true;}
         check(stopped,"AcMgr-dependent rates and port types stop");}
     const auto frames=m.pcm_frames;
@@ -138,6 +140,7 @@ static void check_audio_ports(Machine& m,int pid){
         check(refused_close,"a port with a blocked output is not released");caller.cpu=blocked;
         while(caller.state==Thread::waiting)expire_audio_waits(m);
         check(!caller.cpu.r[0]&&m.pcm_frames==frames+1024*2,"the blocked output resumes with success");
+        const auto left=rest(7);check(left>0&&left<=1024,"a playing block has samples left");
     }
     m.current=main;
     {
@@ -665,6 +668,21 @@ static void check_save_data(Machine& m,Cpu& cpu,const auto& invoke){
     own_title=kept_title;
 }
 // Direct entry of an installed game: main thread description, AppMgr record, module queries and thread end handlers.
+// Only the 1 KiB that holds a stub makes translated code come back after each instruction, also for a stub added later.
+static void check_stub_blocks(){
+    Machine m;m.map(0x3000,4096,7);m.imports.emplace(0x3500,Import{0x3500,1,2,"unprepared contract service"});
+    const auto enter=[&](uint32_t block){
+        m.lend_stubs();Cpu cpu;cpu.instructions=5;cpu.r[15]=block|1;
+        return m.enter(cpu,block,block+0x3fe,100);
+    };
+    check(m.service_page(0x3000)&&!m.service_block(0x3000)&&m.service_block(0x3400),"a stub marks its page and its own block");
+    check(enter(0x3000)==100&&enter(0x3400)==6&&enter(0x3800)==100&&enter(0x4000)==100,"only the block of a stub runs by single instructions");
+    m.imports.emplace(0x3800,Import{0x3800,1,3,"unprepared contract service",true});
+    check(m.service_block(0x3800)&&!m.stepped_block(0x3800)&&enter(0x3802)==100,"code beside a stub that its translation knows runs on");
+    Cpu at_stub;at_stub.r[15]=0x3800;bool stopped=false;m.lend_stubs();
+    try{m.enter(at_stub,0x3800,0x3bfe,100);}catch(const Fault&){stopped=true;}
+    check(stopped,"a stub added later is offered to the services");
+}
 static void check_direct_application(){
     namespace fs=std::filesystem;
     const uint8_t sfo[]={0,'P','S','F',1,2,3,4};
@@ -765,6 +783,9 @@ static void check_direct_application(){
             check(invoke(cpu,1,3,"sceFiosKernelOverlayGetList02",{1,0,0xff,0x5100})==0x80820006u,"an overlay list needs a buffer");
             m.write(0x5104,0,4);
             check(!invoke(cpu,1,3,"sceFiosKernelOverlayGetList02",{1,0,0xff,0x5100})&&!m.read(0x5110,4),"a game does not see system overlays");
+            check(!invoke(cpu,1,0xd6a4fdd6,"sceFiosKernelOverlayThreadIsDisabled",{})&&!invoke(cpu,1,0x7f26d4dd,"sceFiosKernelOverlayThreadSetDisabled",{1})&&
+                  invoke(cpu,1,0xd6a4fdd6,"sceFiosKernelOverlayThreadIsDisabled",{})==1&&!invoke(cpu,1,0x7f26d4dd,"sceFiosKernelOverlayThreadSetDisabled",{0})&&
+                  !invoke(cpu,1,0xd6a4fdd6,"sceFiosKernelOverlayThreadIsDisabled",{}),"each thread can leave the overlays out");
             // A game may not set the attribute bits reserved for system programs.
             m.write(0x5400,0x18,4);m.write(0x5404,0x2000,4);m.write(0x5408,0x4000,4);
             for(uint32_t offset=12;offset<24;offset+=4)m.write(0x5400+offset,0,4);
@@ -824,6 +845,7 @@ static void check_direct_application(){
     remove_tree(base);remove_tree(card);
 }
 int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::cerr<<"uncaught: "<<e.what()<<'\n';}catch(...){}std::abort();});
+    check_stub_blocks();
     check_direct_application();
     {
         Machine m;auto& k=*m.kernel_objects;
@@ -976,8 +998,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         rejected=false;try{stage_process_image(m,1,load);}catch(const Fault&){rejected=true;}
         check(rejected,"staging does not reopen root initialization");
     }
-    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision,preload,debug,services,system,reserved};
-    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::reserved,LaunchCase::system,LaunchCase::existing,LaunchCase::collision,LaunchCase::preload,LaunchCase::debug,LaunchCase::services}){
+    enum class LaunchCase {incomplete,bad_entry,bad_stack,defaults,changed,configured,adopt,existing,collision,preload,debug,services,replaced,system,reserved};
+    for(auto scenario:{LaunchCase::incomplete,LaunchCase::bad_entry,LaunchCase::bad_stack,LaunchCase::defaults,LaunchCase::changed,LaunchCase::configured,LaunchCase::adopt,LaunchCase::reserved,LaunchCase::system,LaunchCase::existing,LaunchCase::collision,LaunchCase::preload,LaunchCase::debug,LaunchCase::services,LaunchCase::replaced}){
         Machine m;auto& k=*m.kernel_objects;
         m.process_budget=ProcessBudget::other;
         m.map(0x1000,4096,6);
@@ -1002,7 +1024,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         k.foreground[0]=1;
         namespace fs=std::filesystem;
         const auto base=fs::temp_directory_path()/("psvn-path4-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        const bool preload=scenario==LaunchCase::preload||scenario==LaunchCase::debug||scenario==LaunchCase::services;
+        // `replaced` is `services` whose application ends with LoadExec.
+        const bool services=scenario==LaunchCase::services||scenario==LaunchCase::replaced;
+        const bool preload=scenario==LaunchCase::preload||scenario==LaunchCase::debug||services;
         const bool system=scenario==LaunchCase::system,adopt=preload||system||scenario==LaunchCase::adopt||scenario==LaunchCase::reserved||scenario==LaunchCase::existing;
         if(preload){
             k.registry["/DEVENV/TOOL/use_default_lib"]=scenario==LaunchCase::debug?0:1;
@@ -1010,7 +1034,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             m.lwmutexes.emplace(0x1400,42);
             m.semaphores.emplace(43,Machine::Semaphore{"published",0x2080,1,1,1,1});
             k.semaphore_creators.insert(43);k.semaphore_handles.emplace(44,43);
-            if(scenario==LaunchCase::services){
+            if(services){
                 m.map(0x5000,4096,6);m.write(0x5000,0x1234,4);
                 m.blocks.emplace(45,std::pair{0x5000u,4096u});
                 k.named_blocks.emplace("published",KernelObjects::NamedBlock{45,1,0x30,{}});
@@ -1117,6 +1141,8 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                         const auto load=[&](uint64_t id){process.auth_id=id;cpu.r[0]=4;cpu.r[15]=0x3458;machine.service(cpu);return cpu.r[0];};
                         check(load(0x2100000000000001ull)==0xc05a1000u&&k.system_modules.at(4).references==2&&!load(0x2f00000000000002ull)&&
                               k.system_modules.at(4).references==3,"a game program cannot load an ID reserved for system and non-game programs");
+                        machine.kernel_objects->system_modules.at(4).flags=0x21;
+                        check(load(0x2f00000000000002ull)==0xc05a1000u&&loaded(4)==0xc05a1000u&&internal(4)==0xc05a1000u,"only a development console has the IDs with flag 0x20");
                         machine.kernel_objects->system_modules.at(4).flags=1;machine.kernel_objects->system_modules.at(4).references=2;process.auth_id=auth;process.capability=capability;
                     }
                     for(auto id:{0x80000008u,0xc0000008u}){
@@ -1131,9 +1157,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(machine.threads.at(waiter).state==Thread::waiting&&k.lw_waiters.at(waiter).mutex_work==0x1400&&
                           !machine.read(0x1400,4),"waiting releases the child's private mutex");
                     cpu.r[0]=0x1c00;cpu.r[15]=0x342c;
-                    check(machine.service(cpu)&&!cpu.r[0]&&machine.threads.at(waiter).state==Thread::ready&&
-                          k.lw_waiters.empty()&&machine.read(0x1400,4)==uint32_t(waiter)&&machine.read(0x1408,4)==1,
-                          "signal reacquires the private mutex before resuming the user thread");
+                    check(machine.service(cpu)&&!cpu.r[0]&&machine.threads.at(waiter).state==Thread::ready&&!machine.read(0x1400,4),
+                          "signal only wakes the user thread");
+                    resume_light_wait(machine,machine.threads.at(waiter));
+                    check(k.lw_waiters.empty()&&machine.read(0x1400,4)==uint32_t(waiter)&&machine.read(0x1408,4)==1,
+                          "the user thread reacquires the private mutex before it resumes");
                     cpu.instructions++;machine.running=false;return;
                 }
                 check(k.path_launch&&k.applications[1]->main_started&&machine.current==k.processes.at(k.memory_process).main_thread&&
@@ -1534,9 +1562,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         else if(scenario==LaunchCase::bad_entry)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::bad_entry);});
         else if(scenario==LaunchCase::bad_stack)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::bad_stack);});
         else if(scenario==LaunchCase::defaults)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::defaults);});
-        else if(scenario==LaunchCase::services)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::services);});
+        else if(services)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::services);});
         else if(preload)register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::preload);});
         else register_process_image(m,path,[](Machine& g){load_child(g,LaunchCase::configured);});
+        if(scenario==LaunchCase::replaced){
+            k.vs0["vsh/example/second.self"].executable=true;
+            register_process_image(m,"vs0:vsh/example/second.self",[](Machine& g){
+                load_child(g,LaunchCase::configured);
+                g.modules[0].execute=[](Machine& machine,Cpu& cpu,unsigned){
+                    check(cpu.r[0]==5&&cpu.r[1]==cpu.r[13]&&!(cpu.r[13]&15)&&machine.string(cpu.r[1])=="-a"&&machine.string(cpu.r[1]+3)=="b",
+                          "the next program receives the packed arguments on its stack");
+                    cpu.instructions++;machine.threads.at(machine.current).state=Thread::waiting;
+                };
+                g.modules.push_back(Module{"first",0x3101,{}});
+                auto& first=g.modules[1];first.dependency=true;first.code_base=0x3100;first.code_size=4;
+                first.execute=[](Machine& machine,Cpu& cpu,unsigned){cpu.instructions++;cpu.r[0]=0;cpu.r[15]=0x3214;check(machine.service(cpu),"initializer exit");};
+                g.imports.emplace(0x3214,Import{0x3214,0x5e8d0e22,0x0c8a38e1,"sceKernelExitThread"});
+                register_module_path(g,1,"os0:us/first.suprx",false);
+            });
+        }
         m.native=[](Machine& g,Cpu& cpu,unsigned budget){g.dispatch(cpu,budget);};
         auto& shell=m.modules.front();shell.code_base=0x3000;shell.code_size=4;
         shell.execute=[](Machine& g,Cpu& cpu,unsigned){
@@ -1584,7 +1628,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             continue;
         }
         if(preload){
-            const bool started=scenario==LaunchCase::services;
+            const bool started=services;
             check(stopped!=started&&k.path_launch&&k.path_launch->activation_caller==1&&k.memory_process==1&&
                   !k.native_batch&&m.threads.at(1).state==Thread::waiting&&
                   m.threads.at(1).cpu.r[15]==(scenario==LaunchCase::debug?0x3091u:0x3003u)&&
@@ -1603,14 +1647,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             else{
                 const auto id=k.path_launch->preload_thread;
                 const auto& modules=process.address_space.modules;
-                const auto expected=scenario==LaunchCase::services?2u:0u;
+                const auto expected=services?2u:0u;
                 check(id&&k.thread_process.at(id)==pid&&m.threads.at(id).cpu.instructions==(expected?expected:1)&&
-                      modules.at(2).instructions==1&&modules.at(2).state==(scenario==LaunchCase::services?ModuleState::started:ModuleState::starting)&&
+                      modules.at(2).instructions==1&&modules.at(2).state==(services?ModuleState::started:ModuleState::starting)&&
                       modules.at(2).uid<modules.at(3).uid&&modules.at(3).uid<modules.at(1).uid&&
                       !modules.at(3).instructions&&modules.at(1).instructions==(expected?expected+1:0)&&
                       process.address_space.memory.front().data[0x100]==0xab,
                       "only successful initializers advance the process preload list in table order");
-                if(scenario==LaunchCase::services)
+                if(services)
                     check(modules.at(1).state==ModuleState::started&&modules.at(1).references==1&&
                           k.lwconds.at(0x1c00).uid==0x41ab&&process.address_space.lwconds.at(0x1c00).uid!=0x41ab&&
                           k.io_thread_priorities.empty()&&!m.read(0x1d70,4)&&
@@ -1619,12 +1663,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                           process.dialog_threads.size()==1&&m.threads.at(*process.dialog_threads.begin()).state==Thread::exited&&
                           m.lwmutexes.at(0x1400)==42&&process.address_space.lwmutexes.at(0x1400)!=42,
                           "separate module workers finish in sequence and retain private writes");
-                if(scenario==LaunchCase::services)
+                if(services)
                     check(m.semaphores.at(43).opens==2&&m.semaphores.at(43).count==1&&
                           k.semaphore_handles.size()==1&&k.semaphore_handles.at(44)==43&&
                           process.address_space.semaphore_handles.size()==1&&!process.address_space.semaphore_handles.contains(44),
                           "publishing shares the count and keeps each process handle private");
-                if(scenario==LaunchCase::services)
+                if(services)
                     check(m.threads.at(id).state==Thread::exited&&process.address_space.timer_base==0xb0000000&&
                           !m.timer_base&&!m.libkernel_addresses[0]&&process.address_space.libkernel_addresses[0]==0x3101,
                           "preload exit does not carry the child timer or trampolines into Shell");
@@ -1651,7 +1695,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 std::memset(m.ptr(0x1b00,81,true),0xff,81);
                 check(list(20,80)==unsigned(started)&&m.read(0x1b00,4)==(started?0x1004u:0u)&&
                       !m.read(0x1b4c,4)&&m.read(0x1b50,1)==0xff,"Shell list includes only started processes");
-                if(scenario==LaunchCase::services){
+                if(services){
                     uint32_t child_output;std::memcpy(&child_output,process.address_space.memory.front().data.data()+0xa40,4);
                     m.imports.emplace(0x30f8,Import{0x30f8,0x2dd91812,0xe5aa625c,"sceKernelGetStdout"});
                     m.imports.emplace(0x30fc,Import{0x30fc,0xf2ff276e,0x34efd876,"sceIoWrite"});
@@ -1951,7 +1995,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 check(m.service(c)&&!c.r[0]&&m.read(0x1500,4)==uint32_t(pid)&&!m.read(0x1504,4)&&m.read(0x150c,4)==0x1004,
                       "first activation hands BGM to the foreground application");
             }
-            if(scenario==LaunchCase::services){
+            if(services){
                 // AppMgr 3.74 0x8100e5e0/0x8100e764 around the ProcessMgr worker: the Shell suspends the application and resumes it.
                 auto& app=*k.applications[1];
                 m.current=1;
@@ -2032,11 +2076,46 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(destroy(0x1800)==0x8002710bu,"an unterminated application name is refused");
                     m.write(0x1801,0,1);
                     check(destroy(0x1800)==0x80802012u&&k.shell_events.empty()&&!k.process_end,"an unknown name destroys nothing");
-                    destroy(0);
+                    if(scenario==LaunchCase::replaced){
+                        m.imports.insert_or_assign(0x35c0,Import{0x35c0,0x8af17416,0xdc2f23e0,"_sceAppMgrLoadExec"});
+                        auto load=[&](const char* name,uint32_t list=0,uint32_t option=0){
+                            if(name)std::memcpy(m.ptr(0x1800,std::strlen(name)+1,true),name,std::strlen(name)+1);
+                            child.r[15]=0x35c0;child.r[14]=0x3003;child.r[0]=name?0x1800:0;child.r[1]=list;child.r[2]=option;child.r[3]=0x1880;
+                            check(m.service(child),"LoadExec request");return child.r[0];
+                        };
+                        check(load(nullptr)==0x80802016u&&load("app0:second.self",0,0x1880)==0x8080201au&&load("vs0:second.self")==0x8080201eu&&
+                              load("app0://second.self")==0x8080201eu&&load("app0:exec/second.self")==0x8080201eu&&load("app0:a:b")==0x8080201eu&&
+                              load(std::string(0x124,'a').c_str())==0x8002710bu,"LoadExec takes one name in the root of app0:");
+                        app.application_class=0;check(load("app0:second.self")==0x8080201cu,"only a game can replace itself");app.application_class=1;
+                        std::memset(m.ptr(0x5000,1025,true),'x',1025);m.write(0x1890,0x5000,4);m.write(0x1894,0,4);
+                        check(load("app0:second.self",0x1890)==0x8001005bu&&!k.process_end&&k.shell_events.empty(),"1024 bytes of arguments are the limit");
+                        bool missing=false;try{load("app0:third.self");}catch(const Fault&){missing=true;}
+                        check(missing&&!k.process_end&&k.shell_events.empty(),"a program that was not prepared stops");
+                        std::memcpy(m.ptr(0x18a0,5,true),"-a\0b",5);m.write(0x1890,0x18a0,4);m.write(0x1894,0x18a3,4);m.write(0x1898,0,4);
+                        load("app0:/Second.self",0x1890);
+                        check(app.type==0x82&&app.stop_reason==5&&k.process_end&&k.process_end->next&&k.shell_events.size()==2&&
+                              k.shell_events[0][0]==3&&k.shell_events[0][2]==5&&k.shell_events[0][4]==1&&k.shell_events[0][7]==1&&k.shell_events[1][0]==0x12,
+                              "the Shell learns that another program follows");
+                    }else destroy(0);
                     check(child.r[15]==0x35c0&&m.threads.at(process.main_thread).state==Thread::waiting&&k.process_end&&
                           k.process_end->pid==pid&&!k.process_end->caller,"the request parks the caller until the process ends");
                 }
                 m.current=1;
+                if(scenario==LaunchCase::replaced){
+                    m.threads.at(1).state=Thread::waiting;m.threads.at(1).wake=0;
+                    finish_process_end(m);
+                    const int next=app.pid;
+                    check(next!=pid&&k.processes.size()==2&&!k.processes.contains(pid)&&k.processes.contains(next)&&app.id==0x1004&&app.type==0x32&&!app.stop_reason&&
+                          k.path_launch->path=="vs0:vsh/example/Second.self"&&k.path_launch->staged_pid==next&&k.running_applications[1]->pid==next&&
+                          k.foreground==std::array<int32_t,7>{1,next,next,next,0,-1,0}&&k.display_owner[0]==std::array<int,2>{next,1},
+                          "the next program takes the entry and the foreground");
+                    check(k.shell_events.size()==4&&k.shell_events[2][0]==4&&k.shell_events[2][1]==uint32_t(pid)&&k.shell_events[2][7]==1&&
+                          k.shell_events[3][0]==2&&k.shell_events[3][1]==uint32_t(next)&&k.shell_events[3][2]==0x1004,"the Shell sees one process end and the next one start");
+                    auto& main=m.threads.at(k.processes.at(next).main_thread);
+                    m.running=true;for(int turn=0;turn<8&&!main.cpu.instructions;turn++)run_ready(m,1);
+                    check(main.cpu.instructions==1&&app.main_started&&app.type==0x12,"the next program starts without the Shell");
+                    k.ur0.reset();remove_tree(base);continue;
+                }
                 check(k.processes.contains(pid)&&k.shell_events.size()==2&&k.shell_events[0]==
                       std::array<uint32_t,16>{3,uint32_t(pid),2,~0u,1,0x1004,~0u,0,k.shell_events[0][8],k.shell_events[0][9],k.shell_events[0][10]}&&
                       !std::memcmp(k.shell_events[0].data()+8,"TEST00001",10)&&k.shell_events[1][0]==0x12&&
@@ -2470,6 +2549,68 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     c.fpscr=0;c.v[0]=0xffffffffu;c.fp_from_int(false,false,1,0);
     check(c.v[1]==0xbf800000u,"signed integer conversion");
     c.sf(0,1.5f);c.fp_convert(true,1,0);check(c.df(1)==1.5,"float/double conversion");
+    // With IXC set, the paths without a host FP scope give the bits and the flags of the full one.
+    for(const unsigned op:{0u,1u,2u,3u,4u,5u,6u,7u,8u,10u,11u,12u,13u,14u,16u,17u,18u,20u,21u,22u,23u,24u,25u,26u,27u,28u,29u})for(const uint32_t mode:{0u,0x80u,0x03000000u}){
+        const uint32_t values[]={0u,0x80000000u,1u,0x807fffffu,0x00800000u,0x80800001u,0x1f800001u,0x20000000u,0x3f800000u,0xbf800001u,0x33800000u,0x5f7fffffu,0xdf800000u,0x7f7fffffu,0xff800000u,0x7f800000u,0x7fc00001u,0x7f800001u};
+        if((mode&0x03000000u)&&op<8)continue; // FZ and DN stop in VFP code
+        for(const auto x:values)for(const auto y:values)for(const auto z:{0x80000000u,0x3f800000u,0x00800000u,0xdf7fffffu}){
+            Cpu full,quick,near;for(auto* q:{&full,&quick,&near}){q->v[0]=x;q->v[1]=y;q->v[2]=z;q->fpscr=mode|(q==&full?0u:16u);}
+            if((mode&0x03000000u)&&(op==25||op==26))continue;
+            full.fp_binary(op,false,2,0,1);quick.fp_binary(op,false,2,0,1);const bool taken=near.quick_fp_binary(op,false,2,0,1);
+            check(taken||(near.v[2]==z&&near.fpscr==(mode|16)),"declined arithmetic leaves the state alone");if(!taken)near.fp_binary(op,false,2,0,1);
+            if(quick.v[2]!=full.v[2]||near.v[2]!=full.v[2]||quick.fpscr!=(full.fpscr|16)||near.fpscr!=quick.fpscr){
+                std::cerr<<"op "<<op<<std::hex<<" "<<x<<" "<<y<<" "<<z<<": "<<full.v[2]<<" "<<quick.v[2]<<" "<<near.v[2]<<" flags "<<full.fpscr<<" "<<quick.fpscr<<" "<<near.fpscr<<std::dec<<"\n";
+                check(false,"quick floating-point arithmetic");
+            }
+        }
+    }
+    // Flags of additions, subtractions and results, and every condition on them, against their definitions (ARM ARM A2.2.1, A8.3).
+    {
+        const uint32_t edges[]={0,1,2,0x7ffffffeu,0x7fffffffu,0x80000000u,0x80000001u,0xfffffffeu,0xffffffffu,0x12345678u};
+        const auto conditions=[&]<unsigned... C>(const Cpu& cpu,std::integer_sequence<unsigned,C...>){
+            const uint32_t f=cpu.cpsr>>28;const bool n=f&8,z=f&4,c=f&2,v=f&1;
+            const bool holds[]={z,!z,c,!c,n,!n,v,!v,c&&!z,!c||z,n==v,n!=v,!z&&n==v,z||n!=v,true,false};
+            (check(cpu.cond(C)==(C==15?cpu.cond(15):holds[C]),"condition of a known code"),...);
+            for(volatile unsigned k=0;k<15;k=k+1)check(cpu.cond(k)==holds[k],"condition of a code found at run time");
+        };
+        const auto every=std::make_integer_sequence<unsigned,16>{};
+        for(uint32_t value=0;value<32;value++){Cpu cpu;cpu.cpsr=value<<27|0x000f0020u;check(cpu.cpsr==(value<<27|0x000f0020u),"CPSR as one register");conditions(cpu,every);}
+        for(const uint32_t a:edges)for(const uint32_t b:edges)for(const uint32_t carry:{0u,1u}){
+            const uint64_t sum=uint64_t(a)+b+carry;const int64_t signed_sum=int64_t(int32_t(a))+int32_t(b)+carry;const uint32_t v=uint32_t(sum);
+            const uint32_t flags=(v&0x80000000u)|(v?0:1u<<30)|(uint32_t(sum>>32)<<29)|(signed_sum!=int32_t(v)?1u<<28:0);
+            Cpu cpus[3];for(auto& cpu:cpus)cpu.cpsr=0xf80f0000u;
+            const uint32_t results[]={cpus[0].add(a,b,carry,true),carry?cpus[1].near_add(a,b,1,true):cpus[1].near_add(a,b,0,true),cpus[2].near_add(a,b,carry,false)};
+            for(unsigned k=0;k<3;k++)check(results[k]==v&&cpus[k].cpsr==(0x080f0000u|(k==2?0xf0000000u:flags)),"flags of an addition or subtraction");
+            conditions(cpus[0],every);cpus[0].nz(a);check(cpus[0].cpsr==(0x080f0000u|(flags&0x30000000u)|(a&0x80000000u)|(a?0:1u<<30)),"N and Z of a result");
+        }
+    }
+    // The same for comparisons and conversions: an accepted quick form gives the state of the full one, a declined one none.
+    for(const uint32_t mode:{0u,16u,0x00400010u}){
+        const uint32_t values[]={0u,0x80000000u,1u,0x3f800000u,0xbfc00000u,0x4b000001u,0x4effffffu,0x4f000000u,0xcf000000u,0xcf000001u,0x4f7fffffu,0x4f800000u,0x7f800000u,0x7fc00001u,0x7f800001u};
+        unsigned accepted=0;
+        const auto same=[&](uint32_t x,uint32_t y,auto&& quick,auto&& full){
+            Cpu a,b;for(auto* q:{&a,&b}){q->v[0]=x;q->v[1]=y;q->v[2]=0x12345678u;q->v[3]=0x9abcdef0u;q->v[4]=x;q->v[5]=y;q->fpscr=mode;}
+            const Cpu before=a;const bool taken=quick(a);full(b);accepted+=taken;
+            check(taken?a.v==b.v&&a.fpscr==b.fpscr&&a.cpsr==b.cpsr:a.v==before.v&&a.fpscr==before.fpscr,"quick floating-point comparison or conversion");
+        };
+        for(const auto x:values)for(const auto y:values)for(const bool dp:{false,true}){
+            for(const int other:{1,-1})same(x,y,[&](Cpu& q){return q.quick_fp_compare(dp,0,other);},[&](Cpu& q){q.fp_compare(dp,0,other);});
+            for(const bool sign:{false,true}){
+                same(x,y,[&](Cpu& q){return q.quick_fp_from_int(dp,sign,dp?1:2,0);},[&](Cpu& q){q.fp_from_int(dp,sign,dp?1:2,0);});
+                for(const bool toward:{false,true})same(x,y,[&](Cpu& q){return q.quick_fp_to_int(dp,sign,toward,2,0);},[&](Cpu& q){q.fp_to_int(dp,sign,toward,2,0);});
+            }
+        }
+        if(mode==16)check(accepted>1000,"common comparisons and conversions take the quick form");
+    }
+    for(const auto& [value,truncated,natural,inexact]:{std::tuple{0x4effffffu,0x7fffff80u,0x7fffff80u,false},{0x4f000000u,0x7fffffffu,0x80000000u,false},{0xcf000000u,0x80000000u,0u,false},
+            {0xbf7fffffu,0u,0u,true},{0xbf800000u,0xffffffffu,0u,false},{0x3fc00000u,1u,1u,true},{0x4f7fffffu,0x7fffffffu,0xffffff00u,false},{0x4f800000u,0x7fffffffu,0xffffffffu,false}}){
+        Cpu q;q.v[1]=value;q.neon_convert(2,0,1);const bool sign_inexact=q.fpscr&16;q.neon_convert(3,2,1);
+        check(q.v[0]==truncated&&q.v[2]==natural&&sign_inexact==inexact,"NEON conversions to integers truncate and saturate");
+    }
+    for(const uint32_t value:{0u,1u,0x7fffffffu,0x80000001u,0xffffffffu,0x01000001u,0xff7fffffu})for(const unsigned op:{0u,1u}){
+        Cpu full,quick;full.v[1]=quick.v[1]=value;quick.fpscr=16;full.neon_convert(op,0,1);quick.neon_convert(op,0,1);
+        check(full.v[0]==quick.v[0],"integers convert alike with IXC set");
+    }
     c.sf(0,1.0f);c.v[1]=0x33800000u;c.fpscr=0;c.fp_binary(0,false,2,0,1);
     check(c.v[2]==0x3f800000u,"VFP ties to even");
     c.fpscr=1u<<22;c.fp_binary(0,false,2,0,1);check(c.v[2]==0x3f800001u,"VFP upward rounding");
@@ -2564,6 +2705,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     check(refinement.v[2]==0x3fc00000&&!refinement.fpscr,"VRSQRTS.F32 infinity times zero");
     Machine m;m.map(0x1000,16,6);m.write(0x1001,0x12345678,4);
     check(m.read(0x1001,4)==0x12345678,"unaligned little-endian memory");
+    check(m.read(0x1ffc,4)==0&&m.readable[1],"a mapping covers whole pages, which translated code then reads by itself");
     try{m.map(0x1008,8,6);throw std::runtime_error("overlap accepted");}catch(const Fault&){}
     m.map(0x2000,16,5);blocked=false;
     try{m.write(0x2000,1,4);}catch(const Fault&){blocked=true;}check(blocked,"executable write must stop");
@@ -2678,7 +2820,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         const auto wlan=[&](uint32_t nid,uint32_t value=0){return call(0x22821ea3u,nid,"SceWlan",{value,0,0,0});};
         constexpr uint32_t wlan_get=0x70af9bd6u,wlan_set=0xdbe8aef2u,wlan_listen=0xaa2e46f6u,wlan_forget=0x826dc04fu;
         check(stops([&]{wlan(wlan_get);}),"Wi-Fi needs a console registry");
-        k.wlan.emplace().wanted=1;k.registry["/CONFIG/NET/wifi_config"]=0;
+        k.wlan.emplace(psvn::KernelObjects::Wlan{}).wanted=1;k.registry["/CONFIG/NET/wifi_config"]=0;
         check(wlan(wlan_get)==9&&!wlan(wlan_listen,100)&&wlan(wlan_listen,100)==0x80418002u&&wlan(wlan_listen,5)==0x800200d2u,"one Wi-Fi listener per thread");
         check(!wlan(wlan_set,3)&&wlan(wlan_get)==2&&k.registry["/CONFIG/NET/wifi_config"]==1&&k.callbacks.at(100).notify_count==1&&
               k.callbacks.at(100).notify_argument==2,"flight mode switches Wi-Fi off, remembers it and tells the listener");
@@ -2710,7 +2852,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         // Error codes and their history
         const auto code=[&](uint32_t value){call(0x5cd2cad1u,0x85747003u,"SceError",{0x1000,value,0,0});return console.string(0x1000);};
         check(stops([&]{code(0x80410001u);}),"error codes need the firmware table");
-        auto& table=k.error_table.emplace();table.groups={{0x41,2,"NW"}};table.codes={0x80410001u,0x82000002u,0x80410003u};table.numbered=1;table.first_number=2026;
+        auto& table=k.error_table.emplace(psvn::KernelObjects::ErrorTable{});table.groups={{0x41,2,"NW"}};table.codes={0x80410001u,0x82000002u,0x80410003u};table.numbered=1;table.first_number=2026;
         check(code(0x80410001u)=="NW-2026-0"&&code(0x82000002u)=="NS-2027-1"&&code(0x80410003u)=="*-80410003"&&code(0x80410009u)=="E-80410009","an error code shows its group, number and check digit");
         const auto history=[&](uint32_t nid,uint32_t first,uint32_t second=0){return call(0x5cd2cad1u,nid,"SceErrorHistory",{first,second,0,0});};
         constexpr uint32_t post=0x70f9d872u,get=0xf16df981u,sequence=0x6fbe4bdcu,forget=0xc88f479eu;
@@ -3398,6 +3540,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(find(base(middle),0)==middle&&find(base(middle)+0x5fff,1)==middle&&find(base(large)+4,0x1000)==large,"an address names its block");
             bool outside=false;try{find(base(middle)+0x5fff,2);}catch(const Fault&){outside=true;}
             check(outside,"a range past its block stops");
+            auto information=[&](uint32_t address){return call("sceKernelGetMemBlockInfoByAddr",0x4010ad65,address,0x1300);};
+            sys.write(0x1300,0x14,4);check(information(base(middle))==0x80020005u,"the information needs its own size");
+            sys.write(0x1300,0x18,4);
+            check(!information(base(middle)+0x5fff)&&sys.read(0x1304,4)==base(middle)&&sys.read(0x1308,4)==0x6000&&sys.read(0x130c,4)==0xd0&&
+                  sys.read(0x1310,4)==6&&sys.read(0x1314,4)==0x0c20d060,"an address gives its block, access and requested type");
             std::map<uint32_t,uint32_t> pages;unsigned touching=0;
             for(unsigned i=0;i<8;i++){const auto page=sized(0x1000);pages[base(page)]=page;}
             for(const auto& [address,page]:pages){touching+=pages.contains(address-0x1000);check(find(address,0)==page,"an empty range at the end of a block names the next one");}
@@ -3641,23 +3788,39 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(auto [address,name]:{std::pair<uint32_t,const char*>{0x3090,"_sceKernelWaitLwCond"},{0x30a0,"_sceKernelSignalLwCond"},{0x30b0,"_sceKernelUnlockLwMutex"}})
             kernel.imports.emplace(address,Import{address,1,address,name});
         auto lw=[&](uint32_t address,uint32_t a,uint32_t b=0){call.r[15]=address;call.r[0]=a;call.r[1]=b;call.r[2]=0;kernel.service(call);return call.r[0];};
+        // A woken thread takes its lwmutex back itself, when it runs.
+        const auto resume=[&](int id){resume_light_wait(kernel,kernel.threads.at(id));};
+        const auto queue=[&]{return kernel.read(0x1284,4);};const auto state=[&](int id){return kernel.threads.at(id).state;};
         kernel.current=second;kernel.write(0x1280,uint32_t(second),4);kernel.write(0x1288,2,4);
         check(lw(0x3090,0)==0x80020006u&&lw(0x3090,0x1300)==0xc00281c1u,"lwcond wait checks its work area and UID");
         check(lw(0x3090,0x12a0)==0&&kernel.threads.at(second).state==Thread::waiting&&!kernel.read(0x1280,4)&&!kernel.read(0x1288,4),"lwcond wait releases the whole lwmutex count and blocks");
         kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);
-        check(lw(0x30a0,0x12a0)==0&&kernel.threads.at(second).state==Thread::waiting&&kernel.read(0x1284,4)==1,"a signalled waiter queues on the lwmutex its signaller holds");
+        check(lw(0x30a0,0x12a0)==0&&state(second)==Thread::ready&&!queue(),"a signal wakes the waiter and leaves the lwmutex alone");
+        resume(second);
+        check(state(second)==Thread::waiting&&queue()==1,"a woken waiter that runs queues on the lwmutex its signaller holds");
         check(lw(0x30a0,0x12a0)==0,"a signal without waiters succeeds");
         check(lw(0x30b0,0x1280,1)==0&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&!kernel.read(0x1284,4)&&kernel.kernel_objects->lw_waiters.empty(),
             "unlock hands the lwmutex and the saved count to the woken waiter");
+        // The signaller may release and take the lwmutex again before the waiter runs: nothing hands it over in between.
+        kernel.current=second;check(!lw(0x3090,0x12a0),"wait again");
+        kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);
+        check(!lw(0x30a0,0x12a0)&&!lw(0x30b0,0x1280,1)&&!kernel.read(0x1280,4)&&state(second)==Thread::ready,"an lwmutex released before the waiter runs is free");
+        kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);resume(second);
+        check(state(second)==Thread::waiting&&queue()==1&&kernel.read(0x1280,4)==uint32_t(third),"a signaller that takes it back first keeps it");
+        check(!lw(0x30b0,0x1280,1)&&state(second)==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2,"until it unlocks");
+        kernel.current=second;check(!lw(0x3090,0x12a0),"wait on a free lwmutex");kernel.current=third;check(!lw(0x30a0,0x12a0),"signal without the lwmutex");
+        resume(second);
+        check(state(second)==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&kernel.kernel_objects->lw_waiters.empty(),"a woken waiter takes a free lwmutex");
         {
-            // A broadcast moves every waiter to the lwmutex queue; the unlocks then hand it over one at a time.
+            // A broadcast wakes every waiter; those that run queue, and the unlocks then hand the lwmutex over one at a time.
             kernel.imports.insert_or_assign(0x30b8,Import{0x30b8,1,0x30b8,"_sceKernelSignalLwCondAll"});
             kernel.current=second;check(!lw(0x3090,0x12a0),"first waiter");
             kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);check(!lw(0x3090,0x12a0),"second waiter");
             kernel.current=1;kernel.write(0x1280,1,4);kernel.write(0x1288,1,4);
             check(lw(0x30b8,0)==0x80020006u&&lw(0x30b8,0x1300)==0xc00281c1u,"broadcast checks its work area and UID");
-            check(!lw(0x30b8,0x12a0)&&kernel.read(0x1284,4)==2&&kernel.threads.at(second).state==Thread::waiting&&
-                  kernel.threads.at(third).state==Thread::waiting,"a broadcast wakes nobody while the caller holds the lwmutex");
+            check(!lw(0x30b8,0x12a0)&&!queue()&&state(second)==Thread::ready&&state(third)==Thread::ready,"a broadcast wakes every waiter");
+            resume(second);resume(third);
+            check(queue()==2&&state(second)==Thread::waiting&&state(third)==Thread::waiting,"they queue while the caller holds the lwmutex");
             check(!lw(0x30b0,0x1280,1)&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.threads.at(third).state==Thread::waiting,"arrival order");
             kernel.current=second;
             check(!lw(0x30b0,0x1280,2)&&kernel.read(0x1280,4)==uint32_t(third)&&kernel.kernel_objects->lw_waiters.empty()&&!lw(0x30b8,0x12a0),
@@ -3668,11 +3831,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(bool timeout:{true,false}){
             kernel.current=second;kernel.microseconds=1000;kernel.write(0x1350,500,4);
             check(!lw(0x3090,0x12a0,0x1350)&&!kernel.read(0x1280,4),"timed lwcond releases ownership");
+            // run_ready looks at the waits only once a thread's own time is up.
+            check(kernel.threads.at(second).wake==1500,"a timed lwcond wait keeps its deadline in its thread");
             kernel.current=third;kernel.write(0x1280,uint32_t(third),4);kernel.write(0x1288,1,4);
             kernel.microseconds=1200;expire_cond_waits(kernel);
             check(!kernel.read(0x1284,4),"no early expiry");
             if(!timeout)check(!lw(0x30a0,0x12a0),"timed waiter signalled");
             kernel.microseconds=1500;expire_cond_waits(kernel);
+            check(state(second)==Thread::ready&&!kernel.threads.at(second).wake&&!queue(),"a signal or the deadline wakes the waiter");resume(second);
             check(kernel.threads.at(second).state==Thread::waiting&&kernel.read(0x1284,4)==1&&kernel.read(0x1350,4)==500,"no copyback during mutex contention");
             kernel.microseconds=1800;expire_cond_waits(kernel);
             check(!lw(0x30b0,0x1280,1)&&kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&
@@ -3683,9 +3849,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         blocked=false;try{lw(0x3090,0x12a0,0x1350);}catch(const Fault&){blocked=true;}
         check(blocked&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.kernel_objects->lw_waiters.empty(),"unaudited zero timeout does not release the lock");
         kernel.write(0x1350,1,4);check(!lw(0x3090,0x12a0,0x1350),"short wait on a free mutex");
-        ++kernel.microseconds;expire_cond_waits(kernel);
+        ++kernel.microseconds;expire_cond_waits(kernel);resume(second);
         check(kernel.threads.at(second).state==Thread::ready&&kernel.read(0x1280,4)==uint32_t(second)&&kernel.read(0x1288,4)==2&&
-              !kernel.read(0x1350,4)&&kernel.threads.at(second).cpu.r[0]==0x80028005u,"expiry hands a free mutex back immediately");
+              !kernel.read(0x1350,4)&&kernel.threads.at(second).cpu.r[0]==0x80028005u,"a waiter that expires takes a free mutex back");
         kernel.microseconds=original_time;
         kernel.write(0x1280,0,4);kernel.write(0x1288,0,4);kernel.current=second;
     }
@@ -4638,7 +4804,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     std::vector<std::string> left;for(const char* part:{"user","07","savedata"}){left.push_back(part);k.ux0->make_directory(left,6,1);}
                     check(update(0x30000)==0,"an empty save data directory has nothing to update");
                     left.push_back("OWNG00001");k.ux0->make_directory(left,6,1);
-                    bool blocked=false;try{update(0x30000);}catch(const Fault&){blocked=true;}check(blocked,"an existing save stops before its parameters are rewritten");
+                    left.push_back("sce_sys");k.ux0->make_directory(left,6,1);
+                    const auto before=k.ux0->entries.size();check(update(0x30000)==0&&k.ux0->entries.size()==before,"a save without its own param.sfo has nothing to update");
+                    left.push_back("param.sfo");k.ux0->create_file(left,6,1);
+                    bool blocked=false;try{update(0x30000);}catch(const Fault&){blocked=true;}check(blocked,"a save with its own param.sfo stops before it is rewritten");
                 }
                 {
                     // D46: an imported game on the card: package drive, license header, save data query and its LiveArea folder.
@@ -4670,7 +4839,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                     check(stops([&]{open((game+"/data/new.bin").c_str(),0x202);})&&stops([&]{put(game+"/data/level.bin");call("_sceIoRemove",{0x30000});}),"a package cannot be changed through its drive");
                     (*capability)[0]=0x20;
                     check(!getstat(game+"/data/level.bin")&&ipc.read(0x30300,4)==0x2106&&getstat(game+"/data/none.bin")==0x80010002u,"an application sees read-only data files");
-                    check(stops([&]{getstat(game+"/sce_sys/param.sfo");})&&stops([&]{getstat(game+"/data/LEVEL.bin");}),"package metadata and names that differ by case stop");
+                    check(stops([&]{getstat(game+"/sce_sys/param.sfo");})&&!getstat(game+"/DATA/LEVEL.bin")&&ipc.read(0x30308,4)==10,"package metadata stops and package names fold case");
                     const auto level=open((game+"/data/level.bin").c_str(),1);
                     check(int(level)>0&&call("sceIoRead",{level,0x30900,5})==5&&!std::memcmp(ipc.ptr(0x30900,5),"level",5)&&call("sceIoWrite",{level,0x30900,1})!=1,"an application reads a package file");
                     check(!call("_sceIoGetstatByFd",{level,0x30300})&&ipc.read(0x30300,4)==0x2106&&ipc.read(0x30308,4)==10,"a descriptor reports the same stat");
@@ -4800,6 +4969,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call("_sceIoDread",{file,dirent()})==0x80010014u&&call("sceIoDclose",{file})==0x80010014u&&k.writable_handles.contains(int(file)),
               "a file descriptor is ENOTDIR for dread and dclose and stays open");
         call("sceIoClose",{file});
+        // exFAT takes '\\' for '/' when it looks a name up. No new entry gets such a name.
+        const auto separated=call("_sceIoOpen",{path("ur0:shell\\aa"),1,6,0});
+        check(!(separated>>31)&&call("sceIoClose",{separated})==0&&call("_sceIoOpen",{path("ur0:shell/no\\aa"),1,6,0})==0x80010002u,"a backslash separates names in a lookup");
+        check(stopped([&]{call("_sceIoOpen",{path("ur0:shell\\new"),0x602,6,0});}),"a file is not created through a backslash");
         const auto opened=k.directory_handles.size();
         check(call("_sceIoDopen",{path("ur0:shell/missing"),0})==0x80010002u&&call("_sceIoDopen",{path("ur0:shell/missing/x"),0})==0x80010002u&&
               call("_sceIoDopen",{path("ur0:shell/aa"),0})==0x80010014u&&call("_sceIoDopen",{path("ur0:shell/aa/x"),0})==0x80010014u&&
@@ -5304,6 +5477,25 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     }
     ipc.input_replay.clear();ipc.buttons=0;
     {
+        // sceCtrlReadBufferPositive2 waits for the next vblank when it has read the newest sample, then returns those it missed.
+        const int caller=ipc.current;ipc.current=ipc.create_thread(0x2001,4096,0x60);auto& thread=ipc.threads.at(ipc.current);
+        auto& process=ipc.kernel_objects->processes.at(ipc.kernel_objects->thread_process.at(ipc.current));
+        ipc.imports.emplace(0x3224,Import{0x3224,0xd197e3c7,0xc4226a3e,"sceCtrlReadBufferPositive2"});
+        ipc.imports.emplace(0x322c,Import{0x322c,0x5ed8f994,0xb6fde0ba,"sceDisplayGetVcount"});
+        auto read=[&](uint32_t count){endpoint.r[15]=0x3224;endpoint.r[0]=0;endpoint.r[1]=0x1700;endpoint.r[2]=count;ipc.service(endpoint);return endpoint.r[0];};
+        ipc.write(0x1728,7,4);
+        check(read(65)==0x80340001u&&read(4)==1&&ipc.read(0x1728,4)==7&&process.controls_read==ipc.microseconds/16667+1,"the first read returns the newest sample alone");
+        process.controls_read=ipc.microseconds/16667+100;endpoint.r[14]=0x4000;read(1);
+        check(thread.state==Thread::waiting&&thread.wake>ipc.microseconds&&thread.wake%16667==0&&endpoint.r[15]==0x3224,"a second read in one vblank waits for the next one");
+        ipc.service_redirected=false;std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        process.controls_read=1;const bool two=read(2)==2;
+        check(two&&ipc.read(0x1720,4)-ipc.read(0x1700,4)==16667&&ipc.read(0x1728,4)==ipc.read(0x1708,4),"two vblanks give two samples, the older one first");
+        const auto suspended=std::exchange(process.suspended_time,16667*3);
+        endpoint.r[15]=0x322c;ipc.service(endpoint);
+        check(endpoint.r[0]==((ipc.microseconds/16667-3)&0xffffu),"the vblank count leaves out the time in suspension");
+        process.suspended_time=suspended;process.controls_read=0;thread.state=Thread::exited;ipc.current=caller;
+    }
+    {
         auto& k=*ipc.kernel_objects;const int pid=k.thread_process.at(ipc.current);
         const auto foreground=k.foreground;const auto saved=k.processes.at(pid);auto& process=k.processes.at(pid);
         ipc.imports.emplace(0x3220,Import{0x3220,1,1,"sceCtrlPeekBufferPositiveExt2"});
@@ -5361,6 +5553,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(std::count(order.begin(),order.end(),low)==0&&std::count(order.begin(),order.end(),blocked)==0,
               "ready threads beyond the cores wait");
     }
+    {
+        // A thread keeps its core against others of its priority until it waits; there are no time slices.
+        Machine core;std::vector<int> order;
+        const int first=core.create_thread(0x3001,4096,20),second=core.create_thread(0x3005,4096,20);
+        core.threads.at(first).cores=core.threads.at(second).cores=1;
+        core.native=[&](Machine& m,Cpu&,unsigned){
+            if(m.current==1){m.threads.at(1).state=Thread::exited;return;}
+            order.push_back(m.current);
+            if(order.size()==3)m.threads.at(m.current).state=Thread::waiting;
+            if(order.size()==5)m.threads.at(first).state=Thread::ready;
+            if(order.size()==7)m.running=false;
+        };
+        core.run(0x1001,1);
+        check(order==std::vector<int>{first,first,first,second,second,second,second},"equal priority does not take a core away");
+    }
     Machine demand;demand.map(0x5000,4096,6);unsigned starts=0;bool argument_copy=false;
     demand.modules.push_back(Module{"own-caller",0x1001,{}});demand.modules.back().uid=demand.next_id++;
     demand.modules.push_back(Module{"own-demand-module",0x2001,{}});auto& dynamic=demand.modules.back();dynamic.dependency=true;
@@ -5393,7 +5600,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     for(uint32_t i=1;i<=3;i++){lists.modules.push_back(Module{"own-list-module",0x2001+0x100*i,{}});lists.modules.back().dependency=true;
         register_module_path(lists,i,("vs0:sys/external/own"+std::to_string(i)+".suprx").c_str(),true);}
     {const uint32_t first[]={1,2},second[]={2,3,2};register_system_module(lists,1,1,first,2);register_system_module(lists,4,1,second,3);
-     register_system_module(lists,0xf,1,nullptr,0);bool invalid=false;try{register_system_module(lists,0x80000001,0x42,nullptr,0);}catch(const Fault&){invalid=true;}check(invalid,"only public entries may have an empty module list");}
+     register_system_module(lists,0xf,1,nullptr,0);register_system_module(lists,9,0x21,nullptr,0);bool invalid=false;try{register_system_module(lists,0x80000001,0x42,nullptr,0);}catch(const Fault&){invalid=true;}check(invalid,"only public entries may have an empty module list");}
     static const uint8_t list_image[]={7};std::vector<uint32_t> stopped;
     lists.map(0x7000,3,6);for(uint32_t i=1;i<=3;i++){lists.modules[i].stop=0x3001+0x100*i;lists.modules[i].segments.push_back({0x7000+i-1,1,list_image,1});}
     lists.imports.emplace(0x4010,Import{0x4010,1,2,"sceSysmoduleUnloadModuleInternal"});
@@ -5610,11 +5817,17 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         Machine locks;locks.map(0x1000,4096,6);
         locks.imports.emplace(0x3000,Import{0x3000,0x859a24b1,0x7fa945ad,"_sceKernelLockMutex"});
         locks.imports.emplace(0x3010,Import{0x3010,0x859a24b1,0x1a372ec8,"sceKernelUnlockMutex"});
+        locks.imports.emplace(0x3020,Import{0x3020,0x859a24b1,0x72fc1f54,"sceKernelTryLockMutex"});
         const int a=locks.create_thread(0x2001,4096,0x60),b=locks.create_thread(0x2001,4096,0x60),d=locks.create_thread(0x2001,4096,0x50);
         locks.mutexes[700]=Machine::Mutex{a,1,false,"fifo",0,1};locks.mutexes[701]=Machine::Mutex{a,1,true,"prio",0x2002,1};
         auto& waiters=locks.kernel_objects->mutex_waiters;Cpu call;
         auto lock=[&](int thread,uint32_t uid,uint32_t count,uint32_t timeout=0){locks.current=thread;call.r[15]=0x3000;call.r[14]=0x4000;call.r[0]=uid;call.r[1]=count;call.r[2]=timeout;locks.service(call);return call.r[0];};
         auto unlock=[&](int thread,uint32_t uid,uint32_t count){locks.current=thread;Cpu other;other.r[15]=0x3010;other.r[14]=0x4000;other.r[0]=uid;other.r[1]=count;locks.service(other);return other.r[0];};
+        auto attempt=[&](int thread,uint32_t uid,uint32_t count){locks.current=thread;Cpu other;other.r[15]=0x3020;other.r[14]=0x4000;other.r[0]=uid;other.r[1]=count;locks.service(other);return other.r[0];};
+        locks.mutexes[702]=Machine::Mutex{0,0,true,"try",2,1};
+        check(attempt(b,700,0)==0x8002000fu&&attempt(b,700,2)==0x8002000fu&&attempt(b,700,1)==0x80028145u&&attempt(a,700,1)==0x80028142u&&
+              !attempt(b,702,2)&&!attempt(b,702,1)&&locks.mutexes.at(702).owner==b&&locks.mutexes.at(702).count==3&&attempt(b,702,0x7fffffff)==0x80028143u&&waiters.empty(),
+              "a try takes a free or owned recursive mutex and never waits");
         check(lock(b,700,0)==0x8002000fu&&lock(b,700,2)==0x8002000fu&&unlock(a,700,2)==0x8002000fu,"mutex counts are checked before ownership");
         bool stopped=false;try{lock(a,700,1);}catch(const Fault&){stopped=true;}check(stopped,"relocking an owned non-recursive mutex stops on its unaudited error form");
         lock(b,700,1);check(locks.threads.at(b).state==Thread::waiting&&call.r[15]==0x3000&&waiters.at(b).count==1,"a held mutex blocks with the PC on the import stub");
@@ -5754,6 +5967,92 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(!audio(0x914cc7a7,ctrl,0)&&!audio(0x5c548173,ctrl,0)&&audio(0x5c548173,ctrl,0)==0x807f000au,"a decoder is deleted once");
             signals.write(ctrl+4,handle+1,4);
             check(!audio(0x5c548173,ctrl,0)&&!audio(0x4a9cda20,0x1003,0)&&audio(0x4a9cda20,0x1003,0)==0x807f0005u,"the library ends after its last decoder");
+        }
+        {
+            // SceNgs 3.74. Sizes, handles, errors, structure offsets and defaults were computed by the firmware's own code.
+            constexpr uint32_t base=0x62000000,args=base,list=base+0x40,system_memory=base+0x100,data=base+0x40000;
+            signals.map(base,0x50000,6);
+            const auto ngs=[&](uint32_t nid,uint32_t a0,uint32_t a1=0,uint32_t a2=0,uint32_t a3=0){
+                signals.imports[0x3014]=Import{0x3014,0xe1825f41,nid,"ngs"};
+                call.r[15]=0x3014;call.r[14]=0x4000;call.r[0]=a0;call.r[1]=a1;call.r[2]=a2;call.r[3]=a3;signals.service(call);return call.r[0];};
+            const auto put=[&](uint32_t at,std::initializer_list<uint32_t> words){for(uint32_t word:words){signals.write(at,word,4);at+=4;}};
+            const auto word=[&](uint32_t at){return signals.read(at,4);};const auto f=[](float x){return std::bit_cast<uint32_t>(x);};
+            put(args,{4,32,64,48000,0});
+            check(!ngs(0x19ff8a35,args,list)&&word(list)==1280,"NGS system size");
+            put(args,{4,32,96,48000,0});check(ngs(0x19ff8a35,args,list)==0x804a0002u,"NGS updates take multiples of 64 samples");
+            put(args,{4,32,64,48000,0});put(list,{system_memory+4,1280,system_memory,1279,system_memory,1280});
+            check(ngs(0x68031121,list,0x3500000,args,list+0x20)==0x804a0003u&&ngs(0x68031121,list+8,0x3500000,args,list+0x20)==0x804a000du&&
+                  !ngs(0x68031121,list+16,0x3500000,args,list+0x20)&&word(list+0x20)==0x10fabfabu,"an NGS system needs aligned memory of its size");
+            const uint32_t system=word(list+0x20);
+            uint32_t memory=base+0x1000;
+            const auto rack=[&](uint32_t definition,uint32_t voices,uint32_t channels,uint32_t in,uint32_t out,uint32_t size,uint32_t handle){
+                put(args,{ngs(definition,0),voices,channels,in,out,0});
+                check(!ngs(0x47f13846,system,args,list)&&word(list)==size,"NGS rack size");
+                put(list,{memory,size-1,memory,size});
+                check(ngs(0x0b1a2af8,system,list,args,list+0x20)==0x804a000du&&!ngs(0x0b1a2af8,system,list+8,args,list+0x20)&&word(list+0x20)==handle,"NGS rack handle");
+                const uint32_t at=memory;memory+=size;return at;};
+            const auto size=[](uint32_t n,uint32_t o,uint32_t ch,uint32_t parameters,uint32_t states,uint32_t source){
+                return (864+4+4*n+n*o*ch*8+8*n+n*parameters+24*n*o+8*n+n*states+28*n+28*n*source+28+255)&~255u;};
+            const uint32_t scream=rack(0x5e4adc7f,2,2,0,2,size(2,4,2,84+72+32+176+56+16,24+20,1),0x1beeba),
+                master=rack(0xe204946b,1,2,8,0,size(1,0,2,0,256,0),0x9beeba);rack(0xb8636646,1,1,4,1,size(1,1,1,0,0,0),0x11beeba);
+            const uint32_t voice=0xdbea,out=0x805bea,mixer=0x1005bea;
+            check(!ngs(0x8da78916,0x1beeba,1,list)&&word(list)==voice&&ngs(0x8da78916,0x1beeba,2,list)==0x804a0002u&&!word(list)&&ngs(0x8da78916,0x1beebb,1,list)==0x804a000cu,"NGS voice handle");
+            check(word(scream+300)==scream+0x364&&word(scream+304)==scream+0x36c&&word(scream+308)==scream+0x3ec&&word(scream+316)==scream+0x3fc&&
+                  word(scream+580)==scream+0x764&&word(scream+584)==scream+0x804&&word(scream+288)==scream+0x824&&word(scream+292)==scream+0x82c&&word(scream+844)==scream+0x834,"NGS rack arrays");
+            const auto route=[&](std::initializer_list<uint32_t> info){put(args,info);signals.write(list,0,4);return ngs(0x550e9413,args,list);};
+            check(!route({voice,0,~0u,out,0})&&word(list)==0x805eu&&word(scream+0x814)==2&&word(scream+0x7b4)==voice&&word(scream+0x7c0)==out,"first free NGS patch");
+            check(!route({voice,1,0,mixer,0})&&word(list)==0x815eu&&route({voice,1,0,mixer,0})==0x804a0001u,"a used NGS patch slot is refused");
+            check(!route({voice,0,~0u,mixer,0})&&word(list)==0x80deu&&route({voice,0,~0u,mixer,0})==0x804a0006u,"NGS outputs have a fixed number of patches");
+            check(!route({mixer,0,0,out,0})&&word(list)==0x100005eu,"NGS submix patch");
+            check(route({out,0,0,voice,0})==0x804a0002u&&route({voice,2,0,out,0})==0x804a000au&&route({voice,0,0,out,1})==0x804a000au,"NGS patch errors");
+            check(!ngs(0x749e9779,0x815e)&&ngs(0x749e9779,0x815e)==0x804a0001u&&!ngs(0x749e9779,0x80de)&&!ngs(0x8b8d43cf,voice,0,0,list)&&word(list)==0x805eu&&
+                  ngs(0x8b8d43cf,voice,0,1,list)==0x804a000eu,"removed NGS patches");
+            const uint32_t stride=word(scream+320),player=word(scream+316)+stride;
+            check(word(player)==0x01015ce6u&&word(player+4)==84&&word(player+16)==~0u&&word(player+56)==f(-1)&&word(player+76)==~0u&&
+                  word(player+84)==0x01015ce3u&&word(player+88)==72&&word(player+92)==256&&word(player+96)==f(1),"default NGS parameters");
+            // 64 stereo samples at the system rate reach the master unchanged; the left one also at half volume on the right.
+            for(uint32_t i=0;i<64;i++){signals.write(data+4*i,uint16_t(i*300),2);signals.write(data+4*i+2,uint16_t(-int(i)*200),2);}
+            put(player+8,{data,256,0xffff0000u});put(player+56,{f(48000),f(1),0,0,0,0x00ffff02u,0});
+            put(word(scream+304)+4*2*8,{f(1),f(.5f),0,f(1)});
+            signals.write(word(scream+308)+4,1,4);signals.write(word(scream+300)+4,1,4);
+            const auto turn=[&]{return ngs(0xf021cf1e,system,7)|ngs(0xa98f9d60,system)|ngs(0x66b43b6f,system);};
+            const auto status=[&]{return word(word(scream+292)+4);};
+            check(!ngs(0xd4e8f83c,voice,0,0x5001,0x77)&&!ngs(0x79bac4b6,voice,0x5003,0x99),"NGS callbacks");
+            check(ngs(0x467efa9d,voice)==0x804a0010u&&!ngs(0xaec9d124,voice)&&!ngs(0xaec9d124,out)&&ngs(0xaec9d124,voice)==0x804a0010u&&!ngs(0x66b43b6f,system)&&
+                  status()==17,"an NGS voice keys on once");
+            check(!turn()&&status()==1&&word(word(scream+288)+4)==1,"an NGS update clears the key");
+            const uint32_t pcm=word(master+844);bool same=true;
+            for(uint32_t i=0;i<64;i++)same&=int16_t(signals.read(pcm+4*i,2))==int(i)*300&&std::abs(int16_t(signals.read(pcm+4*i+2,2))-(int(i)*150-int(i)*200))<=1;
+            check(same,"NGS PCM through a patch");
+            const uint32_t states=word(scream+844)+word(scream+848);
+            check(!word(states+4)&&word(states+8)==128&&word(states+12)==256&&word(states+16)==128&&word(states+20)==256,"generated NGS samples count both channels");
+            check(ngs(0x00993680,system,list)==1&&word(word(list))==0x5001,"NGS module callback");
+            const uint32_t info=word(word(list)+4);
+            check(word(info)==voice&&word(info+4)==0x1beebau&&word(info+8)==0x5ce6&&!word(info+12)&&word(info+24)==0x77,"the end of NGS data is reported");
+            check(!turn()&&!status()&&ngs(0x00993680,system,list)==1&&word(word(list))==0x5003&&word(word(word(list)+4)+24)==0x99,"a finished NGS voice is available again");
+            check(!signals.read(pcm+4,4),"and is silent");
+            // Vita ADPCM: a looping block of 28 samples without prediction, then the key-off.
+            for(uint32_t i=0;i<16;i++)signals.write(data+i,i<2?0:0x21,1);
+            put(player+8,{data,16,0xffffffffu});put(player+76,{0x01ffff01u,0});signals.write(word(scream+308)+4,1,4);
+            check(!ngs(0xaec9d124,voice)&&!turn(),"NGS ADPCM voice");same=true;
+            for(uint32_t i=0;i<64;i++)same&=signals.read(pcm+4*i,2)==(i%28%2?0x2000u:0x1000u);
+            check(same&&status()==1,"NGS ADPCM loops");
+            check(!ngs(0x05d2487d,voice)&&!ngs(0x66b43b6f,system)&&status()==33&&!turn()&&!turn()&&!signals.read(pcm+4*8,4)&&!ngs(0x144f0d33,voice)&&!turn()&&
+                  status()==1&&signals.read(pcm+4*63,2),"a paused NGS voice is silent until it resumes");
+            check(!ngs(0x467efa9d,voice)&&!ngs(0x66b43b6f,system)&&status()==68&&!turn()&&!status(),"NGS key-off");
+            // The envelope of a Scream voice, in milliseconds: one up, then down in two and, with -2, off by itself.
+            const uint32_t shape=player+84;put(player+80,{0});
+            for(uint32_t i=0;i<16;i++)signals.write(data+i,i<2?0:0x11,1);
+            put(shape+8,{1,0,1, 2,f(1),1, 0,0,1, 0,0,1, 0,3,2,uint32_t(-2)});signals.write(word(scream+308)+4,3,4);
+            check(!ngs(0x39e58e87,voice,0x3c)&&!ngs(0xaec9d124,voice)&&!turn(),"NGS envelope");
+            const auto left=[&](uint32_t i){return int(int16_t(signals.read(pcm+4*i,2)));};
+            check(!left(0)&&std::abs(left(24)-0x800)<=2&&std::abs(left(48)-0x1000)<=2&&std::abs(left(63)-0x1000*81/96)<=90,"NGS envelope times are milliseconds");
+            check(!turn()&&!turn()&&!left(63)&&!status(),"an NGS envelope that does not hold ends its voice");
+            put(shape+68,{uint32_t(-1)});put(shape+24,{f(1),1, 0,f(.5f),1});signals.write(word(scream+308)+4,2,4);
+            check(!ngs(0xaec9d124,voice)&&!turn()&&!turn()&&!turn()&&!turn()&&status()==1&&std::abs(left(63)-0x800)<=2,"and one that holds waits for the key-off");
+            put(shape+56,{1});signals.write(word(scream+308)+4,2,4);
+            check(!ngs(0x467efa9d,voice)&&!turn()&&std::abs(left(24)-0x400)<=2&&!left(63)&&!status(),"then fades out in its release time");
+            check(!ngs(0x7c434055,0x1beeba,0x5005)&&!turn()&&ngs(0xaec9d124,voice)==0x804a000cu&&!ngs(0x74cb5dab,system)&&ngs(0xa98f9d60,system)==0x804a000cu,"NGS release");
         }
         {
             // SceCodecEngine memory, then AAC and H.264 decoders in it (SceAvcodec 3.74 0x810162fc, 0x8100172c, 0x81018c54).
@@ -6207,8 +6506,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(!call("sceIoClose",0xc70b8886,level),"close an app0 file");
             path("app0:Data");check(!stat()&&io.read(0x1100,4)&0x1000,"app0 lists its directories");
             path("app0:Data/none.bin");check(stat()==0x80010002u&&open(1)==0x80010002u,"absent app0 file");
-            for(const char* stopped:{"app0:data/level 1.bin","app0:eboot.bin","app0:Data"}){
-                path(stopped);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"app0 names are exact and images or directories never open as data");
+            path("app0:data/LEVEL 1.bin");check(!stat()&&io.read(0x1108,4)==6,"app0 names fold case");
+            path("app0:DATA");check(!stat()&&io.read(0x1100,4)&0x1000,"app0 directories fold case");
+            for(const char* stopped:{"app0:Eboot.bin","app0:eboot.bin","app0:Data"}){
+                path(stopped);blocked=false;try{open(1);}catch(const Fault&){blocked=true;}check(blocked,"images and directories never open as data");
             }
             path("app0:Data/Level 1.bin");blocked=false;try{open(2);}catch(const Fault&){blocked=true;}check(blocked,"app0 write access stops");
             remove_tree(base);
@@ -6625,7 +6926,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     blocked=false;try{register_callback(99);}catch(const Fault&){blocked=true;}check(blocked,"unknown registry callback UID stops");
     model_query.imports.emplace(0x3090,Import{0x3090,0xc436f916,0xa86f0a71,"sceRegMgrAddRegistryCallback"});
     auto add_category=[&](uint32_t uid,uint32_t category){model_cpu.r[15]=0x3090;model_cpu.r[0]=uid;model_cpu.r[1]=category;model_query.service(model_cpu);return model_cpu.r[0];};
-    model_query.map(0x6000,1024,6);std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);std::memset(model_query.ptr(0x6100,256,true),'A',256);
+    model_query.map(0x6000,0x2000,6);std::memcpy(model_query.ptr(0x6000,15,true),"/CONFIG/SYSTEM",15);std::memset(model_query.ptr(0x6100,256,true),'A',256);
     check(add_category(100,0)==0x800d0004u&&add_category(100,0x6100)==0x800d000au&&add_category(116,0x6000)==0x800d0027u,"registry category rejects null, overlong and unregistered callbacks");
     for(int i=0;i<5;i++)check(add_category(100,0x6000)==0,"registry callback watches a store category");
     std::memcpy(model_query.ptr(0x6000,26,true),"/CONFIG/SYSTEM/initialize",26);check(add_category(101,0x6000)==0,"registry callback can watch one store key");
@@ -7029,7 +7330,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             auto close=[&](uint32_t fd){return net_call(model_query,model_cpu,0x3710,fd);};
             auto stops=[&](auto call){bool stopped=false;try{call();}catch(const Fault&){stopped=true;}return stopped;};
             const auto budget=model_query.process_budget;model_query.process_budget=ProcessBudget::other;
-            auto& context=*k.processes.at(1).net;model_query.map(0x6c00,0x1000,6);
+            auto& context=*k.processes.at(1).net;
             check(context.port==0x4a0e&&!context.flags&&context.peers.empty()&&k.net.sockets.empty(),"the process-create context holds port 3658 and no key");
             model_query.write(0x6c00,0,4);std::memcpy(model_query.ptr(0x6c10,12,true),"SceNetLabel",12);
             check(socket(0,2,6,0)==uint32_t(-22)&&k.net.sockets.empty()&&!context.sockets,"a NULL socket name is -22 before an fd is taken");
@@ -7183,7 +7484,6 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         {
             // ThreadMgr 3.74 0x810059cc: an 0x80-byte record copied up to the caller's declared size.
             model_query.imports.emplace(0x3190,Import{0x3190,0x859a24b1,0xb373d8a1,"_sceKernelGetThreadInfo"});
-            model_query.map(0x7e00,512,6);
             const auto info=[&](uint32_t id,uint32_t declared,uint32_t output=0x7e00){
                 std::memset(model_query.ptr(0x7e00,0x84,true),0xee,0x84);
                 model_query.write(0x7e00,declared,4);model_query.write(0x63d0,declared,4);model_query.write(0x63d4,0,4);

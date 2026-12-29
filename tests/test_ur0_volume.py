@@ -62,6 +62,13 @@ class Ur0VolumeTests(unittest.TestCase):
             self.assertTrue((card/'0000000000000001').samefile(app/'eboot.bin'));self.assertFalse((base/'ux0.journal').exists())
             self.assertIn('used 19 clusters',volume.describe(card)) # 3 system, 1 root, 8 directories and 7 for the files
             with self.assertRaisesRegex(volume.VolumeError,'already on the card'):volume.install(card,tree,'OWNG00001')
+            # The Shell gave the card its identity: a second application takes it away, and the Shell registers both.
+            manifest=base/'ux0.entries';text=manifest.read_text().replace('next 7','next 8').rstrip('\n')
+            manifest.write_bytes((text+'\nf 6 1 1 12 7 3 1 id.dat\n').encode());(card/'0000000000000007').write_bytes(b'MID')
+            (tree/'app/OWNG00002/sce_sys').mkdir(parents=True);(tree/'app/OWNG00002/sce_sys/param.sfo').write_bytes(b'sfo')
+            self.assertEqual(volume.install(card,tree,'OWNG00002'),2)
+            self.assertNotIn('id.dat',manifest.read_text());self.assertFalse((card/'0000000000000007').exists())
+            self.assertIn('app/OWNG00002/sce_sys/param.sfo',manifest.read_text())
             (app/'eboot.bin').write_bytes(bytes(1<<20))
             with self.assertRaisesRegex(volume.VolumeError,'does not fit'):volume.install(base/'small',tree,'OWNG00001',0,2112)
 

@@ -22,6 +22,8 @@ bool usse_kill();
 uint32_t usse_uniform_buffer(unsigned);
 void usse_load(uint32_t,uint32_t*,unsigned);
 uint32_t usse_pack_s16(uint32_t);
+uint32_t usse_pack_u16(uint32_t);
+void usse_load_uniform(std::span<const uint32_t>,uint32_t,uint32_t*,unsigned);
 std::array<uint32_t,2> pack_sample(const std::array<double,4>&);
 }
 
@@ -383,10 +385,35 @@ int main() {
         }
         check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
                   m.write(0x1000+452,0xc00000,4);m.write(0x1000+512,std::bit_cast<uint32_t>(2.f),4);});})
-                  .find("depth above 1")!=std::string::npos&&
-              fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
-                  m.write(0x1000+452,0x01d00800,4);});}).find("two-sided")!=std::string::npos,
-              "depth above 1 and two-sided state stop");
+                  .find("depth above 1")!=std::string::npos,"depth above 1 stops");
+        // Each side has its own state. Clockwise culling tells which side the quad shows: clockwise is the back.
+        static bool back;back=!fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){m.write(0x1000+532,1,4);});}).empty();
+        check(back==fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){m.write(0x1000+532,2,4);});}).empty(),"a quad shows one side");
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+            // Both sides pass and replace the stencil, each with its own reference.
+            m.write(0x1000+452,0x01d00905,4);m.write(0x1000+460,0x0e02ffff,4);m.write(0x1000+464,0x01d00109,4);m.write(0x1000+472,0x0e02ffff,4);},nullptr,false,0x0c000000,
+            [](psvn::Machine& m){for(const auto value:m.kernel_objects->gxm_stencil[0x1000])if(value!=(back?9:5))throw psvn::Fault("stencil of the other side");});
+        if(!gpu)for(const bool hidden:{false,true}){
+            // The side that shows never passes, or the other one.
+            static bool front_fails;front_fails=back==hidden;
+            check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                m.write(0x1000+452,front_fails?0x00100800:0x01d00800,4);m.write(0x1000+464,front_fails?0x01d00000:0x00100000,4);m.write(0x1000+472,0x0e000000,4);});}).empty()==hidden,"depth of each side");
+        }
+        // Two vertical lines through the centers of columns 3 and 10, longer than the surface. Polygon mode LINE goes with them.
+        static uint32_t line_state;static uint32_t half;
+        for(const uint32_t width:{1u,3u}){
+            if(gpu&&width!=1)continue;
+            half=width/2;line_state=0x01d08000|(width-1)<<28;
+            check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+                m.write(0x1000+452,line_state,4);
+                for(unsigned i=0;i<4;i++){m.write(0x5000+8*i,std::bit_cast<uint32_t>(i<2?-0.5625f:0.3125f),4);m.write(0x5004+8*i,std::bit_cast<uint32_t>(i&1?1.25f:-1.25f),4);}},
+                [](uint32_t x){return x+half>=3&&x<=3+half||x+half>=10&&x<=10+half?0xff0080ffu:0u;},false,0x04000000,nullptr,16*width);
+        }
+        check(fault_text([&]{check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,nullptr,nullptr,false,0x04000000);}).find("polygon mode")!=std::string::npos,"lines with polygon mode FILL stop");
+        // The same quad from vertices that start at an odd address and are 11 bytes apart.
+        check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
+            for(unsigned i=0;i<4;i++)for(unsigned k=0;k<2;k++)m.write(0x5301+11*i+4*k,std::bit_cast<uint32_t>((k?i&2:i&1)?1.f:-1.f),4);
+            m.write(0x2210,11,2);m.write(0x1000+640,0x5301,4);});
         // A viewport may map the near plane below window depth 0; the fragments there keep depth 0.
         check_packed_draw(gxm.shaders[0],gxm.shaders[4],0xff0080ffu,0,0,[](psvn::Machine& m){
             m.write(0x1000+452,0x400000,4);m.write(0x1000+512,std::bit_cast<uint32_t>(-0.5f),4);
@@ -909,6 +936,17 @@ int main() {
                 }
             }
             across=1;down=0;
+            {
+                // Without the mip filter one level is read, the lower at the middle; a minimum LOD holds back the finer ones.
+                static uint32_t cleared,least;
+                for(const auto& [lod,filter,minimum,color]:{std::tuple{0.5f,0x200u,0u,0xff000000u},{0.75f,0x200u,0u,0xff000080u},{1.5f,0x200u,0u,0xff000080u},{5.f,0x200u,0u,0xff0000ffu},
+                                                           {0.f,0u,1u<<26,0xff000080u},{0.f,0u,2u<<26,0xff0000c0u},{2.f,0u,1u<<26,0xff0000c0u}}){
+                    cleared=filter;least=minimum;across=std::exp2(lod)*(lod==0.5f||lod==1.5f?0.4999f:0.5f);
+                    check_packed_draw(ramp,gxm.shaders[12],color,0,0,[](psvn::Machine& m){
+                        mip_texture(m);m.write(0x1000+160,m.read(0x1000+160,4)&~cleared,4);m.write(0x1000+172,m.read(0x1000+172,4)|least,4);});
+                }
+                across=1;
+            }
             // A bias of eight eighths from 31 moves one level either way.
             check_packed_draw(ramp,gxm.shaders[12],0xff0000c0u,0,0,[](psvn::Machine& m){mip_texture(m);m.write(0x1000+160,m.read(0x1000+160,4)+(8u<<21),4);});
             check_packed_draw(ramp,gxm.shaders[12],0xff000000u,0,0,[](psvn::Machine& m){mip_texture(m);m.write(0x1000+160,m.read(0x1000+160,4)-(8u<<21),4);});
@@ -1186,7 +1224,9 @@ int main() {
             static const auto bind=vertex_unit;
             columns=8;expected=[](uint32_t x,uint32_t y){return 0xff000000u|y<<16|x;};
             check_packed_draw(chosen,gxm.shaders[6],0xffffffffu,0,0,[](psvn::Machine& m){swizzled_texture(m);bind(m);});
-            expected=[](uint32_t x,uint32_t){return x<4?0xff0000ffu:x==6?0u:0xffff0000u;};
+            columns=5; // the first five columns of the same places
+            check_packed_draw(chosen,gxm.shaders[6],0xffffffffu,0,0,[](psvn::Machine& m){swizzled_texture(m);m.write(0x1000+164,5u<<29|12u<<24|4u<<12|3u,4);bind(m);});
+            columns=8;expected=[](uint32_t x,uint32_t){return x<4?0xff0000ffu:x==6?0u:0xffff0000u;};
             check_packed_draw(chosen,gxm.shaders[6],0xffffffffu,0,0,[](psvn::Machine& m){block_texture(m);bind(m);});
             columns=4;expected=[](uint32_t x,uint32_t y){return std::array<uint32_t,4>{0x0000ffu,0xff0000u,0x5500aau,0xaa0055u}[x]|(y?255u:std::array<uint32_t,4>{255,0,219,36}[x])<<24;};
             check_packed_draw(chosen,gxm.shaders[6],0xffffffffu,0,0,[](psvn::Machine& m){alpha_block_texture(m);bind(m);});
@@ -1300,6 +1340,10 @@ int main() {
             }
             check(psvn::usse_pack_s16(0x42fe0000)==127&&psvn::usse_pack_s16(0xbf800000)==0xffff&&stopped([]{psvn::usse_pack_s16(0x3f000000);})&&
                   stopped([]{psvn::usse_pack_s16(0x47000000);}),"whole numbers pack to S16");
+            check(psvn::usse_pack_u16(0x477fff00)==0xffff&&stopped([]{psvn::usse_pack_u16(0xbf800000);})&&stopped([]{psvn::usse_pack_u16(0x47800000);}),"whole numbers pack to U16");
+            const uint32_t uniforms[]={1,2,3,4};uint32_t loaded[2]{};psvn::usse_load_uniform(uniforms,8,loaded,2);
+            check(loaded[0]==3&&loaded[1]==4&&stopped([&]{psvn::usse_load_uniform(uniforms,12,loaded,2);})&&stopped([&]{psvn::usse_load_uniform(uniforms,2,loaded,1);})&&
+                  stopped([&]{psvn::usse_load_uniform(uniforms,16,loaded,1);}),"loads stay inside the default uniform buffer");
         }
         {
             // Default uniform buffer words past the SA copy, VTST/BR if-else and VDUAL pairs.

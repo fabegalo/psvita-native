@@ -488,14 +488,23 @@ def application_folder(directory):
                 param_sfo_sha256=hashlib.sha256(sfo).hexdigest(),modules=modules),converted
 
 
+def application_programs(converted):
+    """The programs beside eboot.bin that AppMgr LoadExec (3.74 0x8100f97c) can start: only a program has process parameters."""
+    def program(record):
+        exports=inspect(record['elf'].read_bytes(),inventory=True)[1]['exports']
+        return any(s['nid']==PROCESS_PARAM and s['kind']=='variable' for l in exports if l['library']==0 for s in l['symbols'])
+    return [name for name,record in sorted(converted.items()) if name!='eboot.bin' and '/' not in name and 'elf' in record and program(record)]
+
+
 def application_images(folder,converted):
     """The root, main ELF and main module record of a decrypted folder, and the app0: path of each of its other modules."""
     blocked=[f'{name}: {state}' for name,state in folder['modules'].items() if state!='readable' and not name.startswith('sce_sys/')]
     if blocked:raise ContentError(f'{folder["title_id"]} is not fully decrypted: '+'; '.join(blocked))
     main=converted.get('eboot.bin')
     # Every module of the package can be opened by path; the Shell, not the application, uses sce_sys.
+    programs={'eboot.bin',*application_programs(converted)}
     modules={record['elf'].resolve():'app0:'+name for name,record in sorted(converted.items())
-             if name!='eboot.bin' and not name.startswith('sce_sys/') and 'elf' in record}
+             if name not in programs and not name.startswith('sce_sys/') and 'elf' in record}
     return folder['root'],(main or {}).get('elf',Path(folder['root'])/'eboot.bin'),main,modules
 
 
@@ -561,6 +570,7 @@ def application_process(module,inventory):
 
 
 MODULE_BASE=0x82000000
+PROCESS_PARAM=0x70fba1e7
 
 
 @functools.lru_cache(maxsize=2)
@@ -621,7 +631,8 @@ def bundle(elf,info,paths,application=None,layout=None):
                         relocation_policy='SCE relocations applied offline at the recorded LOAD addresses')
         metadata['relocation_entries']=entries+references
         if path.resolve() in (application or {}):metadata['application_path']=application[path.resolve()]
-        if layout and fixed is not None:metadata['shared']=True
+        # The programs of a package list its modules in the same order, so these also get equal addresses.
+        if layout and (fixed is not None or 'application_path' in metadata):metadata['shared']=True
         if any(existing['sha256']==metadata['sha256'] for _,existing in modules):raise ContentError('duplicate dependency module')
         modules.append((data,metadata))
         base=(max(relocation.reservation_end(s) for s in metadata['segments'])+65535)&~65535
@@ -1159,6 +1170,8 @@ def discover_entries(modules,bindings,extra,folder,aot,indexed=False):
         if layouts[i]:
             lines.append(f'text {layouts[i][0]}\n')
             lines.extend(f'function {start}\n' for start in layouts[i][2])
+        # Translated code hands control back at these, so that the rest of their block runs without a check for them.
+        lines.extend(f'stub {address}\n' for address in sorted({im['address']&~1 for im in metadata['imports'] if inside(im['address'])}))
         (folder/f'relocations_{i}.txt').write_text(''.join(lines),encoding='utf-8')
         if metadata['entry'] is not None:entries[i].add(metadata['entry'])
         entries[i].update(s['address'] for lib in metadata['exports'] if not lib['library'] for s in lib['symbols'] if s['kind']=='function')
@@ -1288,7 +1301,7 @@ def discover_entries(modules,bindings,extra,folder,aot,indexed=False):
 # u16 name size, u16 flags); entries for public IDs 1..0x55 at 0x81002488+8*id and for internal
 # IDs 0x80000001..0x80000029 at 0x81002848+8*(id&0xffff): list pointer, u16 count, u16 flags.
 # 0x81000230 walks a list from its last index to its first and loads a record with flag bit 0
-# from vs0:sys/external/<name>. Entry flag bits 2-5, record flag bits 2, 3, 5-8 and records 6
+# from vs0:sys/external/<name>. Entry flag bits 3 and 4, record flag bits 2, 3, 5-8 and records 6
 # and 0x26 take further checks that are not audited, so those IDs are not registered.
 # An entry with flag 1 and an empty list (0x8, 0xf, 0x10, ...) names a library that the process already has or that
 # no longer exists: 0x810002f0 skips the loop and only counts the reference.
@@ -1308,6 +1321,8 @@ def sysmodule_table(data):
     for identifier,entry in [(i,0x81002488+8*i) for i in range(1,0x56)]+[(0x80000000|i,0x81002848+8*i) for i in range(1,0x2a)]:
         pointer,count,flags=word(entry),half(entry+4),half(entry+6)
         if not pointer and not count and flags==1:table[identifier]=dict(flags=flags,paths=[]);continue
+        # Flag 0x20 reserves the ID for development consoles (0x810001c8): the others only see its refusal.
+        if flags&0x20:table[identifier]=dict(flags=flags,paths=[]);continue
         # Flag 4 reserves the ID for system and non-game programs, which the runtime checks.
         if not pointer or not count or flags&0x38:continue
         paths=[]
@@ -2094,9 +2109,11 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
             lines.append(f'extern const uint8_t {name}[];' if metadata.get('shared') else f'static const uint8_t {name}[]={segment_bytes(image,s)};')
             lines.append(f'm.map({s["address"]}u,{s["size"]}u,{s["flags"]&7},{name},{s["filesz"]}u);')
             if index:lines.append(f'm.modules.back().segments.push_back({{{s["address"]}u,{s["size"]}u,{name},{s["filesz"]}u}});')
+        code=next(s for s in metadata['segments'] if s['flags']&1)
         for im in metadata['imports']:
             name=names.get((im['library'],im['nid']),'unresolved')
-            lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}"}});')
+            translated=str(code['address']<=im['address']<code['address']+code['filesz']).lower()
+            lines.append(f'm.imports.emplace({im["address"]}&~1u,Import{{{im["address"]}u,{im["library"]}u,{im["nid"]}u,"{name}",{translated}}});')
     # 3.74 ModuleMgr 0x81003380 loads in table order. Register linked
     # preloads in that order without renumbering AOT code or dependency IDs.
     packaged={row:path for path,row in APPLICATION_PRELOAD_374.items()}
@@ -2112,7 +2129,7 @@ def process_loader(modules,bindings,parameters,process,systems,names,loader,symb
 
 
 def image_lifecycle(modules):
-    parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==0x70fba1e7 and s['kind']=='variable']
+    parameters=[s['address'] for l in modules[0][1]['exports'] if l['library']==0 for s in l['symbols'] if s['nid']==PROCESS_PARAM and s['kind']=='variable']
     if len(parameters)>1:raise ContentError('duplicate application process parameters')
     inhibit,systems=module_lifecycles(modules,parameters[0] if parameters else None) if len(modules)>1 else (0,{})
     return parameters,inhibit,systems
@@ -2172,18 +2189,20 @@ def linked_modules(inventory,supplied):
     return extra
 
 
-def linked_application_image(inventory,directory,root,supplied=()):
-    """D46: a decrypted application folder that the original Shell launches from the memory card."""
+def linked_application_image(inventory,directory,root,supplied=(),program='eboot.bin'):
+    """D46: a decrypted application folder that the original Shell launches from the memory card, or another of its programs."""
     inventory=inventory.resolve()
     folder,converted=application_folder(directory)
     _,source,main,application=application_images(folder,converted)
+    if program!='eboot.bin':main=converted[program];source=main['elf']
     if not main:raise ContentError(f'{folder["title_id"]}: a linked application needs the metadata of its imported package')
     data=source.read_bytes();digest=hashlib.sha256(data).hexdigest()
     elf,info=inspect(data,inventory=True)
     info.update(source=str(source.resolve()),sha256=digest,profile=root['profile'],auth_id=main['auth_id'])
     paths=firmware_closure(info,list(application),inventory,application)
     extra=[file for file in linked_modules(inventory,supplied) if file not in paths]
-    return linked_image(f'ux0:app/{folder["title_id"]}/eboot.bin',elf,info,application_process(main,inventory),paths+extra,application)
+    return linked_image(f'ux0:app/{folder["title_id"]}/{program}',elf,info,application_process(main,inventory),paths+extra,application,
+                        firmware_layout(inventory.parent))
 
 
 def linked_image(path,elf,info,process,paths,application=None,layout=None):
@@ -2296,7 +2315,8 @@ def native_object_options(identity,sources):
     # run once per vertex or fragment. Loaders run once: not worth optimizing.
     common={k:identity[k] for k in ('compiler_sha256','headers_sha256','flags','target')}
     shader=dict(common,flags=['-O2' if flag=='-O0' else flag for flag in common['flags']])
-    native=dict(shader,headers_sha256=identity['native_header_sha256'])
+    # GuestWord in psvn/native.hpp relies on the types of different objects.
+    native=dict(shader,headers_sha256=identity['native_header_sha256'],flags=[*shader['flags'],'-fstrict-aliasing'])
     return {name:native if re.fullmatch(r'(?:linked\d*/|shared/[0-9a-f]{16}/)?native_[0-9a-f]{8}(_part[0-9]+)?',name) else
             shader if re.fullmatch(r'gxp(?:_data)?[0-9]+',name) else common for name in sources}
 
@@ -2325,6 +2345,9 @@ def prepare(args,elf,info):
     linked=[]
     if len(set(args.firmware_process or []))!=len(args.firmware_process or []):raise ContentError('duplicate linked firmware process')
     images=[(linked_firmware_image,path) for path in args.firmware_process or []]+[(linked_application_image,path) for path in args.linked_application or []]
+    # The other programs of an application come last, so that --entry and --linked-module keep their numbers.
+    images+=[(functools.partial(linked_application_image,program=program),path) for path in args.linked_application or []
+             for program in application_programs(application_folder(path)[1])]
     if any(process>len(images) for process,_ in args.linked_module):raise ContentError('linked module names a missing linked process')
     for number,(link,path) in enumerate(images,1):
         extra=[module for process,module in args.linked_module if process==number]
@@ -2371,7 +2394,7 @@ def prepare(args,elf,info):
     if shaders:folder/='shaders-'+hashlib.sha256(json.dumps(identity['shaders'],sort_keys=True).encode()).hexdigest()[:16]
     if linked:
         identity['linked_processes']=[process[0] for process in linked]
-        applications=[linked_application_sfo(args.firmware_inventory,process[0],path if link is linked_application_image else None) for process,(link,path) in zip(linked,images)]
+        applications=[linked_application_sfo(args.firmware_inventory,process[0],path if link is not linked_firmware_image else None) for process,(link,path) in zip(linked,images)]
         identity['linked_applications']=[sfo and sfo[0] for sfo in applications]
         # Keep standalone artifacts and different companion selections independent.
         selection=dict(main=folder.relative_to(LOCAL/'prepared').as_posix(),linked=identity['linked_processes'])
@@ -2429,7 +2452,11 @@ def prepare(args,elf,info):
     # Games also keep programs in their data files. They are many and small, so they are compiled in groups, small
     # enough that every compiler stays within its share of memory (toolchain.workers).
     installed=[Path(path) for path in [args.application,*args.linked_application] if path]
-    stored=usse.discover_files(installed) if installed else []
+    # The modules of the packages can hold containers of programs too.
+    unpacked=[images for images in [modules if args.application else [],*(process[1] for process in linked if process[0]['path'].startswith('ux0:'))]]
+    unpacked=dict.fromkeys(bytes(image) for images in unpacked for index,(image,m) in enumerate(images) if not index or 'application_path' in m)
+    stored=usse.discover_files(installed,unpacked) if installed else []
+    stored=[data for data in stored if 'register_gxp_'+hashlib.sha256(data).hexdigest() not in shader_sources]
     shader_batches=[];stopped=0
     for start in range(0,len(stored),25):
         unit=f'gxp_data{start//25}'

@@ -35,8 +35,8 @@ struct GpuTextureSource {
     enum Format {rgba8,bc1,bc2,bc3,rgba16f,r32f} format=rgba8;
     uint32_t width=0,height=0,levels=1,faces=1;
     std::array<uint8_t,4> order{0,1,2,3}; // which stored component each of R, G, B and A reads; 4 one, 5 zero
-    bool linear=false,mixed=false,repeat_u=false,repeat_v=false,red_only=false;
-    float bias=0;
+    bool linear=false,mixed=false,repeat_u=false,repeat_v=false,red_only=false,depth24=false,nearest_level=false;
+    float bias=0,least=0;
     std::vector<GpuRange> ranges;
     // The first texel and bytes per row of one plain linear level, or per row of tiles; without a pitch no surface can
     // match the texture.
@@ -50,8 +50,10 @@ struct GpuDraw {
     std::array<uint8_t,10> routes{};                         // the varying slot each fragment TEXCOORD reads
     std::array<GpuTexture*,16> fragment_textures{},vertex_textures{};
     std::vector<GpuAttribute> attributes;
-    uint32_t primitive=0;const uint8_t* indices=nullptr;bool wide=false;uint32_t count=0,per_instance=0,lowest=0,highest=0;
-    uint32_t cull=0;bool depth=false,depth_write=false,stencil=false;uint32_t depth_func=7,stencil_word=0;uint8_t stencil_ref=0;
+    uint32_t primitive=0,line_width=1;const uint8_t* indices=nullptr;bool wide=false;uint32_t count=0,per_instance=0,lowest=0,highest=0;
+    uint32_t cull=0;bool depth=false,depth_write=false,stencil=false;uint32_t depth_func=7;
+    std::array<uint32_t,2> stencil_words{};std::array<uint8_t,2> stencil_refs{}; // front, back
+    bool mixed_depth=false; // the back has other depth state
     int bias_factor=0,bias_units=0;
     std::array<double,6> viewport{};                         // x, y and z offset and scale
     bool blended=false,keep_alpha=false;uint32_t blend=0;
@@ -69,6 +71,8 @@ public:
     // Guest code or a service reaches these bytes: bring newer surfaces back and note the change of watched pages.
     virtual void access(GpuPages& pages,size_t offset,size_t size,bool write)=0;
     virtual void forget(GpuPages& pages)=0;
+    // The draws so far may read guest memory until their scene ends; after this they do not. A failure waits for the next draw.
+    virtual void settle()=0;
     // The cached image of a texture; `describe` runs when it is unknown or its bytes changed.
     using TextureKey=std::array<uint64_t,5>;
     virtual GpuTexture* texture(Machine& m,const TextureKey& key,const std::function<GpuTextureSource()>& describe)=0;

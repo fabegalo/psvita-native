@@ -63,6 +63,30 @@ int main(){try{
     }
     check(call("sceGxmInitialize",{0})==0x805b0004,"null initialization parameters");
     {
+        // A precomputed draw keeps the words sceGxmDraw emits, and its streams in memory of the size its program names.
+        constexpr uint32_t program=0x1900,draw=0x1980,memory=0x1a00,streams=0x1a40,context=0x1a80;
+        const std::vector<uint8_t> before(m.ptr(program,0x600),m.ptr(program,0x600)+0x600);
+        m.write(program+36,0x00200010,4);m.write(program+68,0x0302,2);m.write(program+72,0x40000000,4);m.write(program+100,2,4);
+        check(call("sceGxmGetPrecomputedDrawSize",{program})==32&&call("sceGxmPrecomputedDrawInit",{draw,program,memory+4})==0x805b0005&&
+              call("sceGxmPrecomputedDrawInit",{draw,program,0})==0x805b0004&&!call("sceGxmPrecomputedDrawInit",{draw,program,memory})&&
+              m.read(draw,4)==program&&m.read(draw+4,4)==memory&&m.read(memory+4,4)==0x3d100000,"a precomputed draw starts with unmapped streams");
+        m.write(streams,0x5000,4);m.write(streams+4,0x6000,4);
+        check(!call("sceGxmPrecomputedDrawSetAllVertexStreams",{draw,streams})&&m.read(memory+4,4)==0x6000&&
+              !call("sceGxmPrecomputedDrawSetVertexStream",{draw,1,0x7000})&&m.read(memory,4)==0x5000&&m.read(memory+4,4)==0x7000&&
+              call("sceGxmPrecomputedDrawSetVertexStream",{draw,16,0x7000})==0x805b0003&&call("sceGxmPrecomputedDrawSetVertexStream",{draw,0,0})==0x805b0004,"streams of a precomputed draw");
+        check(!call("sceGxmPrecomputedDrawSetParamsInstanced",{draw,0x0c000000,0x01000000,0x8000,36,6})&&m.read(draw+20,4)==0x8dc00024&&m.read(draw+24,4)==0x8001&&
+              m.read(draw+28,4)==0x11000000&&m.read(draw+32,4)==6&&m.read(draw+36,4)==(0x20000000|memory>>4)&&m.read(draw+40,4)==0x40000101&&
+              !call("sceGxmPrecomputedDrawSetParams",{draw,0,0,0x8000,36})&&!m.read(draw+32,4)&&call("sceGxmPrecomputedDrawSetParams",{draw,0,0,0})==0x805b0004,"words of a precomputed draw");
+        m.write(context,0,4);m.write(context+0x3d8,0,1);
+        check(call("sceGxmPushUserMarker",{context,streams})==0x805b0006&&call("sceGxmSetUserMarker",{context,0})==0x805b0004,"markers belong in a scene");
+        m.write(context+0x3d8,1,1);
+        check(!call("sceGxmPushUserMarker",{context,streams})&&!call("sceGxmPopUserMarker",{context}),"markers record nothing without a tool");
+        m.write(context+0x1c0,0,4);m.write(context+0x214,0,4);cpu.v[0]=0x3f000000;
+        check(call("sceGxmSetWClampValue",{context})==context&&m.read(context+0x210,4)==0x3f000000&&m.read(context+0x1c0,4)==0x800&&
+              call("sceGxmSetWClampEnable",{context,0x8000})==context&&m.read(context+0x214,4)==0x8000&&m.read(context+0x1c0,4)==0x1800,"W clamp state");
+        std::copy(before.begin(),before.end(),m.ptr(program,0x600,true));
+    }
+    {
         constexpr uint32_t t=0x1900;
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x5000,8,8,1})&&m.read(t,4)==0x03e00090&&
               m.read(t+4,4)==0x60007007&&m.read(t+8,4)==0x10000&&m.read(t+12,4)==0xd0000000&&
@@ -88,6 +112,13 @@ int main(){try{
               "swizzled sizes, alignment and formats are validated");
         check(!call("sceGxmTextureSetFormat",{t,0x0e002000})&&m.read(t+4,4)==0x4e070007&&m.read(t+12,4)==0xa0000000&&
               call("sceGxmTextureSetFormat",{t,0x05000000})==0x805b0009,"a new format keeps the texel size");
+        check(!call("sceGxmTextureInitSwizzledArbitrary",{t,0x10000,0x0c000000,96,50,1})&&m.read(t+4,4)==0xac05f031&&
+              !call("sceGxmTextureInitCubeArbitrary",{t,0x10000,0x0c000000,96,96,1})&&m.read(t+4,4)==0xec05f05f&&
+              call("sceGxmTextureInitSwizzledArbitrary",{t,0x10000,0x0c000000,0,50,1})==0x805b0003,"arbitrary textures store their sizes less one");
+        check(!call("sceGxmTextureSetLodMin",{t,7})&&(m.read(t+8,4)&3)==1&&(m.read(t+12,4)>>26&3)==3&&call("sceGxmTextureSetLodMin",{t,13})==0x805b0003,"a minimum LOD is split between two words");
+        check(!call("sceGxmTextureSetMipmapCount",{t,5})&&call("sceGxmTextureGetMipmapCount",{t})==5&&!call("sceGxmTextureGetStride",{t}),"a mipmap count is stored less one");
+        check(!call("sceGxmTextureInitLinearStrided",{t,0x10000,0x0c000000,960,544,3840})&&call("sceGxmTextureGetStride",{t})==3840&&
+              call("sceGxmTextureSetLodMin",{t,0})==0x805b0009,"only a strided texture gives its stride");
         check(!call("sceGxmTextureInitLinear",{t,0x10000,0x1b002000,64,2,1})&&m.read(t+4,4)==0x7b03f001&&
               call("sceGxmTextureGetFormat",{t})==0x1b002000,"four-channel F16 format and swizzle");
         check(call("sceGxmTextureInitLinear",{t,0x10004,0x1b002000,64,2,1})==0x805b0005&&

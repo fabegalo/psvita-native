@@ -131,7 +131,7 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
         kernel.bt_boot_configuration=uint8_t(mode|(flight->second?2u:0u));
         // SceWlanBt 3.74 0x81008388 reads its own four. wifi_config remembers Wi-Fi switched off by flight mode.
         const auto setting=[&](const char* key,int64_t otherwise){const auto found=kernel.registry.find(key);return found==kernel.registry.end()?otherwise:int64_t(found->second);};
-        auto& wlan=kernel.wlan.emplace();
+        auto& wlan=kernel.wlan.emplace(KernelObjects::Wlan{});
         wlan.wanted=(setting("/CONFIG/NET/wifi_flag",0)?1u:0u)|(flight->second?2u:0u);
         wlan.power_save=setting("/CONFIG/NET/wifi_power_save",1)!=0;
         if(wlan.wanted==3u&&setting("/CONFIG/NET/wifi_config",0)){wlan.wanted=2;wlan.flight=2;}
@@ -292,7 +292,7 @@ void register_module_path(Machine& machine,uint32_t index,const char* path,bool 
 }
 void register_system_module(Machine& machine,uint32_t identifier,uint32_t flags,const uint32_t* list,uint32_t count){
     auto& paths=machine.kernel_objects->module_paths;
-    if(late_image_load(machine)||(!count&&flags!=1)||count>64||machine.kernel_objects->system_modules.contains(identifier))throw Fault("invalid or late system module registration");
+    if(late_image_load(machine)||(!count&&flags!=1&&!(flags&0x20u))||count>64||machine.kernel_objects->system_modules.contains(identifier))throw Fault("invalid or late system module registration");
     KernelObjects::SystemModule entry{flags,{},0};
     for(uint32_t i=0;i<count;i++){
         auto path=paths.find(list[i]);
@@ -453,6 +453,15 @@ static bool exfat_units(const std::string& name,std::u16string& out){
         i+=length;
     }
     return true;
+}
+// The IoFileMgr parse splits at '/' alone, but exFAT looks a name up after turning each '\\' into '/' (0x81001502).
+// Creating an entry with such a name still stops below.
+static void exfat_separators(const WritableMount& mount,std::vector<std::string>& components){
+    if(mount.volume.fat16())return;
+    std::vector<std::string> split;
+    for(const auto& name:components)
+        for(std::size_t at=0,end=0;end!=std::string::npos;at=end+1){end=name.find('\\',at);if(auto part=name.substr(at,end-at);!part.empty())split.push_back(std::move(part));}
+    if(!split.empty())components=std::move(split);
 }
 // Components that exFAT stores unchanged. Everything that 0x810014d0 rewrites or rejects stops
 // here, because the IoFileMgr walk (0x8100fff4) in front of it is not audited for those names.
@@ -857,6 +866,7 @@ static uint32_t vfs_open(Machine& m,Cpu& c,uint32_t nid,const std::string& path,
     if(auto error=unmounted_media(m,c,nid,target.device))return *error;
     auto& k=*m.kernel_objects;
     auto& mount=writable_mount(m,c,nid,target,"writable open");
+    if(!(flags&0x200))exfat_separators(mount,target.components);
     exfat_check_path(m,c,nid,target.components);
     uint32_t parent_attribute=mount_root(m);
     for(std::size_t depth=first_component(m);depth<target.components.size();depth++){
@@ -946,6 +956,7 @@ static uint32_t vfs_dopen(Machine& m,Cpu& c,uint32_t nid,const std::string& raw,
     if(target.components.empty())m.fault(c.r[15],nid,("directory open of a mount root (parse result without components) is not audited: "+path).c_str());
     auto& mount=writable_mount(m,c,nid,target,"directory open");
     if(mount.volume.fat16())m.fault(c.r[15],nid,"FAT16 directory reads (0x8100f580) are not audited");
+    exfat_separators(mount,target.components);
     exfat_check_path(m,c,nid,target.components);
     const WritableMount::Entry* entry=nullptr;
     for(std::size_t depth=first_component(m);depth<=target.components.size();depth++){
@@ -1057,8 +1068,9 @@ static void publish_shell_event(Machine& m,const std::array<uint32_t,16>& event)
 }
 // 0x81013eb0 (type 3, end requested) and 0x81013fe4 (type 4, process gone) share a layout. The launcher
 // words stay -1 without launch flag bit 18, which Path4 never sets.
-static std::array<uint32_t,16> application_end_event(const KernelObjects::Application& app,uint32_t type,bool self){
-    std::array<uint32_t,16> event{type,uint32_t(app.pid),app.stop_reason.value_or(0),~0u,uint32_t(self),app.id,~0u};
+// The eighth word (+0x1bc2) says that LoadExec starts another program in the same entry.
+static std::array<uint32_t,16> application_end_event(const KernelObjects::Application& app,uint32_t type,bool self,bool replaced=false){
+    std::array<uint32_t,16> event{type,uint32_t(app.pid),app.stop_reason.value_or(0),~0u,uint32_t(self),app.id,~0u,uint32_t(replaced)};
     std::memcpy(event.data()+8,app.name.data(),std::min<size_t>(app.name.size(),0x20));
     return event;
 }
@@ -1525,38 +1537,50 @@ static int initial_priority(Machine& m,uint32_t raw){
 static Thread* lw_waiter(Machine& m,uint32_t cond_uid,uint32_t mutex_work,bool priority_order){
     Thread* selected=nullptr;const KernelObjects::LwWaiter* best=nullptr;
     for(auto& [id,waiter]:m.kernel_objects->lw_waiters){
-        if(waiter.cond_uid!=cond_uid||(!cond_uid&&waiter.mutex_work!=mutex_work))continue;
+        if(waiter.woken||waiter.cond_uid!=cond_uid||(!cond_uid&&waiter.mutex_work!=mutex_work))continue;
         auto& thread=m.threads.at(id);
         if(!best||(priority_order&&thread.priority<selected->priority)||((!priority_order||thread.priority==selected->priority)&&waiter.sequence<best->sequence)){selected=&thread;best=&waiter;}
     }
     return selected;
 }
-// A free lwmutex with kernel waiters passes ownership and the saved count to the next waiter.
+static void lw_mutex_take(Machine& m,Thread& thread){
+    const auto& waiter=m.kernel_objects->lw_waiters.at(thread.id);const uint32_t work=waiter.mutex_work;
+    m.write(work,uint32_t(thread.id),4);m.write(work+8,waiter.count,4);
+    if(waiter.timeout_address){
+        // ThreadMgr copies the timeout back only after taking the mutex again.
+        m.write(waiter.timeout_address,waiter.remaining,4);
+        thread.cpu.r[0]=waiter.expired?0x80028005u:0;
+    }
+    m.kernel_objects->lw_waiters.erase(thread.id);thread.state=Thread::ready;
+}
+// A free lwmutex with kernel waiters passes ownership and the saved count to the next waiter (0x81022ef4).
 static void lw_mutex_handoff(Machine& m,uint32_t work){
     if(m.read(work,4)||!m.read(work+4,4))return;
     auto thread=lw_waiter(m,0,work,m.read(work+12,4)&0x2000);
     if(!thread)m.fault(0,work,"lwmutex waiter count has no kernel waiter");
-    m.write(work+4,m.read(work+4,4)-1,4);m.write(work,uint32_t(thread->id),4);m.write(work+8,m.kernel_objects->lw_waiters.at(thread->id).count,4);
-    const auto& waiter=m.kernel_objects->lw_waiters.at(thread->id);
-    if(waiter.timeout_address){
-        // ThreadMgr copies the timeout back only after taking the mutex again.
-        m.write(waiter.timeout_address,waiter.remaining,4);
-        thread->cpu.r[0]=waiter.expired?0x80028005u:0;
-    }
-    m.kernel_objects->lw_waiters.erase(thread->id);thread->state=Thread::ready;
+    m.write(work+4,m.read(work+4,4)-1,4);
+    lw_mutex_take(m,*thread);
 }
-// ThreadMgr 3.74 0x81024094 waits on the condition. Signal and timeout
-// (0x8102412c) both enter the untimed mutex acquisition at 0x81024172.
-static void lw_relock(Machine& m,int id,bool expired){
+// ThreadMgr 3.74 0x81024094 waits on the condition. Signal (0x810242a0) and timeout only wake the thread, which then
+// enters the untimed mutex acquisition itself (0x81024172).
+static void lw_wake(Machine& m,int id,bool expired){
     auto& waiter=m.kernel_objects->lw_waiters.at(id);
-    waiter.cond_uid=0;waiter.expired=expired;
+    waiter.woken=true;waiter.expired=expired;
     if(waiter.deadline){
         waiter.remaining=waiter.deadline>m.microseconds?uint32_t(waiter.deadline-m.microseconds):0;
         waiter.deadline=0;
     }
-    const uint32_t work=waiter.mutex_work;
+    auto& thread=m.threads.at(id);thread.wake=0;thread.state=Thread::ready;
+}
+// A thread that a condition woke takes its mutex when it runs again. FIOS signals its worker and locks the same mutex once
+// more before that, holding another lock that the worker takes next.
+void resume_light_wait(Machine& m,Thread& thread){
+    const auto found=m.kernel_objects->lw_waiters.find(thread.id);
+    if(found==m.kernel_objects->lw_waiters.end()||!found->second.woken)return;
+    auto& waiter=found->second;const uint32_t work=waiter.mutex_work;
+    if(!m.read(work,4))return lw_mutex_take(m,thread);
     m.write(work+4,m.read(work+4,4)+1,4);
-    lw_mutex_handoff(m,work);
+    waiter.woken=false;waiter.cond_uid=0;waiter.sequence=m.kernel_objects->lw_sequence++;thread.state=Thread::waiting;
 }
 // ThreadMgr 3.74 semaphore queues are FIFO, or by priority then arrival with attribute 0x2000.
 static Thread* sema_waiter(Machine& m,int sema){
@@ -1818,10 +1842,7 @@ static void expire_light_waits(Machine& m){
     auto& light=m.kernel_objects->lw_waiters;
     for(auto it=light.begin();it!=light.end();){
         if(!it->second.deadline||m.microseconds<it->second.deadline){++it;continue;}
-        // Handoff can erase a different waiter on the same work area.
-        const int id=it->first;
-        lw_relock(m,id,true);
-        it=light.upper_bound(id);
+        lw_wake(m,it->first,true);++it;
     }
 }
 void expire_cond_waits(Machine& m){
@@ -1832,7 +1853,7 @@ void expire_cond_waits(Machine& m){
         if(pid==1||due==light.end())continue;
         const int current=std::exchange(m.current,due->first);
         // The thread that was current may still hold a monitor.
-        m.exclusive_outstanding=m.watched_writes=true;process.address_space.exclusive_outstanding=true;
+        m.exclusive_outstanding=true;m.watch_writes(true);process.address_space.exclusive_outstanding=true;
         {ProcessMemoryScope child(m,pid,ProcessMemoryScope::Access::preload);expire_light_waits(m);}
         m.current=current;
     }
@@ -2209,7 +2230,12 @@ struct Host {
 #ifdef _WIN32
     // Windows rounds sleeps up to its timer period, 15.6 ms by default: far beyond a vblank.
     struct TimerPeriod {
-        TimerPeriod(){timeBeginPeriod(1);}
+        TimerPeriod(){
+            timeBeginPeriod(1);
+            // Windows 11 also slows the processor down for a program whose window is covered or minimized.
+            PROCESS_POWER_THROTTLING_STATE full{PROCESS_POWER_THROTTLING_CURRENT_VERSION,PROCESS_POWER_THROTTLING_EXECUTION_SPEED,0};
+            SetProcessInformation(GetCurrentProcess(),ProcessPowerThrottling,&full,sizeof full);
+        }
         ~TimerPeriod(){timeEndPeriod(1);}
         TimerPeriod(const TimerPeriod&)=delete;
         TimerPeriod& operator=(const TimerPeriod&)=delete;
@@ -2230,6 +2256,7 @@ struct Host {
         int waiter=0;
         std::vector<int16_t> queued;
         std::chrono::steady_clock::time_point deadline{};
+        uint64_t asked=0; // when the queue of the waiting thread's port was last looked at
     };
     // Ports by {process, port ID}: SceAudio 3.74 keeps them in process-local
     // storage (0x81000646).
@@ -2260,8 +2287,11 @@ static void drain_audio(Machine& m,Host::AudioPort& h){
     }
 }
 // sceAudioOutOutput blocks only its caller until the port's previous block has played.
+// The host takes about 10 ms of sound at a time, so looking every millisecond is enough, and each look costs more than most services.
 void expire_audio_waits(Machine& machine){
-    for(auto& [key,port]:static_cast<Host*>(machine.host)->audio)if(port.waiter&&!audio_playing(port)){
+    for(auto& [key,port]:static_cast<Host*>(machine.host)->audio)if(port.waiter&&machine.microseconds-port.asked>=1000){
+        port.asked=machine.microseconds;
+        if(audio_playing(port))continue;
         play_audio(machine,port);
         machine.threads.at(std::exchange(port.waiter,0)).state=Thread::ready;
     }
@@ -2275,7 +2305,7 @@ KernelObjects::KernelObjects(StartupContext context):startup_context(context){
     }
 }
 Machine::Machine(StartupContext startup):kernel_objects(std::make_unique<KernelObjects>(startup)){host=new Host;}
-Machine::~Machine(){delete static_cast<Host*>(host);}
+Machine::~Machine(){if(kernel_objects->gpu)kernel_objects->gpu->settle();delete static_cast<Host*>(host);}
 void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     memory.swap(m.memory);
     recent_regions.swap(m.recent_regions);
@@ -2285,7 +2315,7 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     std::swap(timer_base,m.timer_base);
     std::swap(exclusive_outstanding,m.exclusive_outstanding);
     pages.swap(m.pages);
-    m.watched_writes=m.exclusive_outstanding||m.kernel_objects->view_reservations;
+    m.watch_writes(m.exclusive_outstanding||m.kernel_objects->view_reservations);
     // GXM holds VAs into this image, including the display callback and
     // queue. D22 fence handles and compiled GXP programs remain global.
     std::swap(gxm.initialized,m.gxm.initialized);
@@ -2308,7 +2338,7 @@ void KernelObjects::AddressSpace::exchange(Machine& m) noexcept{
     native.swap(m.native);
     // The page filter is keyed only by the number of imports and bindings.
     // Two different images can have identical counts but disjoint pages.
-    service_pages.swap(m.service_pages);
+    service_pages.swap(m.service_pages);service_blocks.swap(m.service_blocks);stepped_pages.swap(m.stepped_pages);stepped_blocks.swap(m.stepped_blocks);
     std::swap(service_pages_keys,m.service_pages_keys);
     service_sites.swap(m.service_sites);
     libkernel_addresses.swap(m.libkernel_addresses);
@@ -2356,7 +2386,8 @@ static KernelObjects::AddressSpace& selected_space(Machine& m,int pid,ProcessMem
            !k.applications.at(launch->slot)||k.applications.at(launch->slot)->pid!=pid||
            (m.threads.at(process->second.main_thread).state==Thread::dormant)==k.applications.at(launch->slot)->main_started||
            (launch->preload_thread?!scheduled_child_thread(m,pid,m.current):
-               m.current!=launch->activation_caller||m.threads.at(m.current).state!=Thread::waiting))
+               // The AppMgr worker starts the program that LoadExec names, so no Shell thread waits for it.
+               m.current!=launch->activation_caller||(!launch->replacement&&m.threads.at(m.current).state!=Thread::waiting)))
             throw Fault("unrequested process preload mapping");
     }
     return process->second.address_space;
@@ -2374,10 +2405,15 @@ void register_process_image(Machine& m,const char* path,KernelObjects::ImageLoad
     if(!load||!path||!*path||k.memory_process!=1||k.native_batch||!m.threads.empty()||m.modules.empty()||
        !k.prepared_images.emplace(path,load).second)throw Fault("invalid or late prepared process registration");
 }
+// The file systems ignore case, so a program can name another with a different one.
+static auto prepared_image(const KernelObjects& k,const std::string& path){
+    const auto lower=[](char ch){return ch>='A'&&ch<='Z'?char(ch+32):ch;};
+    return std::find_if(k.prepared_images.begin(),k.prepared_images.end(),[&](const auto& image){
+        return std::equal(path.begin(),path.end(),image.first.begin(),image.first.end(),[&](char a,char b){return lower(a)==lower(b);});});
+}
 void stage_process_image_by_path(Machine& m,int pid,const std::string& path){
-    const auto& images=m.kernel_objects->prepared_images;
-    auto found=images.find(path);
-    if(pid<=1||found==images.end())throw Fault("secondary process path was not prepared");
+    const auto found=prepared_image(*m.kernel_objects,path);
+    if(pid<=1||found==m.kernel_objects->prepared_images.end())throw Fault("secondary process path was not prepared");
     stage_process_image(m,pid,found->second);
 }
 void stage_process_image(Machine& m,int pid,void(*load)(Machine&)){
@@ -2412,11 +2448,17 @@ void stage_process_image(Machine& m,int pid,void(*load)(Machine&)){
     }
 }
 void Machine::unmap(uint32_t base){
-    std::erase_if(memory,[base](const Region& region){return region.base==base;});
-    forget_pages();
+    if(kernel_objects->gpu)kernel_objects->gpu->settle(); // draws may still read these bytes
+    std::erase_if(memory,[&](const Region& region){
+        if(region.base!=base)return false;
+        for(const bool write:{false,true})pages.forget(base,region.size,write);
+        return true;
+    });
 }
 void Machine::map(uint32_t base,uint32_t size,uint32_t flags,const uint8_t* data,uint32_t count){
     if(!size||count>size||uint64_t(base)+size>0x100000000ull)throw Fault("invalid memory mapping");
+    // The MMU maps whole 4 KiB pages: the rest of the last one reads as zero (ARMv7-A B3.5).
+    if(!(base&4095))size=uint32_t(std::min<uint64_t>((uint64_t(size)+4095)&~uint64_t(4095),0xffffffffu));
     for(auto& r:memory)if(uint64_t(base)<uint64_t(r.base)+r.size&&uint64_t(r.base)<uint64_t(base)+size)throw Fault("overlapping memory mapping");
     Region r{base,size,flags,std::vector<uint8_t>(size)};if(count)std::memcpy(r.data.data(),data,count);memory.push_back(std::move(r));
 }
@@ -2455,14 +2497,22 @@ bool gpu_access(Machine& m,Region& region,uint32_t address,size_t offset,uint32_
     return false;
 }
 GpuRange gpu_range(Machine& m,uint32_t address,uint32_t size){
-    GpuPeek peek(m);m.ptr(address,size);return peek.ranges.at(0);
+    // Asked for every texture of every draw, so the list keeps its memory.
+    static thread_local std::vector<GpuRange> kept;
+    GpuPeek peek(m);peek.ranges.swap(kept);peek.ranges.clear();m.ptr(address,size);
+    const GpuRange range=peek.ranges.at(0);peek.ranges.swap(kept);return range;
 }
 void gpu_forget_cached(Machine& m,const uint8_t* first,const uint8_t* last,bool reads){
-    auto forget=[&](auto& cache){
-        auto clear=[&](auto& pages){for(auto& page:pages)if(page.data&&!std::less<>()(page.data,first)&&std::less<>()(page.data,last))page={};};
-        clear(cache->write);if(reads)clear(cache->read);
+    // One region of one address space owns the bytes.
+    const auto forget=[&](const std::vector<Region>& memory,PageTables& pages){
+        for(const auto& r:memory)if(!r.data.empty()&&!std::less<>()(first,r.data.data())&&std::less<>()(first,r.data.data()+r.data.size())){
+            for(const bool write:{true,false})if(write||reads)pages.forget(r.base+uint32_t(first-r.data.data()),uint64_t(last-first),write);
+            return true;
+        }
+        return false;
     };
-    forget(m.pages);for(auto& [pid,process]:m.kernel_objects->processes)forget(process.address_space.pages);
+    if(forget(m.memory,m.pages))return;
+    for(auto& [pid,process]:m.kernel_objects->processes)if(forget(process.address_space.memory,process.address_space.pages))return;
 }
 // ARM ARM DDI0406C A3.4: the global monitor matches physical storage.
 // Within this runtime a publisher and offset uniquely identify the bytes.
@@ -2489,7 +2539,7 @@ static void invalidate_reservations(Machine& m,uint32_t owner,uint32_t address,u
     });
     m.exclusive_outstanding=held;
     k.view_reservations=held&&!k.block_views.empty();
-    m.watched_writes=held;
+    m.watch_writes(held);
 }
 static uint8_t* view_address(Machine& m,int process,const decltype(Machine::blocks)& blocks,
                              Region& r,uint32_t a,uint32_t n,bool write,uint32_t pc){
@@ -2523,7 +2573,10 @@ static uint8_t* process_destination(Machine& m,int pid,uint32_t address,uint32_t
     }
     m.fault(pc,address,"unmapped process destination");
 }
+uintptr_t NativeMachine::no_pages[page_count];
 uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
+    if(const uintptr_t host=(write?writable:readable)[a>>12];host&&n&&(a&4095)+uint64_t(n)<=4096&&!kernel_objects->gpu_peek)
+        return reinterpret_cast<uint8_t*>(host+a);
     const auto contains=[&](const Region& r){return a>=r.base&&uint64_t(a)+n<=uint64_t(r.base)+r.size;};
     Region* hit=nullptr;
     for(size_t i=0;i<recent_regions.size()&&!hit;i++){
@@ -2548,7 +2601,7 @@ uint8_t* Machine::ptr(uint32_t a,uint32_t n,bool write){
     // Only ordinary bytes reach this point; the timer keeps recomputing its page on every read.
     const uint32_t start=a&~4095u;
     if(start>=r.base&&uint64_t(start)+4096<=uint64_t(r.base)+r.size&&(!timer_base||r.base!=timer_base))
-        (write?pages->write:pages->read)[(a>>12)%page_slots]={a>>12,r.data.data()+(start-r.base)};
+        {pages.add(a,write,reinterpret_cast<uintptr_t>(r.data.data())-r.base);aim_pages();}
     return r.data.data()+a-r.base;}
     fault(pc_of(),a,"unmapped guest memory");
 }
@@ -2572,13 +2625,12 @@ uint64_t Machine::load_exclusive(Cpu& cpu,uint32_t address,unsigned bytes){
     uint64_t value=read(address,bytes==8?4:bytes);if(bytes==8)value|=uint64_t(read(address+4,4))<<32;
     if(std::find(exclusive_threads.begin(),exclusive_threads.end(),current)==exclusive_threads.end())exclusive_threads.push_back(current);
     if(!kernel_objects->block_views.empty())kernel_objects->view_reservations=true;
-    cpu.exclusive=true;exclusive_outstanding=true;watched_writes=true;cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
+    cpu.exclusive=true;exclusive_outstanding=true;watch_writes(true);cpu.exclusive_address=address;cpu.exclusive_size=bytes;exclusive_loads++;return value;
 }
 uint32_t Machine::store_exclusive(Cpu& cpu,uint32_t address,unsigned bytes,uint64_t value){
     if((bytes!=1&&bytes!=2&&bytes!=4&&bytes!=8)||address%bytes)fault(cpu.r[15],address,"unsupported exclusive store size/alignment");
-    // Only writable pages enter the write cache.
-    const auto& page=pages->write[(address>>12)%page_slots];
-    if(page.number!=address>>12&&!std::any_of(memory.begin(),memory.end(),[&](auto&r){return r.flags&2&&address>=r.base&&uint64_t(address)+bytes<=uint64_t(r.base)+r.size;}))fault(cpu.r[15],address,"exclusive store to protected or unmapped memory");
+    // Only writable pages enter the write table.
+    if(!pages.at(address,true)&&!std::any_of(memory.begin(),memory.end(),[&](auto&r){return r.flags&2&&address>=r.base&&uint64_t(address)+bytes<=uint64_t(r.base)+r.size;}))fault(cpu.r[15],address,"exclusive store to protected or unmapped memory");
     bool valid=cpu.exclusive;cpu.exclusive=false;
     if(valid&&(cpu.exclusive_address!=address||cpu.exclusive_size!=bytes))fault(cpu.r[15],address,"mismatched exclusive access address/size is not modeled");
     if(!valid){exclusive_failures++;return 1;}
@@ -2589,7 +2641,8 @@ std::string Machine::string(uint32_t a){std::string s;for(unsigned i=0;i<4096;i+
 static uint32_t allocate_main(Machine& m,uint32_t size,uint32_t flags,bool view,uint32_t alignment=4096){
     auto& memory=m.memory;
     auto& next_memory=m.next_memory;
-    if(!size||size>128*1024*1024)throw Fault("invalid main memory allocation size");
+    // ProcessMgr 3.74 0x810081fa: the main partition of the applications has 256 MiB.
+    if(!size||size>256*1024*1024)throw Fault("invalid main memory allocation size");
     const uint64_t mask=uint64_t(alignment)-1;
     uint64_t candidate=(uint64_t(next_memory)+mask)&~mask;
     while(candidate+size<=0xa0000000ull){
@@ -2724,7 +2777,7 @@ void Machine::poll(){auto h=static_cast<Host*>(host);const uint64_t elapsed=std:
     const bool unlit=kernel.panel==KernelObjects::Panel::off||asleep;
     // Guest threads that sleep for microseconds poll far more often than host keys or window events can matter, and asking
     // for the keys takes the host longer than many services. The guest samples its pad once per 16.7 ms frame.
-    if(h->window&&(asleep||microseconds-h->events_read>=4000)){
+    if(h->window&&(asleep||microseconds-h->events_read>=8000)){
         h->events_read=microseconds;
         h->pointer_events.clear();
         if(!h->window->poll(h->pointer_events))running=false;
@@ -2860,6 +2913,7 @@ static const uint8_t* panel_source(Machine& m,int owner,uint32_t address,uint32_
 // alone and writes alpha 0xff.
 // shortcut: the few milliseconds of the IFTU transfer itself are not modeled.
 void finish_frame_captures(Machine& m){
+    if(m.kernel_objects->frame_captures.empty())return;
     auto& k=*m.kernel_objects;
     for(auto it=k.frame_captures.begin();it!=k.frame_captures.end();){
         auto& thread=m.threads.at(it->first);
@@ -2941,7 +2995,7 @@ static bool update_panel(Machine& m){
     const auto* source=merged.empty()?panel_source(m,owner,m.framebuffer,uint32_t(source_size)):reinterpret_cast<const uint8_t*>(merged.data());
     auto& image=k.panel_image;
     if(image.width==m.width&&image.height==m.height&&image.pitch==pitch&&image.mask==mask&&
-       image.source.size()==source_size&&!std::memcmp(image.source.data(),source,source_size))return false;
+       image.source.size()==source_size&&same_bytes(image.source.data(),source,source_size))return false;
     image.source.assign(source,source+source_size);image.pitch=pitch;image.mask=mask;image.width=m.width;image.height=m.height;image.unpacked=false;
     return true;
 }
@@ -3046,7 +3100,7 @@ static uint32_t open_named_block(Machine& m,Cpu& cpu){
     m.blocks.emplace(uid,std::pair{view,size});
     k.block_views.emplace(uid,KernelObjects::BlockView{block.source,owner,view,size,block.owner,base});
     // An owner may already hold a reservation when the first alias opens.
-    k.view_reservations=true;m.watched_writes=true;
+    k.view_reservations=true;m.watch_writes(true);
     return uid;
 }
 // ---- D39: FIOS overlays, PFS redirect drives and AppMgr work-directory mounts ----
@@ -3120,10 +3174,12 @@ static uint32_t fios_overlay_list(Machine& m,Cpu& c,uint32_t nid){
 }
 // FIOS 3.74 resolver 0x8100135c after normalisation: one pass in list order, byte-exact and case-sensitive prefix
 // matches at a component boundary; each match substitutes and the scan continues on the new path. OPAQUE (type 0) is
-// pure substitution; the probing types stop. A result of max bytes or more is 0x80820018.
+// pure substitution; the probing types stop. A result of max bytes or more is 0x80820018. A thread with its overlays
+// disabled starts at order 0x80 (0x810024d0).
 static uint32_t fios_substitute(Machine& m,Cpu& c,uint32_t nid,int pid,std::string& path,uint32_t max){
     for(const auto& overlay:m.kernel_objects->fios_overlays){
         if(overlay.pid!=pid||path.compare(0,overlay.dst.size(),overlay.dst))continue;
+        if(overlay.order<0x80&&m.kernel_objects->overlays_disabled.contains(m.current))continue;
         const auto boundary=[](char ch){return ch=='/'||ch==':';}; // 0x810014dc
         if(!boundary(overlay.dst.back())&&path.size()>overlay.dst.size()&&!boundary(path[overlay.dst.size()]))continue;
         if(overlay.type)m.fault(c.r[15],nid,"TRANSLUCENT, WRITABLE and NEWER FIOS overlays are not implemented");
@@ -3212,10 +3268,7 @@ static std::string resolve_user_path(Machine& m,Cpu& c,uint32_t nid,const std::s
             if(parse_vfs_path(drive->second.source,base)||parse_vfs_path(drive->second.source+"/"+rest,full)||full.components.size()<=base.components.size())
                 m.fault(c.r[15],nid,("this installed package path is not audited: "+path).c_str());
             if(fold_ascii(full.components[base.components.size()])=="SCE_SYS")m.fault(c.r[15],nid,("application-level access to package metadata is not audited: "+path).c_str());
-            // Whether the PfsMgr lookup folds case is not audited, so a name that differs only by case stops.
-            const auto* entry=m.kernel_objects->ux0?m.kernel_objects->ux0->find(full.components):nullptr;
-            std::string name;for(const auto& component:full.components)name+=(name.empty()?"":"/")+component;
-            if(entry&&entry->path!=name)m.fault(c.r[15],nid,("installed file name differs only by case: "+path+" / "+entry->path).c_str());
+            // The files.db tree of a package is sorted by upper-case names, so its lookup folds case as exFAT does.
             m.kernel_objects->file_access.drive_depth=base.components.size();
         }
     }
@@ -3723,7 +3776,7 @@ static void request_path_launch(Machine& m,Cpu& c,uint32_t nid,std::string path,
     if(params)for(uint32_t offset=renamed?0x28u:4u;offset<0x80;offset+=4)
         if(offset!=0x28&&offset!=0x30&&offset!=0x34&&m.read(params+offset,4))audited=false;
     if(!audited)m.fault(c.r[15],nid,"AppMgr launch variant not yet audited");
-    if(!k.prepared_images.contains(path))
+    if(prepared_image(k,path)==k.prepared_images.end())
         m.fault(c.r[15],nid,("AppMgr requires the prepared image of "+path+" ("+name+")").c_str());
     if(k.path_launch||!m.threads.contains(m.current)||m.threads.at(m.current).state!=Thread::ready)
         m.fault(c.r[15],nid,"AppMgr launch requires a single ready caller");
@@ -3807,23 +3860,33 @@ static bool update_token_flag(Machine& m,Cpu& c,uint32_t nid){
 }
 bool Machine::service_page(uint32_t address){
     if(service_pages_keys!=imports.size()+bindings.size()){
-        service_pages.assign((1u<<20)/64,0);
-        for(const auto& entry:imports)service_pages[(entry.first>>12)>>6]|=uint64_t(1)<<((entry.first>>12)&63);
-        for(const auto& entry:bindings)service_pages[(entry.first>>12)>>6]|=uint64_t(1)<<((entry.first>>12)&63);
+        for(auto* pages:{&service_pages,&stepped_pages})pages->assign((1u<<20)/64,0);
+        for(auto* blocks:{&service_blocks,&stepped_blocks})blocks->assign((1u<<22)/64,0);
+        const auto mark=[&](uint32_t address){
+            const auto set=[&](auto& pages,auto& blocks){pages[address>>18]|=uint64_t(1)<<((address>>12)&63);blocks[address>>16]|=uint64_t(1)<<((address>>10)&63);};
+            set(service_pages,service_blocks);
+            if(const auto import=imports.find(address);import==imports.end()||!import->second.translated)set(stepped_pages,stepped_blocks);
+        };
+        for(const auto& entry:imports)mark(entry.first);
+        for(const auto& entry:bindings)mark(entry.first);
         service_pages_keys=imports.size()+bindings.size();service_sites.assign(4096,{});
     }
     return service_pages[(address>>12)>>6]>>((address>>12)&63)&1;
 }
+bool Machine::service_block(uint32_t address){return service_page(address)&&service_blocks[address>>16]>>((address>>10)&63)&1;}
+bool Machine::stepped_block(uint32_t address){return service_page(address)&&stepped_blocks[address>>16]>>((address>>10)&63)&1;}
+void Machine::lend_stubs(bool lend){if(lend)service_page(0);service_bits=lend?service_pages.data():nullptr;stepped_bits=lend?stepped_pages.data():nullptr;}
 bool Machine::service(Cpu& c){
     const uint32_t address=c.r[15]&~1u;
-    if(!service_page(address))return false;
+    if(!service_block(address))return false;
     kernel_objects->file_access={};
     return service_call(c);
 }
 uint64_t NativeMachine::enter_services(Cpu& cpu,uint32_t first,uint32_t last,uint64_t end){
     auto& machine=*static_cast<Machine*>(this);
     if(machine.service(cpu))return 0;
-    return machine.service_page(first)||machine.service_page(last)?cpu.instructions+1:end;
+    // Code that only shares the 4 KiB page with an unknown stub runs on; the 1 KiB of a block tells them apart.
+    return machine.stepped_block(first)||machine.stepped_block(last)?cpu.instructions+1:end;
 }
 // Service dispatch contract. service_call resolves bindings, then the import at the PC (identity: library and NID as
 // prepared), copies and FIOS-resolves the D39 user paths once, and offers the call to each group below in the original
@@ -3839,9 +3902,14 @@ struct Machine::ServiceCall {Import& import;std::array<std::string,2> io_path{};
 #define PSVN_SERVICE_LOCALS [[maybe_unused]] auto& im=call.import;[[maybe_unused]] const ServiceName n{im.name};[[maybe_unused]] auto& r=c.r;\
     [[maybe_unused]] uint32_t& result=call.result;[[maybe_unused]] auto& io_path=call.io_path;[[maybe_unused]] auto& io_terminated=call.io_terminated;\
     [[maybe_unused]] auto user_path=[&](unsigned k){return r[k]?call.io_path[k]:string(r[k]);};
-// SceSysmodule 3.74 0x81000130: flag 4 admits system and non-game programs only.
-static bool system_module_denied(Machine& m,Cpu& c,uint32_t nid,uint32_t flags){
-    if(!(flags&4u)||is_system_program(m,c,nid))return false;
+// SceSysmodule 3.74 0x81000130: flag 0x20 admits development consoles only, also through the internal loader, and flag 4
+// system and non-game programs only.
+static bool system_module_denied(Machine& m,Cpu& c,uint32_t nid,uint32_t flags,bool internal){
+    if(flags&0x20u){
+        if(m.development_mode)m.fault(c.r[15],nid,"a system module for development consoles has no prepared provider");
+        return true;
+    }
+    if(internal||!(flags&4u)||is_system_program(m,c,nid))return false;
     const auto auth=m.kernel_objects->processes.at(int(process_id(m,c))).auth_id;
     if(!auth)m.fault(c.r[15],nid,"process has no verified original SELF metadata");
     return (uint32_t(*auth>>32)&0xfff00000u)!=0x2f000000u;
@@ -3877,7 +3945,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
         char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",r[0]);
         if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
         if(!internal&&((entry->second.flags&2)||(request&0x80000000u)))fault(r[15],im.nid,"internal system module requested through the public loader is not audited");
-        if(!internal&&system_module_denied(*this,c,im.nid,entry->second.flags)){result=0xc05a1000u;return true;}
+        if(system_module_denied(*this,c,im.nid,entry->second.flags,internal)){result=0xc05a1000u;return true;}
         KernelObjects::ModuleStart load;load.caller=current;load.system=true;load.system_id=key;
         if(with_argument){
             // SceSysmodule 3.74 0x81000c40 accepts only flag 0x10 and hands it to ModuleMgr. shortcut: the prepared
@@ -3910,7 +3978,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
             if(r[1]>65536)fault(r[15],im.nid,"module stop arguments exceed copy budget");
             if(r[1]){auto bytes=ptr(r[2],r[1]);unload.arguments.assign(bytes,bytes+r[1]);}
         }
-        if(!internal&&system_module_denied(*this,c,im.nid,entry->second.flags))result=0xc05a1000u;
+        if(system_module_denied(*this,c,im.nid,entry->second.flags,internal))result=0xc05a1000u;
         else if(!entry->second.references)result=0xc05a1001u;
         else if(--entry->second.references){if(unload.result_address)write(unload.result_address,0,4);}
         else{
@@ -3930,6 +3998,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
         char identifier[16];std::snprintf(identifier,sizeof identifier,"%08x",id);
         if((id&0xffffu)>(table?0x29u:0x55u))result=0xc05a1000u;
         else if(entry==kernel_objects->system_modules.end())fault(r[15],im.nid,("system module ID has no verified prepared provider: "+std::string(identifier)).c_str());
+        else if(entry->second.flags&0x20u&&system_module_denied(*this,c,im.nid,entry->second.flags,internal))result=0xc05a1000u;
         else if(internal?(entry->second.flags&0x30u)!=0:entry->second.flags!=1)fault(r[15],im.nid,"AcMgr-dependent system module query is not audited");
         else result=entry->second.references?0:0x805a1001u;
     }
@@ -4123,7 +4192,7 @@ bool Machine::services_modules(Cpu& c,ServiceCall& call){
                     memory.push_back(Region{base,size,6,{}});
                     const int view=next_id++;blocks.emplace(view,std::pair{base,size});
                     k.block_views.emplace(view,KernelObjects::BlockView{fb.block,uint32_t(pid),base,size,fb.owner,base});
-                    k.view_reservations=true;watched_writes=true;
+                    k.view_reservations=true;watch_writes(true);
                     entry->emplace(KernelObjects::SharedFb::Client{pid,view});
                     result=uint32_t(view);
                 }
@@ -4282,6 +4351,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         if(cdram)a=allocate_cdram(r[2],6,alignment);
         else a=allocate_main(*this,r[2],6,false,alignment);
         int id=next_id++;blocks[id]={a,r[2]};result=id;
+        kernel_objects->processes.at(kernel_objects->memory_process).block_types.emplace(id,r[1]);
         if(dialog)kernel_objects->processes.at(kernel_objects->memory_process).dialog_blocks.emplace(id,r[2]);
         if(contiguous)kernel_objects->processes.at(kernel_objects->memory_process).contiguous_blocks.emplace(id,r[2]);
         if(r[3]&&!plain_option){
@@ -4295,6 +4365,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
         check_block_owner(*this,c,b->first);
         write(r[1],b->second.first,4);
     }
+    else if(im.library==0x37fe725au&&im.nid==0x1453a5e5u)result=(kernel_objects->model_info>>16)==2; // sceKernelIsPSVitaTV 0x81021560
     else if(im.nid==0xa33b99d1u){
         // SysMem 3.74 sceKernelFindMemBlockByAddr 0x81009e58: the caller's block that holds the whole range. An empty
         // range names the block of its address, not the one that ends there.
@@ -4303,6 +4374,20 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             const uint64_t base=block.second.first,limit=base+block.second.second;return start>=base&&start<limit&&end<=limit;});
         if(b==blocks.end())fault(r[15],im.nid,"address outside a user memory block is not audited");
         check_block_owner(*this,c,b->first);result=uint32_t(b->first);
+    }
+    else if(im.nid==0x4010ad65u){
+        // SysMem 3.74 sceKernelGetMemBlockInfoByAddr 0x81009eb8 -> 0x81007658: {size 0x18, base, size, cache bits, access bits,
+        // type as requested} of the caller's block at the address.
+        if(read(r[1],4)!=0x18)result=0x80020005u;
+        else{
+            const auto b=std::find_if(blocks.begin(),blocks.end(),[&](const auto& block){return r[0]>=block.second.first&&r[0]-block.second.first<block.second.second;});
+            const auto& types=kernel_objects->processes.at(kernel_objects->memory_process).block_types;
+            const auto type=b==blocks.end()?types.end():types.find(b->first);
+            if(type==types.end())fault(r[15],r[0],"information about memory that the process did not allocate as a block is not audited");
+            check_block_owner(*this,c,b->first);
+            const uint32_t info[]{0x18,b->second.first,b->second.second,(type->second>>8)&0xd0u,(type->second>>4)&6u,type->second};
+            for(unsigned i=0;i<6;i++)write(r[1]+4*i,info[i],4);
+        }
     }
     // sceKernelCloseMemBlock (0x81009d94) calls the same routine as FreeMemBlock.
     else if(n=="sceKernelFreeMemBlock"||(im.library==0x37fe725au&&im.nid==0xb680e3a0u)||
@@ -4323,6 +4408,7 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
             if(fb!=k.shared_fb.end())fb->reset();
             k.block_views.erase(b->first);
             std::erase_if(k.named_blocks,[&](const auto& entry){return entry.second.source==b->first;});
+            k.processes.at(k.memory_process).block_types.erase(b->first);
             k.processes.at(k.memory_process).dialog_blocks.erase(b->first);
             k.processes.at(k.memory_process).contiguous_blocks.erase(b->first);
             unmap(a);blocks.erase(b);
@@ -4396,6 +4482,19 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
                 }
             }
         }
+    }
+    else if(n=="sceKernelTryLockMutex"){
+        // ThreadMgr 3.74 0x8102d7f8 -> 0x8100e4b8: the count rules of a lock, but a mutex of another thread is 0x80028145 at
+        // once and an unowned one is taken even when threads wait for it.
+        const int uid=mutex_uid(*this,c,r[0]);auto found=mutexes.find(uid);
+        if(found==mutexes.end())fault(r[15],r[0],"unknown mutex UID is not audited");
+        auto& v=found->second;
+        if(int32_t(r[1])<=0||(r[1]>1&&!v.recursive))result=0x8002000fu;
+        else if(!v.owner){v.owner=current;v.count=int(r[1]);}
+        else if(v.owner!=current)result=0x80028145u;
+        else if(!v.recursive)result=0x80028142u;
+        else if(uint64_t(v.count)+r[1]>0x7fffffffu)result=0x80028143u;
+        else v.count+=int(r[1]);
     }
     else if(n=="sceKernelUnlockMutex"||n=="_sceKernelUnlockMutex"){
         // ThreadMgr 3.74 sceKernelUnlockMutex 0x8102d81c -> 0x8100e6cc: count checks (0x8002000f) precede ownership;
@@ -5430,6 +5529,12 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
             write(thread->second.cpu.tls+32,priority,4); // 0x81003a80
         }
     }
+    else if(im.nid==0xcc18fbaeu&&n=="sceKernelChangeThreadVfpException"){
+        // ThreadMgr 3.74 0x810089e8(clear, set): the caller's enabled VFP exceptions, 0 at every thread start (0x8100c0e0),
+        // and the previous ones as the result. No thread can enable one here, so the mask stays 0.
+        if(((r[0]|r[1])&~0x0800009fu)||(r[0]&r[1]))result=0x80020005u;
+        else if(r[1])fault(r[15],r[1],"enabled VFP exceptions are not implemented");
+    }
     else if(n=="sceKernelChangeThreadCpuAffinityMask"){
         // ThreadMgr 3.74 0x8102c514 -> 0x81007530 -> 0x810071b0: a full-game budget has cores 0-2 only (0x8100114c), except
         // for dialog threads. The result is the previous mask, and the thread's TLS word 9 receives the new one.
@@ -5488,14 +5593,15 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
                 }
                 if(read(work,4)!=uint32_t(current))fault(r[15],im.nid,"lwcond wait without owning its lwmutex is not audited");
                 kernel_objects->lw_waiters[current]={uid,work,read(work+8,4),kernel_objects->lw_sequence++,r[1],0,deadline};
-                write(work,0,4);write(work+8,0,4);threads.at(current).state=Thread::waiting;lw_mutex_handoff(*this,work);
+                auto& thread=threads.at(current);thread.wake=deadline;
+                write(work,0,4);write(work+8,0,4);thread.state=Thread::waiting;lw_mutex_handoff(*this,work);
             }
             // 0x810243a8 releases the whole queue, in the same order as one signal at a time.
             else if(n=="_sceKernelSignalLwCondAll")
-                while(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000))lw_relock(*this,thread->id,false);
-            // A signal without waiters succeeds; the woken thread then reacquires the lwmutex with its saved count.
+                while(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000))lw_wake(*this,thread->id,false);
+            // A signal without waiters succeeds.
             else if(auto thread=lw_waiter(*this,uid,0,condition->second.attributes&0x2000)){
-                lw_relock(*this,thread->id,false);
+                lw_wake(*this,thread->id,false);
             }
         }
     }
@@ -7673,6 +7779,40 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             }
         }else result=0x80802012u;
     }
+    else if(im.library==0x8af17416u&&im.nid==0xdc2f23e0u){
+        // _sceAppMgrLoadExec, AppMgr 3.74 0x81032ffc -> 0x8100f97c: ends the calling game, whose entry then starts another
+        // program of the same package. The caller sleeps until it is killed.
+        auto& k=*kernel_objects;std::string path,arguments;ptr(r[3],8);
+        const auto slot=application_slot(*this,c,0xfffffffeu);
+        size_t at=5;if(r[0]&&!copy_application_name(*this,r[0],path,0x124))result=0x8002710bu;
+        else if(!r[0])result=0x80802016u;
+        else if(r[2])result=0x8080201au;
+        else if(k.direct_application)fault(r[15],im.nid,"LoadExec needs an application that the original Shell launched");
+        else if(!slot||!*slot||k.applications[*slot]->application_class!=1)result=0x8080201cu;
+        else if(k.applications[*slot]->stop_reason)result=0x80802013u;
+        else if(!path.starts_with("app0:")||path.find_first_of("/\\:",at+=path.size()>at&&(path[at]=='/'||path[at]=='\\'))!=std::string::npos)
+            result=0x8080201eu;
+        else{
+            auto& app=*k.applications[*slot];
+            if(app.type!=0x12||!app.main_started||k.process_end||!k.path_launch||k.path_launch->slot!=*slot)
+                fault(r[15],im.nid,"LoadExec outside a started foreground application");
+            // The strings of argv are packed with their terminators into 1024 bytes (0x8100fb42).
+            for(uint32_t list=r[1],text=0;list&&(text=read(list,4));list+=4)
+                do if(arguments.size()==1024){result=0x8001005bu;return true;}
+                else arguments+=char(read(text++,1));
+                while(arguments.back());
+            const auto& current_path=k.path_launch->path;
+            path=current_path.substr(0,current_path.rfind('/')+1)+path.substr(at);
+            if(prepared_image(k,path)==k.prepared_images.end())
+                fault(r[15],im.nid,("AppMgr requires the prepared image of "+path+" ("+app.name+")").c_str());
+            app.stop_reason=5;app.type=(app.type&~0xff0u)|0x80u;k.running_applications[*slot]->flags=0;
+            publish_shell_event(*this,application_end_event(app,3,true,true));
+            publish_shell_event(*this,{0x12});
+            k.process_end=KernelObjects::ProcessEnd{app.pid,0,KernelObjects::NextProgram{std::move(path),std::move(arguments)}};
+            threads.at(current).state=Thread::waiting;service_redirected=true;
+            return true;
+        }
+    }
     else if(im.library==0x8af17416u&&im.nid==0xe8357021u){
         // _sceAppMgrSetBackRenderPortOwner, AppMgr 3.74 0x81008d84: -1 or a known application, stored as passed.
         auto& k=*kernel_objects;
@@ -8091,6 +8231,13 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         if(r[1])std::memcpy(ptr(r[1],16,true),name.data(),16);
     }
     else if(n=="sceFiosKernelOverlayGetList02")result=fios_overlay_list(*this,c,im.nid);
+    else if(im.nid==0x7f26d4ddu){if(r[0])kernel_objects->overlays_disabled.insert(current);else kernel_objects->overlays_disabled.erase(current);}
+    else if(im.nid==0xd6a4fdd6u)result=kernel_objects->overlays_disabled.contains(current);
+    else if(im.nid==0x26b9d08au){
+        // sceFiosKernelOverlayGetRecommendedScheduler02 0x810029fc: 1 only for a "host<digit>:" path.
+        const auto path=r[1]?string(r[1]):std::string();
+        result=int32_t(r[0])>1&&path.size()>5&&path.starts_with("host")&&path[4]>='0'&&path[4]<='9'&&path[5]==':';
+    }
     else if(n=="_sceAppMgrUpdateSaveDataParam"){
         // AppMgr 3.74 syscall 0x81034821 -> 0x81032e24 (8 unused bytes from r1, the path as in GetRawPath) -> 0x81021790.
         result=[&]()->uint32_t{
@@ -8112,8 +8259,10 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
             if(!k.ux0)fault(r[15],im.nid,"save data parameter update of a memory card that is not declared");
             if(!exfat_find(*this,c,im.nid,*k.ux0,saves))return 0;
             const auto prefix=k.ux0->key(saves)+"/";
-            for(const auto& [key,entry]:k.ux0->entries)if(entry.directory&&key.starts_with(prefix))
-                fault(r[15],im.nid,"the parameter update of an existing save (0x81017c74) is not audited");
+            // 0x81017c74 without other values only gives the console's account to a param.sfo of this console that names none
+            // (0x81017f14), and the errors of a save are dropped. Here no save keeps its param.sfo on the card (D45).
+            for(const auto& [key,entry]:k.ux0->entries)if(key.starts_with(prefix)&&key.ends_with(k.ux0->key({"sce_sys","param.sfo"})))
+                fault(r[15],im.nid,"the parameter update of a save with its own param.sfo (0x81017c74) is not audited");
             return 0;
         }();
     }
@@ -8706,14 +8855,13 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
         if(parse_vfs_path(path,target)||target.components.empty())fault(r[15],im.nid,("application path is not audited: "+path).c_str());
         std::string key;
         for(const auto& component:target.components)key+=(key.empty()?"":"/")+component;
-        const auto file=k.app0.find(key);const auto folder=k.asset_directories.find("app0:"+key);
+        // As in an installed package, names are found without regard to case.
+        const auto folded=[](auto& items,const std::string& name){
+            const auto exact=items.find(name);
+            return exact!=items.end()?exact:std::find_if(items.begin(),items.end(),[wanted=fold_ascii(name)](const auto& item){return fold_ascii(item.first)==wanted;});
+        };
+        const auto file=folded(k.app0,key);const auto folder=folded(k.asset_directories,"app0:"+key);
         const bool missing=file==k.app0.end()&&folder==k.asset_directories.end();
-        // Whether the PfsMgr lookup folds case is not audited, so a name that differs only by case stops.
-        if(missing){
-            const auto same=[&](const std::string& name){return fold_ascii(name)==fold_ascii(key);};
-            const auto folded=std::find_if(k.app0.begin(),k.app0.end(),[&](const auto& item){return same(item.first);});
-            if(folded!=k.app0.end())fault(r[15],im.nid,("application file name differs only by case: "+path+" / "+folded->first).c_str());
-        }
         if(n=="_sceIoGetstat"){
             if(missing)result=0x80010002u;
             if(r[1]){
@@ -9045,6 +9193,7 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
             // 0x80010002, a file used as a directory 0x80010014. The zeroed stat is copied out on every result.
             // exFAT vop [14] 0x81009ead then fills it through exfat_stat (0x81006936 clears st_attr); st_private stays zero.
             const auto& mount=writable_mount(*this,c,im.nid,target,"getstat");
+            exfat_separators(mount,target.components);
             exfat_check_path(*this,c,im.nid,target.components);
             std::array<uint8_t,0x58> stat{};
             const WritableMount::Entry* entry=nullptr;
@@ -9424,7 +9573,8 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         else if(const auto wait=waits.find(uid);wait!=waits.end()&&!wait->second){wait->second=true;threads.at(uid).state=Thread::ready;result=0;}
         else result=k.pending_signals.insert(uid).second?0:0x80028121u;
     }
-    else if((im.library==0xa166c96eu||im.library==0x5c9ee5b9u)&&(audiodec_service(*this,im.nid,process_id(*this,c),r.data(),result)||
+    else if((im.library==0xa166c96eu||im.library==0x5c9ee5b9u||im.library==0xe1825f41u)&&
+            ((im.library==0xe1825f41u?ngs_service:audiodec_service)(*this,im.nid,process_id(*this,c),r.data(),result)||
             videodec_service(*this,im.nid,process_id(*this,c),r.data(),result))){}
     else if(im.nid==0x50f2f2aau)
         // SceUlobjMgr 3.74 0x810008c8 _sceUlobjMgrRegisterLibultProtocolRevision: checks the revision word, keeps nothing.
@@ -9601,6 +9751,11 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             seen=std::max(microseconds/16667+1,seen+count);thread.wake=seen*16667;thread.state=Thread::waiting;result=0;
         }
     }
+    else if(im.library==0x5ed8f994u&&im.nid==0xb6fde0bau){
+        // sceDisplayGetVcount, Display 3.74 0x81006bd8: 16 bits of the vblanks since the process started (0x81000a18),
+        // without those that passed while it was suspended (0x81000e1c).
+        poll();result=uint32_t(microseconds/16667-kernel_objects->processes.at(int(process_id(*this,c))).suspended_time/16667)&0xffffu;
+    }
     else if(n=="sceCtrlSetSamplingMode"){
         // Ctrl 3.74 0x81002ae8 reads the PID, then fetches its process
         // record. The old and new mode at +8 are private to this client.
@@ -9646,7 +9801,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
             result=0;
         }
     }
-    else if(n=="sceCtrlPeekBufferPositive"||n=="sceCtrlPeekBufferPositive2"||n=="sceCtrlPeekBufferPositiveExt2"){
+    else if(n=="sceCtrlPeekBufferPositive"||n=="sceCtrlPeekBufferPositive2"||n=="sceCtrlPeekBufferPositiveExt2"||n=="sceCtrlReadBufferPositive2"){
         // Ctrl 3.74 0x81002d78/0x81003ef8: with remapping disabled the handheld
         // sample is zeroed apart from centered sticks (0x81002346), so both
         // report zero pressure and reserved bytes. Positive folds the raw L1/R1
@@ -9657,6 +9812,13 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         if(!r[1]||r[2]-1u>63u){result=0x80340001u;}
         else if(r[0]){if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"controller ports for this model_info are not implemented");result=0x80340001u;}
         else{
+        uint32_t samples=1;
+        if(n=="sceCtrlReadBufferPositive2"){
+            // 0x8100449c: waits until the process has a sample that it did not read, one per vblank, then returns the newest.
+            poll();const uint64_t tick=microseconds/16667;auto& seen=kernel_objects->processes.at(int(process_id(*this,c))).controls_read;
+            if(seen>tick){auto& thread=threads.at(current);thread.wake=(tick+1)*16667;thread.state=Thread::waiting;c.exclusive=false;service_redirected=true;return true;}
+            samples=seen?uint32_t(std::min<uint64_t>(r[2],tick+1-seen)):1;seen=tick+1;ptr(r[1],samples*32,true);
+        }
         if(kernel_objects->ctrl_remapping_enabled)fault(r[15],im.nid,"enabled controller remapping is not implemented");poll();auto a=r[1];std::memset(ptr(a,32,true),0,32);write(a,uint32_t(microseconds),4);write(a+4,uint32_t(microseconds>>32),4);
         // Ctrl 3.74 0x81001934: the muted owner keeps key bit 17 alone.
         const auto& k=*kernel_objects;
@@ -9686,7 +9848,13 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         const bool centred=!mode||(owns&&k.foreground[6])||
             (owner!=-1&&!owns&&!reader.owned_input&&is_system_program(*this,c,im.nid));
         for(unsigned j=0;j<4;j++)write(a+12+j,centred?128:k.sticks[j],1);
-        input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=1;}}
+        input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=samples;
+        // shortcut: the controls are sampled when they are read, so older samples repeat the newest with their own times.
+        for(uint32_t older=1;older<samples;older++){
+            const auto at=a+32*older;const uint64_t time=microseconds-16667ull*(samples-1-older);
+            std::memcpy(ptr(at,32,true),ptr(a,32),32);write(at,uint32_t(time),4);write(at+4,uint32_t(time>>32),4);
+        }
+        if(samples>1){const uint64_t time=microseconds-16667ull*(samples-1);write(a,uint32_t(time),4);write(a+4,uint32_t(time>>32),4);}}}
     else if(im.library==0xf8dc61a3u&&im.nid==0x1dfe7698u){
         // AudioIn 3.74 0x81004684: commands 1 and 2 return the updated
         // flags at 0x8100e058 (atomic OR/AND). Other arguments pass through.
@@ -9769,6 +9937,23 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         auto h=&found->second;
         for(int j=0;j<2;j++)if(r[1]&(1u<<j)){auto v=read(r[2]+j*4,4);if(v>32768)fault(r[15],im.nid,"volume outside supported range");h->volume[j]=int(v);}
         // Guest port gain is applied to its PCM; never change the host device volume.
+    }
+    else if(im.library==0x438bb957u&&im.nid==0x9a5370c4u){
+        // sceAudioOutGetRestSample, SceAudio 3.74 0x810023a8: the samples still to play, with the block that waits.
+        const uint32_t type=(r[0]>>8)&0xff;
+        const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
+        if(type>2)result=0x8026000au;
+        else if(!type&&(r[0]&0xff)>8)result=0x80260003u;
+        else if(found==static_cast<Host*>(host)->audio.end()||!found->second.stream.opened())result=0xc0260001u;
+        else{
+            auto& h=found->second;
+            if(audio_playing(h)){
+                // play_audio sets the deadline two seconds after the end of the block.
+                const auto left=std::chrono::duration<double>(h.deadline-std::chrono::steady_clock::now()).count()-2;
+                result=uint32_t(std::clamp(left*h.rate,1.0,double(h.frames)));
+            }
+            if(h.waiter)result+=h.frames;
+        }
     }
     else if(n=="sceAudioOutOutput"||n=="sceAudioOutReleasePort"){
         const auto found=static_cast<Host*>(host)->audio.find({int(process_id(*this,c)),r[0]});
@@ -10004,9 +10189,11 @@ static bool private_child_service(const Import& im){
                (im.nid==0xb680e3a0u&&im.name=="sceKernelCloseMemBlock")||
                (im.nid==0x8eb8dfbbu&&im.name=="sceKernelOpenMemBlock")||
                im.nid==0xa33b99d1u|| // sceKernelFindMemBlockByAddr
+               im.nid==0x4010ad65u||im.nid==0x1453a5e5u|| // sceKernelGetMemBlockInfoByAddr, sceKernelIsPSVitaTV
                (im.nid==0xb8ef5818u&&im.name=="sceKernelGetMemBlockBase");
     if(im.library==0xdb18bb68u)return im.nid==0x50f2f2aau; // _sceUlobjMgrRegisterLibultProtocolRevision
     // The decoders and the memory of the codecs belong to the calling process.
+    if(im.library==0xe1825f41u)return true; // SceNgsInternal: every object belongs to the calling process
     if(im.library==0xa166c96eu)
         return im.nid==0x780a3ed6u||im.nid==0x4a9cda20u||im.nid==0x38fe5c91u||im.nid==0x5c548173u||im.nid==0x7f5dd597u||im.nid==0x914cc7a7u||
                im.nid==0x74a9fa86u||im.nid==0x82710faeu||im.nid==0x7aa7d478u||
@@ -10026,10 +10213,11 @@ static bool private_child_service(const Import& im){
                (im.nid==0x9423560cu&&im.name=="sceDisplayWaitSetFrameBuf")||
                (im.nid==0x7d9864a8u&&im.name=="sceDisplayWaitSetFrameBufMulti")||
                (im.nid==0xa08ca60du&&im.name=="sceDisplayGetRefreshRate")||
-               im.nid==0xdd0a13b8u||
+               im.nid==0xdd0a13b8u||im.nid==0xb6fde0bau|| // sceDisplayWaitVblankStartMulti, sceDisplayGetVcount
                (im.nid==0x5795e898u&&im.name=="sceDisplayWaitVblankStart");
     // The overlay list is that of the calling process.
-    if(im.library==0xe83e40a6u)return im.nid==0xd90fc293u&&im.name=="sceFiosKernelOverlayGetList02";
+    if(im.library==0xe83e40a6u)return (im.nid==0xd90fc293u&&im.name=="sceFiosKernelOverlayGetList02")||
+        im.nid==0x7f26d4ddu||im.nid==0xd6a4fdd6u||im.nid==0x26b9d08au; // OverlayThreadSetDisabled02, IsDisabled02, GetRecommendedScheduler02
     if(im.library==0x1843f124u)return im.nid==0xc37e818cu&&im.name=="_sceKernelGetRandomNumber";
     // The client side of a shared framebuffer works on the caller's own entry.
     if(im.library==0x32a0442eu)
@@ -10078,6 +10266,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x3eeec172u&&im.name=="_sceAppMgrReceiveEventNum")||
                (im.nid==0xa90546f4u&&im.name=="_sceAppMgrReceiveEvent")||
                (im.nid==0xeb318002u&&im.name=="_sceAppMgrDestroyAppByName")||
+               (im.nid==0xdc2f23e0u&&im.name=="_sceAppMgrLoadExec")||
                (im.nid==0x54368a0bu&&im.name=="sceAppMgrDestroyAppByAppId")||
                (im.nid==0x37e94672u&&im.name=="_sceAppMgrGetRecommendedScreenOrientation")||
                (im.nid==0x10e23253u&&im.name=="_sceAppMgrSetShellScreenOrientation")||
@@ -10090,6 +10279,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x6184b939u&&im.name=="sceAudioOutOpenExtPort")||
                (im.nid==0x64167f11u&&im.name=="sceAudioOutSetVolume")||
                (im.nid==0x02db3f5fu&&im.name=="sceAudioOutOutput")||
+               im.nid==0x9a5370c4u|| // sceAudioOutGetRestSample
                (im.nid==0x12fb1767u&&im.name=="sceAudioOutGetAdopt")||
                (im.nid==0xb41facceu&&im.name=="sceAudioOutSetEffectType")||
                (im.nid==0x940ce469u&&im.name=="sceAudioOutSetAlcMode")||
@@ -10134,6 +10324,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x433d71f4u&&im.name=="sceCtrlSetButtonIntercept")||
                (im.nid==0x6fafad05u&&im.name=="sceCtrlGetButtonIntercept")||
                (im.nid==0x860bf292u&&im.name=="sceCtrlPeekBufferPositiveExt2")||
+               (im.nid==0xc4226a3eu&&im.name=="sceCtrlReadBufferPositive2")||
                (im.nid==0xa9c3ced6u&&im.name=="sceCtrlPeekBufferPositive")||
                (im.nid==0x15f81e8cu&&im.name=="sceCtrlPeekBufferPositive2");
     if(im.library==0x3e4f4a81u)
@@ -10163,6 +10354,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0xe53e41f6u&&im.name=="sceKernelCheckCallback")||
                (im.nid==0xbd0139f2u&&im.name=="sceKernelChangeThreadPriority")||
                (im.nid==0x15129174u&&im.name=="sceKernelChangeThreadCpuAffinityMask")||
+               (im.nid==0xcc18fbaeu&&im.name=="sceKernelChangeThreadVfpException")||
                (im.nid==0x2c8ed6f0u&&im.name=="sceKernelUnregisterThreadEventHandler")||
                (im.nid==0x9c0180e1u&&im.name=="sceKernelDelayThreadCB")||
                (im.nid==0x4bb3154au&&im.name=="__sceKernelCreateLwMutex")||
@@ -10199,6 +10391,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x5840162cu&&im.name=="sceKernelDeleteEventFlag")||
                (im.nid==0xf76f3056u&&im.name=="_sceKernelCancelEventFlag")||
                (im.nid==0x7fa945adu&&im.name=="_sceKernelLockMutex")||
+               (im.nid==0x72fc1f54u&&im.name=="sceKernelTryLockMutex")||
                (im.nid==0xf4ee4fa9u&&im.name=="sceKernelGetSystemTimeWide")||
                im.nid==0x47f6de49u|| // ksceKernelGetSystemTimeLow
                (im.nid==0xcc14fa59u&&im.name=="_sceKernelCreateCond")||
@@ -10228,6 +10421,7 @@ static bool private_child_service(const Import& im){
     if(im.library==0xb07b6a3fu)return im.nid==0xbf371a98u&&im.name=="_sceKernelBacktrace";
     return im.library==0x5e8d0e22u&&im.nid==0x0c8a38e1u&&im.name=="sceKernelExitThread";
 }
+uint32_t(*gxm_direct_service(std::string_view name))(Machine&,Cpu&,const Import&);
 bool Machine::service_call(Cpu& c){
     if(const auto& child=kernel_objects->running_child;kernel_objects->memory_process!=1&&
        (child.cpu!=&c||child.thread!=current||child.process!=kernel_objects->memory_process)&&!active_child_thread(*this,c))
@@ -10237,10 +10431,10 @@ bool Machine::service_call(Cpu& c){
     if(site.address!=address){
         const auto bound=bindings.find(address);const auto found=imports.find(address);
         if(bound==bindings.end()&&found==imports.end())return false;
-        site={address,bound==bindings.end()?nullptr:&bound->second,found==imports.end()?nullptr:&found->second};
+        site={address,bound==bindings.end()?nullptr:&bound->second,found==imports.end()?nullptr:&found->second,-1,found==imports.end()?nullptr:gxm_direct_service(found->second.name)};
     }
     if(site.bound){c.r[15]=*site.bound;return true;}
-    auto& im=*site.import;const ServiceName n{im.name};auto&r=c.r;ServiceCall call{im};
+    auto& im=*site.import;const ServiceName n{im.name};auto&r=c.r;
     // Reading the host clock costs as much as the short services: after the first calls one in 16 stands for all.
     struct Account {
         Import& im;const uint64_t weight=im.calls<16?1:im.calls%16?0:16;
@@ -10259,6 +10453,13 @@ bool Machine::service_call(Cpu& c){
            r[1]!=0x0c208060u&&(r[1]!=0x09408060u||r[3]))
             fault(r[15],im.nid,"unverified child memory partition or options");
     }
+    if(site.direct){
+        const uint32_t result=site.direct(*this,c,im);
+        c.exclusive=false;
+        if(service_redirected)service_redirected=false;else{r[0]=result;r[15]=r[14];kernel_objects->direct_return=true;}
+        return true;
+    }
+    ServiceCall call{im};
     // D39: IoFileMgr copies a user path (at most 0x400 bytes) and resolves it through FIOS (ksceIoOpenForPid ->
     // ksceFiosKernelOverlayResolveSync) before the VFS; the path services below read that copy. With no overlay or PFS
     // drive for the caller the bytes are unchanged; a null path keeps each service's own handling.
@@ -10287,8 +10488,16 @@ bool Machine::service_call(Cpu& c){
            !(n=="sceIoWrite"&&static_cast<Host*>(host)->tty[kernel_objects->memory_process].files.contains(fd)))
             fault(r[15],r[0],("unverified child file descriptor: "+n).c_str());
     }
-    if(services_modules(c,call)||services_threadmgr_objects(c,call)||services_threadmgr_scheduling(c,call)||services_profile(c,call)||services_network(c,call)||services_appmgr_launch(c,call)||services_appmgr_registry(c,call)||services_libkernel_io(c,call)||services_process_devices(c,call)){}
-    else fault(r[15],im.nid,("unimplemented import: "+n).c_str());
+    // Which group handles an import depends on its identity alone, so later calls ask that group first.
+    static constexpr bool(Machine::*const groups[])(Cpu&,ServiceCall&){&Machine::services_modules,&Machine::services_threadmgr_objects,&Machine::services_threadmgr_scheduling,
+        &Machine::services_profile,&Machine::services_network,&Machine::services_appmgr_launch,&Machine::services_appmgr_registry,&Machine::services_libkernel_io,&Machine::services_process_devices};
+    const int8_t last=site.group;bool handled=last>=0&&(this->*groups[last])(c,call);
+    for(size_t i=0;i<std::size(groups)&&!handled;i++)if((this->*groups[i])(c,call)){
+        handled=true; // the service may have emptied the cache or reached another process's
+        if(service_sites.empty())break;
+        if(auto& now=service_sites[(address>>1)%service_sites.size()];now.address==address&&now.import==&im)now.group=int8_t(i);
+    }
+    if(!handled)fault(r[15],im.nid,("unimplemented import: "+n).c_str());
     c.exclusive=false;
     if(service_redirected){service_redirected=false;return true;}
     r[0]=call.result;r[15]=r[14];return true;
@@ -10343,9 +10552,11 @@ void Machine::dispatch(Cpu& c,unsigned budget){
     if(kernel_objects->native_batch)fault(c.r[15],0,"nested host native dispatch is not implemented");
     auto before=c.instructions;kernel_objects->native_batch=KernelObjects::NativeBatch{size_t(module-modules.begin()),&c,before};
     // Only a service can add imports or bindings, and translated code returns here after each one.
-    service_page(0);service_bits=service_pages.data();
-    try{module->execute(*this,c,budget);}catch(...){service_bits=nullptr;module->instructions+=c.instructions-before;kernel_objects->native_batch.reset();throw;}
-    service_bits=nullptr;kernel_objects->native_batch.reset();auto used=c.instructions-before;module->instructions+=used;
+    lend_stubs();
+    auto& returned=kernel_objects->direct_return;
+    // A direct GXM service changes no thread, module or stub: its caller goes on at once.
+    try{do{returned=false;module->execute(*this,c,budget-unsigned(c.instructions-before));}while(returned&&c.instructions-before<budget&&owns(*module));}catch(...){lend_stubs(false);module->instructions+=c.instructions-before;kernel_objects->native_batch.reset();throw;}
+    lend_stubs(false);kernel_objects->native_batch.reset();auto used=c.instructions-before;module->instructions+=used;
     if(used>budget)throw Fault("native module exceeded instruction budget");budget-=unsigned(used?used:1);
 }}
 // Allocate in the selected image. The owner and runnable state are published
@@ -10812,7 +11023,7 @@ static void mount_path_application(Machine& m,const KernelObjects::PathLaunch& l
         const auto* param=k.ux0->find({"app",info.title,"sce_sys","param.sfo"});
         std::vector<uint8_t> installed(info.sfo.size()+1);
         if(param)installed.resize(k.ux0->read(*param,0,installed.data(),installed.size()));
-        if(launch.path.substr(last)!="/eboot.bin"||installed!=info.sfo)
+        if((!launch.replacement&&launch.path.substr(last)!="/eboot.bin")||installed!=info.sfo)
             m.fault(launch.pc,launch.nid,"the application on the memory card does not match its prepared image");
         if(k.ux0->find({"patch",info.title}))m.fault(launch.pc,launch.nid,"the patch overlay of app0: is not implemented (D44)");
         if(auto error=mount_installed(m,c,launch.nid,launch.staged_pid,launch.path.substr(0,last),"app0:",*process.auth_id,nullptr))
@@ -10983,7 +11194,7 @@ static void adopt_path_process(Machine& m,const KernelObjects::PathLaunch& launc
     auto& caller=m.threads.at(launch.caller).cpu;
     const int pid=launch.staged_pid;
     auto& process=k.processes.at(pid);
-    if(!(pid&1)||!process.appmgr_title_id||!process.auth_id||app.pid!=int(app.id&~0x1000u)||app.type!=0x301||
+    if(!(pid&1)||!process.appmgr_title_id||!process.auth_id||app.pid!=(launch.replacement?-1:int(app.id&~0x1000u))||app.type!=(launch.replacement?0x602u:0x301u)||
        k.running_applications.at(launch.slot)||!k.running_applications[0]||k.running_applications[0]->name==app.name)
         m.fault(launch.pc,launch.nid,"Path4 first application adoption requires a unique registered shell");
     // A game keeps its save data on the memory card, id 0x3ed in PFS mode 5.
@@ -11015,26 +11226,8 @@ static void adopt_path_process(Machine& m,const KernelObjects::PathLaunch& launc
     app.type=(app.type&~0xff0u)|0x30u;
     k.running_applications[launch.slot]=KernelObjects::RunningApplication{app.id,pid,app.name,0};
 }
-// The calling module can still own native references during a service.
-// Only the scheduler may select another image once that batch has ended.
-static void prepare_path_launch(Machine& m){
-    auto& k=*m.kernel_objects;auto& launch=*k.path_launch;
-    if(k.native_batch||launch.caller!=m.current||m.threads.at(m.current).state!=Thread::waiting||launch.staged_pid)
-        m.fault(launch.pc,launch.nid,"invalid AppMgr Path4 scheduling boundary");
-    // 0x810033d8..0x81003550 scans the 20 slots for the first free
-    // entry. Only the first launch from the sole shell is audited here.
-    // 0x8100b824..0x8100b8b6 stores the name, status 0x300 | 1 and
-    // the even application ID in +0x578 until a process is adopted.
-    // The second stage of a launch by name starts the entry that the first one reserved, with its launch string.
-    auto free=launch.reserved?k.applications.begin()+std::ptrdiff_t(*launch.reserved):std::find(k.applications.begin(),k.applications.end(),std::nullopt);
-    if(free==k.applications.end()||has_other_applications(k)||launch.reserved.has_value()!=free->has_value())
-        m.fault(launch.pc,launch.nid,"AppMgr Path4 concurrent launch is not implemented");
-    const auto slot=size_t(free-k.applications.begin());
-    const uint32_t id=launch.reserved?(*free)->id:(k.application_generation<<16)|uint32_t((slot+1)*2);
-    KernelObjects::Application pending{id,0x301,int(id),launch.name,{}};
-    if(launch.reserved)pending=**free;
-    else pending.parameters.emplace_back(); // Path4 refuses a launch string
-    pending.application_class=launch.application_class;pending.option_30=launch.option_30;pending.option_34=launch.option_34;
+static void create_path_process(Machine& m,KernelObjects::PathLaunch& launch){
+    auto& k=*m.kernel_objects;
     // Keep an internal staging key distinct from the guest-visible slot.
     // Publish neither a slot nor a generation if the image cannot be read.
     const int pid=m.next_id|1; // odd process UID, distinct from even provisional AppMgr IDs
@@ -11068,8 +11261,30 @@ static void prepare_path_launch(Machine& m){
     }
     launch.staged_pid=pid;
     k.processes.at(pid).suspended_time=m.microseconds; // 0x810036de: its clock starts here
-    launch.slot=slot;
     m.next_id=pid+2;
+}
+// The calling module can still own native references during a service.
+// Only the scheduler may select another image once that batch has ended.
+static void prepare_path_launch(Machine& m){
+    auto& k=*m.kernel_objects;auto& launch=*k.path_launch;
+    if(k.native_batch||launch.caller!=m.current||m.threads.at(m.current).state!=Thread::waiting||launch.staged_pid)
+        m.fault(launch.pc,launch.nid,"invalid AppMgr Path4 scheduling boundary");
+    // 0x810033d8..0x81003550 scans the 20 slots for the first free
+    // entry. Only the first launch from the sole shell is audited here.
+    // 0x8100b824..0x8100b8b6 stores the name, status 0x300 | 1 and
+    // the even application ID in +0x578 until a process is adopted.
+    // The second stage of a launch by name starts the entry that the first one reserved, with its launch string.
+    auto free=launch.reserved?k.applications.begin()+std::ptrdiff_t(*launch.reserved):std::find(k.applications.begin(),k.applications.end(),std::nullopt);
+    if(free==k.applications.end()||has_other_applications(k)||launch.reserved.has_value()!=free->has_value())
+        m.fault(launch.pc,launch.nid,"AppMgr Path4 concurrent launch is not implemented");
+    const auto slot=size_t(free-k.applications.begin());
+    const uint32_t id=launch.reserved?(*free)->id:(k.application_generation<<16)|uint32_t((slot+1)*2);
+    KernelObjects::Application pending{id,0x301,int(id),launch.name,{}};
+    if(launch.reserved)pending=**free;
+    else pending.parameters.emplace_back(); // Path4 refuses a launch string
+    pending.application_class=launch.application_class;pending.option_30=launch.option_30;pending.option_34=launch.option_34;
+    create_path_process(m,launch);
+    launch.slot=slot;
     // 0x8100c196 promotes the reservation before insertion in the
     // running list. +0x578 still holds the original even ID until adoption.
     pending.id|=0x1000u;
@@ -11188,6 +11403,11 @@ static void finish_process_preload(Machine& m,KernelObjects::PathLaunch& launch)
     // pointer at +0x144/+0x544 are both zero (AppMgr 0x8100c152..c166).
     image.state=ModuleState::started;image.references=1;
     main.cpu.r[0]=main.cpu.r[1]=0;
+    if(const auto size=uint32_t(launch.arguments.size())){
+        // LoadExec: the start (0x81003770) copies them below the stack top, 16-byte aligned, like any thread's.
+        main.cpu.r[13]-=(size+15)&~15u;std::memcpy(m.ptr(main.cpu.r[13],size,true),launch.arguments.data(),size);
+        main.cpu.r[0]=size;main.cpu.r[1]=main.cpu.r[13];
+    }
     main.state=Thread::ready;
     // AppMgr 0x8100131a sets +0xaa0 to two, then 0x81001346 changes
     // the lifecycle bits while retaining the active foreground nibble.
@@ -11279,6 +11499,22 @@ static void release_process_objects(Machine& m,int pid){
 }
 // AppMgr 3.74: the ProcessMgr exit and kill events run 0x81000c18 (mounts, running list, foreground), and
 // the destroyed process object calls 0x81000860 (event 4) and its hook 0x8100e048, which frees the slot.
+// AppMgr 3.74 0x8100e048, once the process that called LoadExec is gone: its entry keeps the ID and the foreground nibble,
+// 0x81002504 creates the next process in it and the worker starts that one (0x8100f098) without asking the Shell.
+static void start_next_program(Machine& m,size_t slot,const KernelObjects::NextProgram& next){
+    auto& k=*m.kernel_objects;auto& app=*k.applications.at(slot);
+    app.pid=-1;app.type=0x602;app.main_started=false;app.stop_reason.reset();app.pending_events={};app.user_drive_mounts.clear();
+    k.path_launch=KernelObjects::PathLaunch{m.current,0,0xdc2f23e0u,next.path,app.name};
+    auto& launch=*k.path_launch;
+    launch.application_class=app.application_class;launch.option_30=app.option_30;launch.option_34=app.option_34;
+    launch.slot=slot;launch.replacement=launch.replied=true;launch.arguments=next.arguments;
+    create_path_process(m,launch);
+    mount_path_application(m,launch);
+    adopt_path_process(m,launch);
+    publish_shell_event(m,{2,uint32_t(app.pid),app.id});
+    launch.activation_caller=m.current;
+    start_process_preload(m,launch);
+}
 void finish_process_end(Machine& m){
     auto& k=*m.kernel_objects;const auto end=*k.process_end;const int pid=end.pid;
     auto& process=k.processes.at(pid);
@@ -11301,20 +11537,23 @@ void finish_process_end(Machine& m){
     for(const int uid:process.termination_callbacks)
         if(const auto callback=k.callbacks.find(uid);callback!=k.callbacks.end())notify_callback(m,callback->second,uint32_t(pid));
     if(!app.stop_reason)leave_foreground(m,app);
-    publish_shell_event(m,application_end_event(app,4,false));
+    publish_shell_event(m,application_end_event(app,4,false,end.next.has_value()));
     // 0x8100abbc: an entry still in state 2 was never stopped through AppMgr.
     if(!app.stop_reason&&!app.suspended)publish_shell_event(m,{0x12});
     std::erase_if(k.process_transitions,[&](const auto& transition){return transition.pid==pid;});
     k.keyboard_intercept.erase(pid); // SceHid 0x81004218 clears the record of a new process
-    k.applications[slot].reset();k.running_applications[slot].reset();
+    if(!end.next)k.applications[slot].reset();
+    k.running_applications[slot].reset();
     set_foreground(m,-1); // the back render port of a removed entry has no owner
     k.path_launch.reset();k.process_end.reset();
+    if(k.gpu)k.gpu->settle();
     k.processes.erase(pid);
     m.current=k.processes.at(1).main_thread;
     if(end.caller){
         auto& caller=m.threads.at(end.caller);
         caller.cpu.r[0]=0;caller.cpu.r[15]=caller.cpu.r[14];caller.state=Thread::ready;
     }
+    if(end.next)start_next_program(m,slot,*end.next);
 }
 // ProcessMgr 3.74 suspends (0x81002248) and resumes (0x81003db4) a process in its worker, between the stop and start
 // events of the drivers, whose order this keeps. Effects outside this model are left out: the audio port halts at 0x201
@@ -11358,7 +11597,7 @@ void advance_process_transitions(Machine& m){
             set_threads(false);
             // 0x81003ec0 rewrites the clock base that the original LibKernel subtracts from the timer.
             const int current=std::exchange(m.current,process.main_thread);
-            m.exclusive_outstanding=m.watched_writes=true;process.address_space.exclusive_outstanding=true;
+            m.exclusive_outstanding=true;m.watch_writes(true);process.address_space.exclusive_outstanding=true;
             {
                 ProcessMemoryScope child(m,pid,ProcessMemoryScope::Access::preload);
                 if(const uint32_t base=m.libkernel_addresses[4]){
@@ -11374,13 +11613,28 @@ void advance_process_transitions(Machine& m){
 // D42: three virtual user cores, and core 3 for the threads that name it alone, share one host thread. Each holds the
 // highest-priority ready thread its affinity allows, taken in priority order
 // with the least recently run first among equals; ready threads beyond the
-// cores wait. The cores then take turns, one dispatch budget at a time, in
+// cores wait. A thread leaves its core only when it waits or for a higher priority:
+// ThreadMgr 3.74 0x8100a7a4 keeps it against equals and has no time slices.
+// The cores then take turns, one dispatch budget at a time, in
 // least-recently-run order. The greedy core assignment is inferred, not
 // hardware-verified; ThreadMgr keeps a run queue per core.
+static KernelObjects::ThreadIndex& thread_index(Machine& machine){
+    auto& index=machine.kernel_objects->thread_index;
+    if(index.census!=ThreadCensus::changes){
+        const size_t count=machine.threads.size();size_t at=0;
+        index.states.assign(count,Thread::ready);index.wakes.assign(count,0);index.threads.clear();
+        for(auto& [id,thread]:machine.threads){thread.state.index(&index.states[at]);thread.wake.index(&index.wakes[at++]);index.threads.push_back(&thread);}
+        index.census=ThreadCensus::changes;
+    }
+    return index;
+}
 static int select_thread(Machine& machine){
     std::array<int,4> running{},cores{};uint32_t used=0;
     static thread_local std::vector<std::pair<int,const Thread*>> ready;ready.clear();
-    for(const auto& [id,thread]:machine.threads)if(thread.state==Thread::ready&&!thread.suspended)ready.emplace_back(id,&thread);
+    const auto& index=thread_index(machine);
+    for(size_t i=0;i<index.states.size();i++)if(index.states[i]==Thread::ready&&!index.threads[i]->suspended)ready.emplace_back(index.threads[i]->id,index.threads[i]);
+    auto& holders=machine.kernel_objects->core_threads;
+    const auto holds=[&](int id){return std::find(holders.begin(),holders.end(),id)!=holders.end();};
     for(auto& slot:running){
         size_t best=ready.size();
         for(size_t i=0;i<ready.size();i++){
@@ -11388,13 +11642,14 @@ static int select_thread(Machine& machine){
             if(!(thread.cores&~used))continue;
             if(best==ready.size())best=i;
             else if(const auto& other=*ready[best].second;thread.priority<other.priority||
-                    (thread.priority==other.priority&&thread.last_run<other.last_run))best=i;
+                    (thread.priority==other.priority&&(holds(ready[i].first)!=holds(ready[best].first)?holds(ready[i].first):thread.last_run<other.last_run)))best=i;
         }
         if(best==ready.size())break;
         const uint32_t free=ready[best].second->cores&~used;
         used|=free&-free;slot=ready[best].first;cores[size_t(&slot-running.data())]=std::countr_zero(free);
         ready.erase(ready.begin()+ptrdiff_t(best));
     }
+    holders=running;
     int selected=0;
     for(int id:running)if(id&&(!selected||machine.threads.at(id).last_run<machine.threads.at(selected).last_run))selected=id;
     if(selected){
@@ -11407,11 +11662,16 @@ static int select_thread(Machine& machine){
 }
 static void run_native(Machine& machine,Thread& thread,unsigned budget){
     const auto start=std::chrono::steady_clock::now();
-    machine.native(machine,thread.cpu,budget);
+    resume_light_wait(machine,thread);
+    if(thread.state==Thread::ready)machine.native(machine,thread.cpu,budget);
     thread.run_time+=std::chrono::steady_clock::now()-start;
-    if(thread.state==Thread::ready)++thread.preemptions;else if(thread.state==Thread::waiting)++thread.releases;
+    if(thread.state==Thread::ready)++thread.preemptions;
+    else{
+        if(thread.state==Thread::waiting)++thread.releases;
+        auto& holders=machine.kernel_objects->core_threads;std::replace(holders.begin(),holders.end(),thread.id,0);
+    }
 }
-static void run_ready(Machine& machine,unsigned budget){
+void run_ready(Machine& machine,unsigned budget){
     machine.poll();
     if(keep_asleep(machine)){
         machine.present();
@@ -11422,35 +11682,41 @@ static void run_ready(Machine& machine,unsigned budget){
     advance_process_transitions(machine);
     check_shell_watchdog(machine,machine.microseconds);
     expire_timers(machine);
-    const auto check_waits=[&]{
+    // The host also brings sound: whether a block has played is asked every 200 us.
+    const auto look_at_host=[&]{
         machine.kernel_objects->waits_checked=machine.microseconds;
+        expire_audio_waits(machine);
+        if(!machine.kernel_objects->usb_mtp.state_waiters.empty())finish_usb_state_waits(machine,false);
+    };
+    const bool host_due=machine.microseconds-machine.kernel_objects->waits_checked>=200;
+    if(host_due)look_at_host();
+    // Every timed wait also keeps its deadline in its thread, so the walks over the waiting threads are for the moment one
+    // passes. That thread runs again only after its wait was marked, unless it asked for a plain delay.
+    auto& delayed=machine.kernel_objects->delayed;
+    bool due=false,waits_due=false;
+    const auto wakes=[&](auto&& found){
+        const auto& index=thread_index(machine);
+        for(size_t i=0;i<index.wakes.size();i++)if(index.wakes[i]&&machine.microseconds>=index.wakes[i]&&index.states[i]==Thread::waiting&&found(*index.threads[i]))return;
+    };
+    wakes([&](const Thread& thread){due=true;return waits_due=std::find(delayed.begin(),delayed.end(),thread.id)==delayed.end();});
+    if(waits_due){
         expire_semaphore_waits(machine);
         expire_mutex_waits(machine);
         expire_cond_waits(machine);
         expire_pipe_waits(machine);
         expire_event_flag_waits(machine);
-        expire_audio_waits(machine);
-    };
-    // Threads that sleep for microseconds come here far more often than the walks over every waiting thread are worth.
-    // While others are ready, a wait may end up to 100 us after its deadline, less than one dispatch budget takes. A thread
-    // whose own time is up runs again only after its wait was marked, unless it asked for a plain delay.
-    auto& delayed=machine.kernel_objects->delayed;
-    const bool waits_due=machine.microseconds-machine.kernel_objects->waits_checked>=100||
-        std::any_of(machine.threads.begin(),machine.threads.end(),[&](const auto& item){const auto& [id,thread]=item;
-            return thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake&&std::find(delayed.begin(),delayed.end(),id)==delayed.end();});
-    if(waits_due)check_waits();
+    }
     finish_frame_captures(machine);
     finish_module_starts(machine);
-    auto& io_priorities=machine.kernel_objects->io_thread_priorities;auto io_priority=io_priorities.begin();
-    for(auto&[id,thread]:machine.threads){
-        while(io_priority!=io_priorities.end()&&io_priority->first<id)++io_priority;
-        if(thread.state==Thread::exited&&io_priority!=io_priorities.end()&&io_priority->first==id)io_priority=io_priorities.erase(io_priority);
-        if(thread.state==Thread::waiting&&thread.wake&&machine.microseconds>=thread.wake){thread.wake=0;thread.state=Thread::ready;}
-    }
+    if(due)wakes([](Thread& thread){thread.wake=0;thread.state=Thread::ready;return false;});
     int selected=select_thread(machine);
-    if(!selected&&!waits_due){check_waits();selected=select_thread(machine);}
+    if(!selected&&!host_due){look_at_host();selected=select_thread(machine);}
     if(!selected){
-        const auto start=std::chrono::steady_clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Until the first thread that asked for a time, but not for long: the host also brings sound, input and files.
+        uint64_t rest=1000;const auto& index=thread_index(machine);
+        for(size_t i=0;i<index.wakes.size();i++)if(index.wakes[i]&&index.states[i]==Thread::waiting)
+            rest=std::min(rest,index.wakes[i]>machine.microseconds?index.wakes[i]-machine.microseconds:0);
+        const auto start=std::chrono::steady_clock::now();host::rest(unsigned(std::max<uint64_t>(rest,50)));
         machine.idle_host_microseconds+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());
         return;
     }
@@ -11521,7 +11787,7 @@ void Machine::run(uint32_t entry,unsigned seconds){
     start_direct_application(*kernel_objects);
     auto& cpu=threads.at(1).cpu;
     cpu.r[0]=0;cpu.r[1]=0;cpu.r[14]=0xfffffffdu;cpu.r[15]=entry;
-    while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::all_of(threads.begin(),threads.end(),[](auto& pair){return pair.second.state==Thread::exited||pair.second.state==Thread::dormant;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
+    while(running&&std::chrono::steady_clock::now()<until){run_ready(*this,20000);if(std::ranges::all_of(thread_index(*this).states,[](auto state){return state==Thread::exited||state==Thread::dormant;}))running=false;if(microseconds-last>=16667){present();last=microseconds;}}
     auto summary=[&](std::ostream& out){uint64_t instructions=0;for(auto&[id,thread]:threads)instructions+=thread.cpu.instructions;
         if(process_exited)out<<"guest_process_exit status="<<process_exit_status;else out<<"bounded_session_end";
         out<<" instructions="<<instructions<<" frames="<<frames<<" pcm_frames="<<pcm_frames<<" nonzero_pcm="<<nonzero_pcm<<" input_reads="<<input_reads<<" input_nonzero_reads="<<input_nonzero_reads<<" seen_buttons=0x"<<std::hex<<seen_buttons<<std::dec<<" input_source="<<(input_replay.empty()?"keyboard":"replay")<<"\n";};

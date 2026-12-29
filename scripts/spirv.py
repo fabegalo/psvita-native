@@ -339,7 +339,7 @@ class Evaluator:
             return 'u', g.bits(g.make('exp2', self.floats(arguments)[0]))
         if name == 'unorm8':
             return 'u', self.unorm8(self.number(arguments[0]))
-        if name == 'pack_s16':
+        if name in ('pack_s16', 'pack_u16'):
             return 'u', g.binary('and', g.make('toint', self.floats(arguments)[0]), g.word(0xffff))
         if name == 'uniform_buffer':
             return 'u', g.word(0)  # addresses count from the buffer's first byte
@@ -377,6 +377,7 @@ class Evaluator:
 
     SAMPLE = re.compile(r'const auto rgba=psvn::usse_(sample_2d|sample_cube|gather_2d)(_f32)?(_replaced)?\((.*)\);')
     LOAD = re.compile(r'psvn::usse_load\((.*),&(\w+)\[(\d+)\],(\d+)\);')
+    LOAD_UNIFORM = re.compile(r'psvn::usse_load_uniform\(sa,(.*),&(\w+)\[(\d+)\],(\d+)\);')
     ASSIGN = re.compile(r'(\w+)\[(\d+)\]=(.*);')
 
     def sample(self, match):
@@ -423,12 +424,14 @@ class Evaluator:
         if match:
             self.rgba = self.sample(match)
             return
-        match = self.LOAD.fullmatch(line)
+        match, operation = self.LOAD.fullmatch(line), 'fetch'
+        if not match:
+            match, operation = self.LOAD_UNIFORM.fullmatch(line), 'uniform'
         if match:
             address = self.word(parse(match[1]))
             for k in range(int(match[4])):
                 self.assign(match[2], int(match[3]) + k,
-                            self.graph.make('fetch', self.graph.binary('add', self.graph.binary('shr', address, self.graph.word(2)), self.graph.word(k))))
+                            self.graph.make(operation, self.graph.binary('add', self.graph.binary('shr', address, self.graph.word(2)), self.graph.word(k))))
             return
         match = self.ASSIGN.fullmatch(line)
         if not match:
@@ -463,7 +466,8 @@ class State(Evaluator):
 class Module:
     """SPIR-V assembly. Instructions are tuples (opcode, operand words...)."""
 
-    def __init__(self, graph, fragment):
+    def __init__(self, graph, fragment, uniforms=0):
+        self.uniforms = uniforms
         self.graph, self.fragment = graph, fragment
         self.bound, self.known = 1, {}
         self.annotations, self.globals, self.code, self.interface = [], [], [], []
@@ -632,6 +636,11 @@ class Module:
             block = self.block(uniforms, self.type('uvec4'), 2, count)
             pointer = self.emit(65, self.pointer(2, uint), block, self.word(0), self.word(args[0] // 4), self.word(args[0] % 4))
             return self.emit(61, uint, pointer)
+        if operation == 'uniform':
+            block = self.block(FRAGMENT_UNIFORMS if self.fragment else VERTEX_UNIFORMS, self.type('uvec4'), 2, (self.uniforms + 3) // 4)
+            index = value(args[0])
+            row, lane = self.emit(194, uint, index, self.word(2)), self.emit(199, uint, index, self.word(3))
+            return self.emit(61, uint, self.emit(65, self.pointer(2, uint), block, self.word(0), row, lane))
         if operation == 'fetch':
             if self.fragment:
                 raise Unsupported('buffer load in a fragment program')
@@ -685,7 +694,7 @@ def literal(text):
 
 def fragment_inputs(data, primary):
     """The program's iterated registers, decoded like rasterise_draw in src/gxm_render.cpp, which checks them again:
-    iterators (slot, linear, components, half, register) and texture queries (slot, unit, half, cube, register)."""
+    iterators (slot, linear, components, half, register) and texture queries (slot, unit, lanes, half, cube, register)."""
     varyings = 44 + struct.unpack_from('<I', data, 44)[0]
     table = varyings + 16 + struct.unpack_from('<I', data, varyings + 16)[0]
     iterated, queries, register = [], [], 0
@@ -701,7 +710,7 @@ def fragment_inputs(data, primary):
             register += (size >> 4 & 3) + 1
         if attribute & 0x40f != 0xf:
             half = component >> 4 & 3 == 2
-            queries.append((2 + (attribute & 15), unit, half, attribute & 0x310 == 0x300, register))
+            queries.append((2 + (attribute & 15), unit, 1 if component & 0x40 else 4, half, attribute & 0x310 == 0x300, register))
             register += (size >> 6 & 3) + 1
     if register > primary or any(slot > 11 for slot, *_ in queries):
         raise Unsupported('fragment inputs beyond the primary registers')
@@ -770,7 +779,7 @@ def program(data, registers, lines):
     if fragment and outputs:
         raise Unsupported('native color program')
     graph = Graph()
-    module = Module(graph, fragment)
+    module = Module(graph, fragment, secondary)
     void, vec4, real = module.type('void'), module.type('vec4'), module.type('float')
     initial, interface = {}, []
     if fragment:
@@ -792,10 +801,10 @@ def program(data, registers, lines):
             else:
                 for k, lane in enumerate(lanes):
                     initial['pa', register + k] = graph.bits(lane)
-        for slot, unit, half, cube, register in queries:
+        for slot, unit, count, half, cube, register in queries:
             at = [graph.make('input', varying(slot, False), k) for k in range(3 if cube else 2)]
             texel = graph.make('cube' if cube else 'sample', unit, *at)
-            lanes = [graph.make('lane', texel, k) for k in range(4)]
+            lanes = [graph.make('lane', texel, k) for k in range(count)]
             words = [graph.make('pack', lanes[0], lanes[1]), graph.make('pack', lanes[2], lanes[3])] if half else map(graph.bits, lanes)
             for k, word in enumerate(words):
                 initial['pa', register + k] = word
@@ -890,7 +899,9 @@ def program(data, registers, lines):
              ((key, entry) for key, entry in module.sources.items() if key[0] == 'texture')}
     gathers = {node[1] for node in graph.nodes if node[0] == 'gather'}
     sampled = {node[1] for node in graph.nodes if node[0] in ('sample', 'level')}
-    masks = [sum(1 << unit for unit in chosen) for chosen in (units, {u for u, form in units.items() if form == 'cube'}, gathers, sampled & gathers)]
+    # Units whose samples give more than their first component.
+    whole = {graph.nodes[node[1]][1] for node in graph.nodes if node[0] == 'lane' and node[2] and graph.nodes[node[1]][0] in ('sample', 'cube', 'level')}
+    masks = [sum(1 << unit for unit in chosen) for chosen in (units, {u for u, form in units.items() if form == 'cube'}, gathers, sampled & gathers, whole)]
     header += masks
     if fragment:
         places, at = {}, 5
@@ -997,7 +1008,7 @@ def expand(blob):
                 return value
 
     fragment = number()
-    for _ in range(4):
+    for _ in range(5):
         number()
     for _ in range(number() * (2 if fragment else 1)):
         number()

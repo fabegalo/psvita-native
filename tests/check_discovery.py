@@ -13,7 +13,7 @@ from make_shader_fixture import examples
 def image(base,entry,data,edges=(),exports=()):
     return bytes(data),dict(name=f'fixture-{base:x}',entry=entry,
         segments=[dict(address=base,offset=0,filesz=len(data),size=len(data),flags=5)],
-        relocation_entries=edges,exports=exports)
+        relocation_entries=edges,exports=exports,imports=())
 
 
 root=bytearray(72);root[:8]=bytes.fromhex('01a0d0f800f000bf')
@@ -36,7 +36,9 @@ with tempfile.TemporaryDirectory() as directory:
     psvn.discover_entries([mixed],{},[0x1003,0x1008,0x1009],folder,Path(sys.argv[1]))
     sites={int(line.split()[1]) for line in (folder/'discovery_0.txt').read_text().splitlines() if line.startswith('code ')}
     assert {0x1001,0x1003,0x1005,0x1008,0x1009}<=sites
+    modules[0][1]['imports']=[dict(address=0x1010)]
     psvn.discover_entries(modules,{0x1010:0x2001},[0x1031,0x2021],folder,Path(sys.argv[1]))
+    assert (folder/'relocations_0.txt').read_text(encoding='utf-8').splitlines()[-1]=='stub 4112' and 'stub' not in (folder/'relocations_1.txt').read_text(encoding='utf-8')
     reached=[{int(line.split()[1]) for line in (folder/f'discovery_{i}.txt').read_text().splitlines() if line.startswith('code ')} for i in range(2)]
     assert 0x1011 in reached[0] and 0x1010 not in reached[0]
     assert 0x1008 not in reached[0] and 0x1009 not in reached[0]

@@ -175,6 +175,8 @@ def install(directory,tree,title,offset=CARD_OFFSET,sectors=CARD_SECTORS):
     text=manifest.read_bytes().decode('utf-8')
     volume,(root_clusters,root_end),number,records=read_manifest(text)
     if fold('app/'+title) in records:raise VolumeError(f'{title} is already on the card')
+    # The Shell knows a card by its id.dat (0x81361460). Without it, the next start registers the applications on the card again.
+    known=records.pop(fold('id.dat'),None)
     reserved=int(volume.split(' ')[9]);cluster=CLUSTER_SECTORS*SECTOR
     owners={'':dict(end=root_end,clusters=root_clusters,used=[(0,reserved)])}
     for key,record in records.items():
@@ -224,6 +226,7 @@ def install(directory,tree,title,offset=CARD_OFFSET,sectors=CARD_SECTORS):
     for source,target in links:os.link(source,target)
     durable(manifest,('\n'.join(out)+'\n').encode('utf-8'))
     journal.unlink()
+    if known:(directory/f'{known["fields"][4]:016x}').unlink(missing_ok=True)
     return len(links)
 
 

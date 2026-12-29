@@ -81,6 +81,13 @@ uint32_t gxm_program_service(Machine& m,Cpu& c,const Import& im) {
         if(field=="Semantic")return (shape&15u)?0:(shape>>16)&255u;
         if(field=="SemanticIndex")return (shape>>24)&15u;
         if(field=="ContainerIndex")return (shape>>12)&15u;
+        // libgxm 3.74 0x81013784: the name lies relative to the parameter; an unnamed one is null.
+        if(field=="Name"){const uint32_t name_at=m.read(p,4);return name_at?p+name_at:0;}
+        // 0x8101375c (program, parameter): the place in the program's table, not validated.
+        if(field=="Index"){
+            const uint32_t table=m.read(p+40,4);
+            return uint32_t(int32_t(arg-(table?p+40+table:0))>>4);
+        }
     }
     if(name=="sceGxmProgramGetSize"){m.ptr(p,12);return m.read(p+8,4);}
     if(name=="sceGxmProgramGetType"){m.ptr(p,24);return m.read(p+20,4)&1u;}

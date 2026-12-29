@@ -3,7 +3,10 @@ from pathlib import Path
 import re
 import struct
 import sys
+import tempfile
 import unittest
+import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_shader_fixture as fx
@@ -88,6 +91,55 @@ class SampleWaits(unittest.TestCase):
                       'psvn::usse_unpack_f16(pa[0]>>16))', source)
 
 
+    def test_a_later_sample_completes_the_earlier_ones_of_the_other_counter(self):
+        use = fx.vnmad(False, (2, 0), (0, 0), (0, 1), 0b1111)
+        usse.generate(fragment([PHASE, sample(0, drc=1), sample(2), WDF, use]))
+        with self.assertRaisesRegex(usse.ShaderError, r'temp\[2\] is used before the WDF'):
+            usse.generate(fragment([PHASE, sample(0), sample(2, drc=1), WDF, use]))
+
+
+class StoredPrograms(unittest.TestCase):
+    """Programs that an application keeps in containers."""
+
+    @staticmethod
+    def archive(files, block=64):
+        """A PSARC of zlib blocks; a block that does not shrink is stored."""
+        sizes, body, entries = [], b'', []
+        for data in files:
+            entries.append((len(sizes), len(data), len(body)))
+            for at in range(0, len(data), block):
+                part = data[at:at + block]
+                packed = min(zlib.compress(part), part, key=len)
+                sizes.append(len(packed) % block)
+                body += packed
+        table = 32 + 30 * len(files) + len(sizes)
+        head = b'PSAR' + struct.pack('>HH4sIIIII', 1, 4, b'zlib', table, 30, len(files), block, 0)
+        rows = b''.join(bytes(16) + part.to_bytes(4, 'big') + size.to_bytes(5, 'big') + (table + at).to_bytes(5, 'big')
+                        for part, size, at in entries)
+        return head + rows + bytes(sizes) + body
+
+    def test_discovery_opens_nested_containers_and_ignores_the_compilation_guid(self):
+        plain = bytearray(fragment([PHASE, sample(0), WDF]))
+        again = bytearray(plain)
+        again[12:20] = b'another1'
+        other = bytes(fragment([PHASE, sample(2), WDF]))
+        gzip = zlib.compressobj(9, zlib.DEFLATED, 31)
+        module = bytes(100) + gzip.compress(bytes(8) + other) + gzip.flush() + bytes(100)
+        with tempfile.TemporaryDirectory() as directory:
+            inner = Path(directory, 'inner.zip')
+            with zipfile.ZipFile(inner, 'w', zipfile.ZIP_DEFLATED) as file:
+                file.writestr('a.fpo', bytes(plain))
+            packed = self.archive([b'text' * 40, inner.read_bytes()])
+            inner.unlink()
+            Path(directory, 'System.psarc').write_bytes(packed)
+            Path(directory, 'loose.bin').write_bytes(bytes(3) + again)
+            found = usse.discover_files([directory], [module])
+            Path(directory, 'System.psarc').write_bytes(packed[:60])  # a damaged archive holds nothing
+            self.assertEqual(usse.discover_files([directory], [module]), [usse.without_identity(data) for data in (other, bytes(plain))])
+        self.assertEqual(found, [usse.without_identity(data) for data in (other, bytes(plain))])
+        self.assertEqual(usse.generate(bytes(plain)), usse.generate(bytes(again)))
+
+
 class UpdatePrograms(unittest.TestCase):
     def program(self, updates, primary):
         data = fx.fixture(0x190000, 4, 8, 4, [PHASE, *primary, fx.EMIT])
@@ -164,12 +216,13 @@ if __name__ == '__main__':
 
 
 class ProgramFlags(unittest.TestCase):
-    def test_per_instance_mode_is_accepted_for_vertex_programs_only(self):
+    def test_per_instance_mode_is_accepted_and_depth_replace_is_not(self):
         phase, emit = 0xfa44070000000000, 0xfb275000a0200000
         xy, zw = 0x08a5118590040001, 0x0883118190568001
         usse.generate(fx.fixture(0x190006, 4, 0, 4, [phase, xy, zw, emit]))
-        with self.assertRaisesRegex(usse.ShaderError, 'per-instance mode'):
-            usse.generate(fx.fixture(0x181003, 4, 0, 0, [phase, 0x40800d7ea0198002]))
+        usse.generate(fx.fixture(0x181003, 4, 0, 0, [phase, 0x40800d7ea0198002]))
+        with self.assertRaisesRegex(usse.ShaderError, 'depth replace'):
+            usse.generate(fx.fixture(0x181011, 4, 0, 0, [phase, 0x40800d7ea0198002]))
 
 
 class NativeColor(unittest.TestCase):
@@ -220,8 +273,8 @@ class ControlFlow(unittest.TestCase):
             usse.generate(self.program([load, WDF], buffer_words=5))
         with self.assertRaisesRegex(usse.ShaderError, 'not the default uniform buffer register'):
             usse.generate(self.program([load ^ 1 << 14, WDF]))
-        with self.assertRaisesRegex(usse.ShaderError, r'reads sa\[4\]'):
-            usse.generate(self.program([fx.vnmad(True, (1, 0), (3, 2), (3, 0), 3)]))
+        # The base itself reads as a byte offset into the buffer and cannot be written.
+        self.assertIn('sx[4]=0x0000000cu;', usse.generate(self.program([fx.vnmad(True, (1, 0), (3, 2), (3, 0), 1)]))[1])
 
     def test_bone_rows_load_through_a_computed_address(self):
         # PCSB00503: the first two of four bone rows, from float indices at pa8 to the loads of three vec4 each.
@@ -244,6 +297,29 @@ class ControlFlow(unittest.TestCase):
             usse.generate(image(words[:4] + words[5:]))
         with self.assertRaisesRegex(usse.ShaderError, 'uniform buffer layout'):
             usse.generate(image(words, 0))
+
+    def test_the_default_buffer_loads_through_a_computed_address_too(self):
+        # PCSF00438: two bone numbers in the halves of pa4, their stride in the literal sa17, base in sa16.
+        words = [0x40810ccea0810200, 0xa8800886f0a10890, 0xe883f004a2014000, 0xa9800886f0810890, 0xe883f004a0010000, WDF]
+
+        def image(words):
+            data = fx.fixture(0x190000, 8, 18, 4, [PHASE, *words, fx.EMIT])
+            return fx.tables(data, 272, literals=[(1, 0x40)], containers=[(14, 0, 0, 16), (19, 0, 16, 2)], buffer=(14, 0, 60))
+        registers, lines = usse.primary_program(image(words))
+        source = ' '.join(line.strip() for line in lines)
+        for expected in ('sx[16]=0x0000003cu;', 'v0=psvn::usse_pack_u16(pa[4]);',
+                         'v0=uint32_t(int32_t(int16_t(pa[4]))*int32_t(int16_t(sx[17])))+sx[16]; pa[5]=v0;',
+                         'v0=uint32_t(int32_t(int16_t(pa[4]>>16))*int32_t(int16_t(sx[17])))+sx[16]; pa[4]=v0;',
+                         'psvn::usse_load_uniform(sa,pa[5]+4u,&r[16],16);'):
+            self.assertIn(expected, source)
+        spirv.program(image(words), registers, [re.sub(r'pa\[\d+\]', 'sx[17]', line) for line in lines])
+        with self.assertRaisesRegex(usse.ShaderError, 'not the default uniform buffer register'):
+            usse.generate(image(words[:1] + words[2:3] + [WDF]))
+        # An immediate loaded just before holds 1 above a byte offset: word (60 + 0x20 + 4) / 4.
+        load = [0xfca0000200810020, 0xe8850084a0840200, WDF]
+        self.assertIn('pa[4]=sa[24];', ' '.join(usse.primary_program(image(load))[1]))
+        with self.assertRaisesRegex(usse.ShaderError, 'not a literal'):
+            usse.generate(image(load[1:]))
 
     def test_branches_merge_definitions_and_go_forward_only(self):
         test = fx.encode(fx.VTST, s=1, d=1, e=1, a=1, i=2, z=2, m=1, b=1, k=2, f=1, u=14, q=12)
@@ -361,6 +437,11 @@ class RepeatedMove(unittest.TestCase):
         self.assertEqual(moves(self.MOVE), [f'out[{i}]=pa[{i}]' for i in range(4, 10)])
         self.assertEqual(moves(self.SELECT, self.UNIT, self.MOVE), moves(self.MOVE))
 
+    def test_a_repeated_constant_moves_by_table_entries(self):
+        # PCSF00438: the magenta (1, 0, 1, 1) of a mesh without colors.
+        source = self.generate(0x38821521430c0080)
+        self.assertEqual(re.findall(r'v[01]=(0x\w+)u;', source), ['0x3f800000', '0x00000000', '0x3f800000', '0x3f800000'])
+
     def test_unsupported_uses_stop(self):
         # Steps left behind concern no unrepeated instruction.
         self.generate(self.SELECT)
@@ -395,6 +476,10 @@ class Discard(unittest.TestCase):
                                  ((self.TEST,), 'lacks its two phases')):
             with self.subTest(reason), self.assertRaisesRegex(usse.ShaderError, reason):
                 self.generate(*sequence)
+        # PCSF00438: F16 alpha plus the negated reference, and a temporary that the second phase reads again.
+        multiply, half = fx.vnmad(False, (0, 0), (2, 0), (2, 0), 0b1111), 0x488c491580008080
+        source = self.generate(multiply, half, keep, self.NOP, self.SECOND, fx.vnmad(False, (2, 0), (0, 0), (0, 0), 0b1111))
+        self.assertIn('p[1]=psvn::usse_f16(uint16_t((((pa[2]>>16)&0xffffu)^0x8000u)))+psvn::usse_f16(uint16_t((r[0]&0xffffu)))>=0.0;', source)
         with self.assertRaisesRegex(usse.ShaderError, 'USSE phases other'):
             self.generate(self.TEST, keep, self.NOP, self.SECOND, phases=1)
 
@@ -411,6 +496,9 @@ class RepeatedDot(unittest.TestCase):
         self.assertEqual([(int(row), int(lane)) for row, lane in rows], [(0, 0), (4, 1), (8, 2), (12, 3)])
         with self.assertRaisesRegex(usse.ShaderError, 'step mode'):
             generate(base | 3 << 47)
+        # PCSF00438: three rows, each two register pairs below the last one.
+        source = usse.generate(fx.fixture(0x190000, 4, 16, 8, [PHASE, load, 0xfa1400000101fefe, base ^ 1 << 44 | 3 << 47 | 4, fx.EMIT]))[1]
+        self.assertEqual(re.findall(r'usse_dot_f32\(4,sa\[(\d+)\]', source), ['8', '4', '0'])
         with self.assertRaisesRegex(usse.ShaderError, 'clip plane number'):
             generate(base | 1 << 34)
         # The clip bit stores the same distance.
@@ -473,6 +561,10 @@ class InternalPack(unittest.TestCase):
         source = generate(steps, pack)
         for source_register, target in ((4, 4), (8, 2), (12, 0)):
             self.assertRegex(source, rf'v0=psvn::usse_pack_f16\(pa\[{source_register}\]\);(?:.*\n){{4}}\s*pa\[{target}\]=v0')
+        # PCSF00438 moves matrix columns to F32 registers the same way, and packs bone numbers without steps.
+        source = generate(steps, 0x40802d8ea0818206)
+        self.assertEqual(re.findall(r'v0=psvn::usse_move_f32\(pa\[(\d+)\]\)', source), ['4', '8', '12'])
+        self.assertEqual(re.findall(r'pa\[(\d)\]=v0\|', generate(0x40811ccea0a10200)), ['5', '6'])
         for words in ((pack,), (0xfa100000fc010202, pack)):  # without steps, and below register 0
             with self.assertRaisesRegex(usse.ShaderError, 'VPCK repeat'):
                 generate(*words)

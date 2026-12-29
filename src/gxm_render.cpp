@@ -46,29 +46,35 @@ Program program(Machine& m,Cpu& c,uint32_t object){
     const uint32_t size=m.read(gxp+8,4);
     if(size<0x98||size>1024*1024)m.fault(c.r[15],gxp,"GXP image extent outside supported range");
     const std::span<const uint8_t> image{m.ptr(gxp,size),size};
+    // The GUIDs in header words 3 and 4 name one compilation, not the program (scripts/usse.py without_identity).
+    const auto same=[&](std::span<const uint8_t> gxp){
+        return gxp.size()==size&&same_bytes(image.data(),gxp.data(),12)&&same_bytes(image.data()+20,gxp.data()+20,size-20);};
     // A game can bring ten thousand programs: remember which one an address held, and still compare every byte.
     const auto& shaders=m.gxm.shaders;auto& known=m.kernel_objects->gxp_programs;
     auto hint=known.find(gxp);
-    if(hint==known.end()||hint->second>=shaders.size()||!std::ranges::equal(image,shaders[hint->second].gxp)){
-        const auto found=std::ranges::find_if(shaders,[&](const auto& s){return std::ranges::equal(image,s.gxp);});
+    if(hint==known.end()||hint->second>=shaders.size()||!same(shaders[hint->second].gxp)){
+        const auto found=std::ranges::find_if(shaders,[&](const auto& s){return same(s.gxp);});
         hint=found==shaders.end()?known.end():known.insert_or_assign(gxp,size_t(found-shaders.begin())).first;
     }
     // Name the guest GXP address, and the offline stop for an image found in a module.
     if(hint==known.end()){
         for(const auto& b:m.gxm.blocked)
-            if(std::ranges::equal(image,b.gxp))m.fault(c.r[15],gxp,(std::string("GXP lowering stopped offline: ")+b.reason).c_str());
+            if(same(b.gxp))m.fault(c.r[15],gxp,(std::string("GXP lowering stopped offline: ")+b.reason).c_str());
         m.fault(c.r[15],gxp,"unprepared GXP primary program identity");
     }
     return {&shaders[hint->second],gxp,gxp+44+m.read(gxp+44,4),m.read(gxp+100,4)};
 }
 // Default uniform buffer words are the program's secondary attributes from SA0.
-std::vector<uint32_t> uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffer){
-    std::vector<uint32_t> sa(p.code->secondary);
+void uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffer,std::vector<uint32_t>& sa){
+    sa.resize(p.code->secondary);
     if(p.code->secondary!=p.uniform_words)m.fault(c.r[15],p.address,"GXP secondary attributes beyond the default uniform buffer are not implemented");
-    if(sa.empty())return sa;
+    if(sa.empty())return;
     if(!buffer)m.fault(c.r[15],p.address,"GXM draw has no reserved default uniform buffer");
-    for(uint32_t i=0;i<sa.size();i++)sa[i]=m.read(buffer+4*i,4);
-    return sa;
+    auto* to=reinterpret_cast<uint8_t*>(sa.data());
+    for(uint32_t left=uint32_t(sa.size())*4;left;){
+        const uint32_t part=std::min(left,4096-(buffer&4095));
+        std::memcpy(to,m.ptr(buffer,part),part);to+=part;buffer+=part;left-=part;
+    }
 }
 
 // fixed_x and fixed_y are the window position in 1/256 pixel.
@@ -130,13 +136,15 @@ struct Texture {
     std::array<uint8_t,4> order{};
     bool identity=false; // four bytes already in RGBA order
     bool red_only=false; // swizzle R: the other three results have no audited value
+    bool depth24=false;  // floats: the low 24 bits of a word, normalized
     std::vector<const uint8_t*> rows{};
     // Swizzled and block-compressed levels: unit (texel or 4x4 block of texel_bytes) columns[x]+lines[y] of the level.
     const uint8_t* placed=nullptr;size_t placed_bytes=0;std::vector<uint32_t> columns{},lines{};
     std::array<std::array<uint8_t,4>,256> colors{};
     std::vector<uint8_t> copy{};
     std::vector<Texture> mips{}; // levels 1 and up
-    double bias=0; // added to the level
+    double bias=0,least=0; // added to the level, and its minimum
+    bool nearest_level=false; // reads one level instead of two
     bool mixed=false; // a magnified sample uses the filter that `linear` does not name
     bool levelled() const {return mixed||!mips.empty();} // the level of a sample decides its result
     std::vector<Texture> faces{}; // a cube map's faces after the first
@@ -176,7 +184,7 @@ struct Texture {
             return {Pair(p.data()),Pair(p.data()+2)};
         }
         // F32M: the sign's place holds the mask bit.
-        uint32_t word;std::memcpy(&word,row,4);const float value=std::bit_cast<float>(word&0x7fffffffu);
+        uint32_t word;std::memcpy(&word,row,4);const float value=depth24?float((word&0xffffffu)/16777215.0):std::bit_cast<float>(word&0x7fffffffu);
         if(!std::isfinite(value))throw Fault("GXM infinite or NaN F32M texel is not audited");
         return {Pair(value),Pair(value)};
     }
@@ -209,10 +217,12 @@ struct Texture {
     // Unscaled bytes or exact values, whichever the format holds.
     std::array<Pair,2> lanes(uint32_t x,uint32_t y) const {return kind==halves||kind==floats?texel(x,y):Pair::bytes(word(x,y));}
     // Lay the level out at `data`, `pitch` units per row, or swizzled: the bits of y and x alternate from y's lowest
-    // one, and the longer side's remaining bits follow. shortcut: the order is the consulted reference's.
+    // one, and the longer side's remaining bits follow. A size between powers of two uses the places of the next ones.
+    // shortcut: the order and that padding are the consulted reference's.
     void place(const uint8_t* data,bool swizzled,uint32_t pitch){
         const uint32_t shift=kind>=ubc1?2:0,across=(width+(1u<<shift)-1)>>shift,down=(height+(1u<<shift)-1)>>shift;
-        const uint32_t shared=uint32_t(std::countr_zero(std::min(across,down)));
+        const bool wide=std::bit_ceil(across)>std::bit_ceil(down);
+        const uint32_t shared=uint32_t(std::countr_zero(std::bit_ceil(std::min(across,down))));
         if(!swizzled){
             for(uint32_t x=0;x<across;x++)columns.push_back(x);
             for(uint32_t y=0;y<down;y++)lines.push_back(y*pitch);
@@ -220,7 +230,7 @@ struct Texture {
             // Subtracting the bits a coordinate occupies steps it by one through those bits alone.
             const uint32_t rest=~0u<<(2*shared),low=~rest&0x55555555u;
             columns.resize(across);lines.resize(down);
-            const uint32_t column_bits=low<<1|(across>down?rest:0),line_bits=low|(across>down?0:rest);
+            const uint32_t column_bits=low<<1|(wide?rest:0),line_bits=low|(wide?0:rest);
             for(uint32_t x=0,at=0;x<across;x++,at=(at-column_bits)&column_bits)columns[x]=at;
             for(uint32_t y=0,at=0;y<down;y++,at=(at-line_bits)&line_bits)lines[y]=at;
         }
@@ -274,38 +284,43 @@ struct Texture {
     }
 };
 Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
-    const uint32_t w0=m.read(slot,4),w1=m.read(slot+4,4),w2=m.read(slot+8,4),w3=m.read(slot+12,4);
+    const uint32_t w0=m.read(slot,4),w1=m.read(slot+4,4),w2=m.read(slot+8,4)&(m.read(slot+4,4)>>29==6?~0u:~3u),w3=m.read(slot+12,4);
     char words[96];
     std::snprintf(words,sizeof words," (control words %08x %08x %08x %08x)",w0,w1,w2,w3);
     auto stop=[&](const char* reason){m.fault(c.r[15],slot,(std::string(reason)+words).c_str());};
     const uint32_t type=w1>>29,format=(w1&0x1f000000u)|(w0&0x80000000u)|((w3>>16)&0x7000u);
-    const bool strided=type==6,cube=type==2,swizzled=type==0||cube,tiled=type==4;
-    if(type!=3&&!strided&&!swizzled&&!tiled)stop("GXM texture types other than SWIZZLED, CUBE, LINEAR, LINEAR_STRIDED and TILED are not implemented");
-    if(swizzled&&(w1&0x00f0fff0u||(w1&15)>12||(w1>>16&15)>12))stop("GXM swizzled texture size is invalid");
-    if(w0&0x7801c001u||w2&3||w3&0x0c000000u)stop("GXM texture gamma or unaudited control bits are not implemented");
+    const bool strided=type==6,cube=type==2,arbitrary=type==5,swizzled=type==0||cube||arbitrary,tiled=type==4;
+    if(type!=3&&!strided&&!swizzled&&!tiled)stop("GXM texture types other than SWIZZLED, SWIZZLED_ARBITRARY, CUBE, LINEAR, LINEAR_STRIDED and TILED are not implemented");
+    if(swizzled&&!arbitrary&&(w1&0x00f0fff0u||(w1&15)>12||(w1>>16&15)>12))stop("GXM swizzled texture size is invalid");
+    const uint32_t least=type==6?0:(w2&3)<<2|(w3>>26&3); // sceGxmTextureSetLodMin
+    if(w0&0x7801c001u||(type==6&&(w2&3||w3&0x0c000000u)))stop("GXM texture gamma or unaudited control bits are not implemented");
     const uint32_t levels=(w0>>17)&15;
     // sceGxmTextureInitLinear encodes one level as 0, no mip chain as 15.
     // LOD bias cannot change a single-level sample with a shared filter; otherwise it moves the change of filters.
     const uint32_t extra=strided||levels==15?0:levels;
     if(!strided&&w0&6)stop("GXM texture minimum LOD is not implemented");
-    if(extra&&!(w0&0x200))stop("GXM texture mip chains without the mip filter are not implemented");
     const uint32_t mag=(w0>>12)&3,min=strided?mag:(w0>>10)&3;
     if(min>1||mag>1)stop("GXM texture filters other than POINT and LINEAR are not implemented");
     if(min!=mag&&(cube||tiled))stop("GXM cube and tiled textures with two filters are not implemented");
-    Texture t{swizzled?1u<<(w1>>16&15):(w1>>12&0xfff)+1,swizzled?1u<<(w1&15):(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1};
+    const bool powers=swizzled&&!arbitrary;
+    Texture t{powers?1u<<(w1>>16&15):(w1>>12&0xfff)+1,powers?1u<<(w1&15):(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1};
     // shortcut (inferred, not hardware-verified): the field counts eighths of a level from 31, its initial value.
     t.mixed=min!=mag;if(extra||t.mixed)t.bias=(int(w0>>21&63)-31)/8.0;
+    t.nearest_level=!(w0&0x200);t.least=extra?std::min(least,extra):0;
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
     const uint32_t base=format&~0x7000u;
     const bool nibbles=base==0x94000000u,indexed=nibbles||base==0x95000000u,half_single=base==0x0b000000u,single=base==0||half_single;
     const bool half=half_single||base==0x1b000000u;
     const uint32_t block=base>=0x85000000u&&base<=0x87000000u?(base>>24)-0x84:0; // UBC1, UBC2, UBC3
     if(tiled||base==0x13000000u){
-        // A shadow map: the depth surface of an earlier scene.
-        if(!tiled||base!=0x13000000u||format&0x7000u||extra||!(w3>>31))stop("GXM tiled textures other than F32M_R without mips are not implemented");
+        // The depth surface of an earlier scene. X8U24_SD is S8D24.
+        // shortcut (inferred, not hardware-verified): its first result is the normalized depth. The depth samplers of
+        // PCSF00438 read that one alone and scale it to a fade between 0 and 1.
+        const bool depth24=base==0x15000000u;
+        if(!tiled||(base!=0x13000000u&&!depth24)||format&0x7000u||extra||!(w3>>31))stop("GXM tiled textures other than F32M_R and X8U24_SD without mips are not implemented");
         const uint64_t size=uint64_t((t.width+31)&~31u)*((t.height+31)&~31u)*4;
         if(w2+size>0x100000000ull)stop("GXM texture stride or address range is invalid");
-        t.kind=Texture::floats;t.texel_bytes=4;t.red_only=true;
+        t.kind=Texture::floats;t.texel_bytes=4;t.red_only=true;t.depth24=depth24;
         t.place_tiled(m.ptr(w2,uint32_t(size)));
         return t;
     }
@@ -375,7 +390,9 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
             Texture mip{std::max(t.width>>level,1u),std::max(t.height>>level,1u),t.u_mode,t.v_mode,t.linear};
             mip.kind=t.kind;mip.texel_bytes=bytes;mip.order=order;
             const uint32_t pitch=swizzled?0:(mip.width+7)/8*2; // blocks: only they are linear here
-            const uint64_t units=uint64_t(swizzled?(block?(mip.width+3)/4:mip.width):pitch)*(block?(mip.height+3)/4:mip.height);
+            // An arbitrary size is stored as the next powers of two.
+            const uint32_t across=swizzled?std::bit_ceil(block?(mip.width+3)/4:mip.width):pitch,down=block?(mip.height+3)/4:mip.height;
+            const uint64_t units=uint64_t(across)*(swizzled?std::bit_ceil(down):down);
             if(at+units*bytes>0x100000000ull)stop("GXM texture stride or address range is invalid");
             Texture& to=level?mip:t;
             to.place(m.ptr(uint32_t(at),uint32_t(units*bytes)),swizzled,pitch);
@@ -422,14 +439,14 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
 // precision is not reproduced; the value is then rounded to the query's F16 or F32 store.
 // F16 texels are exact in double and filtered the same way (shortcut: not hardware-verified).
 std::array<double,4> sample_plane(const Texture& t,double u,double v,bool linear){
-    if(t.red_only)throw Fault("GXM one-component texture swizzle R is implemented for gathers only");
+    if(t.red_only)throw Fault("GXM one-component texture swizzle R is implemented for gathers and one-component queries only");
     auto wrap=[](int64_t i,uint32_t size,uint32_t mode){
         if(mode==2)return uint32_t(std::clamp<int64_t>(i,0,int64_t(size)-1));
         if(i>=0&&i<int64_t(size))return uint32_t(i);
         const int64_t r=i%int64_t(size);return uint32_t(r<0?r+size:r);
     };
     // U8 is divided by 255 after filtering.
-    const double scale=t.kind==Texture::halves?1.0:255.0;
+    const double scale=t.kind==Texture::halves||t.kind==Texture::floats?1.0:255.0;
     const double x=u*t.width,y=v*t.height;
     if(!(std::abs(x)<0x1p62&&std::abs(y)<0x1p62))throw Fault("GXM texture coordinate outside the supported range");
     auto floor=[](double value){const auto i=int64_t(value);return i-(double(i)>value);};
@@ -478,13 +495,15 @@ std::array<double,4> sample_cube(const Texture& t,const std::array<double,3>& at
     return sample_plane(face?t.faces[face-1]:t,(u/length+1)/2,(v/length+1)/2,t.linear);
 }
 std::array<double,4> sample(const Texture& t,double u,double v){return sample_level(t,u,v,t.linear);}
-// Trilinear: blends the two levels around the biased `lod`, clamped to the chain. A magnified sample uses the base level
-// and the magnification filter.
+// Blends the two levels around the biased `lod`, clamped to the chain, or without the mip filter reads the nearest one.
+// A magnified sample uses the base level and the magnification filter.
+// shortcut (inferred, not hardware-verified): a level halfway between two reads the larger one, as in Vulkan.
 std::array<double,4> sample(const Texture& t,double u,double v,double lod){
-    lod+=t.bias;
+    lod=std::max(lod+t.bias,t.least);
     if(!(lod>0))return sample_level(t,u,v,t.linear!=t.mixed);
     if(t.mips.empty())return sample(t,u,v);
     lod=std::min(lod,double(t.mips.size()));
+    if(t.nearest_level)lod=std::ceil(lod+0.5)-1;
     const auto lower=size_t(lod);const double weight=lod-double(lower);
     auto out=sample(lower?t.mips[lower-1]:t,u,v);
     if(weight>0){
@@ -650,7 +669,7 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     const uint32_t profile=base==0x90000000u?m.read(ctx+0x54c+(w3>>27&4),4):0;
     const auto data=gpu_range(m,w2&~3u,1),colors=palette?gpu_range(m,(w3&0x3ffffffu)<<6,palette):GpuRange{};
     const GpuRenderer::TextureKey key{uint64_t(w0)<<32|w1,uint64_t(w2)<<32|w3,uint64_t(data.host()),palette?uint64_t(colors.host()):0,profile};
-    return gpu.texture(m,key,[&]{
+    const auto describe=[&]{
         constexpr uint32_t context_words=0x1000;
         if(palette)m.ptr((w3&0x3ffffffu)<<6,palette);
         GpuPeek peek(m,ctx,context_words);
@@ -658,12 +677,12 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
         GpuTextureSource source;
         source.ranges=std::move(peek.ranges);if(palette)source.ranges.push_back(colors);
         source.width=t.width;source.height=t.height;source.levels=uint32_t(t.mips.size())+1;source.faces=uint32_t(t.faces.size())+1;
-        source.linear=t.linear;source.mixed=t.mixed;source.repeat_u=t.u_mode==0;source.repeat_v=t.v_mode==0;source.red_only=t.red_only;source.bias=float(t.bias);
+        source.linear=t.linear;source.mixed=t.mixed;source.repeat_u=t.u_mode==0;source.repeat_v=t.v_mode==0;source.red_only=t.red_only;source.depth24=t.depth24;source.bias=float(t.bias);source.least=float(t.least);source.nearest_level=t.nearest_level;
         const bool block=t.kind>=Texture::ubc1,word=t.kind==Texture::bytes&&t.texel_bytes==4,plain=t.mips.empty()&&t.faces.empty()&&!t.placed;
         const bool whole=word||(t.kind==Texture::halves&&t.texel_bytes==8)||(block&&gpu.compressed);
         if(t.kind==Texture::floats){source.format=GpuTextureSource::r32f;source.first=t.placed;source.pitch=(t.width+31)/32*128;}
         else if(t.kind==Texture::halves)source.format=GpuTextureSource::rgba16f;
-        else if(block&&gpu.compressed)source.format=GpuTextureSource::Format(GpuTextureSource::bc1+t.kind-Texture::ubc1);
+        else if(block&&gpu.compressed)source.format=GpuTextureSource::Format(int(GpuTextureSource::bc1)+int(t.kind)-int(Texture::ubc1));
         if(whole){source.order=t.order;if(plain&&!block){source.first=t.rows[0];source.pitch=t.height>1?uint32_t(t.rows[1]-t.rows[0]):t.row_bytes;}}
         source.fill=[shared,whole](uint32_t face,uint32_t level,uint8_t* to){
             const Texture& t=level?shared->mips[level-1]:face?shared->faces[face-1]:*shared;
@@ -687,7 +706,8 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
             }});
         };
         return source;
-    });
+    };
+    return gpu.texture(m,key,std::cref(describe));
 }
 // The scene continues on the software renderer.
 void leave_gpu(Machine& m,uint32_t ctx,Gxm::Context& context){m.kernel_objects->gpu->leave(m,context,m.kernel_objects->gxm_stencil[ctx]);}
@@ -720,57 +740,73 @@ uint32_t blend_u8(uint32_t info,uint32_t source,uint32_t destination){
     return result;
 }
 
-static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap);
-void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap){
+static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap,uint32_t stream_table);
+void draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap,uint32_t stream_table){
     const auto start=std::chrono::steady_clock::now();
     struct Account {Machine& m;std::chrono::steady_clock::time_point start;
         ~Account(){m.gxm.draw_host_microseconds+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());}} account{m,start};
-    rasterise_draw(m,c,ctx,primitive,index_format,indices,count,wrap);
+    rasterise_draw(m,c,ctx,primitive,index_format,indices,count,wrap,stream_table);
 }
-static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap){
+static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uint32_t index_format,uint32_t indices,uint32_t count,uint32_t wrap,uint32_t stream_table){
     auto& gxm=m.gxm;auto& context=gxm.contexts.at(ctx);
     auto stop=[&](const char* reason){m.fault(c.r[15],ctx,reason);};
-    // SceGxmPrimitiveType: TRIANGLES 0, TRIANGLE_STRIP 0x0c000000, TRIANGLE_FAN 0x10000000.
-    if(primitive!=0&&primitive!=0x0c000000&&primitive!=0x10000000)stop("GXM primitive type is not implemented");
+    // SceGxmPrimitiveType: TRIANGLES 0, LINES 0x04000000, TRIANGLE_STRIP 0x0c000000, TRIANGLE_FAN 0x10000000.
+    const bool lines=primitive==0x04000000;
+    if(primitive!=0&&!lines&&primitive!=0x0c000000&&primitive!=0x10000000)stop("GXM primitive type is not implemented");
     if(index_format!=0&&index_format!=0x01000000)stop("GXM index format is invalid");
     // sceGxmSetCullMode stores SceGxmCullMode (NONE 0, CW 1, CCW 2) in bits 0-1 of +532.
     // shortcut (inferred from the Vita3K renderer, not hardware-verified): winding is
     // judged on the surface (y down) in submitted order, strips alternating as below,
     // and CW culls clockwise triangles there.
-    const uint32_t cull_flags=m.read(ctx+532,4)&0x10003,cull=cull_flags&3;
-    if(cull_flags&0x10000||cull==3){
+    // shortcut (inferred, not hardware-verified): the W clamp (0x8000 with the value at +528) only touches vertices nearer
+    // than the near plane, which are cut off here anyway.
+    const uint32_t cull_flags=m.read(ctx+532,4)&0x14003,cull=lines?0:cull_flags&3;
+    if(cull_flags&0x14000||(cull_flags&3)==3){
         char detail[96];
-        std::snprintf(detail,sizeof detail,"GXM disabled viewport or cull mode (flags 0x%x) is not implemented",cull_flags);
+        std::snprintf(detail,sizeof detail,"GXM disabled viewport, W buffer or cull mode (flags 0x%x) is not implemented",cull_flags);
         stop(detail);
     }
-    const uint32_t front=m.read(ctx+452,4),front_stencil=m.read(ctx+460,4);
-    if(front&0x38000)stop("GXM front polygon modes other than fill are not implemented");
-    // libgxm 3.74 0x810070dc reads the back state only when +0x1c4 bit 0x800 is set.
-    if(front&0x800)stop("GXM two-sided depth and stencil state is not implemented");
-    if(front&0x200000)stop("GXM draws with the fragment program disabled are not implemented");
-    if(front&0x4000)stop("GXM visibility tests are not implemented");
-    // Front depth bias (+0x1c8, 0x8100a94c): signed five-bit factor in bits 21-25 and units in bits 16-20.
-    const uint32_t bias=m.read(ctx+456,4);
-    const int bias_factor=int(bias<<6)>>27,bias_units=int(bias<<11)>>27;
+    // libgxm 3.74 0x810070dc reads the back state (+0x1d0..0x1d8) only when +0x1c4 bit 0x800 is set.
+    // shortcut (inferred, not hardware-verified): the front is counterclockwise on the surface. The shadow volumes of
+    // PCSF00438 count up on back and down on front faces that fail the depth test, and their nearer faces are those.
+    struct Face {
+        uint32_t depth_func;bool depth_write;uint32_t stencil;uint8_t ref;int bias_factor,bias_units;
+        bool operator==(const Face&) const=default;
+    };
+    const auto read_face=[&](uint32_t at){
+        const uint32_t word=m.read(at,4),stencil=m.read(at+8,4);
+        // SceGxmPolygonMode in bits 15-17: TRIANGLE_FILL 0; lines are drawn with LINE, 0x8000.
+        if((word&0x38000)!=(lines?0x8000u:0u))stop("GXM polygon mode is not implemented for this primitive");
+        if(word&0x200000)stop("GXM draws with the fragment program disabled are not implemented");
+        if(word&0x4000)stop("GXM visibility tests are not implemented");
+        if(bool(word&0x100)!=((stencil>>16)!=0xe00))stop("GXM stencil state is inconsistent");
+        // SceGxmDepthFunc in bits 22-24 (NEVER 0 ... ALWAYS 7); bit 20 disables depth writes.
+        // Depth bias (+0x1c8, 0x8100a94c): signed five-bit factor in bits 21-25 and units in bits 16-20.
+        const uint32_t bias=m.read(at+4,4);
+        return Face{(word>>22)&7,!(word&0x100000),stencil,uint8_t(word),int(bias<<6)>>27,int(bias<<11)>>27};
+    };
+    // A line has no sides: it takes the front state.
+    const uint32_t line_state=m.read(ctx+452,4),line_width=(line_state>>28)+1;
+    if(lines&&line_state&0x80000)stop("GXM lines that fill their last pixel are not implemented");
+    const bool two_sided=!lines&&line_state&0x800;
+    const std::array<Face,2> faces{read_face(ctx+452),read_face(two_sided?ctx+464:ctx+452)};const auto& [front,back]=faces;
     // sceGxmSetFrontStencilFunc (0x8100a814) packs func<<25, fail, depth-fail and pass ops
     // <<22/<<19/<<16 and both masks into +0x1cc; any state but ALWAYS with KEEP ops sets
     // +0x1c4 bit 0x100. shortcut (inferred from the public GXM names, not hardware-verified): the masked reference
     // (+0x1c4 bits 0-7) is compared with the masked stencil, and the operations are those of OpenGL ES.
-    const bool stencil_active=(front_stencil>>16)!=0xe00;
-    if(bool(front&0x100)!=stencil_active)stop("GXM stencil state is inconsistent");
-    const unsigned stencil_func=(front_stencil>>25)&7;
-    const uint8_t stencil_ref=uint8_t(front),stencil_compare=uint8_t(front_stencil>>8),stencil_write=uint8_t(front_stencil);
-    // SceGxmDepthFunc in bits 22-24 (NEVER 0 ... ALWAYS 7); bit 20 disables depth writes.
-    const uint32_t depth_func=(front>>22)&7;const bool depth_write=!(front&0x100000);
-    const bool depth_active=depth_func!=7||depth_write;
+    const auto tests=[](const Face& f){return (f.stencil>>16)!=0xe00;};
+    const bool stencil_active=tests(front)||tests(back);
+    const bool depth_active=front.depth_func!=7||front.depth_write||back.depth_func!=7||back.depth_write;
     const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
     // Without a color surface a program matters only for the fragments it discards.
     static const Gxm::ShaderPrimary no_program{};
     const bool colorless=!context.color,discards=m.read(m.read(fobject,4)+20,4)&8,depth_only=colorless&&!discards;
     // The tests run before the program here, so what a failed test changes cannot depend on a discard.
-    if(discards&&stencil_active&&stencil_write&&(front_stencil&0x1f80000u))stop("GXM stencil operations of failed tests with a discarding program are not implemented");
+    if(discards)for(const auto& face:faces)if(face.stencil&255&&face.stencil&0x1f80000u)stop("GXM stencil operations of failed tests with a discarding program are not implemented");
     const auto vp=program(m,c,vobject),fp=depth_only?Program{&no_program,0,0,0}:program(m,c,fobject);
-    const auto vsa=uniforms(m,c,vp,m.read(ctx+636,4)),fsa=uniforms(m,c,fp,m.read(ctx+156,4));
+    // Kept from draw to draw for their memory; the workers of a draw see them through the references.
+    static thread_local std::array<std::vector<uint32_t>,2> secondary;auto& [vsa,fsa]=secondary;
+    uniforms(m,c,vp,m.read(ctx+636,4),vsa);uniforms(m,c,fp,m.read(ctx+156,4),fsa);
     // GXP +0x1c/+0x20 hold four texture-use bits per unit for either stage (the same words
     // SceGxm 0x81004330 tests). Vertex programs read their own units (ctx+0x2c0) by SMP.
     const uint64_t vertex_units=m.read(vp.address+0x1c,4)|uint64_t(m.read(vp.address+0x20,4))<<32;
@@ -789,7 +825,15 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     if(vo1&~0x1effu)stop("GXP vertex point size or unknown outputs are not implemented");
     if(vo2>>30)stop("GXP vertex output descriptor has unknown TEXCOORD bits");
     std::array<std::pair<uint32_t,uint32_t>,13> source{};  // {offset in varyings, components}: COLOR0, COLOR1, TEXCOORD0-9, FOG
-    uint32_t at=4;std::vector<unsigned> written;std::vector<uint8_t> half_output(outputs);
+    struct Input {uint32_t offset,components,pa;bool half;uint32_t written;bool perspective;};
+    struct Query {uint32_t offset,unit,pa;bool half,cube,single;Texture texture;};
+    // One attribute's host bytes, for every index and instance the draw uses.
+    struct Attribute {const uint8_t* data;uint32_t stride,first,reg,components,size,format;bool instanced;uint32_t used=0,fill=0;size_t bytes=0;};
+    // Kept from draw to draw for their memory, like `secondary`.
+    struct Lists {std::vector<Attribute> attribute_data;std::vector<unsigned> written;std::vector<uint8_t> half_output;std::vector<Input> iterated;std::vector<Query> queries;std::vector<uint32_t> copied;};
+    static thread_local Lists lists;auto& [attribute_data,written,half_output,iterated,queries,copied]=lists;
+    attribute_data.clear();written.clear();half_output.assign(outputs,0);iterated.clear();queries.clear();copied.clear();
+    uint32_t at=4;
     if(packed>>10)stop("GXP vertex output descriptor has unknown half TEXCOORD bits");
     for(unsigned i=0;i<2;i++)if(vo1&(0x800u>>i)){source[i]={at-4,4};at+=4;}
     if(vo1&0x200){source[12]={at-4,1};at+=2;}
@@ -808,9 +852,6 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // Fragment inputs: each descriptor iterates one vertex output into consecutive PA
     // registers as F32, or as F16 pairs. Texture-query iterators, sprite coordinates,
     // position, fog and other formats stop.
-    struct Input {uint32_t offset,components,pa;bool half;uint32_t written;bool perspective;};
-    struct Query {uint32_t offset,unit,pa;bool half,cube;Texture texture;};
-    std::vector<Input> iterated;std::vector<Query> queries;
     const uint32_t inputs=depth_only?0:m.read(fp.varyings+12,2);
     // The program leaves its color in two consecutive PA registers from this one.
     const uint32_t color_start=depth_only?0:m.read(fp.varyings+8,1);
@@ -873,7 +914,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         }else if(attribute&0x3ec00000u||size&0x30)stop("GXP fragment descriptor without an iterator has iterator state");
         if(query!=0xf){
             // A non-dependent texture query: the iterator samples texture unit `resource` at
-            // TEXCOORDn.xy and stores four F16 or F32 components.
+            // TEXCOORDn.xy and stores four F16 or F32 components. Bit 6 of the format stores the first F32 alone (the
+            // depth samplers of PCSF00438, whose descriptors then add up to the program's primary registers).
             // Bits 8-9 select the coordinates: 1 is xy, and 3 is the xyz of a cube map (in the 12,820 queries of
             // PCSB00503's programs, exactly those of its cube samplers). Bit 11 marks the last query:
             // each of the 43 programs with queries in the 3.74 modules sets it on that one alone.
@@ -883,15 +925,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             last_query=attribute&0x800u;
             if(query&0x400)stop("GXP point-coordinate texture queries are not implemented");
             if(resource>15||!((units>>(4*resource))&1))stop("GXP texture query names a unit without a non-dependent read");
-            if(component&~0x30u||((component>>4)&3)<2)stop("GXP texture query component formats other than F16x4 and F32x4 are not implemented");
-            const bool half=((component>>4)&3)==2;
+            if(component!=0x20&&component!=0x30&&component!=0x70)stop("GXP texture query component formats other than F16x4, F32x4 and F32 are not implemented");
+            const bool half=component==0x20,single=component==0x70;
             const uint32_t registers=((size>>6)&3)+1,slot=texcoord(query);
-            if(registers!=(half?2u:4u))stop("GXP texture query register count does not match its format");
+            if(registers!=(half?2u:single?1u:4u))stop("GXP texture query register count does not match its format");
             if(source[slot].second<(cube?3u:2u))stop("GXP texture query coordinates need two components, or three for a cube map");
             if(pa+registers>fp.code->primary)stop("GXP fragment inputs exceed the program's primary registers");
             const uint32_t control=ctx+160+16*resource;
             if(on_gpu)gpu_draw.fragment_textures[resource]=gpu_texture(m,c,control,ctx);
-            queries.push_back({source[slot].first,resource,pa,half,cube,on_gpu?Texture{}:texture(m,c,control,ctx)});pa+=registers;
+            queries.push_back({source[slot].first,resource,pa,half,cube,single,on_gpu?Texture{}:texture(m,c,control,ctx)});pa+=registers;
+            if(single)queries.back().texture.red_only=false; // its one result is the audited one
             if(cube!=(m.read(control+4,4)>>29==2))stop("GXP texture query coordinates do not fit the texture type");
         }else if(attribute&0xb10u||resource||component||size&0xc0)stop("GXP fragment descriptor without a texture query has query state");
     }
@@ -948,7 +991,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     // shortcut (inferred from the Vita3K renderer, not hardware-verified): strips and fans restart too.
     wrap&=0x3fffffu;
     const uint32_t per_instance=wrap?std::min(wrap,count):count;
-    if(primitive==0&&per_instance!=count&&per_instance%3)stop("GXM triangles that span two instances are not implemented");
+    if((primitive==0||lines)&&per_instance!=count&&per_instance%(lines?2:3))stop("GXM primitives that span two instances are not implemented");
     if(!gxm.mapped(indices,per_instance*(wide?4:2),1))stop("GXM index buffer is not GPU-readable mapped memory");
     const double x_offset=std::bit_cast<float>(m.read(ctx+496,4)),x_scale=std::bit_cast<float>(m.read(ctx+500,4));
     const double y_offset=std::bit_cast<float>(m.read(ctx+504,4)),y_scale=std::bit_cast<float>(m.read(ctx+508,4));
@@ -977,13 +1020,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         clip_x0=std::max(clip_x0,int((region>>16)&0xff)*32);clip_x1=std::min(clip_x1,int(region&0xff)*32+31);
         clip_y0=std::max(clip_y0,int((region_y>>16)&0xff)*32);clip_y1=std::min(clip_y1,int(region_y&0xff)*32+31);
     }else if(region&0xc0000000u)stop("GXM region clip modes other than none and outside are not implemented");
-    // One attribute's host bytes, for every index and instance the draw uses.
-    struct Attribute {const uint8_t* data;uint32_t stride,first,reg,components,size,format;bool instanced;uint32_t used=0,fill=0;size_t bytes=0;};
-    std::vector<Attribute> attribute_data;
     // A clipped vertex may need two values of an output, one per interpolation, so each screen-space iterator reads
-    // its own copy, kept after the outputs.
+    // its own copy, kept after the outputs; `copied` holds the output of each copy.
     const uint32_t plain_varyings=outputs-4;
-    std::vector<uint32_t> copied; // the output each copy holds
     for(auto& input:iterated)if(!input.perspective&&input.written){
         for(uint32_t k=0;k<input.written;k++){
             copied.push_back(input.offset+k);half_output.push_back(half_output[4+input.offset+k]);
@@ -1112,7 +1151,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 (m.read(stream_info+4*stream+2,2)&2)!=0}; // SceGxmIndexSource INSTANCE_* 2 and 3
             // Every index of the first instance is used; only the last one may be incomplete.
             a.first=a.instanced?0:lowest;const uint32_t last=a.instanced?instances:highest;
-            const uint64_t address=uint64_t(m.read(ctx+streams+4*stream,4))+uint64_t(a.first)*a.stride+m.read(at+2,2);
+            const uint64_t address=uint64_t(m.read(stream_table+4*stream,4))+uint64_t(a.first)*a.stride+m.read(at+2,2);
             const uint64_t bytes=uint64_t(last-a.first)*a.stride+a.size*a.components;
             if(address+bytes>0x100000000ull||!gxm.mapped(uint32_t(address),uint32_t(bytes),1))stop("GXM vertex stream is not GPU-readable mapped memory");
             for(uint32_t k=a.components;k<4;k++)a.fill|=uint32_t(used(a.reg+k))<<k;
@@ -1123,11 +1162,14 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if(on_gpu&&count){
             gpu_draw.vertex=vp.code;if(!depth_only)gpu_draw.fragment=fp.code;
             gpu_draw.vertex_uniforms=vsa;gpu_draw.fragment_uniforms=fsa;gpu_draw.vertex_buffer=vertex_samplers.buffer;
+            gpu_draw.attributes.reserve(attribute_data.size());
             for(const auto& a:attribute_data)gpu_draw.attributes.push_back({a.data,a.bytes,a.stride,a.reg,a.components,a.size,a.format,a.instanced,a.used||a.fill});
-            gpu_draw.primitive=primitive;gpu_draw.indices=index_data;gpu_draw.wide=wide;gpu_draw.count=count;gpu_draw.per_instance=per_instance;gpu_draw.lowest=lowest;gpu_draw.highest=highest;
-            gpu_draw.cull=cull;gpu_draw.depth=depth_active;gpu_draw.depth_write=depth_write;gpu_draw.depth_func=depth_func;
-            gpu_draw.stencil=stencil_active;gpu_draw.stencil_word=front_stencil;gpu_draw.stencil_ref=stencil_ref;
-            gpu_draw.bias_factor=bias_factor;gpu_draw.bias_units=bias_units;gpu_draw.viewport={x_offset,x_scale,y_offset,y_scale,z_offset,z_scale};
+            gpu_draw.primitive=primitive;gpu_draw.line_width=line_width;gpu_draw.indices=index_data;gpu_draw.wide=wide;gpu_draw.count=count;gpu_draw.per_instance=per_instance;gpu_draw.lowest=lowest;gpu_draw.highest=highest;
+            gpu_draw.cull=cull;gpu_draw.depth=depth_active;gpu_draw.depth_write=front.depth_write;gpu_draw.depth_func=front.depth_func;
+            gpu_draw.stencil=stencil_active;gpu_draw.stencil_words={front.stencil,back.stencil};gpu_draw.stencil_refs={front.ref,back.ref};
+            gpu_draw.bias_factor=front.bias_factor;gpu_draw.bias_units=front.bias_units;
+            gpu_draw.mixed_depth=front.depth_func!=back.depth_func||front.depth_write!=back.depth_write||front.bias_factor!=back.bias_factor||front.bias_units!=back.bias_units;
+            gpu_draw.viewport={x_offset,x_scale,y_offset,y_scale,z_offset,z_scale};
             gpu_draw.blended=blend_copy;gpu_draw.blend=blend;gpu_draw.keep_alpha=keep_alpha;
             gpu_draw.clip_x0=clip_x0;gpu_draw.clip_y0=clip_y0;gpu_draw.clip_x1=clip_x1;gpu_draw.clip_y1=clip_y1;
             auto& gpu=*m.kernel_objects->gpu;std::string reason;
@@ -1137,7 +1179,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if(on_gpu){
             // Start over without the GPU: nothing of this draw has happened yet.
             leave_gpu(m,ctx,context);
-            rasterise_draw(m,c,ctx,primitive,index_format,indices,count,wrap);return;
+            rasterise_draw(m,c,ctx,primitive,index_format,indices,count,wrap,stream_table);return;
         }
         // The position each index of an instance has in `unique`: a table, or a map for scattered indices.
         constexpr uint32_t unseen=~0u;
@@ -1197,13 +1239,26 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         if(x1>>8<clip_x0||x0>>8>clip_x1||y1>>8<clip_y0||y0>>8>clip_y1)return;
         triangles.push_back({i0,i1,i2});
     };
+    // shortcut (inferred from the lines of OpenGL ES, not hardware-verified): a line covers its width across its longer
+    // axis and nothing beyond its ends, so its last pixel belongs to the next one.
+    auto add_line=[&](uint32_t i0,uint32_t i1){
+        const Vertex ends[2]{vertices[i0],vertices[i1]};
+        const bool flat=std::fabs(ends[1].x-ends[0].x)>=std::fabs(ends[1].y-ends[0].y);
+        const uint32_t first=uint32_t(vertices.size());
+        for(const auto& end:ends)for(const int side:{-1,1}){
+            Vertex v=end;(flat?v.y:v.x)+=side*0.5*line_width;(flat?v.fixed_y:v.fixed_x)+=side*128*int64_t(line_width);
+            vertices.push_back(v);
+        }
+        add_triangle(first,first+1,first+2);add_triangle(first+2,first+1,first+3);
+    };
     std::deque<Clipped> clipped; // what clipping made, at stable addresses
     auto add_vertex=[&](Clipped& v){clipped.push_back(std::move(v));vertices.push_back(project(clipped.back()));return uint32_t(vertices.size()-1);};
+    // A triangle, or a line of its first two corners.
     auto emit=[&](uint32_t i0,uint32_t i1,uint32_t i2){
         i0=elements[i0];i1=elements[i1];i2=elements[i2];
-        if(whole[i0]&&whole[i1]&&whole[i2]){add_triangle(i0,i1,i2);return;}
-        std::vector<Clipped> polygon;
-        for(const uint32_t i:{i0,i1,i2}){
+        if(whole[i0]&&whole[i1]&&whole[i2]){if(lines)add_line(i0,i1);else add_triangle(i0,i1,i2);return;}
+        std::vector<Clipped> polygon;const uint32_t corners[]{i0,i1,i2};
+        for(const uint32_t i:std::span(corners,lines?2:3)){
             const float* const from=varying_values.data()+size_t(i)*varying_count;
             polygon.push_back({positions[i],{from,from+varying_count}});
         }
@@ -1224,7 +1279,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 const auto& p=polygon[i];const auto& q=polygon[(i+1)%polygon.size()];
                 const double dp=distance(p),dq=distance(q);
                 if(dp>=0)next.push_back(p);
-                if((dp>=0)==(dq>=0))continue;
+                if((dp>=0)==(dq>=0)||(lines&&i))continue; // a line has one edge
                 const double t=dp/(dp-dq);
                 auto mix=[&](double from,double to){return from==to?from:from+t*(to-from);};
                 Clipped r;
@@ -1243,10 +1298,11 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 next.push_back(std::move(r));
             }
             polygon=std::move(next);
-            if(polygon.size()<3)return;
+            if(polygon.size()<(lines?2u:3u))return;
         }
         const uint32_t first=add_vertex(polygon[0]);
         uint32_t previous=add_vertex(polygon[1]);
+        if(lines){add_line(first,previous);return;}
         for(size_t i=2;i<polygon.size();i++){
             const uint32_t next=add_vertex(polygon[i]);
             add_triangle(first,previous,next);previous=next;
@@ -1257,6 +1313,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     for(uint32_t base=0;base<count;base+=per_instance){
         const uint32_t size=std::min(per_instance,count-base);
         if(primitive==0)for(uint32_t i=0;i+2<size;i+=3)emit(base+i,base+i+1,base+i+2);
+        else if(lines)for(uint32_t i=0;i+1<size;i+=2)emit(base+i,base+i+1,base+i+1);
         else if(primitive==0x10000000)for(uint32_t i=0;i+2<size;i++)emit(base,base+i+1,base+i+2);
         else for(uint32_t i=0;i+2<size;i++)i%2?emit(base+i+1,base+i,base+i+2):emit(base+i,base+i+1,base+i+2);
     }
@@ -1301,38 +1358,38 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     }
     static thread_local float pending_depth;
     // SceGxmStencilOp: KEEP 0, ZERO, REPLACE, INCR, DECR (both saturate), INVERT, INCR_WRAP, DECR_WRAP 7.
-    auto stencil_update=[&](size_t index,unsigned op){
+    auto stencil_update=[&](const Face& face,size_t index,unsigned op){
         const uint8_t old=stencil_buffer[index];uint8_t value=old;
         switch(op&7){
-            case 0:return;case 1:value=0;break;case 2:value=stencil_ref;break;
+            case 0:return;case 1:value=0;break;case 2:value=face.ref;break;
             case 3:value=uint8_t(old+(old<255));break;case 4:value=uint8_t(old-(old>0));break;
             case 5:value=uint8_t(~old);break;case 6:value=uint8_t(old+1);break;case 7:value=uint8_t(old-1);break;
         }
-        stencil_buffer[index]=uint8_t((old&~stencil_write)|(value&stencil_write));
+        const uint8_t written=uint8_t(face.stencil);stencil_buffer[index]=uint8_t((old&~written)|(value&written));
     };
-    auto keep_depth=[&](size_t index){
+    auto keep_depth=[&](const Face& face,size_t index){
         if(!discards)return;
-        if(depth_buffer&&depth_write)depth_buffer[index]=pending_depth;
-        if(stencil_buffer)stencil_update(index,front_stencil>>16);
+        if(depth_buffer&&face.depth_write)depth_buffer[index]=pending_depth;
+        if(stencil_buffer)stencil_update(face,index,face.stencil>>16);
     };
-    auto stencil_test=[&](size_t index){
-        const uint8_t left=stencil_ref&stencil_compare,right=stencil_buffer[index]&stencil_compare;
+    auto stencil_test=[&](const Face& face,size_t index){
+        const uint8_t mask=uint8_t(face.stencil>>8),left=face.ref&mask,right=stencil_buffer[index]&mask;const unsigned stencil_func=face.stencil>>25&7;
         const bool pass=(left<right?stencil_func&1:left==right?stencil_func&2:stencil_func&4)!=0;
-        if(!pass)stencil_update(index,front_stencil>>22);
+        if(!pass)stencil_update(face,index,face.stencil>>22);
         return pass;
     };
-    auto depth_test=[&](size_t index,float z){
-        if(stencil_buffer&&!stencil_test(index))return false;
-        if(!depth_buffer){if(stencil_buffer&&!discards)stencil_update(index,front_stencil>>16);return true;}
+    auto depth_test=[&](const Face& face,size_t index,float z){
+        if(stencil_buffer&&!stencil_test(face,index))return false;
+        if(!depth_buffer){if(stencil_buffer&&!discards)stencil_update(face,index,face.stencil>>16);return true;}
         float& stored=depth_buffer[index];
         bool pass;
-        switch(depth_func){
+        switch(face.depth_func){
             case 0:pass=false;break;case 1:pass=z<stored;break;case 2:pass=z==stored;break;case 3:pass=z<=stored;break;
             case 4:pass=z>stored;break;case 5:pass=z!=stored;break;case 6:pass=z>=stored;break;default:pass=true;break;
         }
         // A program that discards writes depth only for the fragments it keeps.
-        if(pass&&depth_write)(discards?pending_depth:stored)=z;
-        if(stencil_buffer&&!(pass&&discards))stencil_update(index,front_stencil>>(pass?16:19));
+        if(pass&&face.depth_write)(discards?pending_depth:stored)=z;
+        if(stencil_buffer&&!(pass&&discards))stencil_update(face,index,face.stencil>>(pass?16:19));
         return pass;
     };
     // For constant finite F32 inputs, positive perspective weights cannot
@@ -1407,7 +1464,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         int64_t area=(bx-ax)*(dy-ay)-(by-ay)*(dx-ax);
         // A positive area is clockwise on the surface.
         if(!area||(cull==1&&area>0)||(cull==2&&area<0))return;
-        const bool flip=area<0;
+        const bool flip=area<0;const Face& face=faces[!flip];
         auto edge=[&](int64_t x0,int64_t y0,int64_t x1,int64_t y1,int64_t px,int64_t py){
             int64_t e=(x1-x0)*(py-y0)-(y1-y0)*(px-x0);
             return flip?-e:e;
@@ -1427,9 +1484,9 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         // shortcut (inferred, not hardware-verified): the bias is the usual polygon offset, factor times the larger
         // depth slope per pixel plus units of a 24-bit depth step, clamped to [0, 1].
         double az=a.z,bz=b.z,dz=d.z;
-        if(bias_factor||bias_units){
+        if(face.bias_factor||face.bias_units){
             const double slope=std::max(std::abs(d0*az+d1*bz+d2*dz),std::abs(s0*az+s1*bz+s2*dz))/total;
-            const double offset=bias_factor*slope+bias_units*0x1p-24;az+=offset;bz+=offset;dz+=offset;
+            const double offset=face.bias_factor*slope+face.bias_units*0x1p-24;az+=offset;bz+=offset;dz+=offset;
         }
         // The three corners' terms of each slot, two slots at a time.
         const size_t slot_count=slots.size();
@@ -1491,7 +1548,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 };
                 const auto texel=query.cube?sample_cube(query.texture,{float(at[0]),float(at[1]),float(at[2])}):
                     sample(query.texture,float(at[0]),float(at[1]),lod());
-                for(unsigned k=0;k<4;k++){
+                for(unsigned k=0;k<(query.single?1u:4u);k++){
                     const uint32_t value=std::bit_cast<uint32_t>(float(texel[k]));
                     if(query.half)fpa[query.pa+k/2]|=uint32_t(usse_pack_f16(value))<<(16*(k&1));
                     else fpa[query.pa+k]=value;
@@ -1567,7 +1624,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                     }
                     for(unsigned s=0;s<4;s++){
                         if(x<spans[s][0]||x>spans[s][1])continue;
-                        if(!depth_test(depth_pixel+s,std::clamp(depths[s],0.f,1.f)))continue;
+                        if(!depth_test(face,depth_pixel+s,std::clamp(depths[s],0.f,1.f)))continue;
                         if(!color){
                             if(!constant_color)color=shade(int(x),y,w0+offset*d0,w1+offset*d1,w2+offset*d2);
                             else{
@@ -1577,7 +1634,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                             band.fragments++;
                         }
                         if(discards&&fragment_killed)break;
-                        keep_depth(depth_pixel+s);
+                        keep_depth(face,depth_pixel+s);
                         if(colorless)continue;
                         uint32_t& stored=context.samples[pixel+s];
                         store(reinterpret_cast<uint8_t*>(&stored),blend_copy?band.blend(blend,uint32_t(*color),stored):*color);
@@ -1598,7 +1655,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             for(int64_t x=first;x<=last;x++,at+=pixel_bytes){
                 const int64_t offset=x-x0,e0=w0+offset*d0,e1=w1+offset*d1,e2=w2+offset*d2;
                 const float z=depth_buffer?std::clamp(float((e0*az+e1*bz+e2*dz)/total),0.f,1.f):0.f;
-                if(!depth_test(size_t(y)*target.width+size_t(x),z))continue;
+                if(!depth_test(face,size_t(y)*target.width+size_t(x),z))continue;
                 uint64_t rgba;
                 if(constant_color){
                     if(!uniform_color)uniform_color=shade(int(x),y,e0,e1,e2);
@@ -1607,7 +1664,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                     if(native)std::memcpy(&stored,at,4);
                     rgba=shade(int(x),y,e0,e1,e2);
                     if(discards&&fragment_killed){band.fragments++;continue;}
-                    keep_depth(size_t(y)*target.width+size_t(x));
+                    keep_depth(face,size_t(y)*target.width+size_t(x));
                 }
                 if(blend_copy){
                     uint32_t destination;std::memcpy(&destination,at,4);
@@ -1678,8 +1735,8 @@ static std::array<double,4> dependent_sample(unsigned unit,uint32_t u,uint32_t v
     const double s=std::bit_cast<float>(usse_move_f32(u)),t=std::bit_cast<float>(usse_move_f32(v));
     if(!texture.levelled())return sample(texture,s,t);
     if(replaced){
-        // The program's F32 LOD stands for the derivative one (the textures have no minimum LOD).
-        if(texture.bias)throw Fault("USSE SMP replaced LOD with a texture LOD bias is not audited");
+        // The program's F32 LOD stands for the derivative one.
+        if(texture.bias||texture.least)throw Fault("USSE SMP replaced LOD with a texture LOD bias or minimum is not audited");
         const double lod=std::bit_cast<float>(usse_move_f32(*replaced));
         if(std::isnan(lod))throw Fault("USSE SMP with a NaN LOD is not implemented");
         return sample(texture,s,t,lod);
@@ -1780,11 +1837,21 @@ void usse_load(uint32_t address,uint32_t* words,unsigned count){
     if(!draw||offset%4||offset>=draw->buffer.size()||bytes>draw->buffer.size()-offset)throw Fault("USSE load outside its uniform buffer");
     std::memcpy(words,draw->buffer.data()+offset,bytes);
 }
-// VPCK F32 to S16 without scale. shortcut: whole numbers only, which is what bone rows are; SGX rounding is not verified.
+// The same from the default uniform buffer, whose addresses count from its first byte.
+void usse_load_uniform(std::span<const uint32_t> uniforms,uint32_t address,uint32_t* words,unsigned count){
+    if(address%4||address/4>=uniforms.size()||count>uniforms.size()-address/4)throw Fault("USSE load outside the default uniform buffer");
+    std::copy_n(uniforms.data()+address/4,count,words);
+}
+// VPCK F32 to S16 or U16 without scale. shortcut: whole numbers only, which is what bone rows are; SGX rounding is not verified.
 uint32_t usse_pack_s16(uint32_t bits){
     const float value=std::bit_cast<float>(bits);
     if(!(value>=-32768.0f&&value<=32767.0f)||value!=std::trunc(value))throw Fault("USSE VPCK F32 to S16 of a fraction or out of range is unverified");
     return uint16_t(int16_t(value));
+}
+uint32_t usse_pack_u16(uint32_t bits){
+    const float value=std::bit_cast<float>(bits);
+    if(!(value>=0.0f&&value<=65535.0f)||value!=std::trunc(value))throw Fault("USSE VPCK F32 to U16 of a fraction or out of range is unverified");
+    return uint16_t(value);
 }
 static std::array<double,4> cube_sample(unsigned unit,uint32_t x,uint32_t y,uint32_t z){
     const auto* draw=DrawSamplers::active;
@@ -1847,8 +1914,8 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         return gxm.display_queue.empty()?0u:block();
     }
     if(!ctx)return 0x805b0004;
-    if(!gxm.contexts.contains(ctx))stop("GXM operation has no live immediate context");
-    auto& context=gxm.contexts.at(ctx);
+    const auto live=gxm.contexts.find(ctx);if(live==gxm.contexts.end())stop("GXM operation has no live immediate context");
+    auto& context=live->second;
     const bool scene=m.read(ctx+in_scene,1);
     if(name=="sceGxmSetVertexProgram"||name=="sceGxmSetFragmentProgram"){
         m.write(ctx+(name=="sceGxmSetVertexProgram"?vertex_program:fragment_program),c.r[1],4);
@@ -2036,7 +2103,32 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(!scene)return 0x805b0006;
         if(!c.r[3])return 0x805b0004;
         if(!m.read(ctx+vertex_program,4)||!m.read(ctx+fragment_program,4))return 0x805b0008;
-        draw(m,c,ctx,c.r[1],c.r[2],c.r[3],stack(0),name=="sceGxmDraw"?0:stack(1));
+        draw(m,c,ctx,c.r[1],c.r[2],c.r[3],stack(0),name=="sceGxmDraw"?0:stack(1),ctx+streams);
+        return 0;
+    }
+    if(name=="sceGxmDrawPrecomputed"){
+        // SceGxm 3.74 0x810046a8 copies the six command words at +20 and leaves the context's vertex streams alone.
+        const uint32_t object=c.r[1];
+        if(!scene)return m.read(ctx,4)?0x805b002d:0x805b0006;
+        if(!object)return 0x805b0004;
+        if(!m.read(ctx+vertex_program,4)||!m.read(ctx+fragment_program,4))return 0x805b0008;
+        if(m.read(object,4)!=m.read(ctx+vertex_program,4))stop("GXM precomputed draw for another vertex program is not implemented");
+        const uint32_t control=m.read(object+20,4);
+        if((control&0x81c00000u)!=0x81c00000u)stop("GXM precomputed draw without parameters");
+        draw(m,c,ctx,control&0x1c000000u,m.read(object+28,4)&0x0f000000u,m.read(object+24,4)&~1u,control&0x3fffffu,m.read(object+32,4),m.read(object+4,4));
+        return 0;
+    }
+    if(name=="sceGxmMidSceneFlush"){
+        // SceGxm 3.74 0x81005c1c: afterwards the vertex work so far no longer reads guest memory.
+        if(!ctx)return 0x805b0004;
+        if(m.read(ctx,4)||c.r[1]&~1u)return 0x805b0003;
+        if(c.r[2])return 0x805b0004;
+        if(!scene)return 0x805b0006;
+        if(const auto& gpu=m.kernel_objects->gpu)gpu->settle();
+        if(const uint32_t notification=c.r[3]){
+            if(!notification_word(m.read(notification,4)))return 0x805b0003;
+            m.write(m.read(notification,4),m.read(notification+4,4),4);
+        }
         return 0;
     }
     if(name=="sceGxmFinish")return 0;

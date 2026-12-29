@@ -303,8 +303,8 @@ RUNTIME = [
 ]
 TRANSLATOR = [(['tools/aot.cpp', 'src/usse.cpp', THIRD + 'vitarecomp/decode.c'], ['include', THIRD + 'vitarecomp'], ['-O2'],
                ['include', 'src', THIRD + 'vitarecomp'])]
-# The rasteriser always rounds to nearest and reads no floating-point flags.
-RELAXED = {'src/gxm_render.cpp': ['-ffp-model=precise', '-ffp-contract=off']}
+# The rasteriser and the sound mixer always round to nearest and read no floating-point flags.
+RELAXED = dict.fromkeys(('src/gxm_render.cpp', 'src/ngs.cpp'), ['-ffp-model=precise', '-ffp-contract=off'])
 
 
 def headers(folders):

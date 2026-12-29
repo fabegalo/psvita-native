@@ -65,6 +65,7 @@ struct Reachability {
     // The mode bit separates ARM and Thumb at the same address. Low bits
     // mark scheduled IT depths 0..4. Only successful decodes set bit 7.
     std::vector<uint8_t> state;
+    std::vector<bool> entered; // reached by other means than from the instruction before
     size_t sites=0;
     bool decoded(size_t offset) const {return (state[offset]&0x80)!=0;}
 };
@@ -73,6 +74,7 @@ struct Reachability {
 // text and every indexed function start.
 struct Evidence {
     std::map<uint32_t,uint32_t> code,data,functions;
+    std::set<uint32_t> stubs; // of the imports: a service stands in for the code there
     std::optional<uint32_t> text_end;
     // A derived site must lie in the text and share its function's ISA.
     bool executable(uint32_t pc) const {
@@ -125,12 +127,13 @@ static std::optional<uint32_t> thumb_divide_table(const std::vector<uint8_t>& by
     }
     return uint32_t(table);
 }
-enum class Origin{seed,flow,pointer};
+enum class Origin{seed,flow,pointer,next};
 static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,const char* entries,std::set<uint32_t>& reads,std::set<uint32_t>& external,const Evidence& evidence) {
     std::ifstream seeds(entries);if(!seeds)throw std::runtime_error("AOT entry manifest missing");
     std::vector<std::pair<uint32_t,unsigned>> pending;
     Reachability reached;
     reached.state.resize(bytes.size()+1); // Last byte may carry the Thumb bit.
+    reached.entered.resize(reached.state.size());
     size_t visited=0;
     // Hand-written ARM without its own index row falls inside the previous Thumb function. An explicit
     // ARM entry there starts an ARM range that lasts until the next indexed function.
@@ -151,9 +154,10 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
     // as code, so it is not followed. Explicit and evidence-backed seeds stay.
     auto push=[&](uint32_t pc,unsigned it,Origin origin=Origin::flow){
         auto address=pc&~1u;
-        if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){if(origin!=Origin::flow)external.insert(pc);return;}
+        if(address<base||uint64_t(address)>=uint64_t(base)+bytes.size()){if(origin!=Origin::flow&&origin!=Origin::next)external.insert(pc);return;}
         if(!(pc&1)&&(pc&3))return;
         if(origin!=Origin::seed&&!executable(pc))return;
+        if(origin!=Origin::next)reached.entered[pc-base]=true;
         auto& state=reached.state[pc-base];
         if(state&(1u<<it))return;
         if(pending.size()>=2000000)throw std::runtime_error("offline reachability work queue exceeds budget");
@@ -214,7 +218,7 @@ static Reachability discover(const std::vector<uint8_t>& bytes,uint32_t base,con
             if(word(instruction.addr-4)==0xe59fc000)push(instruction.addr+8+word(instruction.addr+4),0);
         }
         conditional=conditional||instruction.conditional;
-        if(!writes_pc||call||conditional)push((instruction.addr+instruction.width)|(pc&1),next_it);
+        if(!writes_pc||call||conditional)push((instruction.addr+instruction.width)|(pc&1),next_it,Origin::next);
     }
     return reached;
 }
@@ -281,7 +285,7 @@ static std::string emit_arm(const arm_insn& i) {
             if(w&16)throw std::runtime_error("undefined load/store");
             unsigned kind=(w>>5)&3,n=(w>>7)&31;
             if(!n&&(kind==1||kind==2))n=32;
-            if(!n&&kind==3)offset="((uint32_t((c.cpsr>>29)&1)<<31)|("+R(rm)+">>1))";
+            if(!n&&kind==3)offset="((c.cpsr.carry<<31)|("+R(rm)+">>1))";
             else offset="c.shift("+R(rm)+","+lit(kind)+","+lit(n)+",false)";
         }
         auto updated="("+R(rn)+(up?"+":"-")+offset+")";
@@ -330,7 +334,7 @@ static std::string emit_arm(const arm_insn& i) {
             if(rrx)b="((oldc<<31)|("+R(rm)+">>1))";
             else b="c.shift("+R(rm)+","+lit(kind)+","+amount+","+(flags?"true":"false")+")";
         }
-        std::string s="{uint32_t oldc=(c.cpsr>>29)&1,a="+R(rn)+",b="+b+",v=0;";
+        std::string s="{uint32_t oldc=c.cpsr.carry,a="+R(rn)+",b="+b+",v=0;";
         std::string f=flags?"true":"false";
         switch(op){case 0:case 8:s+="v=a&b;";break;case 1:case 9:s+="v=a^b;";break;
         case 2:case 10:s+="v=c.add(a,~b,1,"+f+");";break;case 3:s+="v=c.add(b,~a,1,"+f+");";break;
@@ -338,7 +342,7 @@ static std::string emit_arm(const arm_insn& i) {
         case 6:s+="v=c.add(a,~b,oldc,"+f+");";break;case 7:s+="v=c.add(b,~a,oldc,"+f+");";break;
         case 12:s+="v=a|b;";break;case 13:s+="v=b;";break;case 14:s+="v=a&~b;";break;case 15:s+="v=~b;";break;}
         if(flags&&(op==0||op==1||op==8||op==9||op>=12)){
-            if(rrx)s+="c.cpsr=(c.cpsr&~(1u<<29))|(("+R(rm)+"&1u)<<29);";
+            if(rrx)s+="c.cpsr.carry="+R(rm)+"&1u;";
             s+="c.nz(v);";
         }
         if(!(op>=8&&op<=11))s+=dst(rd,"v");return s+"}";
@@ -354,15 +358,15 @@ static std::string operand(const arm_insn& i,const std::string& flags="false") {
     if(i.shift_amt||i.shift_type==1||i.shift_type==2)
         return "c.shift("+value+","+lit(i.shift_type)+","+lit(i.shift_amt?i.shift_amt:32)+","+flags+")";
     if(i.shift_type!=3)return value;
-    auto rrx="[&]{const uint32_t a="+value+",v=(a>>1)|((c.cpsr<<2)&0x80000000u);";
-    if(flags!="false")rrx+="if("+flags+")c.cpsr=(c.cpsr&~(1u<<29))|((a&1u)<<29);";
+    auto rrx="[&]{const uint32_t a="+value+",v=(a>>1)|(c.cpsr.carry<<31);";
+    if(flags!="false")rrx+="if("+flags+")c.cpsr.carry=a&1u;";
     return rrx+"return v;}()";
 }
 // ThumbExpandImm_C: a rotated modified immediate copies its top bit to C in a logical flag-setting form.
 static std::string logical_flags(const arm_insn& i,const std::string& result) {
     std::string s;
     if(i.width==4&&i.mode==ARM_T32&&i.has_imm&&((i.raw>>16)&0xfa00)==0xf000&&((i.raw>>16&0x400)||(i.raw&0x4000)))
-        s="c.cpsr=(c.cpsr&~(1u<<29))|"+lit((i.imm>>31)<<29)+";";
+        s="c.cpsr.carry="+lit(i.imm>>31)+";";
     return s+"c.nz("+result+");";
 }
 static std::string emit(const arm_insn& i) {
@@ -410,7 +414,7 @@ static std::string emit(const arm_insn& i) {
         // Cortex-A9 NEON MPE TRM 2.7.2. VMRS to APSR transfers NZCV only.
         if((i.mode==ARM_T32?h==0xeee1||h==0xeef1:(w>>28)!=15&&(h&0x0fef)==0x0ee1)&&(tail&0xfff)==0xa10){
             unsigned rt=tail>>12;
-            if(h&16)return rt==15?"c.cpsr=(c.cpsr&0x0fffffffu)|(c.fpscr&0xf0000000u);":D(rt,"c.fpscr");
+            if(h&16)return rt==15?"c.cpsr.nzcv(c.fpscr);":D(rt,"c.fpscr");
             if(rt==15||(i.mode==ARM_T32&&rt==13))throw std::runtime_error("invalid VMSR register");
             return "c.fpscr="+R(rt)+"&0xfff7009fu;";
         }
@@ -822,7 +826,7 @@ static std::string emit(const arm_insn& i) {
             if(source==15||dest==15||(i.mode==ARM_T32&&(source==13||dest==13)))throw std::runtime_error("invalid saturate registers");
             const auto high=std::to_string((1ull<<field)-1)+"ll",low=is_unsigned?std::string("0"):"(-"+high+"-1)";
             const auto operand_value=arithmetic?"int64_t(int32_t("+R(source)+"))>>"+lit(amount?amount:32):"int64_t(int32_t("+R(source)+"<<"+lit(amount)+"))";
-            return "{int64_t t="+operand_value+";if(t>"+high+"){t="+high+";c.cpsr|=0x08000000u;}else if(t<"+low+"){t="+low+";c.cpsr|=0x08000000u;}"+D(dest,"uint32_t(t)")+"}";
+            return "{int64_t t="+operand_value+";if(t>"+high+"){t="+high+";c.cpsr.rest|=0x08000000u;}else if(t<"+low+"){t="+low+";c.cpsr.rest|=0x08000000u;}"+D(dest,"uint32_t(t)")+"}";
         }
         // Advanced SIMD VNEG (integer), A1/T1. Unsigned subtraction
         // wraps independently in each lane, including the signed minimum.
@@ -1023,6 +1027,37 @@ static std::string emit(const arm_insn& i) {
             const auto body=doubling(element,form==13);
             return "{"+pairs("a",n,q)+pairs("b",scalar/64,1)+"for(unsigned bank=0;bank<"+lit(q)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(element)+"){"
                 "const uint64_t x=(a[bank]>>lane)&"+ones(element)+",y=(b[0]>>"+lit(scalar%64)+")&"+ones(element)+";uint64_t r=0;"+body+"out|=(r&"+ones(element)+")<<lane;}"
+                "c.v["+lit(2*d)+"+2*bank]=uint32_t(out);c.v["+lit(2*d+1)+"+2*bank]=uint32_t(out>>32);}}";
+        }
+        // VMLA, VMLS and VMUL (integer), and VMLAL, VMLSL and VMULL, by a scalar of D0-D7 (16 bits) or D0-D15 (32 bits).
+        // The U position holds Q in the short forms and the signedness in the long ones.
+        if(top_bits==(thumb?0xef800000u:0xf2800000u)&&(w&0x50)==0x40&&(element==16||element==32)&&
+           (form==0||form==4||form==8||form==2||form==6||form==10)){
+            const bool wide=form&2;const unsigned q=!wide&&u?2:1,width=wide?2*element:element,kind=form&12;
+            const unsigned scalar=element==16?(w&7)*64+16*(((w>>4)&2)|((w>>3)&1)):(w&15)*64+32*((w>>5)&1);
+            if((wide&&(d&1))||(q==2&&((d|n)&1)))throw std::runtime_error("invalid NEON group for a product by scalar");
+            const auto at="[j*"+lit(width)+"/64]",shift="(j*"+lit(width)+"%64)";
+            return "{"+pairs("a",n,q)+pairs("b",scalar/64,1)+pairs("e",d,2)+"uint64_t out[2]={};const uint64_t y=(b[0]>>"+lit(scalar%64)+")&"+ones(element)+";"
+                "for(unsigned j=0;j<"+lit(q*64/element)+";j++){const uint64_t x=(a[j*"+lit(element)+"/64]>>(j*"+lit(element)+"%64))&"+ones(element)+",z=e"+at+">>"+shift+";(void)z;"
+                "const uint64_t r="+(kind==0?"z+":kind==4?"z-":"")+"uint64_t("+value_of("x",element,u)+")*uint64_t("+value_of("y",element,u)+");out"+at+"|=(r&"+ones(width)+")<<"+shift+";}"
+                "for(unsigned j=0;j<"+lit(wide||q==2?4:2)+";j++)c.v["+lit(2*d)+"+j]=uint32_t(out[j/2]>>(j%2*32));}";
+        }
+        // VSHLL: every width by an immediate below it (0 is VMOVL), or by the width itself in the two-register form.
+        const bool by_width=(w&0xffb30fd0u)==(thumb?0xffb20300u:0xf3b20300u);
+        if(by_width||(top_bits==(thumb?0xef800000u:0xf2800000u)&&(w&0xfd0)==0xa10&&(h&0x38))){
+            const unsigned size=by_width?8u<<((w>>18)&3):std::bit_floor(unsigned(h&63)),shift=by_width?size:(h&63)-size,width=2*size;
+            if((d&1)||size==64)throw std::runtime_error("invalid VSHLL operands");
+            return "{"+pairs("b",m,1)+"uint64_t out[2]={};for(unsigned j=0;j<"+lit(64/size)+";j++){const uint64_t y=(b[0]>>(j*"+lit(size)+"))&"+ones(size)+";"
+                "out[j*"+lit(width)+"/64]|=((uint64_t("+value_of("y",size,by_width||u)+")<<"+lit(shift)+")&"+ones(width)+")<<(j*"+lit(width)+"%64);}"
+                "for(unsigned j=0;j<4;j++)c.v["+lit(2*d)+"+j]=uint32_t(out[j/2]>>(j%2*32));}";
+        }
+        // VPADDL and VPADAL: neighbouring lanes add into one of twice the width.
+        if((w&0xffb30b10u)==(thumb?0xffb00200u:0xf3b00200u)&&((w>>18)&3)<3){
+            const unsigned size=8u<<((w>>18)&3),width=2*size;const bool is_unsigned=w&0x80;
+            quad_check(d|m);
+            return "{"+pairs("b",m,banks)+pairs("e",d,banks)+"for(unsigned bank=0;bank<"+lit(banks)+";bank++){uint64_t out=0;for(unsigned lane=0;lane<64;lane+="+lit(width)+"){"
+                "const uint64_t x=(b[bank]>>lane)&"+ones(size)+",y=(b[bank]>>(lane+"+lit(size)+"))&"+ones(size)+",z=e[bank]>>lane;(void)z;"
+                "out|=(("+(w&0x400?"z+":"")+"uint64_t("+value_of("x",size,is_unsigned)+"+"+value_of("y",size,is_unsigned)+"))&"+ones(width)+")<<lane;}"
                 "c.v["+lit(2*d)+"+2*bank]=uint32_t(out);c.v["+lit(2*d+1)+"+2*bank]=uint32_t(out>>32);}}";
         }
         // Three registers of different lengths.
@@ -1251,11 +1286,11 @@ static std::string emit(const arm_insn& i) {
         }
         if((h&0xfff0)==0xfa80&&(tail&0xf0f0)==0xf040){
             auto out=(tail>>8)&15,left=h&15,right=tail&15;
-            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0,ge=0;for(unsigned j=0;j<4;j++){uint32_t sum=((a>>(j*8))&255)+((b>>(j*8))&255);v|=(sum&255)<<(j*8);if(sum>255)ge|=1u<<(16+j);}c.cpsr=(c.cpsr&~0x000f0000u)|ge;"+D(out,"v")+"}";
+            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0,ge=0;for(unsigned j=0;j<4;j++){uint32_t sum=((a>>(j*8))&255)+((b>>(j*8))&255);v|=(sum&255)<<(j*8);if(sum>255)ge|=1u<<(16+j);}c.cpsr.rest=(c.cpsr.rest&~0x000f0000u)|ge;"+D(out,"v")+"}";
         }
         if((h&0xfff0)==0xfaa0&&(tail&0xf0f0)==0xf080){
             auto out=(tail>>8)&15,left=h&15,right=tail&15;
-            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t mask=255u<<(j*8);v|=((c.cpsr&(1u<<(16+j)))?a:b)&mask;}"+D(out,"v")+"}";
+            return "{uint32_t a="+R(left)+",b="+R(right)+",v=0;for(unsigned j=0;j<4;j++){uint32_t mask=255u<<(j*8);v|=((c.cpsr.rest&(1u<<(16+j)))?a:b)&mask;}"+D(out,"v")+"}";
         }
         if((h&0xfff0)==0xfa90&&((tail&0xf0f0)==0xf080||(tail&0xf0f0)==0xf090)){
             // REV and REV16. Rm is encoded twice.
@@ -1282,7 +1317,7 @@ static std::string emit(const arm_insn& i) {
             if(acc==15)return D(rd,"uint32_t("+a+"*"+b+")");
             // SMLAxy wraps the sum and sets sticky Q on signed overflow.
             return "{int64_t sum=int64_t(int32_t("+R(acc)+"))+"+a+"*"+b+
-                ";if(sum!=int32_t(uint32_t(sum)))c.cpsr|=0x08000000u;"+D(rd,"uint32_t(sum)")+"}";
+                ";if(sum!=int32_t(uint32_t(sum)))c.cpsr.rest|=0x08000000u;"+D(rd,"uint32_t(sum)")+"}";
         }
         if(((h&0xfff0)==0xfb80||(h&0xfff0)==0xfba0||(h&0xfff0)==0xfbc0||(h&0xfff0)==0xfbe0)&&!(tail&0xf0)){
             bool sign=(h&32)==0,acc=h&64;unsigned lo=tail>>12,hi=(tail>>8)&15;
@@ -1326,7 +1361,7 @@ static std::string emit(const arm_insn& i) {
         }
         bool sub=i.op==OP_SUB||i.op==OP_SBC||i.op==OP_CMP;
         auto b=operand(i);if(sub)b="~("+b+")";
-        auto carry=(i.op==OP_ADC||i.op==OP_SBC)?"((c.cpsr>>29)&1)":(sub?"1u":"0u");
+        auto carry=(i.op==OP_ADC||i.op==OP_SBC)?"c.cpsr.carry":(sub?"1u":"0u");
         auto f=(i.op==OP_CMP||i.op==OP_CMN)?"true":flags;
         auto expr="c.add("+R(i.rn)+","+b+","+carry+","+f+")";
         return (i.op==OP_CMP||i.op==OP_CMN)?"(void)"+expr+";":D(i.rd,expr);
@@ -1725,6 +1760,7 @@ static Evidence load_evidence(const char* path){
     while(in>>kind>>first){
         if(first>0xffffffffull)throw std::runtime_error("invalid evidence manifest");
         if(kind=="text"){if(evidence.text_end)throw std::runtime_error("duplicate text extent");evidence.text_end=uint32_t(first);continue;}
+        if(kind=="stub"){evidence.stubs.insert(uint32_t(first)&~1u);continue;}
         if(kind=="function"){evidence.functions[uint32_t(first)&~1u]=uint32_t(first);continue;}
         uint64_t target;if(!(in>>target)||target>0xffffffffull||(kind!="code"&&kind!="data"))throw std::runtime_error("invalid evidence manifest");
         (kind=="code"?evidence.code:evidence.data)[uint32_t(first)]=uint32_t(target);
@@ -1760,8 +1796,18 @@ int main(int argc,char** argv) {
         }
         if(std::string(argv[3])=="--scan"){if(argc<7)throw std::runtime_error("scan requires an explicit report path");std::cout<<"offline sites="<<reached.sites<<"\n";return 0;}
         std::ofstream main_out(argv[3]);if(!main_out)throw std::runtime_error("cannot create AOT output");
-        const std::string prologue="#include <psvn/native.hpp>\nusing namespace psvn;\n";
-        main_out<<prologue;
+        bool split=bytes.size()>262144;const size_t chunks=(bytes.size()+1023)/1024;
+        const auto part=[&](size_t chunk){return symbol+"_part"+std::to_string(chunk);};
+        const std::string parameters="(NativeMachine&m,Cpu&c,uint64_t end,uint64_t left)",table=symbol+"_parts";
+        std::string prologue="#include <psvn/native.hpp>\nusing namespace psvn;\n";
+        for(size_t chunk=0;chunk<chunks;chunk++)for(const bool exact:{false,true})
+            prologue+=std::string(exact?"PSVN_EXACT ":"PSVN_BLOCK ")+(split?"void ":"static void ")+part(chunk)+(exact?"_exact":"")+parameters+";\n";
+        // The type comes from a block itself, which carries its calling convention along.
+        const std::string table_type=(chunks?"decltype(&"+part(0)+") const ":"const void*const ")+table+"["+std::to_string(std::max<size_t>(chunks,1))+"]";
+        prologue+=(split?"extern ":"static ")+table_type+(split?";\n":"={");
+        std::string rows;for(size_t chunk=0;chunk<chunks;chunk++)rows+=part(chunk)+",";
+        if(!split)prologue+=rows+"};\n";
+        main_out<<prologue;if(split)main_out<<table_type<<"={"<<rows<<"};\n";
         const auto prepared=[&](uint32_t pc,arm_insn& i){
             const uint32_t at=(pc&~1u)-base;const auto mode=pc&1?ARM_T32:ARM_A32;
             return at<bytes.size()&&(mode==ARM_T32||!(at&3))&&(argc<6||reached.decoded(pc-base))&&decode_instruction(bytes,base,pc&~1u,mode,i);
@@ -1776,20 +1822,20 @@ int main(int argc,char** argv) {
                 conditional[(pc&~1u)-base]=true;pc+=next.width;
             }
         }
-        bool split=bytes.size()>262144;std::ofstream part_out;
+        std::ofstream part_out;
         unsigned translated=0,traps=0;
         for(unsigned chunk=0;chunk*1024<bytes.size();chunk++) {
-            auto name=symbol+"_part"+std::to_string(chunk);
+            const auto name=part(chunk);
             if(split){
                 if(chunk%256==0){if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
                     auto path=std::filesystem::path(argv[3]);path.replace_filename(path.stem().string()+"_part"+std::to_string(chunk/256)+".cpp");
                     part_out.open(path);if(!part_out)throw std::runtime_error("cannot create AOT part");part_out<<prologue;}
-                main_out<<"void "<<name<<"(NativeMachine&,Cpu&,uint64_t);\n";
             }
             auto& out=split?part_out:main_out;
             struct Site {uint32_t pc;arm_insn insn;uint32_t next=0;std::string body{};bool leaves=false,conditional=false,always=true;};
             std::vector<Site> sites;std::map<uint32_t,size_t> present;
             for(unsigned off=chunk*1024;off<std::min<size_t>(bytes.size(),(chunk+1)*1024);off+=2)for(uint32_t thumb:{1u,0u}){
+                if(evidence.stubs.contains(base+off))continue;
                 arm_insn i;if(!prepared((base+off)|thumb,i))continue;
                 Site site{(base+off)|thumb,i};site.next=(i.addr+i.width)|thumb;
                 site.conditional=thumb&&conditional[off];site.always=thumb?!site.conditional:(i.raw>>28)>=14;
@@ -1802,12 +1848,20 @@ int main(int argc,char** argv) {
             // and direct branches inside the block continue in place. `left` counts down in a register; c.instructions
             // is written on return, so a stop inside a block reports the count of the block's entry. r[15] is current
             // whenever something outside the block can see it: before a call and on return.
-            out<<(split?"void ":"static void ")<<name<<"(NativeMachine&m,Cpu&c,uint64_t end){auto&r=c.r;uint64_t left=end-c.instructions;switch(r[15]){\n";
+            // On the way out it continues in the block that holds the next instruction, if this module has it and its page
+            // is open: at a known one directly, otherwise through the table. A stub always goes back to the dispatcher.
+            // Two functions share this work: the block itself, made of straight-line runs only, and its exact code, one
+            // instruction at a time, for everything else. Kept apart, the seldom used half takes no room beside the other.
             const auto label=[&](uint32_t pc){return "L"+std::to_string(pc);};
-            static const std::string leave="{c.instructions=end-left;return;}";
+            static const std::string leave="goto leave;";
+            const auto inside=[&](uint32_t pc){return !(base&1023)&&(pc&~1u)-base<bytes.size();};
+            const auto onward=[&](uint32_t pc){
+                if(evidence.stubs.contains(pc&~1u))return std::string("{c.instructions=end-left;return;}");
+                return inside(pc)?"{c.instructions=end-left;if(m.open("+lit(pc&~1u)+"))PSVN_CONTINUE "+part(((pc&~1u)-base)/1024)+"(m,c,end,left);return;}":leave;
+            };
             // Only arithmetic on registers and flags: nothing in it can stop, call out or look at the PC.
             const auto plain=[](const std::string& body){
-                static const std::set<std::string> known{"if","uint8_t","uint16_t","uint32_t","uint64_t","int8_t","int16_t","int32_t","int64_t","add","shift","nz","cond"};
+                static const std::set<std::string> known{"if","uint8_t","uint16_t","uint32_t","uint64_t","int8_t","int16_t","int32_t","int64_t","add","shift","nz","nzcv","cond"};
                 for(size_t at=body.find('(');at!=std::string::npos;at=body.find('(',at+1)){
                     size_t from=at;while(from&&(std::isalnum(static_cast<unsigned char>(body[from-1]))||body[from-1]=='_'))from--;
                     if(from!=at&&!known.contains(body.substr(from,at-from)))return false;
@@ -1827,35 +1881,184 @@ int main(int argc,char** argv) {
                 }
                 return false;
             };
+            // What a site does, and what follows once it is counted. `hidden`: nothing outside sees the PC move.
+            struct Code {std::string work,after;bool hidden=false;std::set<uint32_t> targets{};};
+            std::vector<Code> code;
             for(size_t s=0;s<sites.size();s++){
                 auto& site=sites[s];const auto& i=site.insn;const uint32_t pc=site.pc,next=site.next;
                 const bool thumb=pc&1,it=site.conditional,leaves=site.leaves,always=site.always;
                 std::string body=site.body;
                 std::set<uint32_t> targets;
                 static const std::string assign="r[15]=";
+                std::ostringstream out,after;
                 for(size_t at=body.find(assign);at!=std::string::npos;at=body.find(assign,at+1)){
                     const size_t first=at+assign.size(),last=body.find_first_not_of("0123456789",first);
                     if(last!=first&&body.compare(last,2,"u;")==0)targets.insert(uint32_t(std::stoul(body.substr(first,last-first))));
                 }
                 if(it&&leaves)body+="if(c.it)m.fault("+lit(pc)+","+lit(i.raw)+",\"branch before the end of an IT block\");";
                 const bool hidden=present.contains(next)&&plain(body);
-                out<<"case "<<lit(pc)<<":"<<label(pc)<<":{";
+                out<<"{";
                 if(body.find("flags")!=std::string::npos)out<<"const bool flags="<<(it&&i.width==2?"c.it==0":!it&&always&&flags_dead(site)?"false":"true")<<";";
                 if(it)out<<"const auto oldit=c.it;";
                 if(!hidden)out<<"r[15]="<<lit(next)<<";";
                 if(it)out<<"if(oldit)c.it=(oldit&7)?((oldit&224)|((oldit<<1)&31)):0;";
                 if(!always)out<<"if("<<(thumb?"!oldit||c.cond(oldit>>4)":"c.cond("+lit(i.raw>>28)+")")<<")";
-                out<<"{"<<body<<"}}if(!--left){"<<(hidden?"r[15]="+lit(next)+";":"")<<"c.instructions=end;return;}";
-                for(auto target:targets)if(present.contains(target))out<<"if(r[15]=="<<lit(target)<<")goto "<<label(target)<<";";
-                if(leaves&&always&&body.find("if(")==std::string::npos)out<<leave;
+                out<<"{"<<body<<"}}";
+                const bool goes=leaves&&always&&body.find("if(")==std::string::npos;
+                if(goes&&targets.size()==1&&!present.contains(*targets.begin()))after<<onward(*targets.begin());
                 else{
-                    if(leaves)out<<"if(r[15]!="<<lit(next)<<")"<<leave;
-                    if(!present.contains(next))out<<leave;
-                    else if(s+1==sites.size()||sites[s+1].pc!=next)out<<"goto "<<label(next)<<";";
+                    for(auto target:targets){
+                        if(present.contains(target))after<<"if(r[15]=="<<lit(target)<<")goto "<<label(target)<<";";
+                        else if(leaves&&target!=next)after<<"if(r[15]=="<<lit(target)<<")"<<onward(target);
+                    }
+                    if(goes)after<<leave;
+                    else{
+                        if(leaves)after<<"if(r[15]!="<<lit(next)<<")"<<leave;
+                        if(!present.contains(next))after<<onward(next);
+                        else after<<"goto "<<label(next)<<";";
+                    }
                 }
+                code.push_back({out.str(),after.str(),hidden,std::move(targets)});
+            }
+            // Straight-line runs start where a branch or a call lands or the one before ended. While more instructions are left than
+            // a run has, it is executed whole and counted once, which lets the compiler keep registers and drop flags
+            // between its instructions; memory is reached without a call there. Any other entry, and the end of a budget,
+            // takes the exact code of each instruction, which goes back at the next run that fits.
+            const auto stops=[&](size_t s){return sites[s].body.find("end-left")!=std::string::npos;};
+            std::vector<bool> starts(sites.size());
+            for(size_t s=0;s<sites.size();s++){
+                for(auto target:code[s].targets)if(const auto found=present.find(target);found!=present.end())starts[found->second]=true;
+                if(sites[s].leaves||s+1==sites.size()||sites[s+1].pc!=sites[s].next)if(const auto found=present.find(sites[s].next);found!=present.end())starts[found->second]=true;
+                if(!s||sites[s-1].next!=sites[s].pc||stops(s)||stops(s-1)||(sites[s].pc-base<reached.entered.size()&&reached.entered[sites[s].pc-base]))starts[s]=true;
+            }
+            // In a run nothing comes back from a rare case: an access outside the page cache, an unusual floating-point value
+            // or a stop goes over to the exact code of its instruction, which then does all of it. No call is left between
+            // the instructions of most runs, so the compiler keeps guest registers in host registers across them.
+            // Each such turn is a number: its PC and the instructions done by then stand in a table, not in the code.
+            std::vector<std::pair<uint32_t,size_t>> turns;
+            const auto turn=[&](uint32_t pc,size_t done){turns.emplace_back(pc,done);return "turn="+std::to_string(turns.size()-1)+"u;goto turned;";};
+            const auto near=[&](size_t s,size_t done){
+                static const std::string calls[]{"m.read(","m.write(","m.fault(","c.fp_binary(","c.fp_compare(","c.fp_from_int(","c.fp_to_int("};
+                const auto& site=sites[s];std::string body=site.body,work=code[s].work;const std::string moved="r[15]="+lit(site.next)+";";
+                // The lanes of a vector operation, written out.
+                static const std::string loop="{for(unsigned j=0;j<",lane_call="u;j++)c.fp_binary(";
+                if(body.rfind(loop,0)==0&&body.compare(loop.size()+1,lane_call.size(),lane_call)==0&&body.find(';',loop.size()+1+lane_call.size())==body.size()-2&&body.back()=='}'){
+                    std::string lanes;
+                    for(char j='0';j<body[loop.size()];j++){
+                        auto lane=body.substr(loop.size()+lane_call.size()+1-12);lane.pop_back();
+                        for(size_t at=0;(at=lane.find("+j",at))!=std::string::npos;)lane[at+1]=j;
+                        lanes+=lane;
+                    }
+                    work.replace(work.find(body),body.size(),lanes);body=lanes;
+                }
+                // Operations that Cpu::quick_fp_binary never takes.
+                bool rare=false;
+                for(size_t at=0;(at=body.find("c.fp_binary(",at))!=std::string::npos;){
+                    const auto op=std::strtoul(body.c_str()+(at+=12),nullptr,10);
+                    rare|=op==9||op==10||op==15||op==19||op==20;
+                }
+                if(rare)return work;
+                size_t last=std::string::npos;
+                for(const auto& call:calls)if(const size_t at=body.rfind(call);at!=std::string::npos&&(last==std::string::npos||at>last))last=at;
+                if(last==std::string::npos){
+                    for(size_t at=0;(at=work.find("c.add(",at))!=std::string::npos;at+=7)work.insert(at+2,"near_");
+                    return work;
+                }
+                // The exact code starts the instruction again, so what it reads may not have changed by then.
+                bool again=body.find("throw")==std::string::npos;
+                if(body.find("for(")!=std::string::npos)last=body.size();
+                for(size_t at=0;again&&at<last;at++){
+                    if(body.compare(at,2,"c.")==0&&(!at||!std::isalnum(static_cast<unsigned char>(body[at-1])))){
+                        size_t to=at+2;while(std::isalnum(static_cast<unsigned char>(body[to]))||body[to]=='_')to++;
+                        const auto name=body.substr(at+2,to-at-2);
+                        if(name=="v"||name=="r"||name=="reg"||name=="shift"||name=="cond"){
+                            if(name=="shift"){const size_t close=body.find(';',to);again=body.substr(to,close-to).find("true")==std::string::npos&&body.substr(to,close-to).find("flags")==std::string::npos;}
+                        }else again=false;
+                    }
+                    if(body.compare(at,10,"memcpy(&c.")==0)again=false;
+                    if((body.compare(at,2,"r[")==0&&(!at||!std::isalnum(static_cast<unsigned char>(body[at-1]))))||body.compare(at,4,"c.v[")==0){
+                        const size_t close=body.find(']',at),after=close+1;
+                        const bool plain=body[after]=='='&&body[after+1]!='=',combined=body[after+1]=='='&&std::string_view("+-|&^").find(body[after])!=std::string_view::npos;
+                        if(combined)again=false;
+                        if(plain&&body.find(';',at)<last){ // a load into its own base still reads the base first
+                            const auto name=body.substr(at,after-at);
+                            for(size_t use=0;again&&(use=body.find(name,use))!=std::string::npos;use+=name.size())
+                                again=body[use+name.size()]=='='&&body[use+name.size()+1]!='=';
+                        }
+                    }
+                }
+                // A vector operation is one call for each lane; lanes already written are put back.
+                std::vector<std::string> lanes;
+                if(!again&&body.rfind("c.fp_binary(",0)==0){
+                    size_t at=0;
+                    while(body.compare(at,12,"c.fp_binary(")==0){
+                        const size_t first=body.find(',',body.find(',',at)+1)+1;
+                        lanes.push_back("c.v["+body.substr(first,body.find(',',first)-first)+"]");at=body.find(';',at)+1;
+                    }
+                    again=at==body.size();
+                }
+                if(!again)return work;
+                std::string undo;const std::string over=std::string(site.conditional?"c.it=oldit;":"")+turn(site.pc,done);
+                size_t lane=0;
+                // Nothing sees the PC any more, unless the instruction itself or what follows the run does.
+                if(!code[s].hidden&&!site.leaves&&present.contains(site.next)&&body.find("r[15]")==std::string::npos)work.erase(work.find(moved),moved.size());
+                for(const auto& call:calls)for(size_t at=0;(at=work.find(call,at))!=std::string::npos;){
+                    size_t close=at+call.size();for(unsigned depth=1;depth;close++)depth+=work[close]=='('?1:work[close]==')'?-1:0;
+                    const std::string given=work.substr(at+call.size(),close-1-at-call.size());std::string instead;
+                    const std::string rest=undo+over+","+lit(site.next)+","+given+")";
+                    if(call=="m.read(")instead="PSVN_RUN_READ("+rest;
+                    else if(call=="m.fault(")instead="PSVN_RUN_FAULT("+rest;
+                    else instead="PSVN_RUN("+call.substr(0,1)+","+call.substr(2,call.size()-3)+","+rest;
+                    if(!lanes.empty()){
+                        const auto was="was"+std::to_string(lane);instead="const uint32_t "+was+"="+lanes[lane++]+";"+instead;undo+=lanes[lane-1]+"="+was+";";
+                    }
+                    work.replace(at,close-at,instead);at+=call=="m.read("?14:instead.size();
+                }
+                for(size_t at=0;(at=work.find("c.add(",at))!=std::string::npos;at+=7)work.insert(at+2,"near_");
+                return work;
+            };
+            const std::string leaving="leave:c.instructions=end-left;"+(base&1023?std::string():"if(const uint32_t at=(r[15]&~1u)-"+lit(base)+";at<"+
+                lit(uint32_t(bytes.size()))+"&&m.open(r[15]))PSVN_CONTINUE "+table+"[at/1024u](m,c,end,left);")+"return;";
+            // The length of the run that starts at a site, 0 without one.
+            std::vector<size_t> run(sites.size());
+            out<<"PSVN_BLOCK "<<(split?"void ":"static void ")<<name<<parameters<<"{[[maybe_unused]]auto&r=c.r;[[maybe_unused]]uint32_t turn=0;switch(r[15]){\n";
+            for(size_t s=0;s<sites.size();s++){
+                if(!starts[s])continue;
+                const uint32_t pc=sites[s].pc;out<<"case "<<lit(pc)<<":"<<label(pc)<<":";
+                if(!stops(s)){
+                    size_t last=s;
+                    while(!sites[last].leaves&&last+1<sites.size()&&sites[last+1].pc==sites[last].next&&!starts[last+1]&&!stops(last+1))last++;
+                    run[s]=last-s+1;
+                    out<<"if(left>"<<run[s]<<"){";
+                    for(size_t k=s;k<=last;k++)out<<near(k,k-s);
+                    out<<"left-="<<run[s]<<";"<<code[last].after<<"}";
+                }
+                out<<turn(pc,0)<<"\n";
+            }
+            out<<"default:goto exact;}\n";
+            if(!turns.empty()){
+                out<<"turned:{static constexpr struct{uint32_t pc,done;} from[]={";
+                for(const auto& [pc,done]:turns)out<<"{"<<lit(pc)<<","<<done<<"},";
+                out<<"};left-=from[turn].done;r[15]=from[turn].pc;}\n";
+            }
+            out<<"exact:PSVN_CONTINUE "<<name<<"_exact(m,c,end,left);\ngoto leave;"<<leaving<<"}\n";
+            out<<"PSVN_EXACT "<<(split?"void ":"static void ")<<name<<"_exact"<<parameters<<"{[[maybe_unused]]auto&r=c.r;switch(r[15]){\n";
+            for(size_t s=0;s<sites.size();s++){
+                const uint32_t pc=sites[s].pc,next=sites[s].next;
+                // An entry carries out its own instruction here in any case, so the two never hand it to each other.
+                out<<label(pc)<<":";
+                if(run[s])out<<"if(left>"<<run[s]<<"){r[15]="<<lit(pc)<<";PSVN_CONTINUE "<<name<<"(m,c,end,left);}";
+                out<<"case "<<lit(pc)<<":";
+                const auto& [work,after,hidden,targets]=code[s];
+                out<<work<<"if(!--left){"<<(hidden?"r[15]="+lit(next)+";":"")<<"c.instructions=end;return;}";
+                // The code of the next instruction follows, unless another instruction set lies between.
+                if(const std::string jump="goto "+label(next)+";";s+1<sites.size()&&sites[s+1].pc==next&&after.ends_with(jump))out<<after.substr(0,after.size()-jump.size());
+                else out<<after;
                 out<<"\n";
             }
-            out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}}\n";
+            for(auto stub=evidence.stubs.lower_bound(base+chunk*1024);stub!=evidence.stubs.end()&&*stub<base+(chunk+1)*1024;stub++)
+                out<<"case "<<lit(*stub)<<":case "<<lit(*stub|1)<<":c.instructions=end-left;return;\n";
+            out<<"default:m.fault(r[15],0,\"AOT_MISS: unprepared entry/mode\");}\ngoto leave;"<<leaving<<"}\n";
         }
         if(part_out.is_open()){part_out.close();if(!part_out)throw std::runtime_error("AOT part write failed");}
         auto& out=main_out;
@@ -1865,9 +2068,8 @@ int main(int argc,char** argv) {
         out<<"const uint32_t first=inside?"<<lit(base)<<"+block*1024u:pc,last=inside?first+1023u:pc;";
         out<<"const uint64_t stop=m.enter(c,first,last,end);if(!stop)return;if(!inside)";
         out<<(argc>=5?"return;":"m.fault(c.r[15],0,\"AOT_MISS: outside prepared code\");");
-        out<<"switch(block){";
-        for(unsigned k=0;k*1024<bytes.size();k++)out<<"case "<<k<<":"<<symbol<<"_part"<<k<<"(m,c,stop);break;";
-        out<<"}}}\n";
+        out<<"const uint64_t before=c.instructions;"<<table<<"[block](m,c,stop,stop-before);";
+        out<<"if(c.instructions==before)m.fault(c.r[15],0,\"translated stub without its import\");}}\n";
         if(!out)throw std::runtime_error("AOT output write failed");
         std::cout<<"native sites="<<translated<<" explicit unsupported sites="<<traps<<"\n";
         return 0;

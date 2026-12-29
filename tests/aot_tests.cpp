@@ -1,13 +1,18 @@
 #include <psvn/runtime.hpp>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <iostream>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
+#include <sstream>
 using namespace psvn;
 void native_code(Machine&,Cpu&,unsigned);
 void reachable_code(Machine&,Cpu&,unsigned);
 void split_code(Machine&,Cpu&,unsigned);
+void stub_code(Machine&,Cpu&,unsigned);
 int main(){try{
     Machine m;m.map(0x3000,4096,6);m.threads.emplace(1,Thread{});
     auto&c=m.threads.at(1).cpu;c.r[15]=0x1001;c.r[13]=0x4000;c.r[7]=0x3100;
@@ -68,6 +73,42 @@ int main(){try{
         if(!stopped)throw Fault("native store reached an unmapped page");
         block(101);store(5);
         if(g.read(0x90000004,4)!=5||g.read(0x90000008,4)!=~5u)throw Fault("native store used the page of a freed mapping");
+    }
+    {
+        // From every address of the fixture and from random states, one long slice ends exactly like single instructions,
+        // whatever its accesses meet: cached and new pages, unaligned addresses, protected and unmapped memory.
+        std::minstd_rand random(20261228);std::ostringstream reports;const auto console=std::cerr.rdbuf(reports.rdbuf());
+        const auto word=[&]{return uint32_t(random())<<16^uint32_t(random());};
+        unsigned compared=0,ran=0;std::string wrong;std::array<Machine,2> machines;
+        for(auto& g:machines){g.map(0x3000,4096,6);g.map(0x4000,4096,6);g.map(0x5000,4096,4);g.threads.emplace(1,Thread{});}
+        for(uint32_t pc=0x1000;pc<0x1000+std::filesystem::file_size("contract.bin")&&wrong.empty();pc+=2)for(uint32_t thumb:{1u,0u}){
+            if(!thumb&&pc&3)continue;
+            for(unsigned round=0;round<3&&wrong.empty();round++){
+                Cpu start;start.r[15]=pc|thumb;start.cpsr=word()&0xf80f0000u;start.fpscr=round&1?0x10u:round&2?0x03000010u:0u;
+                for(auto& r:start.r)if(&r!=&start.r[15])r=word()&7?0x3000+(word()&(round<2?0x2ffcu:0x2fffu)):word();
+                for(auto& v:start.v)v=word()&1?std::bit_cast<uint32_t>(float(int32_t(word())>>(word()&31))/64):word()&3?word():0u;
+                const unsigned length=2+word()%14;std::array<std::string,2> stops;
+                std::array<uint32_t,0x800> content;for(auto& value:content)value=word();
+                for(unsigned k=0;k<2;k++){
+                    auto& g=machines[k];for(unsigned page=0;page<2;page++)std::memcpy(g.memory[page].data.data(),content.data()+0x400*page,4096);
+                    for(const bool write:{false,true})g.pages.forget(0x3000,0x3000,write);
+                    g.exclusive_threads.clear();g.exclusive_outstanding=false;g.watch_writes(false);auto& cpu=g.threads.at(1).cpu;cpu=start;
+                    if(round&1)g.read(0x3000,4),g.write(0x4000,g.read(0x4000,4),4);
+                    try{for(unsigned n=0;n<length;n+=k?1:length)native_code(g,cpu,k?1:length);}catch(const std::exception& e){stops[k]=e.what();}
+                }
+                const auto &a=machines[0].threads.at(1).cpu,&b=machines[1].threads.at(1).cpu;compared++;ran+=stops[0].empty();
+                bool same=stops[0].empty()==stops[1].empty()&&a.r==b.r&&a.cpsr==b.cpsr&&a.it==b.it&&a.fpscr==b.fpscr&&a.v==b.v&&(!stops[0].empty()||a.instructions==b.instructions);
+                for(unsigned region=0;region<2;region++)same&=machines[0].memory[region].data==machines[1].memory[region].data;
+                if(!same){
+                    std::ostringstream text;text<<"native slicing differs from "<<std::hex<<start.r[15]<<" after "<<std::dec<<length<<" round "<<round<<": "<<stops[0]<<" / "<<stops[1]<<std::hex;
+                    for(unsigned i=0;i<16;i++)if(a.r[i]!=b.r[i])text<<" r"<<std::dec<<i<<std::hex<<"="<<a.r[i]<<"/"<<b.r[i];
+                    for(unsigned i=0;i<64;i++)if(a.v[i]!=b.v[i])text<<" v"<<std::dec<<i<<std::hex<<"="<<a.v[i]<<"/"<<b.v[i]<<" from "<<start.v[i];
+                    text<<" cpsr "<<a.cpsr<<"/"<<b.cpsr<<" fpscr "<<a.fpscr<<"/"<<b.fpscr<<" it "<<unsigned(a.it)<<"/"<<unsigned(b.it);wrong=text.str();
+                }
+            }
+        }
+        std::cerr.rdbuf(console);if(!wrong.empty())throw Fault(wrong);
+        if(ran<500)throw Fault("too few random slices ran to their end: "+std::to_string(ran)+" of "+std::to_string(compared));
     }
     std::ifstream binary("contract.bin",std::ios::binary);if(!binary)throw Fault("contract input missing");
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(binary)),std::istreambuf_iterator<char>());
@@ -937,6 +978,29 @@ int main(){try{
             const std::array<float,8> pairs{1.5f,-2.f,-0.5f,-3.f,8.f,4.f,-7.f,0.25f};std::memcpy(c.v.data(),pairs.data(),32);
             step("VPMAX.F32",15,32,64,[&](K k){return std::bit_cast<uint32_t>(k?1.5f:-0.5f);});
             step("VPMIN.F32",2,32,64,[&](K k){return std::bit_cast<uint32_t>(k?-7.f:4.f);});
+            c.r[15]=arm?0x1d9cu:0x1d41u;for(auto& x:c.v)x^=random();before=c.v;
+            step("VSHLL.U8 #4",2,16,128,[&](K k){return U(0,8,k)<<4;});
+            step("VSHLL.S8 #7",4,16,128,[&](K k){return I(5,8,k)*128;});
+            step("VSHLL.S16 #15",16,32,128,[&](K k){return I(16,16,k)*0x8000;});
+            step("VSHLL.S32 #31",18,64,128,[&](K k){return I(3,32,k)*0x80000000ll;});
+            step("VMOVL.S8",20,16,128,[&](K k){return I(4,8,k);});
+            step("VMOVL.U32",22,64,128,[&](K k){return U(23,32,k);});
+            step("VSHLL.I8 #8",24,16,128,[&](K k){return U(2,8,k)<<8;});
+            step("VSHLL.I16 #16",2,32,128,[&](K k){return U(3,16,k)<<16;});
+            step("VSHLL.I32 #32",4,64,128,[&](K k){return U(0,32,k)<<32;});
+            step("VPADDL.S16",0,32,64,[&](K k){return I(0,16,2*k)+I(0,16,2*k+1);});
+            step("VPADDL.S8",16,16,128,[&](K k){return I(18,8,2*k)+I(18,8,2*k+1);});
+            step("VPADDL.U32",18,64,128,[&](K k){return U(16,32,2*k)+U(16,32,2*k+1);});
+            step("VPADAL.S32",5,64,64,[&](K k){return U(5,64,k)+uint64_t(I(6,32,2*k)+I(6,32,2*k+1));});
+            step("VPADAL.U8",20,16,128,[&](K k){return U(20,16,k)+U(22,8,2*k)+U(22,8,2*k+1);});
+            step("VMLS.I16 scalar",24,16,128,[&](K k){return U(24,16,k)-U(22,16,k)*U(4,16,0);});
+            step("VMLA.I16 scalar",7,16,64,[&](K k){return U(7,16,k)+U(6,16,k)*U(7,16,3);});
+            step("VMUL.I32 scalar",26,32,128,[&](K k){return U(24,32,k)*U(14,32,1);});
+            step("VMLA.I32 scalar",30,32,64,[&](K k){return U(30,32,k)+U(31,32,k)*U(15,32,0);});
+            step("VMLAL.S16 scalar",8,32,128,[&](K k){return I(8,32,k)+I(9,16,k)*I(3,16,2);});
+            step("VMLSL.U32 scalar",10,64,128,[&](K k){return U(10,64,k)-U(10,32,k)*U(11,32,1);});
+            step("VMULL.U16 scalar",12,32,128,[&](K k){return U(1,16,k)*U(1,16,1);});
+            step("VMULL.S32 scalar",14,64,128,[&](K k){return I(15,32,k)*I(14,32,0);});
         }
     }
     Cpu short_pair;short_pair.r[15]=0x12ed;short_pair.r[0]=0x3fe1;stopped=false;
@@ -948,5 +1012,25 @@ int main(){try{
     if(partitioned.r[1]!=11||partitioned.r[15]!=0x5001||partitioned.r[5]!=0x12345678)throw Fault("split native module changed execution state");
     partitioned.r[15]=0x41001;split_code(split,partitioned,1);
     if(partitioned.r[0]!=42)throw Fault("split native module lost its final translation unit");
+    // While a dispatch lends the stub pages, blocks continue in each other, up to the budget and never past a stub.
+    const auto onward=[](Machine& g,unsigned budget){
+        g.map(0x3000,4096,6);g.lend_stubs();
+        Cpu cpu;cpu.r[15]=0x1001;cpu.r[14]=0x41001;split_code(g,cpu,budget);return cpu;
+    };
+    Machine linked;const auto far_end=onward(linked,3);
+    if(far_end.r[1]!=11||far_end.r[0]!=42||far_end.instructions!=3)throw Fault("native blocks did not continue in each other");
+    Machine brief;const auto cut=onward(brief,2);
+    if(cut.r[1]!=11||cut.r[0]||cut.r[15]!=0x41001||cut.instructions!=2)throw Fault("a native block continued past its budget");
+    Machine stubbed;stubbed.imports.emplace(0x41000,Import{0x41000,1,2,"unprepared contract service"});stopped=false;
+    try{onward(stubbed,3);}catch(const Fault&){stopped=true;}
+    if(!stopped)throw Fault("a native block continued past an import stub");
+    // A module that knows its stubs comes back at them, whether its blocks were entered by the dispatcher or by each other.
+    for(const bool imported:{true,false}){
+        Machine known;known.map(0x3000,4096,6);Cpu cpu;cpu.r[15]=0x1001;cpu.r[14]=0x41001;std::string why;
+        if(imported)known.imports.emplace(0x41000,Import{0x41000,1,2,"unprepared contract service",true});
+        known.lend_stubs();if(!known.open(0x41000))throw Fault("a known stub closed its page");
+        try{stub_code(known,cpu,3);}catch(const Fault& e){why=e.what();}
+        if(why.empty()||(why.find("translated stub")!=std::string::npos)==imported||cpu.r[1]!=11||cpu.r[0])throw Fault("a known stub was not offered to the services");
+    }
     std::cout<<"Generated native ARM/Thumb/NEON contracts passed\n";
 }catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

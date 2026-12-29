@@ -15,6 +15,15 @@
 #include <psvn/runtime.hpp>
 
 namespace psvn {
+// Whole pictures and shader programs are compared often, and some C libraries compare byte by byte.
+inline bool same_bytes(const uint8_t* a,const uint8_t* b,size_t size){
+    for(;size>=256;a+=256,b+=256,size-=256){
+        std::array<uint64_t,32> x,y;std::memcpy(x.data(),a,256);std::memcpy(y.data(),b,256);
+        uint64_t differs=0;for(size_t i=0;i<32;i++)differs|=x[i]^y[i];
+        if(differs)return false;
+    }
+    return !std::memcmp(a,b,size);
+}
 class GpuRenderer;struct GpuPeek;
 class ProcessMemoryScope;
 struct KernelObjects {
@@ -24,7 +33,10 @@ struct KernelObjects {
     std::optional<NativeBatch> native_batch;
     // The application thread that Machine::dispatch checked and is running.
     struct RunningChild {const Cpu* cpu=nullptr;int thread=0,process=0;} running_child;
-    uint64_t waits_checked=0; // time of the last look at the wait deadlines
+    uint64_t waits_checked=0;  // time of the last look at the sound blocks
+    bool direct_return=false;  // the last service was a direct one and its caller goes on (Machine::dispatch)
+    // Every thread's state and wake time, in order of UID; see Indexed.
+    struct ThreadIndex {uint64_t census=~uint64_t(0);std::vector<Thread::State> states;std::vector<uint64_t> wakes;std::vector<Thread*> threads;} thread_index;
     std::vector<int> delayed; // threads that have not run since they asked for a plain delay
     struct SystemModule {uint32_t flags=0;std::vector<std::size_t> modules;uint32_t references=0;};
     struct ModulePath {std::string path;bool demand=false;};
@@ -35,6 +47,7 @@ struct KernelObjects {
     struct LwWaiter {
         uint32_t cond_uid,mutex_work,count;uint64_t sequence;
         uint32_t timeout_address=0,remaining=0;uint64_t deadline=0;bool expired=false;
+        bool woken=false; // by its condition; takes the mutex when it runs
     };
     struct AddressSpace {
         std::vector<Region> memory;
@@ -58,7 +71,7 @@ struct KernelObjects {
         decltype(Machine::imports) imports;
         decltype(Machine::bindings) bindings;
         decltype(Machine::native) native;
-        decltype(Machine::service_pages) service_pages;
+        decltype(Machine::service_pages) service_pages,service_blocks,stepped_pages,stepped_blocks;
         size_t service_pages_keys=size_t(-1);
         decltype(Machine::service_sites) service_sites;
         decltype(Machine::libkernel_addresses) libkernel_addresses{};
@@ -108,6 +121,8 @@ struct KernelObjects {
         // SceCtrl 3.74 process record +0x2c and, for a change that waits until every button is up, +0x28 and +0x2d.
         uint32_t extended_sampling_mode=0; // Ctrl record +12
         bool owned_input=false; // Ctrl record +24: the process has received the controls before
+        // The vblank of the first sample that sceCtrlReadBuffer did not return to this process; 0 before the first read.
+        uint64_t controls_read=0;
         bool button_intercept=false;std::optional<bool> pending_button_intercept{};
         // SceAvcodec 3.74 per-process ATRAC9 decoders (PLS +0x180): one slot per channel that sceAudiodecInitLibrary asked for.
         struct At9Decoder {
@@ -123,6 +138,7 @@ struct KernelObjects {
             uint32_t channels=0,context=0;
         };
         std::array<AacDecoder,8> aac_decoders{};
+        std::shared_ptr<void> ngs; // audio systems of ngs.cpp
         // SceCodecEngineWrapper 3.74: blocks that the process handed over to the codecs, by identifier, and what is
         // allocated in each (address and size).
         struct CodecMemory {
@@ -169,7 +185,7 @@ struct KernelObjects {
         int main_thread=0; // ProcessMgr 3.74 +0x6c
         std::vector<size_t> preload_order;
         uint32_t dialog_lease_limit=0,dialog_leased=0; // ProcessMgr +0x464/+0x468
-        std::map<int,uint32_t> dialog_blocks,contiguous_blocks;
+        std::map<int,uint32_t> dialog_blocks,contiguous_blocks,block_types;
         std::set<int> ordinary_threads; // ThreadMgr user stacks and TLS in ordinary process memory
         std::set<int> dialog_threads; // ThreadMgr user stacks and TLS in partition 0x10064
         AddressSpace address_space{};
@@ -238,6 +254,7 @@ struct KernelObjects {
     std::map<std::string,RegistryAttributes> registry_attributes;
     std::map<uint32_t,std::string> registry_parameters;
     std::map<int,int> thread_process{{1,1}};
+    std::array<int,4> core_threads{}; // the threads that hold the virtual cores (select_thread)
     // IoFileMgr's thread-local I/O priority; independent of the CPU scheduler priority.
     std::map<int,uint32_t> io_thread_priorities;
     // With callbacks the call is entered again when it wakes; target 0 then means that the thread has ended.
@@ -371,11 +388,14 @@ struct KernelObjects {
         uint32_t application_class=1,option_30=0,option_34=1,status=0; // status: guest block of launch option +0x28
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
         int activation_caller=0,preload_thread=0;size_t preload_module=0;
-        std::optional<size_t> reserved{};}; // the entry of a launch by name, reserved before
+        std::optional<size_t> reserved{}; // the entry of a launch by name, reserved before
+        bool replacement=false;std::string arguments{};}; // LoadExec: the entry had a program; entry +0x144
     std::optional<PathLaunch> path_launch;
     // ProcessMgr 3.74 ends a process in its own worker. The scheduler does it once no native batch
     // holds the image; `caller` waits there when another process asked.
-    struct ProcessEnd {int pid,caller=0;};
+    // LoadExec names the program (entry +12) and packed arguments that follow in the same entry.
+    struct NextProgram {std::string path,arguments;};
+    struct ProcessEnd {int pid,caller=0;std::optional<NextProgram> next{};};
     std::optional<ProcessEnd> process_end;
     // ProcessMgr 3.74 0x81002870 queues suspend (4) and resume (8) commands; its worker runs them in order.
     // `started` is when the drivers were last told about the front one.
@@ -570,6 +590,7 @@ struct KernelObjects {
     // come from one counter from 1 and are never reused. dst and src are stored normalised ("dev:" -> "dev:/").
     struct FiosOverlay {uint32_t id;uint8_t type,order;int pid;std::string dst,src;};
     std::vector<FiosOverlay> fios_overlays;
+    std::set<int> overlays_disabled; // threads whose paths pass only through orders from 0x80 (FIOS 0x81002974)
     uint32_t fios_next_overlay=1;
     // D39 redirect drives: mode 0x15 on ur0 and read-only mode 0x14 on vs0.
     struct PfsDrive {std::string source;uint32_t mode;std::vector<uint64_t> approved;};
@@ -740,7 +761,9 @@ struct KernelObjects {
 // rings up to the vblank before now; a process also receives the empty frames that precede its start.
 void sample_touch_panels(KernelObjects&,uint64_t now);
 // SceAvcodec audio decoder calls (src/audiodec.cpp); false for a call that is not implemented.
+void resume_light_wait(Machine&,Thread&); // before a thread that a light condition woke runs
 bool audiodec_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);
+bool ngs_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);
 // SceAvcodec H.264 decoder and SceCodecEngineWrapper calls (src/videodec.cpp); false for a call that is not implemented.
 bool videodec_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);
 // Whether the range lies in one allocation of a block that the process handed over to the codecs.

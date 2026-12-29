@@ -1,13 +1,16 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <unordered_map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,7 +24,27 @@ struct Fault : std::runtime_error { using std::runtime_error::runtime_error; };
 struct GpuPages;
 // `gpu` exists once the GPU renderer (D49) drew into or read from the region.
 struct Region {uint32_t base,size,flags;std::vector<uint8_t> data;std::shared_ptr<GpuPages> gpu{};};
-struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant} state=ready;uint64_t wake=0;
+// A value that also keeps a copy in the scheduler's index, where walking every thread costs little. Copying the thread
+// leaves the index with the original.
+template<class T> class Indexed {
+    T value;T* copy=nullptr;
+public:
+    Indexed(T from):value(from){}
+    Indexed(const Indexed& other):value(other.value){}
+    Indexed& operator=(const Indexed& other){return *this=other.value;}
+    Indexed& operator=(T from){value=from;if(copy)*copy=from;return *this;}
+    operator T() const {return value;}
+    void index(T* to){copy=to;*to=value;}
+};
+// Counts the threads made and destroyed, which is when the index has to be built again.
+struct ThreadCensus {
+    static inline uint64_t changes=0;
+    ThreadCensus(){changes++;}
+    ThreadCensus(const ThreadCensus&){changes++;}
+    ThreadCensus& operator=(const ThreadCensus&)=default;
+    ~ThreadCensus(){changes++;}
+};
+struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant};Indexed<State> state=ready;Indexed<uint64_t> wake=0;
     uint32_t stack_base=0,stack_size=0;int exit_status=0;
     // D42: virtual user cores this thread may run on (bit n = core n) and the
     // scheduler dispatch that last ran it.
@@ -35,9 +58,11 @@ struct Thread {int id,priority;Cpu cpu;enum State {ready,waiting,exited,dormant}
     std::optional<Creation> creation{};
     // Accounting of real dispatches: host time run, budgets that ended while still ready, waits entered,
     // the virtual core in use and how often it changed.
-    std::chrono::nanoseconds run_time{};uint32_t preemptions=0,releases=0,core_changes=0;int core=-1;};
+    std::chrono::nanoseconds run_time{};uint32_t preemptions=0,releases=0,core_changes=0;int core=-1;
+    ThreadCensus census{};};
 struct Import {
     uint32_t address,library,nid;std::string name;
+    bool translated=false;                  // the translated code of its module comes back at this stub by itself
     int8_t child_service=-1;                // whether an application process may call it, once asked
     uint64_t calls=0,host_microseconds=0;   // diagnostics only; the time is an estimate (see service_call)
 };
@@ -76,7 +101,37 @@ struct Module {std::string identity;uint32_t entry;std::vector<Import> imports;
     };
     std::optional<Info> info;
     bool initialized()const{return state==ModuleState::started;}};
+// The page tables of NativeMachine for one address space. The host commits the memory of a table as its pages are used.
+class PageTables {
+    struct Free {void operator()(uintptr_t* table) const {std::free(table);}};
+    std::array<std::unique_ptr<uintptr_t[],Free>,2> tables{};
+public:
+    PageTables()=default;
+    PageTables(PageTables&&)=default;
+    PageTables& operator=(PageTables&&)=default;
+    // A copy of an address space starts empty: the pages belong to the original's mappings.
+    PageTables(const PageTables&){}
+    PageTables& operator=(const PageTables&){tables={};return *this;}
+    void swap(PageTables& other) noexcept {tables.swap(other.tables);}
+    const uintptr_t* table(bool write) const {return tables[write]?tables[write].get():NativeMachine::no_pages;}
+    uintptr_t at(uint32_t address,bool write) const {return table(write)[address>>12];}
+    void add(uint32_t address,bool write,uintptr_t host){
+        auto& table=tables[write];
+        if(!table){table.reset(static_cast<uintptr_t*>(std::calloc(NativeMachine::page_count,sizeof(uintptr_t))));if(!table)throw std::bad_alloc();}
+        table[address>>12]=host;
+    }
+    // Every page that holds one of these bytes.
+    void forget(uint32_t address,uint64_t size,bool write){
+        if(size&&tables[write])std::fill(tables[write].get()+(address>>12),tables[write].get()+std::min<uint64_t>((address+size+4095)>>12,NativeMachine::page_count),uintptr_t(0));
+    }
+};
 struct Machine : NativeMachine {
+    PageTables pages;
+    // Set while any thread may hold an exclusive monitor that a store must clear.
+    bool watched_writes=false;
+    void watch_writes(bool watched){watched_writes=watched;aim_pages();}
+    // After any change of `pages` as a whole or of `watched_writes`.
+    void aim_pages() noexcept {readable=pages.table(false);writable=watched_writes?no_pages:pages.table(true);}
     Gxm gxm;
     std::vector<Region> memory;
     // Indices of recently hit regions. Mappings never overlap, so a cached index is valid whenever its region still
@@ -148,10 +203,15 @@ struct Machine : NativeMachine {
     bool services_process_devices(Cpu& c,ServiceCall& call);
     // Pages (4 KiB) that hold an import or binding stub. imports and bindings only grow, so the filter is rebuilt
     // whenever their combined size changes; a clear bit proves the address is neither, a set bit takes the full lookup.
-    std::vector<uint64_t> service_pages;size_t service_pages_keys=size_t(-1);
+    // The blocks (1 KiB) tell the same more finely. The stepped ones hold a stub that the translation did not know.
+    std::vector<uint64_t> service_pages,service_blocks,stepped_pages,stepped_blocks;size_t service_pages_keys=size_t(-1);
     bool service_page(uint32_t address);
+    bool service_block(uint32_t address);
+    bool stepped_block(uint32_t address);
+    // Lets translated code continue from block to block; only while no import or binding can be added.
+    void lend_stubs(bool lend=true);
     // Direct-mapped cache of the stubs in both maps, whose nodes never move; emptied with the filter.
-    struct ServiceSite {uint32_t address=~0u;const uint32_t* bound=nullptr;Import* import=nullptr;};
+    struct ServiceSite {uint32_t address=~0u;const uint32_t* bound=nullptr;Import* import=nullptr;int8_t group=-1;uint32_t(*direct)(Machine&,Cpu&,const Import&)=nullptr;}; // `group` handled its last call
     std::vector<ServiceSite> service_sites;
     // Modules that lately owned a dispatched PC; each use checks the module again.
     std::array<size_t,4> recent_modules{};

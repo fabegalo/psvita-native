@@ -11,6 +11,8 @@ namespace psvn::host {
 void library_folder(const std::filesystem::path& folder);
 // Whether a path is a link or another kind of reparse point: an installation may not hold any.
 bool linked(const std::filesystem::path& path);
+// Blocks this thread for about that long, at most a scheduling step longer.
+void rest(unsigned microseconds);
 
 struct PointerEvent {
     enum class Kind {press,move,release} kind;

@@ -1,4 +1,5 @@
 #include <psvn/runtime.hpp>
+#include "gxm_gpu.hpp"
 #include "kernel_objects.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -80,8 +81,11 @@ TextureFormat texture_format(uint32_t format) {
 }
 }
 bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
-    return std::any_of(mappings.begin(),mappings.end(),[&](auto& item){auto [base,mapping]=item;
-        return mapping.kind==MemoryKind::data&&address>=base&&uint64_t(address)+size<=uint64_t(base)+mapping.size&&(mapping.attributes&attributes)==attributes;});
+    const auto holds=[&](const auto& item){const auto& [base,mapping]=item;
+        return mapping.kind==MemoryKind::data&&address>=base&&uint64_t(address)+size<=uint64_t(base)+mapping.size&&(mapping.attributes&attributes)==attributes;};
+    // Nearly always the mapping that starts last before the address.
+    const auto next=mappings.upper_bound(address);
+    return (next!=mappings.begin()&&holds(*std::prev(next)))||std::any_of(mappings.begin(),mappings.end(),holds);
 }
 std::string Gxm::pinned_by(uint32_t address,uint32_t size) const {
     Range block{address,size};
@@ -94,13 +98,128 @@ std::string Gxm::pinned_by(uint32_t address,uint32_t size) const {
     for(const auto& [base,target]:render_targets)if(overlaps(block,{base,target.driver_size}))return describe("render target",base,target.driver_size);
     return {};
 }
+// The small services a game calls thousands of times per frame. Each has a function of its own, which its stub keeps
+// (Machine::service_call), so the call is not looked up by name again.
+namespace {
+// One field of a word at a context offset; a change marks +0x1c0. No validation; r0 is returned unchanged.
+bool replace(Machine& m,Cpu& c,uint32_t at,uint32_t mask,uint32_t input,uint32_t dirty){
+    const uint32_t old=m.read(c.r[0]+at,4),value=(old&~mask)|input;
+    if(value!=old){m.write(c.r[0]+at,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|dirty,4);}
+    return value!=old;
+}
+// libgxm 3.74 0x8100a5a4-0x8100a810: each front (+0x1c4) or back (+0x1d0)
+// setter replaces one field and, on change, marks +0x1c0 bit 1 or 8; depth
+// functions also set +4 bit 0x800. Stencil ref ORs r1 unmasked into the
+// cleared low byte; point/line width stores (width-1)<<28.
+template<bool back,uint32_t mask,bool depth=false>
+uint32_t side_field(Machine& m,Cpu& c,const Import&){
+    const uint32_t input=mask==0xff?c.r[1]:mask==0xf0000000u?(c.r[1]-1)<<28:c.r[1]&mask;
+    if(replace(m,c,back?0x1d0:0x1c4,mask,input,back?8:1)&&depth)m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
+    return c.r[0];
+}
+template<bool back> uint32_t visibility_index(Machine& m,Cpu& c,const Import&){ // 0x8100ac10/0x8100ac60
+    constexpr uint32_t base=back?0x1d0:0x1c4,dirty=back?8:1;
+    replace(m,c,base,0x3000,c.r[1]&0x3000,dirty);replace(m,c,base+4,0xfff,c.r[1]&0xfff,2*dirty);return c.r[0];
+}
+template<bool back> uint32_t depth_bias(Machine& m,Cpu& c,const Import&){ // 0x8100a94c/0x8100a988: five-bit factor and units
+    replace(m,c,(back?0x1d0:0x1c4)+4,0x3ff0000,(c.r[1]&31)<<21|(c.r[2]&31)<<16,back?16:2);return c.r[0];
+}
+template<bool back> uint32_t stencil_func(Machine& m,Cpu& c,const Import&){ // 0x8100a814/0x8100a8b0
+    constexpr uint32_t base=back?0x1d0:0x1c4,dirty=back?8:1;
+    m.ptr(c.r[13],12);
+    const uint32_t word=(c.r[1]&0xe000000)|(c.r[2]&7)<<22|(c.r[3]&7)<<19|(m.read(c.r[13],4)&7)<<16|m.read(c.r[13]+4,1)<<8|m.read(c.r[13]+8,1);
+    if(replace(m,c,base+8,~0u,word,4*dirty))m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
+    replace(m,c,base,0x100,word>>16==0xe00?0:0x100,dirty);return c.r[0];
+}
+// libgxm 3.74 0x8100ab98/0x8100abc0/0x8100aadc/0x8100abe8: the cull bits (3), the viewport-disable
+// bit (0x10000), or the W clamp or W buffer bit of +0x214; a change marks +0x1c0 bit 0x1000.
+template<uint32_t mask> uint32_t mode_field(Machine& m,Cpu& c,const Import&){replace(m,c,0x214,mask,c.r[1]&mask,0x1000);return c.r[0];}
+// libgxm 3.74 0x8101f9e0/0x8100c230: word 0 of a patched program is its GXP.
+uint32_t program_of(Machine& m,Cpu& c,const Import&){return m.read(c.r[0],4);}
+uint32_t vertex_stream(Machine& m,Cpu& c,const Import& im){
+    if(!c.r[0]||!c.r[2])return 0x805b0004;
+    if(c.r[1]>=16)return 0x805b0003;
+    if(!m.gxm.contexts.contains(c.r[0]))m.fault(c.r[15],im.nid,"GXM vertex stream has no live immediate context");
+    m.write(c.r[0]+0x280+c.r[1]*4,c.r[2],4);
+    return 0;
+}
+// SceGxm 3.74 0x8101a210..0x8101a5d4. Only Safe preserves the stride
+// when clamping a linear-strided descriptor.
+template<unsigned shift,bool safe> uint32_t address_mode(Machine& m,Cpu& c,const Import&){
+    const uint32_t texture=c.r[0],mode=c.r[1];
+    if(!texture)return 0x805b0004;
+    const uint32_t layout=m.read(texture+4,4),type=layout>>29;
+    if(type==6||(!safe&&(type==2||type==7))){
+        if(mode!=2)return 0x805b0009;
+        if(safe)return 0;
+    }else if(mode>=4&&mode<=7){
+        // Format flags 1..4 in the 3.74 format table exclude extended address modes.
+        const unsigned format=((layout>>24)&31)|((m.read(texture,4)>>26)&32);
+        if((type!=0&&type!=5)||(format>=32&&format<=43)||(format>=48&&format<=50)||format==52||format==53)
+            return 0x805b0009;
+    }else if(mode==1&&type!=0)return 0x805b0009;
+    m.write(texture,(m.read(texture,4)&~(7u<<shift))|((mode&7)<<shift),4);
+    return 0;
+}
+// SceGxm 3.74 0x8101a0fc..0x8101a20c and 0x8101a84c..0x8101a8e4.
+// Linear-strided descriptors use the min/mip and LOD fields for the stride.
+template<uint32_t mask,uint32_t shift,uint32_t largest=~0u> uint32_t filter(Machine& m,Cpu& c,const Import&){
+    const uint32_t texture=c.r[0],value=c.r[1];
+    if(!texture)return 0x805b0004;
+    if(mask!=0x3000&&(m.read(texture+4,4)&0xe0000000)==0xc0000000)return 0x805b0009;
+    if(value>largest)return 0x805b0003;
+    m.write(texture,(m.read(texture,4)&~mask)|((value<<shift)&mask),4);
+    return 0;
+}
+struct Direct {std::string_view name;uint32_t(*service)(Machine&,Cpu&,const Import&);};
+constexpr Direct direct_services[]={
+    {"sceGxmSetFrontDepthFunc",side_field<false,0x1c00000,true>},{"sceGxmSetBackDepthFunc",side_field<true,0x1c00000,true>},
+    {"sceGxmSetFrontDepthWriteEnable",side_field<false,0x100000>},{"sceGxmSetBackDepthWriteEnable",side_field<true,0x100000>},
+    {"sceGxmSetFrontLineFillLastPixelEnable",side_field<false,0x80000>},{"sceGxmSetBackLineFillLastPixelEnable",side_field<true,0x80000>},
+    {"sceGxmSetFrontPolygonMode",side_field<false,0x38000>},{"sceGxmSetBackPolygonMode",side_field<true,0x38000>},
+    {"sceGxmSetFrontStencilRef",side_field<false,0xff>},{"sceGxmSetBackStencilRef",side_field<true,0xff>},
+    {"sceGxmSetFrontPointLineWidth",side_field<false,0xf0000000u>},{"sceGxmSetBackPointLineWidth",side_field<true,0xf0000000u>},
+    {"sceGxmSetFrontVisibilityTestEnable",side_field<false,0x4000>},{"sceGxmSetBackVisibilityTestEnable",side_field<true,0x4000>},
+    {"sceGxmSetFrontVisibilityTestOp",side_field<false,0x40000>},{"sceGxmSetBackVisibilityTestOp",side_field<true,0x40000>},
+    // 0x8100a614/0x8100a650 and 0x8100a9c4 also merge the bound program's own state word, which draws check directly.
+    {"sceGxmSetFrontFragmentProgramEnable",side_field<false,0x200000>},{"sceGxmSetBackFragmentProgramEnable",side_field<true,0x200000>},
+    {"sceGxmSetTwoSidedEnable",side_field<false,0x800>},
+    {"sceGxmSetFrontVisibilityTestIndex",visibility_index<false>},{"sceGxmSetBackVisibilityTestIndex",visibility_index<true>},
+    {"sceGxmSetFrontDepthBias",depth_bias<false>},{"sceGxmSetBackDepthBias",depth_bias<true>},
+    {"sceGxmSetFrontStencilFunc",stencil_func<false>},{"sceGxmSetBackStencilFunc",stencil_func<true>},
+    {"sceGxmSetCullMode",mode_field<3>},{"sceGxmSetViewportEnable",mode_field<0x10000>},{"sceGxmSetWClampEnable",mode_field<0x8000>},{"sceGxmSetWBufferEnable",mode_field<0x4000>},
+    {"sceGxmVertexProgramGetProgram",program_of},{"sceGxmFragmentProgramGetProgram",program_of},{"sceGxmSetVertexStream",vertex_stream},
+    {"sceGxmTextureSetUAddrMode",address_mode<6,false>},{"sceGxmTextureSetVAddrMode",address_mode<3,false>},
+    {"sceGxmTextureSetUAddrModeSafe",address_mode<6,true>},{"sceGxmTextureSetVAddrModeSafe",address_mode<3,true>},
+    {"sceGxmTextureSetMagFilter",filter<0x3000,12>},{"sceGxmTextureSetMinFilter",filter<0xc00,10>},
+    {"sceGxmTextureSetMipFilter",filter<0x200,0>},{"sceGxmTextureSetLodBias",filter<0x07e00000,21,63>},
+    {"sceGxmSetUniformDataF",gxm_program_service},{"sceGxmShaderPatcherGetProgramFromId",gxm_patcher_service},
+    {"sceGxmShaderPatcherCreateVertexProgram",gxm_patcher_service},{"sceGxmShaderPatcherCreateFragmentProgram",gxm_patcher_service},
+    {"sceGxmSetVertexProgram",gxm_scene_service},{"sceGxmSetFragmentProgram",gxm_scene_service},
+    {"sceGxmSetFragmentTexture",gxm_scene_service},{"sceGxmSetVertexTexture",gxm_scene_service},
+    {"sceGxmReserveVertexDefaultUniformBuffer",gxm_scene_service},{"sceGxmReserveFragmentDefaultUniformBuffer",gxm_scene_service},
+    {"sceGxmDraw",gxm_scene_service},{"sceGxmDrawInstanced",gxm_scene_service},{"sceGxmDrawPrecomputed",gxm_scene_service}};
+}
+uint32_t(*gxm_direct_service(std::string_view name))(Machine&,Cpu&,const Import&){
+    if(!name.starts_with("sceGxm"))return nullptr;
+    const auto found=std::ranges::find(direct_services,name,&Direct::name);
+    return found==std::end(direct_services)?nullptr:found->service;
+}
 uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
+    if(const auto direct=gxm_direct_service(im.name))return direct(m,c,im);
     const ServiceName name{im.name};
     if(name.starts_with("sceGxmProgram")||name=="sceGxmSetUniformDataF")return gxm_program_service(m,c,im);
     if(name.starts_with("sceGxmShaderPatcher"))return gxm_patcher_service(m,c,im);
-    for(const std::string_view scene:{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmDrawInstanced","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
+    static constexpr std::string_view scenes[]{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmDrawInstanced","sceGxmDrawPrecomputed","sceGxmMidSceneFlush","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
         "sceGxmSetFragmentTexture","sceGxmSetVertexTexture","sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
-        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish","sceGxmSetVertexUniformBuffer","sceGxmNotificationWait"})if(im.name==scene)return gxm_scene_service(m,c,im);
+        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish","sceGxmSetVertexUniformBuffer","sceGxmNotificationWait"};
+    if(std::find(std::begin(scenes),std::end(scenes),im.name)!=std::end(scenes))return gxm_scene_service(m,c,im);
+    if(name=="sceGxmPushUserMarker"||name=="sceGxmPopUserMarker"||name=="sceGxmSetUserMarker"){
+        // libgxm 3.74 0x81005ed4, 0x810060bc and 0x81006218: only inside a scene (+0x3d8; a deferred context has its own
+        // error), and without a capture tool (0x81024728) they record nothing.
+        if(!c.r[0]||(name!="sceGxmPopUserMarker"&&!c.r[1]))return 0x805b0004;
+        return m.read(c.r[0]+0x3d8,1)?0:m.read(c.r[0],4)?0x805b002d:0x805b0006;
+    }
     if(name=="sceGxmPadHeartbeat")return c.r[0]&&c.r[1]?0u:0x805b0004u;
     auto stop=[&](const char* reason)->void{m.fault(c.r[15],im.nid,reason);};
     auto argument=[&](unsigned i){return i<4?c.r[i]:m.read(c.r[13]+(i-4)*4,4);};
@@ -225,6 +344,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         // An idle context may lose its ring mappings before destruction; BeginScene checks them again.
         for(const auto& [base,context]:contexts)for(auto range:context.buffers)
             if(context.target&&overlaps(range,{found->first,found->second.size}))stop("GXM mapping is in use by an active scene");
+        if(const auto& gpu=m.kernel_objects->gpu)gpu->settle();
         mappings.erase(found);
         return 0;
     }
@@ -288,56 +408,50 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         contexts.erase(found);
         return 0;
     }
-    if(name=="sceGxmSetVertexStream") {
-        if(!c.r[0]||!c.r[2])return 0x805b0004;
-        if(c.r[1]>=16)return 0x805b0003;
-        if(!contexts.contains(c.r[0]))stop("GXM vertex stream has no live immediate context");
-        m.write(c.r[0]+0x280+c.r[1]*4,c.r[2],4);
-        return 0;
+    // SceGxm 3.74 0x81012e1c..0x8101316c: a precomputed draw holds its vertex program, a copy of that program's fetch data
+    // in memory of the size at +38, and at +20 the six words that sceGxmDraw would emit (0x8101f738). The fetch data is
+    // for the GPU only; here it holds one address per stream.
+    if(name=="sceGxmGetPrecomputedDrawSize")return m.read(c.r[0]+38,2);
+    if(name.starts_with("sceGxmPrecomputedDraw")){
+        const uint32_t object=c.r[0],memory=object?m.read(object+4,4):0;
+        if(name=="sceGxmPrecomputedDrawInit"){
+            const uint32_t program=c.r[1],data=c.r[2];
+            if(!object||!program||!data)return 0x805b0004;
+            if(data&15)return 0x805b0005;
+            const uint32_t sizes=m.read(program+36,4);
+            m.ptr(object,44,true);m.ptr(data,sizes>>16,true);
+            m.write(object,program,4);m.write(object+4,data,4);m.write(object+8,sizes,4);
+            // 0x81012f38: an unset stream has an address of its own that nothing maps.
+            for(uint32_t i=0;i<m.read(program+100,4);i++)m.write(data+4*i,0x3d000000u+0x100000u*i,4);
+            return 0;
+        }
+        if(name=="sceGxmPrecomputedDrawSetVertexStream"||name=="sceGxmPrecomputedDrawSetAllVertexStreams"){
+            const bool all=name=="sceGxmPrecomputedDrawSetAllVertexStreams";
+            if(!object||!(all?c.r[1]:c.r[2]))return 0x805b0004;
+            if(!all&&c.r[1]>15)return 0x805b0003;
+            const uint32_t count=m.read(m.read(object,4)+100,4);
+            if(all)for(uint32_t i=0;i<count;i++)m.write(memory+4*i,m.read(c.r[1]+4*i,4),4);
+            else if(c.r[1]<count)m.write(memory+4*c.r[1],c.r[2],4);
+            return 0;
+        }
+        const bool instanced=name=="sceGxmPrecomputedDrawSetParamsInstanced";
+        if(instanced||name=="sceGxmPrecomputedDrawSetParams"){
+            if(!object||!c.r[3])return 0x805b0004;
+            const uint32_t program=m.read(object,4),count=argument(4),wrap=instanced?argument(5):0,registers=m.read(program+68,2);
+            const uint32_t words[]={0x81c00000u|c.r[1]|count,c.r[3]|1,c.r[2]|((registers&0xff)-1)<<28,wrap&0x3fffffu,
+                memory>>4|((registers>>8)-1)<<28,m.read(program+72,4)|0x100u|m.read(object+8,2)>>4};
+            for(unsigned i=0;i<6;i++)m.write(object+20+4*i,words[i],4);
+            return 0;
+        }
     }
-    // SceGxm 3.74 0x8101a210..0x8101a5d4. Only Safe preserves the stride
-    // when clamping a linear-strided descriptor.
-    if(name=="sceGxmTextureSetUAddrMode"||name=="sceGxmTextureSetVAddrMode"||
-       name=="sceGxmTextureSetUAddrModeSafe"||name=="sceGxmTextureSetVAddrModeSafe"){
-        const uint32_t texture=c.r[0],mode=c.r[1];
-        if(!texture)return 0x805b0004;
-        const uint32_t layout=m.read(texture+4,4),type=layout>>29;
-        if(type==6||(!name.ends_with("Safe")&&(type==2||type==7))){
-            if(mode!=2)return 0x805b0009;
-            if(name.ends_with("Safe"))return 0;
-        }else if(mode>=4&&mode<=7){
-            // Format flags 1..4 in the 3.74 format table exclude extended address modes.
-            const unsigned format=((layout>>24)&31)|((m.read(texture,4)>>26)&32);
-            if((type!=0&&type!=5)||(format>=32&&format<=43)||(format>=48&&format<=50)||format==52||format==53)
-                return 0x805b0009;
-        }else if(mode==1&&type!=0)return 0x805b0009;
-        const unsigned shift=name.starts_with("sceGxmTextureSetU")?6:3;
-        m.write(texture,(m.read(texture,4)&~(7u<<shift))|((mode&7)<<shift),4);
-        return 0;
+    if(name=="sceGxmSetWClampValue"){ // 0x8100aabc
+        if(m.read(c.r[0]+0x210,4)!=c.v[0]){m.write(c.r[0]+0x210,c.v[0],4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|0x800u,4);}
+        return c.r[0];
     }
     if(name=="sceGxmTextureGetUAddrMode"||name=="sceGxmTextureGetVAddrMode"||
        name=="sceGxmTextureGetUAddrModeSafe"||name=="sceGxmTextureGetVAddrModeSafe"){
         if(name.ends_with("Safe")&&(m.read(c.r[0]+4,4)>>29)==6)return 2;
         return (m.read(c.r[0],4)>>(name.starts_with("sceGxmTextureGetU")?6:3))&7;
-    }
-    // SceGxm 3.74 0x8101a0fc..0x8101a20c and 0x8101a84c..0x8101a8e4.
-    // Linear-strided descriptors use the min/mip and LOD fields for the stride.
-    if(name=="sceGxmTextureSetMagFilter"||name=="sceGxmTextureSetMinFilter"||
-       name=="sceGxmTextureSetMipFilter"||name=="sceGxmTextureSetLodBias"){
-        const uint32_t texture=c.r[0],value=c.r[1];
-        if(!texture)return 0x805b0004;
-        uint32_t mask=0x3000,shift=12;
-        if(name!="sceGxmTextureSetMagFilter"){
-            if((m.read(texture+4,4)&0xe0000000)==0xc0000000)return 0x805b0009;
-            if(name=="sceGxmTextureSetMinFilter"){mask=0xc00;shift=10;}
-            else if(name=="sceGxmTextureSetMipFilter"){mask=0x200;shift=0;}
-            else{
-                if(value>63)return 0x805b0003;
-                mask=0x07e00000;shift=21;
-            }
-        }
-        m.write(texture,(m.read(texture,4)&~mask)|((value<<shift)&mask),4);
-        return 0;
     }
     // SceGxm 3.74 0x8101aec0/0x8101af5c. Word 3 keeps its top six bits and holds the 64-byte palette index.
     // Only P4 and P8 are paletted in the 0x8102200c table. A palette that does not match the format is
@@ -364,6 +478,26 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(name=="sceGxmTextureGetLodBias")return (word>>21)&63;
         return ((word>>17)+1)&15;
     }
+    if(name=="sceGxmTextureGetStride"){ // 0x8101aa3c: bytes, only of a LINEAR_STRIDED texture (see linear_texture)
+        const uint32_t word=m.read(c.r[0],4);
+        return m.read(c.r[0]+4,4)>>29==6?(((word>>1&3)<<13|(word>>17&0x3ff)<<3|(word>>9&7))+1)*4:0;
+    }
+    if(name=="sceGxmTextureSetLodMin"||name=="sceGxmTextureSetMipmapCount"){ // 0x8101a8e8, 0x8101ad5c
+        const uint32_t texture=c.r[0],value=c.r[1];
+        if(!texture)return 0x805b0004;
+        const uint32_t word=m.read(texture+4,4),type=word>>29;
+        if(type==6)return 0x805b0009;
+        if(name=="sceGxmTextureSetLodMin"){
+            if(value>12)return 0x805b0003;
+            m.write(texture+8,(m.read(texture+8,4)&~3u)|value>>2,4);
+            m.write(texture+12,(m.read(texture+12,4)&~0x0c000000u)|(value&3)<<26,4);
+            return 0;
+        }
+        const uint32_t last=value?value-1:0;
+        if(value>13||(type==4&&(((word>>12&0xfff)+1)>>last<32||((word&0xfff)+1)>>last<32)))return 0x805b0003;
+        m.write(texture,(m.read(texture,4)&~0x1e0000u)|((value-1)&15)<<17,4);
+        return 0;
+    }
     if(name=="sceGxmTextureGetType")return m.read(c.r[0]+4,4)&0xe0000000;
     if(name=="sceGxmTextureGetFormat")return (m.read(c.r[0],4)&0x80000000)|
         (m.read(c.r[0]+4,4)&0x1f000000)|(m.read(c.r[0]+14,2)&0x7000);
@@ -373,9 +507,12 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         if(word&0xa0000000)return ((word>>(width?12:0))&4095)+1;
         return 1u<<((word>>(width?16:0))&15);
     }
-    if(name=="sceGxmTextureInitSwizzled"||name=="sceGxmTextureInitTiled"||name=="sceGxmTextureInitCube") {
+    if(name=="sceGxmTextureInitSwizzled"||name=="sceGxmTextureInitTiled"||name=="sceGxmTextureInitCube"||
+       name=="sceGxmTextureInitSwizzledArbitrary"||name=="sceGxmTextureInitCubeArbitrary") {
         // libgxm 3.74 0x81019938, 0x81019c64 and 0x81019dac. SWIZZLED (type 0) and CUBE (type 2) hold log2 of both
-        // sizes; TILED (type 4) holds each size less one like LINEAR.
+        // sizes; TILED (type 4) and the ARBITRARY forms (types 5 and 7, 0x81019a50 and 0x81019ec8) hold each size less
+        // one like LINEAR.
+        const bool arbitrary=name.ends_with("Arbitrary");
         if(!c.r[0])return 0x805b0004;
         const uint32_t format=c.r[2],width=c.r[3];
         const auto info=texture_format(format);
@@ -393,10 +530,11 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             if(width>>last<32||height>>last<32)return 0x805b0003;
             size=0x80000000u|((width-1)<<12)|(height-1);
         }else{
-            if(c.r[1]&(info.alignment-1)||!std::has_single_bit(width)||!std::has_single_bit(height))return 0x805b0005;
-            if(width>4096||height>4096||mips>13)return 0x805b0003;
+            if(c.r[1]&(info.alignment-1)||(!arbitrary&&(!std::has_single_bit(width)||!std::has_single_bit(height))))return 0x805b0005;
+            if(!width||!height||width>4096||height>4096||mips>13)return 0x805b0003;
             if(info.yuv420||info.yuv422)return 0x805b0009;
-            size=(name=="sceGxmTextureInitCube"?0x40000000u:0u)|(uint32_t(std::countr_zero(width))<<16)|uint32_t(std::countr_zero(height));
+            size=arbitrary?(name=="sceGxmTextureInitCubeArbitrary"?0xe0000000u:0xa0000000u)|(width-1)<<12|(height-1):
+                (name=="sceGxmTextureInitCube"?0x40000000u:0u)|(uint32_t(std::countr_zero(width))<<16)|uint32_t(std::countr_zero(height));
         }
         const std::array<uint32_t,4> words={0x03e00090u|(((mips-1)&15)<<17)|(format&0x80000000u),size|(format&0x1f000000u),
             c.r[1]&~3u,0x80000000u|((format&0x7000u)<<16)};
@@ -498,59 +636,6 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         clip(c.r[0]+20,c.r[1],c.r[2]);clip(c.r[0]+24,c.r[3],argument(4));
         return c.r[0]+20;
     }
-    {
-        // libgxm 3.74 0x8100a5a4-0x8100a810: each front (+0x1c4) or back (+0x1d0)
-        // setter replaces one field and, on change, marks +0x1c0 bit 1 or 8; depth
-        // functions also set +4 bit 0x800. Stencil ref ORs r1 unmasked into the
-        // cleared low byte; point/line width stores (width-1)<<28. No validation.
-        struct Field {const char* name;bool back;uint32_t mask;bool depth;};
-        static constexpr Field fields[]={
-            {"sceGxmSetFrontDepthFunc",false,0x1c00000,true},{"sceGxmSetBackDepthFunc",true,0x1c00000,true},
-            {"sceGxmSetFrontDepthWriteEnable",false,0x100000,false},{"sceGxmSetBackDepthWriteEnable",true,0x100000,false},
-            {"sceGxmSetFrontLineFillLastPixelEnable",false,0x80000,false},{"sceGxmSetBackLineFillLastPixelEnable",true,0x80000,false},
-            {"sceGxmSetFrontPolygonMode",false,0x38000,false},{"sceGxmSetBackPolygonMode",true,0x38000,false},
-            {"sceGxmSetFrontStencilRef",false,0xff,false},{"sceGxmSetBackStencilRef",true,0xff,false},
-            {"sceGxmSetFrontPointLineWidth",false,0xf0000000u,false},{"sceGxmSetBackPointLineWidth",true,0xf0000000u,false},
-            {"sceGxmSetFrontVisibilityTestEnable",false,0x4000,false},{"sceGxmSetBackVisibilityTestEnable",true,0x4000,false},
-            {"sceGxmSetFrontVisibilityTestOp",false,0x40000,false},{"sceGxmSetBackVisibilityTestOp",true,0x40000,false},
-            // 0x8100a614/0x8100a650 and 0x8100a9c4 also merge the bound program's own state word, which draws check directly.
-            {"sceGxmSetFrontFragmentProgramEnable",false,0x200000,false},{"sceGxmSetBackFragmentProgramEnable",true,0x200000,false},
-            {"sceGxmSetTwoSidedEnable",false,0x800,false}};
-        auto replace=[&](uint32_t at,uint32_t mask,uint32_t input,uint32_t dirty){
-            const uint32_t old=m.read(c.r[0]+at,4),value=(old&~mask)|input;
-            if(value!=old){m.write(c.r[0]+at,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|dirty,4);}
-            return value!=old;
-        };
-        const bool back=name.starts_with("sceGxmSetBack");
-        if(back||name.starts_with("sceGxmSetFront")){
-            const auto part=std::string_view(im.name).substr(back?13:14);
-            const uint32_t base=back?0x1d0:0x1c4,dirty=back?8:1;
-            if(part=="VisibilityTestIndex"){ // 0x8100ac10/0x8100ac60
-                replace(base,0x3000,c.r[1]&0x3000,dirty);replace(base+4,0xfff,c.r[1]&0xfff,2*dirty);return c.r[0];
-            }
-            if(part=="DepthBias"){ // 0x8100a94c/0x8100a988: five-bit factor and units
-                replace(base+4,0x3ff0000,(c.r[1]&31)<<21|(c.r[2]&31)<<16,2*dirty);return c.r[0];
-            }
-            if(part=="StencilFunc"){ // 0x8100a814/0x8100a8b0
-                m.ptr(c.r[13],12);
-                const uint32_t word=(c.r[1]&0xe000000)|(c.r[2]&7)<<22|(c.r[3]&7)<<19|(argument(4)&7)<<16|m.read(c.r[13]+4,1)<<8|m.read(c.r[13]+8,1);
-                if(replace(base+8,~0u,word,4*dirty))m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
-                replace(base,0x100,word>>16==0xe00?0:0x100,dirty);return c.r[0];
-            }
-        }
-        for(const auto& field:fields)if(name==field.name){
-            const uint32_t at=c.r[0]+(field.back?0x1d0:0x1c4),old=m.read(at,4);
-            const uint32_t input=field.mask==0xff?c.r[1]:field.mask==0xf0000000u?(c.r[1]-1)<<28:c.r[1]&field.mask;
-            const uint32_t value=(old&~field.mask)|input;
-            if(value!=old){
-                m.write(at,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|(field.back?8u:1u),4);
-                if(field.depth)m.write(c.r[0]+4,m.read(c.r[0]+4,4)|0x800u,4);
-            }
-            return c.r[0];
-        }
-    }
-    // libgxm 3.74 0x8101f9e0/0x8100c230: word 0 of a patched program is its GXP.
-    if(name=="sceGxmVertexProgramGetProgram"||name=="sceGxmFragmentProgramGetProgram")return m.read(c.r[0],4);
     if(name=="sceGxmSetRegionClip") {
         // libgxm 3.74 0x8100ab04: bounds become 32-pixel tiles; an immediate context
         // clamps yMax to the scene's valid-region yMax (+0x4b4) when yMin lies at or
@@ -576,15 +661,6 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
             for(unsigned i=0;i<6;i++)m.write(c.r[0]+0x1f0+i*4,c.v[i],4);
             m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|0x100u,4);
         }
-        return c.r[0];
-    }
-    if(name=="sceGxmSetCullMode"||name=="sceGxmSetViewportEnable") {
-        // libgxm 3.74 0x8100ab98/0x8100abc0: replace the cull bits (3) or the
-        // viewport-disable bit (0x10000) of +0x214; a change marks +0x1c0 bit 0x1000.
-        // No validation; r0 is returned unchanged. Draws stop on either state.
-        const uint32_t mask=name=="sceGxmSetCullMode"?3u:0x10000u;
-        const uint32_t old=m.read(c.r[0]+0x214,4),value=(c.r[1]&mask)|(old&~mask);
-        if(value!=old){m.write(c.r[0]+0x214,value,4);m.write(c.r[0]+0x1c0,m.read(c.r[0]+0x1c0,4)|0x1000u,4);}
         return c.r[0];
     }
     if(name=="sceGxmSetYuvProfile") {

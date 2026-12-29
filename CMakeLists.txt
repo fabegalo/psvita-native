@@ -36,7 +36,7 @@ add_executable(psvn-aot tools/aot.cpp src/usse.cpp)
 target_include_directories(psvn-aot PRIVATE include)
 target_link_libraries(psvn-aot PRIVATE vita_decode)
 add_library(psvn_runtime STATIC src/runtime.cpp src/host.cpp src/storage.cpp src/fp.cpp src/gxm.cpp src/gxm_program.cpp src/gxm_patcher.cpp src/gxm_render.cpp src/gxm_vulkan.cpp src/usse.cpp
-  src/audiodec.cpp src/at9_decoder.c src/aac_decoder.c ${atrac9_sources} src/videodec.cpp src/avc_decoder.cpp
+  src/audiodec.cpp src/ngs.cpp src/at9_decoder.c src/aac_decoder.c ${atrac9_sources} src/videodec.cpp src/avc_decoder.cpp
   $<TARGET_OBJECTS:openh264_objects> $<TARGET_OBJECTS:libxaac_objects>)
 target_include_directories(psvn_runtime PUBLIC include)
 set_source_files_properties(src/at9_decoder.c PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/third_party/libatrac9)
@@ -49,8 +49,8 @@ if(WIN32)
 endif()
 if(MSVC)
   target_compile_options(psvn_runtime PRIVATE /W4 /fp:strict)
-  # The rasteriser always rounds to nearest and reads no FP flags.
-  set_source_files_properties(src/gxm_render.cpp PROPERTIES COMPILE_OPTIONS /fp:precise)
+  # The rasteriser and the sound mixer always round to nearest and read no FP flags.
+  set_source_files_properties(src/gxm_render.cpp src/ngs.cpp PROPERTIES COMPILE_OPTIONS /fp:precise)
 else()
   target_compile_options(psvn_runtime PRIVATE -Wall -Wextra -ffp-contract=off -fno-fast-math)
 endif()
@@ -76,11 +76,19 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/contract.cpp ${CMAKE_BINARY_DIR}/r
   COMMAND psvn-aot ${CMAKE_BINARY_DIR}/contract.bin 4096 ${CMAKE_BINARY_DIR}/reachable.cpp reachable_code ${CMAKE_SOURCE_DIR}/tests/arm_entries.txt
   DEPENDS psvn-aot tests/make_fixture.py tests/arm_contract.S tests/arm_entries.txt VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/split.cpp ${CMAKE_BINARY_DIR}/split_part0.cpp ${CMAKE_BINARY_DIR}/split_part1.cpp
+  ${CMAKE_BINARY_DIR}/stubs.cpp ${CMAKE_BINARY_DIR}/stubs_part0.cpp ${CMAKE_BINARY_DIR}/stubs_part1.cpp
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/make_fixture.py ${CMAKE_BINARY_DIR}/split.bin padded
   COMMAND psvn-aot ${CMAKE_BINARY_DIR}/split.bin 4096 ${CMAKE_BINARY_DIR}/split.cpp split_code ${CMAKE_SOURCE_DIR}/tests/split_entries.txt
-  DEPENDS psvn-aot tests/make_fixture.py tests/split_entries.txt VERBATIM)
+  COMMAND psvn-aot ${CMAKE_BINARY_DIR}/split.bin 4096 ${CMAKE_BINARY_DIR}/stubs.cpp stub_code ${CMAKE_SOURCE_DIR}/tests/split_entries.txt - ${CMAKE_SOURCE_DIR}/tests/split_stubs.txt
+  DEPENDS psvn-aot tests/make_fixture.py tests/split_entries.txt tests/split_stubs.txt VERBATIM)
 add_executable(aot-contracts tests/aot_tests.cpp ${CMAKE_BINARY_DIR}/contract.cpp ${CMAKE_BINARY_DIR}/reachable.cpp
-  ${CMAKE_BINARY_DIR}/split.cpp ${CMAKE_BINARY_DIR}/split_part0.cpp ${CMAKE_BINARY_DIR}/split_part1.cpp)
+  ${CMAKE_BINARY_DIR}/split.cpp ${CMAKE_BINARY_DIR}/split_part0.cpp ${CMAKE_BINARY_DIR}/split_part1.cpp
+  ${CMAKE_BINARY_DIR}/stubs.cpp ${CMAKE_BINARY_DIR}/stubs_part0.cpp ${CMAKE_BINARY_DIR}/stubs_part1.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU") # as scripts/psvn.py does
+  get_target_property(translated aot-contracts SOURCES)
+  list(FILTER translated INCLUDE REGEX "^${CMAKE_BINARY_DIR}/")
+  set_source_files_properties(${translated} PROPERTIES COMPILE_OPTIONS -fstrict-aliasing)
+endif()
 target_link_libraries(aot-contracts PRIVATE psvn_runtime)
 add_test(NAME native-aot-contracts COMMAND aot-contracts)
 add_test(NAME offline-module-discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_discovery.py $<TARGET_FILE:psvn-aot>)

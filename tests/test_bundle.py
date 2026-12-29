@@ -17,7 +17,7 @@ class PreparedArtifactChecks(unittest.TestCase):
     def test_translated_units_depend_only_on_the_native_interface(self):
         common=dict(compiler_sha256='a',headers_sha256='b',flags=['-g0','-O0','-ffp-model=strict'],target='linux-x64')
         identity=dict(common,native_header_sha256='c',module='x')
-        native=dict(common,headers_sha256='c',flags=['-g0','-O2','-ffp-model=strict'])
+        native=dict(common,headers_sha256='c',flags=['-g0','-O2','-ffp-model=strict','-fstrict-aliasing'])
         split,small='native_81000000','linked/native_81000000'
         pieces=[split+'_part0',split+'_part1']
         options=psvn.native_object_options(identity,[split,small,*pieces,'load','linked/load','gxp_blocked','gxp0'])
@@ -358,7 +358,7 @@ class BundleChecks(unittest.TestCase):
             'undefined VMAD3 swizzle': [load, vmad((out, 0), (sa, 0), 0b0011, gpi1=0, o=0, swizzle0=11, z=1)],
             'Z/W of a unified-store': [load, vmad((out, 0), (sa, 0), 0b0111, gpi1=0)],
             r'sa\[8\] exceeds': [load, vmad((out, 0), (sa, 4), 0b0011, gpi1=0)],
-            'special source bank': [load, vmad((out, 0), (1, 2), 0b0011, gpi1=0, r=1)],
+            'special source bank': [load, vmad((out, 0), (1, 5), 0b0011, gpi1=0, r=1)],
             'unwritten output register o2': [vpck(6, 6, (out, 0), (out, 1), (out, 1), 0b0001, (0, 0, 0, 0))],
             'F16 internal-register': [vpck(6, 5, (temp, 124), (pa, 0), (pa, 1), 0b0011, (0, 1, 0, 0))],
             'U8 to F32': [vpck(0, 6, (out, 0), (pa, 0), (pa, 1), 0b0001, (0, 0, 0, 0))],
@@ -417,7 +417,7 @@ class BundleChecks(unittest.TestCase):
         self.assertIn('        const uint32_t v1=psvn::usse_mul_f32((pa[0]^0x80000000u),sa[3]);', lines)
         move = 0x38800d0000000000 | (1 << 35) | (3 << 30) | (1 << 24) | (60 << 18)
         self.assertIn('        fi[0]=v0;', lower(move))
-        for unsupported in (move | 2 << 46, move | 1 << 52, move | 1 << 56):
+        for unsupported in (move | 1 << 48, move | 1 << 52, move | 1 << 56):
             with self.assertRaisesRegex(usse.ShaderError, 'instruction form'):
                 lower(unsupported)
         with self.assertRaisesRegex(usse.ShaderError, 'write mask'):
@@ -587,6 +587,7 @@ class BundleChecks(unittest.TestCase):
         put(0x81002488+8*2,'<IHH',0x81002902,1,1)   # public 2: libc (record flag bit 2)
         put(0x81002488+8*3,'<IHH',0x81002901,1,0x5) # public 3: for system and non-game programs
         put(0x81002488+8*4,'<IHH',0,0,1)            # public 4: no module to load
+        put(0x81002488+8*5,'<IHH',0x81002903,1,0x21) # public 5: for development consoles
         put(0x81002488+8*6,'<IHH',0x81002903,1,8)   # public 6: an unsupported caller class
         put(0x81002848+8*8,'<IHH',0x81002903,1,0x42) # internal 8: libb
         header=bytearray(52+32);header[:7]=b'\x7fELF\x01\x01\x01';struct.pack_into('<IHHH',header,28,52,0,0,0);struct.pack_into('<H',header,44,1)
@@ -595,6 +596,7 @@ class BundleChecks(unittest.TestCase):
         self.assertEqual(table,{1:dict(flags=1,paths=['vs0:sys/external/libb.suprx','vs0:sys/external/liba.suprx']),
                                 3:dict(flags=5,paths=['vs0:sys/external/libb.suprx']),
                                 4:dict(flags=1,paths=[]),
+                                5:dict(flags=0x21,paths=[]),
                                 0x80000008:dict(flags=0x42,paths=['vs0:sys/external/libb.suprx'])})
         with self.assertRaisesRegex(psvn.ContentError,'not ELF32'):psvn.sysmodule_table(b'own')
 
@@ -732,6 +734,29 @@ class BundleChecks(unittest.TestCase):
                                  ['app0:sce_module/own.suprx','vs0:sys/external/loaded.suprx'])
                 record['modules']['sce_module/own.suprx']='encrypted file (PFS layer)'
                 with self.assertRaisesRegex(psvn.ContentError,'not fully decrypted'):select()
+
+    def test_other_programs_of_an_application_are_images_of_their_own(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();converted={}
+            (root/'inventory.json').write_text(json.dumps(dict(pup_sha256='ab'*32,modules=[])),encoding='utf-8')
+            for name in ('eboot.bin','second.self','loose.suprx','sce_module/own.suprx'):
+                elf=root/(name+'.elf');elf.parent.mkdir(exist_ok=True);elf.write_bytes(module(0x55+len(converted),1))
+                converted[name]=dict(elf=elf,auth_id=0x210000101cc401f7,capability=[0]*32,attribute=[0]*32,sha256='cd'*32)
+            started={hashlib.sha256(converted[name]['elf'].read_bytes()).digest() for name in ('eboot.bin','second.self')};inspect=psvn.inspect
+            def programs(data,**options):
+                elf,info=inspect(data,**options)
+                if hashlib.sha256(data).digest() in started:info['exports'].append(dict(library=0,symbols=[dict(nid=psvn.PROCESS_PARAM,kind='variable',address=0x81000000)]))
+                return elf,info
+            record=dict(root=str(root),title_id='TEST00001',modules={name:'readable' for name in converted})
+            with patch.object(psvn,'inspect',side_effect=programs):
+                self.assertEqual(psvn.application_programs(converted),['second.self'])
+                self.assertEqual(sorted(psvn.application_images(record,converted)[3].values()),['app0:loose.suprx','app0:sce_module/own.suprx'])
+            with patch.object(psvn,'application_folder',return_value=(record,converted)),patch.object(psvn,'application_programs',return_value=['second.self']):
+                first,second=(psvn.linked_application_image(root/'inventory.json',root,dict(profile='PCH-1000'),program=name)[:2] for name in ('eboot.bin','second.self'))
+        self.assertEqual((first[0]['path'],second[0]['path']),('ux0:app/TEST00001/eboot.bin','ux0:app/TEST00001/second.self'))
+        # The programs share the translation of the package's modules.
+        self.assertEqual([(m['relocated_sha256'],m['shared']) for _,m in first[1][1:]],[(m['relocated_sha256'],m['shared']) for _,m in second[1][1:]])
+        self.assertEqual(len(first[1]),3)
 
     def test_application_brings_the_modules_it_loads_by_id(self):
         # Own Thumb code: a BLX to the ARM import stub after `movs r0,#1`, a BL to it after `movs r0,#4`, and a branch elsewhere.

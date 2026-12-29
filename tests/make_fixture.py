@@ -99,6 +99,11 @@ data+=bytes.fromhex(
     '504bf8ee305b58ee00ff01f3032f22f31eff2fe1')
 assert len(data)==0xd04
 data+=bytes.fromhex('83f30a0325f3c40405f31f16a5f3df72b2ee4a0af2eeca1a704700bf1330eae6d541a4e61562bfe6d52fffe64a0ab2eeca1af2ee5510e7e61eff2fe1')
+assert len(data)==0xd40
+data+=bytes.fromhex(
+    '8cff102a8fef154adfef300affef132ac8ef144ae0ff376af2ff0283b6ff0323baff0043b4ff0002f0ff6202f8ffe022b8ff0656f0ffe646d6ffc48496ef6f70e8ffeea8efef'
+    'cfe099ef6382aaff6ba691ff49caafef4eea704700bf102a8cf3154a8ff2300adff2132afff2144ac8f2376ae0f30283f2f30323b6f30043baf30002b4f36202f0f3e022f8f3'
+    '0656b8f3e646f0f3c484d6f36f7096f2eea8e8f3cfe0eff2638299f26ba6aaf349ca91f34eeaaff21eff2fe1')
 if len(sys.argv)>2:
     data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

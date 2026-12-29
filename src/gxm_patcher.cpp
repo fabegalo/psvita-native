@@ -218,7 +218,8 @@ uint32_t create(Machine& m,Cpu& c,uint32_t params,uint32_t output){
 }
 
 // SceGxm 3.74 0x8100f550: bytes of the PDS vertex fetch program for this attribute/stream layout.
-uint32_t pds_vertex_size(Machine& m,uint32_t attributes,uint32_t streams,uint32_t stream_count,bool f17,bool f18){
+// The low half is the size of its data part, as at +36 of a vertex program.
+uint32_t pds_vertex_sizes(Machine& m,uint32_t attributes,uint32_t streams,uint32_t stream_count,bool f17,bool f18){
     uint32_t words=attributes+2;
     for(uint32_t i=0;i<stream_count;i++)words+=(m.read(streams+4*i+2,2)&1)?4:1;
     uint32_t a=2*(attributes+1),b=stream_count+(f17?2:1);
@@ -226,7 +227,7 @@ uint32_t pds_vertex_size(Machine& m,uint32_t attributes,uint32_t streams,uint32_
     a=((a-2)<<1)|1;
     if(b){b--;b=((b&~1u)<<1)|(b&1)|2;}
     b=(std::max(a,b)+4)&~3u;
-    return 4*(b+words);
+    return 4*b|4*(b+words)<<16;
 }
 // SceGxm 3.74 0x8101f9e8: USSE instructions the patcher emits to convert/fill attributes (+9 fixed).
 uint32_t attribute_conversions(Machine& m,uint32_t program,uint32_t attributes,uint32_t count){
@@ -308,7 +309,8 @@ uint32_t create_vertex_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t recor
         m.write(object+104,m.read(object+104,4)+1,4);m.write(output,object,4);
         return 0;
     }
-    const uint32_t host_size=pds_vertex_size(m,count,streams,stream_count,(flags>>17)&1,(flags>>18)&1)+15+4*(stream_count+30)+16*count;
+    const uint32_t pds_sizes=pds_vertex_sizes(m,count,streams,stream_count,(flags>>17)&1,(flags>>18)&1);
+    const uint32_t host_size=(pds_sizes>>16)+15+4*(stream_count+30)+16*count;
     const uint32_t usse_size=align16(8*attribute_conversions(m,program,attributes,count))+8*(m.read(program+60,4)+2)+usse_tail_size(m,c,program);
     const bool unaligned_ok=sdk_compatibility(m)&8;
     m.ptr(output,4,true);
@@ -326,7 +328,7 @@ uint32_t create_vertex_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t recor
             if(stream_count)std::memcpy(m.ptr(copies+8*count,4*stream_count,true),m.ptr(streams,4*stream_count),4*stream_count);
             uint32_t stream_mask=0;for(uint32_t i=0;i<count;i++)stream_mask|=1u<<m.read(attributes+8*i,2);
             const uint32_t control=m.read(program+96,4)?(m.read(program+92,4)?0x7c0:0x740):(m.read(program+92,4)?0x780:0x700);
-            const std::pair<uint32_t,uint32_t> fields[]={{0,program},{28,control},{44,stream_mask},{48,copies+8*count+4*stream_count},
+            const std::pair<uint32_t,uint32_t> fields[]={{0,program},{28,control},{36,pds_sizes},{44,stream_mask},{48,copies+8*count+4*stream_count},
                 {52,count},{56,m.read(record+4,4)},{60,m.read(record+8,4)},{64,m.read(record+12,4)},{76,host_size},{80,block},
                 {84,usse_size},{88,copies},{92,count},{96,copies+8*count},{100,stream_count},{104,1},{108,patcher},{112,record},
                 {116,m.read(record+16,4)}};

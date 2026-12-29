@@ -71,31 +71,8 @@ template<class Again>void underflow_before_rounding(Again again){
     const int mode=std::fegetround();std::fesetround(FE_TOWARDZERO);again();std::fesetround(mode);
 #endif
 }
-// With rounding to nearest and IXC already set, an operation whose result is finite and above the smallest normal number
-// can raise nothing new, so it needs no scope of its own: the host's default state rounds the same way, and its flags
-// are read nowhere. A zero is exact when it is a sum or a product by zero. False leaves the case to the full path.
+// See quick_arithmetic in psvn/native.hpp.
 bool steady(const Cpu& cpu){return (cpu.fpscr&0x03f71f10u)==0x10u;}
-template<class T>bool settled(T value){
-    using F=Format<T>;
-    return typename F::Bits(F::magnitude(value)-F::minimum-1)<typename F::Bits(F::infinity-F::minimum-1);
-}
-template<class T>bool quick_arithmetic(unsigned op,T a,T b,T& result){
-    switch(op){
-    case 0:result=a+b;return settled(result)||result==0;
-    case 1:result=a-b;return settled(result)||result==0;
-    case 2:result=a*b;return settled(result)||(result==0&&(a==0||b==0));
-    case 3:result=a/b;return settled(result);
-    default:return false;
-    }
-}
-template<class T>bool quick_binary(unsigned op,T a,T b,T old,T& result){
-    if(op<4)return quick_arithmetic(op,a,b,result);
-    T product;
-    if((op!=5&&op!=6&&op!=7&&op!=25&&op!=26)||!quick_arithmetic(2,a,b,product))return false;
-    if(op==6||op==7||op==26)product=Format<T>::negate(product);
-    if(op==7){result=product;return true;}
-    return quick_arithmetic(0,op>=25?Format<T>::negate(old):old,product,result);
-}
 template<class T>T arithmetic(Cpu& cpu,unsigned op,T a,T b){
     using F=Format<T>;
     const T value=evaluate(op,a,b);const auto magnitude=F::magnitude(value);
@@ -130,6 +107,11 @@ uint32_t neon_unpack(Cpu& cpu,uint32_t value){
 }
 uint32_t neon_arithmetic(Cpu& cpu,unsigned op,uint32_t a,uint32_t b){
     a=neon_unpack(cpu,a);b=neon_unpack(cpu,b);
+    // As in Cpu::fp_binary: with IXC set, an ordinary sum or product leaves nothing to record. Rounding is always to nearest.
+    if(cpu.fpscr&16){
+        const float x=std::bit_cast<float>(a),y=std::bit_cast<float>(b);float result;
+        if(op==11||op==12?quick_arithmetic(op-11,x,y,result):op==8&&quick_arithmetic(2,x,y,result))return std::bit_cast<uint32_t>(result);
+    }
     uint32_t aa=a&0x7fffffffu,bb=b&0x7fffffffu,sign=(a^b)&0x80000000u;
     if(aa>0x7f800000u||bb>0x7f800000u){
         if((aa>0x7f800000u&&!(a&0x400000u))||(bb>0x7f800000u&&!(b&0x400000u)))cpu.fpscr|=1;
@@ -144,9 +126,6 @@ uint32_t neon_arithmetic(Cpu& cpu,unsigned op,uint32_t a,uint32_t b){
     if(op==11||op==12){
         if(op==12)b^=0x80000000u;
         if(aa==0x7f800000u&&bb==aa&&a!=b){cpu.fpscr|=1;return 0x7fc00000u;}
-        if(cpu.fpscr&16){
-            float sum;if(quick_arithmetic(0,std::bit_cast<float>(a),std::bit_cast<float>(b),sum))return std::bit_cast<uint32_t>(sum);
-        }
         Environment env(cpu,true);
         volatile float result=std::bit_cast<float>(a)+std::bit_cast<float>(b);
         uint32_t bits=std::bit_cast<uint32_t>(float(result));
@@ -203,13 +182,21 @@ uint32_t neon_reciprocal_step(Cpu& cpu,uint32_t a,uint32_t b,bool root){
     auto product=neon_arithmetic(cpu,8,a,b);
     if((product&0x7fffffffu)>0x7f800000u)return 0x7fc00000u;
     if((product&0x7fffffffu)==0x7f800000u)return product^0x80000000u;
-    Environment env(cpu,true);
     // Armv7 rounds the product before the subtraction in both refinement steps.
+    if(cpu.fpscr&16){
+        const float left=root?3.0f-std::bit_cast<float>(product):2.0f-std::bit_cast<float>(product);float result=left;
+        if((settled(left)||left==0)&&(!root||settled(result=left*0.5f)||left==0))return std::bit_cast<uint32_t>(result);
+    }
+    Environment env(cpu,true);
     volatile float operand=std::bit_cast<float>(product),result=root?(3.0f-operand)*0.5f:2.0f-operand;
     return std::bit_cast<uint32_t>(float(result));
 }
 }
 void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
+    if((op<8||op==25||op==26)&&steady(*this)){
+        if(dp){double result;if(quick_binary(op,df(vn),df(vm),df(vd),result)){df(vd,result);return;}}
+        else{float result;if(quick_binary(op,sf(vn),sf(vm),sf(vd),result)){sf(vd,result);return;}}
+    }
     if((op>=8&&op<=24)||(op>=27&&op<=29)){
         if(dp)throw Fault("Advanced SIMD arithmetic requires a 32-bit lane");
         if(op==15){ // VPADD.F32 reads both D registers before either result is written.
@@ -239,10 +226,6 @@ void Cpu::fp_binary(unsigned op,bool dp,unsigned vd,unsigned vn,unsigned vm){
         else if(op==10||op==20)v.at(vd)=neon_reciprocal_step(*this,v.at(vn),v.at(vm),op==20);
         else v.at(vd)=neon_arithmetic(*this,op,v.at(vn),v.at(vm));
         return;
-    }
-    if(steady(*this)){
-        if(dp){double result;if(quick_binary(op,df(vn),df(vm),df(vd),result)){df(vd,result);return;}}
-        else{float result;if(quick_binary(op,sf(vn),sf(vm),sf(vd),result)){sf(vd,result);return;}}
     }
     Environment env(*this);
     if(dp)df(vd,binary(*this,op,df(vn),df(vm),df(vd)));else sf(vd,binary(*this,op,sf(vn),sf(vm),sf(vd)));
@@ -356,10 +339,15 @@ void Cpu::neon_convert(unsigned op,unsigned vd,unsigned vm){
         else value=sign|std::bit_cast<uint32_t>(float(fraction)*0x1p-24f);
         v.at(vd)=value;return;
     }
+    if(op<2&&(fpscr&16)){v.at(vd)=std::bit_cast<uint32_t>(op?float(a):float(int32_t(a)));return;} // nothing but IXC can be raised
     if(op<2){Environment env(*this,true);volatile float value=op?float(a):float(int32_t(a));v.at(vd)=std::bit_cast<uint32_t>(float(value));return;}
     a=neon_unpack(*this,a);
     if((a&0x7fffffffu)>0x7f800000u){fpscr|=1;v.at(vd)=0;return;}
-    const bool is_unsigned=op==3;const double value=std::bit_cast<float>(a),integral=std::trunc(value);
+    const bool is_unsigned=op==3;const double value=std::bit_cast<float>(a);
+    if(std::fabs(value)<2147483648.0&&!(is_unsigned&&value<=-1.0)){ // the conversion truncates
+        const int64_t integral=int64_t(value);if(double(integral)!=value)fpscr|=16;v.at(vd)=uint32_t(integral);return;
+    }
+    const double integral=std::trunc(value);
     const double minimum=is_unsigned?0.0:-2147483648.0,maximum=is_unsigned?4294967295.0:2147483647.0;
     if(integral<minimum){v.at(vd)=is_unsigned?0:0x80000000u;fpscr|=1;}
     else if(integral>maximum){v.at(vd)=is_unsigned?0xffffffffu:0x7fffffffu;fpscr|=1;}

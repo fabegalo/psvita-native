@@ -881,3 +881,35 @@ steps:
     usat r1, #7, r5, asr #32
     bx lr
 .thumb
+.balign 4
+.macro lane_widths
+    vshll.u8 q1, d0, #4
+    vshll.s8 q2, d5, #7
+    vshll.s16 q8, d16, #15
+    vshll.s32 q9, d3, #31
+    vmovl.s8 q10, d4
+    vmovl.u32 q11, d23
+    vshll.i8 q12, d2, #8
+    vshll.i16 q1, d3, #16
+    vshll.i32 q2, d0, #32
+    vpaddl.s16 d0, d0
+    vpaddl.s8 q8, q9
+    vpaddl.u32 q9, q8
+    vpadal.s32 d5, d6
+    vpadal.u8 q10, q11
+    vmls.i16 q12, q11, d4[0]
+    vmla.i16 d7, d6, d7[3]
+    vmul.i32 q13, q12, d14[1]
+    vmla.i32 d30, d31, d15[0]
+    vmlal.s16 q4, d9, d3[2]
+    vmlsl.u32 q5, d10, d11[1]
+    vmull.u16 q6, d1, d1[1]
+    vmull.s32 q7, d15, d14[0]
+.endm
+    lane_widths
+    bx lr
+.balign 4
+.arm
+    lane_widths
+    bx lr
+.thumb

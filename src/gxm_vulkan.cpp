@@ -6,12 +6,15 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <list>
 #include <map>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -67,6 +70,7 @@ struct Image {VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE,stenc
 struct Chunk {VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;uint8_t* data=nullptr;VkDeviceSize size=0,used=0;};
 struct Slice {Chunk* chunk;VkDeviceSize offset;uint8_t* data;};
 struct Batch {
+    uint64_t sent=0; // where the recorder submits it
     VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer commands=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;
     std::vector<std::unique_ptr<Chunk>> chunks;
     std::vector<VkDescriptorPool> pools;uint32_t sets_left=0,pools_used=0;
@@ -75,7 +79,7 @@ struct Batch {
 };
 // A shader as scripts/spirv.py `program` wrote it.
 struct Program {
-    bool fragment=false,buffer=false;uint32_t units=0,cubes=0,gathers=0,sampled_gathers=0;
+    bool fragment=false,buffer=false;uint32_t units=0,cubes=0,gathers=0,sampled_gathers=0,whole=0;
     std::vector<std::pair<uint32_t,uint32_t>> inputs; // a fragment program's locations and their places in the words
     std::vector<uint32_t> attributes;                 // the first PA register of a vertex program's inputs, by location
     std::vector<uint32_t> words;
@@ -91,7 +95,7 @@ Program unpack_program(std::span<const uint8_t> bytes){
             if(byte<128)return value;
         }
     };
-    Program p;p.fragment=number();p.units=number();p.cubes=number();p.gathers=number();p.sampled_gathers=number();
+    Program p;p.fragment=number();p.units=number();p.cubes=number();p.gathers=number();p.sampled_gathers=number();p.whole=number();
     const uint32_t count=number();
     if(p.fragment)for(uint32_t i=0;i<count;i++){const uint32_t location=number();p.inputs.push_back({location,number()});}
     else{for(uint32_t i=0;i<count;i++)p.attributes.push_back(number());p.buffer=number();}
@@ -132,12 +136,55 @@ namespace {
 // How the bytes of the two color formats order R, G, B and A: the lane each component is stored in.
 constexpr std::array<std::array<uint8_t,4>,4> half_positions{{{0,1,2,3},{2,1,0,3},{3,2,1,0},{1,2,3,0}}};
 
+// A host thread that carries out small jobs in the order they were added. The driver's share of a draw is about as long
+// as the renderer's own, so the thread that runs the guest leaves it to this one. A job keeps what it needs by value; its
+// failure comes back from the next `settle`.
+class Recorder {
+    struct alignas(16) Head {void(*run)(void*);uint64_t size;};
+    static constexpr uint64_t ring_size=1u<<20,share=1u<<14;
+    std::unique_ptr<Head[]> ring=std::make_unique<Head[]>(ring_size/sizeof(Head));
+    uint64_t written=0,shared=0; // what the adding thread wrote and let the other one see
+    alignas(64) std::atomic<uint64_t> given{0};
+    alignas(64) std::atomic<uint64_t> done{0};
+    std::exception_ptr failure;bool stopping=false;std::thread thread;
+    Head* at(uint64_t position){return &ring[size_t(position%ring_size/sizeof(Head))];}
+    void work(){
+        for(uint64_t position=0;!stopping;){
+            given.wait(position,std::memory_order_acquire);
+            const uint64_t end=given.load(std::memory_order_acquire);
+            while(position<end){
+                Head& job=*at(position);
+                if(job.run&&!failure)try{job.run(&job+1);}catch(...){failure=std::current_exception();}
+                position+=job.size;
+            }
+            done.store(position,std::memory_order_release);done.notify_all();
+        }
+    }
+    void wait(uint64_t position){for(uint64_t seen=done.load(std::memory_order_acquire);seen<position;seen=done.load(std::memory_order_acquire))done.wait(seen,std::memory_order_acquire);}
+    void put(uint64_t size){if(written+size-done.load(std::memory_order_acquire)>ring_size){publish();wait(written+size-ring_size);}}
+public:
+    Recorder():thread([this]{work();}){}
+    ~Recorder(){drain();failure=nullptr;add([this]{stopping=true;});publish();thread.join();}
+    template<class Job> void add(Job job){
+        static_assert(std::is_trivially_copyable_v<Job>&&alignof(Job)<=alignof(Head)&&sizeof(Job)<share);
+        constexpr uint64_t size=sizeof(Head)+(sizeof(Job)+sizeof(Head)-1)/sizeof(Head)*sizeof(Head);
+        if(const uint64_t left=ring_size-written%ring_size;left<size){put(left);*at(written)={nullptr,left};written+=left;}
+        put(size);
+        Head* const head=at(written);
+        *head={[](void* data){(*static_cast<Job*>(data))();},size};new(head+1) Job(job);written+=size;
+        if(written-shared>=share)publish();
+    }
+    uint64_t publish(){if(shared!=written){shared=written;given.store(written,std::memory_order_release);given.notify_one();}return written;}
+    void drain(){publish();wait(written);}
+    void settle(uint64_t position){publish();wait(position);if(failure)std::rethrow_exception(failure);}
+    void settle(){settle(written);}
+};
 class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulkan> {
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr=nullptr;
     PSVN_VK_GLOBAL(PSVN_VK_MEMBER) PSVN_VK_INSTANCE(PSVN_VK_MEMBER) PSVN_VK_DEVICE(PSVN_VK_MEMBER)
     void* library=nullptr;VkInstance instance=VK_NULL_HANDLE;VkPhysicalDevice physical=VK_NULL_HANDLE;VkDevice gpu=VK_NULL_HANDLE;
     VkQueue queue=VK_NULL_HANDLE;uint32_t family=0;VkPhysicalDeviceMemoryProperties memory_types{};VkPhysicalDeviceLimits limits{};
-    std::string device_name;bool sample_shading=false;
+    std::string device_name;bool linear_floats=false,sample_shading=false,coarse_strides=false;
     VkDescriptorSetLayout set_layout=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipelineCache pipeline_cache=VK_NULL_HANDLE;
     std::list<Block> blocks;
     std::vector<std::unique_ptr<Batch>> batches;size_t current=0;bool open=false;
@@ -157,7 +204,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     GpuScene* rendering=nullptr; // the scene whose render pass is open
     Surface* touched=nullptr;    // drawn on since its pages' last stamp
     std::vector<std::weak_ptr<GpuScene>> live;
-    VkPipeline bound=VK_NULL_HANDLE;
+    std::optional<Recorder> recorder;
 
     // ---- Device ----
     bool connect(std::string& reason,bool validate){
@@ -195,7 +242,8 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
             VkPhysicalDeviceVulkan13Features new_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
             VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&new_features};vkGetPhysicalDeviceFeatures2(candidate,&features);
             const auto& f=features.features;
-            VkFormatProperties depth{};vkGetPhysicalDeviceFormatProperties(candidate,depth_format,&depth);
+            VkFormatProperties depth{},floats{};vkGetPhysicalDeviceFormatProperties(candidate,depth_format,&depth);
+            vkGetPhysicalDeviceFormatProperties(candidate,VK_FORMAT_R32_SFLOAT,&floats);
             constexpr VkFormatFeatureFlags depth_needs=VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
             const VkSampleCountFlags samples=p.limits.framebufferColorSampleCounts&p.limits.framebufferDepthSampleCounts&p.limits.framebufferStencilSampleCounts;
             if(!new_features.dynamicRendering||!f.shaderClipDistance||!f.depthClamp||(depth.optimalTilingFeatures&depth_needs)!=depth_needs||
@@ -207,7 +255,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
             const int rank=p.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU?3:p.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU?2:p.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU?0:1;
             if(rank<=best)continue;
             best=rank;physical=candidate;family=uint32_t(graphics-queues.begin());device_name=p.deviceName;limits=p.limits;
-            compressed=f.textureCompressionBC;sample_shading=f.sampleRateShading;
+            compressed=f.textureCompressionBC;linear_floats=floats.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;sample_shading=f.sampleRateShading;
         }
         if(best<0)return false;
         vkGetPhysicalDeviceMemoryProperties(physical,&memory_types);
@@ -221,6 +269,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         features.features.shaderClipDistance=features.features.depthClamp=VK_TRUE;
         features.features.textureCompressionBC=compressed;features.features.sampleRateShading=sample_shading;
         VkDeviceCreateInfo create{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&features};create.queueCreateInfoCount=1;create.pQueueCreateInfos=&queue_info;
+        coarse_strides=needs_subset;
         if(needs_subset){create.enabledExtensionCount=1;create.ppEnabledExtensionNames=&subset;}
         if(vkCreateDevice(physical,&create,nullptr,&gpu)!=VK_SUCCESS){gpu=VK_NULL_HANDLE;reason="the Vulkan device could not be opened";return false;}
 #define PSVN_VK_LOAD(name) if(!(name=reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(gpu,#name)))){reason="the Vulkan driver lacks " #name;return false;}
@@ -320,7 +369,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_GENERAL;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
         barrier.image=made.image;barrier.subresourceRange={VkImageAspectFlags(depth?depth_aspects:VK_IMAGE_ASPECT_COLOR_BIT),0,levels,0,faces};
-        vkCmdPipelineBarrier(commands(),VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+        record([this,barrier](VkCommandBuffer c){vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&barrier);});
         return made;
     }
     Image depth_image(uint32_t width,uint32_t height,bool multisampled){
@@ -343,7 +392,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     // Destroys an image once the commands that may use it are done.
     void retire(Image& image){
         if(!image.image)return;
-        commands();batches[current]->garbage.push_back([this,old=image]{destroy(old);});image={};
+        begin();batches[current]->garbage.push_back([this,old=image]{destroy(old);});image={};
     }
     void destroy(const Image& image){
         vkDestroyImageView(gpu,image.view,nullptr);if(image.stencil_view)vkDestroyImageView(gpu,image.stencil_view,nullptr);
@@ -351,8 +400,9 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     }
 
     // ---- Commands ----
+    void wait(const Batch& batch){recorder->settle(batch.sent);check(vkWaitForFences(gpu,1,&batch.fence,VK_TRUE,~0ull),"wait");}
     void recycle(Batch& batch){
-        check(vkWaitForFences(gpu,1,&batch.fence,VK_TRUE,~0ull),"wait");
+        wait(batch);
         for(auto& action:batch.garbage)action();
         batch.garbage.clear();batch.sets.clear();batch.serial++;
         for(auto pool:batch.pools)vkResetDescriptorPool(gpu,pool,0);
@@ -363,34 +413,48 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         }
         batch.chunks.clear();
     }
-    VkCommandBuffer commands(){
-        auto& batch=*batches[current];
-        if(!open){
-            recycle(batch);
-            check(vkResetCommandPool(gpu,batch.pool,0),"command pool reset");
+    // The dynamic state of the pipelines of draws; it holds while one of them stays bound.
+    struct Dynamic {
+        std::array<float,6> constants{};uint32_t width=0,height=0;std::array<int,4> scissor{};VkCullModeFlags cull=0;VkPrimitiveTopology topology{};
+        bool depth=false,depth_write=false,stencil=false;uint32_t depth_func=0;int bias=0;std::array<uint32_t,2> stencil_words{};std::array<uint8_t,2> stencil_refs{};
+    };
+    // Of the recorder alone: the command buffer it fills, and what that already holds.
+    struct Recorded {VkCommandBuffer commands=VK_NULL_HANDLE;VkPipeline bound=VK_NULL_HANDLE;Dynamic state;} recorded;
+    void begin(){
+        if(open)return;
+        Batch* const batch=batches[current].get();recycle(*batch);open=true;
+        recorder->add([this,batch]{
+            check(vkResetCommandPool(gpu,batch->pool,0),"command pool reset");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            check(vkBeginCommandBuffer(batch.commands,&begin),"command buffer begin");open=true;bound=VK_NULL_HANDLE;barrier();
-        }
-        return batch.commands;
+            check(vkBeginCommandBuffer(batch->commands,&begin),"command buffer begin");recorded.commands=batch->commands;recorded.bound=VK_NULL_HANDLE;
+        });
+        barrier();
     }
+    // Every command goes through here; `job` gets the command buffer.
+    template<class Job> void record(Job job){begin();recorder->add([this,job]{job(recorded.commands);});}
     void barrier(){
-        VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};all.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;all.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(commands(),VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&all,0,nullptr,0,nullptr);
+        record([this](VkCommandBuffer c){
+            VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};all.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;all.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+            vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&all,0,nullptr,0,nullptr);
+        });
     }
     // Ends an open render pass; its scene resumes with the next draw.
-    void pause(){if(rendering){vkCmdEndRendering(commands());rendering=nullptr;barrier();}}
+    void pause(){if(rendering){record([this](VkCommandBuffer c){vkCmdEndRendering(c);});rendering=nullptr;barrier();}}
     size_t submit(){
         pause();if(!open)return current;
-        auto& batch=*batches[current];
-        check(vkEndCommandBuffer(batch.commands),"command buffer end");check(vkResetFences(gpu,1,&batch.fence),"fence reset");
-        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};info.commandBufferCount=1;info.pCommandBuffers=&batch.commands;
-        check(vkQueueSubmit(queue,1,&info,batch.fence),"submission");
+        Batch* const batch=batches[current].get();
+        recorder->add([this,batch]{
+            check(vkEndCommandBuffer(batch->commands),"command buffer end");check(vkResetFences(gpu,1,&batch->fence),"fence reset");
+            VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};info.commandBufferCount=1;info.pCommandBuffers=&batch->commands;
+            check(vkQueueSubmit(queue,1,&info,batch->fence),"submission");
+        });
+        batch->sent=recorder->publish();
         const size_t sent=current;current=(current+1)%batch_count;open=false;return sent;
     }
-    void finish(){const size_t sent=submit();check(vkWaitForFences(gpu,1,&batches[sent]->fence,VK_TRUE,~0ull),"wait");}
+    void finish(){wait(*batches[submit()]);}
     // Memory for this submission. `tail` bytes after the offset stay inside the buffer, for fixed descriptor ranges.
     Slice reserve(VkDeviceSize size,VkDeviceSize alignment=16,VkDeviceSize tail=0){
-        commands();auto& chunks=batches[current]->chunks;const VkDeviceSize extent=std::max(size,tail);
+        begin();auto& chunks=batches[current]->chunks;const VkDeviceSize extent=std::max(size,tail);
         auto fits=[&](Chunk& c){return (c.used+alignment-1)/alignment*alignment+extent<=c.size;};
         if(chunks.empty()||!fits(*chunks.back())){
             if(extent>chunk_size)chunks.insert(chunks.begin(),std::make_unique<Chunk>(make_chunk(extent)));
@@ -402,8 +466,8 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         return {&c,at,c.data+at};
     }
     VkDescriptorSet descriptor_set(VkBuffer buffer,std::span<const std::array<uint64_t,3>> images){ // binding, view, sampler
-        std::string key(reinterpret_cast<const char*>(&buffer),sizeof buffer);key.append(reinterpret_cast<const char*>(images.data()),images.size_bytes());
-        commands();auto& batch=*batches[current];
+        auto& key=scratch.key;key.assign(reinterpret_cast<const char*>(&buffer),sizeof buffer);key.append(reinterpret_cast<const char*>(images.data()),images.size_bytes());
+        begin();auto& batch=*batches[current];
         auto& set=batch.sets[key];if(set)return set;
         constexpr uint32_t sets=512;
         if(!batch.sets_left){
@@ -430,14 +494,14 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         vkUpdateDescriptorSets(gpu,count,writes.data(),0,nullptr);
         return set;
     }
-    VkSampler sampler(bool linear,bool mixed,bool repeat_u,bool repeat_v,uint32_t levels,float bias){
-        const uint32_t key=uint32_t(linear)|uint32_t(repeat_u)<<1|uint32_t(repeat_v)<<2|levels<<3|uint32_t(int(bias*8)+64)<<8|uint32_t(mixed)<<16;
+    VkSampler sampler(bool linear,bool mixed,bool repeat_u,bool repeat_v,uint32_t levels,float bias,float least=0,bool nearest_level=false){
+        const uint32_t key=uint32_t(linear)|uint32_t(repeat_u)<<1|uint32_t(repeat_v)<<2|levels<<3|uint32_t(int(bias*8)+64)<<8|uint32_t(mixed)<<16|uint32_t(least)<<17|uint32_t(nearest_level)<<21;
         auto& found=samplers[key];if(found)return found;
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};info.minFilter=linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST;info.magFilter=linear!=mixed?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
-        info.mipmapMode=levels>1?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        info.mipmapMode=levels>1&&!nearest_level?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
         info.addressModeU=repeat_u?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeV=repeat_v?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        info.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;info.mipLodBias=bias;info.maxLod=float(levels-1);
+        info.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;info.mipLodBias=bias;info.minLod=least;info.maxLod=float(levels-1);
         // The clamped level selects the filter: a quarter level still reads the only one.
         if(mixed&&levels==1)info.maxLod=0.25f;
         check(vkCreateSampler(gpu,&info,nullptr,&found),"sampler creation");
@@ -468,22 +532,25 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         }
         VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=to.view;target.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
         target.loadOp=depth?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.renderArea.extent={to.width,to.height};info.layerCount=1;
-        if(depth)info.pDepthAttachment=info.pStencilAttachment=&target;else{info.colorAttachmentCount=1;info.pColorAttachments=&target;}
         const std::array<uint64_t,3> image{fragment_textures,std::bit_cast<uint64_t>(from),std::bit_cast<uint64_t>(sampler(false,false,false,false,1,0))};
         const auto set=descriptor_set(zeros.buffer,{&image,1});
-        vkCmdBeginRendering(commands(),&info);
-        vkCmdBindPipeline(commands(),VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);bound=VK_NULL_HANDLE;
-        const uint32_t offsets[3]{};vkCmdBindDescriptorSets(commands(),VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,3,offsets);
-        const VkViewport viewport{0,0,float(to.width),float(to.height),0,1};const VkRect2D scissor{{0,0},{to.width,to.height}};
-        vkCmdSetViewport(commands(),0,1,&viewport);vkCmdSetScissor(commands(),0,1,&scissor);
-        vkCmdDraw(commands(),3,1,0,0);vkCmdEndRendering(commands());barrier();
+        record([this,target,set,depth,drawing=pipeline,width=to.width,height=to.height](VkCommandBuffer c){
+            VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.renderArea.extent={width,height};info.layerCount=1;
+            if(depth)info.pDepthAttachment=info.pStencilAttachment=&target;else{info.colorAttachmentCount=1;info.pColorAttachments=&target;}
+            vkCmdBeginRendering(c,&info);
+            vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,drawing);recorded.bound=VK_NULL_HANDLE;
+            const uint32_t offsets[3]{};vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,3,offsets);
+            const VkViewport viewport{0,0,float(width),float(height),0,1};const VkRect2D scissor{{0,0},{width,height}};
+            vkCmdSetViewport(c,0,1,&viewport);vkCmdSetScissor(c,0,1,&scissor);
+            vkCmdDraw(c,3,1,0,0);vkCmdEndRendering(c);
+        });
+        barrier();
     }
     VkPipeline make_pipeline(const VkPipelineShaderStageCreateInfo* stages,uint32_t stage_count,const VkPipelineVertexInputStateCreateInfo& input,
                              const VkPipelineColorBlendAttachmentState* target,const VkPipelineDepthStencilStateCreateInfo& tests,VkFormat format,
-                             bool multisampled,std::span<const VkDynamicState> dynamic,bool clamp){
+                             bool multisampled,std::span<const VkDynamicState> dynamic,bool clamp,bool lines=false){
         const bool depth_only=format==depth_format||format==VK_FORMAT_UNDEFINED;
-        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=lines?VK_PRIMITIVE_TOPOLOGY_LINE_LIST:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};viewport.viewportCount=viewport.scissorCount=1;
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         raster.depthClampEnable=raster.depthBiasEnable=clamp;raster.lineWidth=1;raster.frontFace=VK_FRONT_FACE_CLOCKWISE;
@@ -529,7 +596,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     }
     void copy_to_buffer(const Image& from,VkImageAspectFlags aspect,const Slice& to){
         VkBufferImageCopy copy{};copy.bufferOffset=to.offset;copy.imageSubresource={aspect,0,0,1};copy.imageExtent={from.width,from.height,1};
-        vkCmdCopyImageToBuffer(commands(),from.image,VK_IMAGE_LAYOUT_GENERAL,to.chunk->buffer,1,&copy);
+        record([this,copy,image=from.image,buffer=to.chunk->buffer](VkCommandBuffer c){vkCmdCopyImageToBuffer(c,image,VK_IMAGE_LAYOUT_GENERAL,buffer,1,&copy);});
     }
     // Samples of a depth or color image as rows of twice the width and height, ready for the host after `finish`.
     Slice fetch(const Image& from,bool multisampled,bool stencil){
@@ -550,7 +617,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(s.copied&&batches[s.copied->batch]->serial!=s.copied->serial)s.copied.reset();
         std::optional<Slice> stencil;if(s.depth&&s.packed())stencil=fetch(s.image,s.multisampled,true);
         const auto from=s.copied?s.copied->at:fetch(s.image,s.multisampled,false);
-        if(s.copied)check(vkWaitForFences(gpu,1,&batches[s.copied->batch]->fence,VK_TRUE,~0ull),"wait");else finish();
+        if(s.copied)wait(*batches[s.copied->batch]);else finish();
         s.host_reads=!s.depth;s.copied.reset();
         // The batch keeps its buffers until its commands are recorded again.
         uint8_t* const to=s.range.pages->data+s.range.first;
@@ -577,7 +644,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     void upload(const Image& to,const Slice& from,uint32_t face=0,uint32_t level=0,VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT){
         VkBufferImageCopy copy{};copy.bufferOffset=from.offset;copy.imageSubresource={aspect,level,face,1};
         copy.imageExtent={std::max(to.width>>level,1u),std::max(to.height>>level,1u),1};
-        vkCmdCopyBufferToImage(commands(),from.chunk->buffer,to.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+        record([this,copy,buffer=from.chunk->buffer,image=to.image](VkCommandBuffer c){vkCmdCopyBufferToImage(c,buffer,image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);});
     }
     // The scene's color surface with what guest memory holds now.
     Surface& color_surface(Machine& m,GpuScene& scene){
@@ -614,7 +681,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(t.levels!=1||t.faces!=1||!t.pitch||std::less<>()(t.first,s.range.host())||!std::less<>()(t.first,s.range.pages->data+s.range.last))return std::nullopt;
         const auto at=size_t(t.first-s.range.host());const uint32_t scale=s.multisampled?2:1;
         if(s.depth){
-            if(at||s.packed()||t.format!=GpuTextureSource::r32f||!(s.control&0x11000u)||t.pitch!=4*s.stride||t.width>s.width*scale||t.height>s.height*scale)return std::nullopt;
+            if(at||s.packed()!=t.depth24||t.format!=GpuTextureSource::r32f||!(s.control&0x11000u)||t.pitch!=4*s.stride||t.width>s.width*scale||t.height>s.height*scale)return std::nullopt;
             return VkOffset3D{};
         }
         const size_t row=size_t(s.stride)*s.pixel_bytes,x=at%row/s.pixel_bytes,y=at/row;
@@ -651,7 +718,10 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     }
     void copy(const Image& from,const Image& to,VkOffset3D at={}){
         VkImageCopy region{};region.srcOffset=at;region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.extent={to.width,to.height,1};
-        vkCmdCopyImage(commands(),from.image,VK_IMAGE_LAYOUT_GENERAL,to.image,VK_IMAGE_LAYOUT_GENERAL,1,&region);
+        copy(from.image,to.image,region);
+    }
+    void copy(VkImage from,VkImage to,const VkImageCopy& region){
+        record([this,from,to,region](VkCommandBuffer c){vkCmdCopyImage(c,from,VK_IMAGE_LAYOUT_GENERAL,to,VK_IMAGE_LAYOUT_GENERAL,1,&region);});
     }
 
     // ---- Draws ----
@@ -670,12 +740,18 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         return found=module(words);
     }
     struct Layout {std::vector<VkVertexInputBindingDescription> bindings;std::vector<VkVertexInputAttributeDescription> attributes;};
+    struct Stream {const uint8_t *first,*last;uint32_t stride;bool instanced;};
+    // What each draw fills anew, kept for its memory.
+    struct Scratch {
+        std::string key;std::vector<Stream> streams;std::vector<uint32_t> stream_of;std::vector<const GpuAttribute*> sources;std::vector<VkFormat> formats;
+        Layout input;std::vector<VkBuffer> buffers;std::vector<VkDeviceSize> offsets;
+    } scratch;
     VkPipeline pipeline(const GpuDraw& draw,const GpuScene& scene,Program& vertex,Program* fragment,const Layout& input){
         const auto vertex_module=routed(vertex,{}),fragment_module=fragment?routed(*fragment,draw.routes):VK_NULL_HANDLE;
         const VkFormat format=!scene.has_color?VK_FORMAT_UNDEFINED:scene.pixel_bytes==4?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_R16G16B16A16_SFLOAT;
         const uint32_t blend=draw.blended?draw.blend:0;
-        std::string key;auto add=[&](const auto& value){key.append(reinterpret_cast<const char*>(&value),sizeof value);};
-        add(vertex_module);add(fragment_module);add(format);add(blend);add(uint32_t(draw.blended)|uint32_t(draw.keep_alpha)<<1|uint32_t(scene.multisampled)<<2|uint32_t(input.bindings.size())<<8);
+        auto& key=scratch.key;key.clear();auto add=[&](const auto& value){key.append(reinterpret_cast<const char*>(&value),sizeof value);};
+        add(vertex_module);add(fragment_module);add(format);add(blend);add(uint32_t(draw.blended)|uint32_t(draw.keep_alpha)<<1|uint32_t(scene.multisampled)<<2|uint32_t(draw.primitive==0x04000000u)<<3|uint32_t(input.bindings.size())<<8);
         for(const auto& b:input.bindings)add(b);
         for(const auto& a:input.attributes)add(a);
         auto& found=pipeline_table[key];if(found)return found;
@@ -704,10 +780,11 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         const VkDynamicState dynamic[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_CULL_MODE,VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
             VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,VK_DYNAMIC_STATE_STENCIL_OP,
             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_DEPTH_BIAS};
-        found=make_pipeline(stages,fragment?2:1,vertices,&target,tests,format,scene.multisampled,dynamic,true);pipelines++;
+        found=make_pipeline(stages,fragment?2:1,vertices,&target,tests,format,scene.multisampled,dynamic,true,draw.primitive==0x04000000u);pipelines++;
         return found;
     }
     // A vertex format the device reads by itself, or none.
+    // The format of an attribute whose vertices are aligned, if this device has it.
     VkFormat vertex_format(const GpuAttribute& a){
         static constexpr VkFormat formats[10][4]{
             {VK_FORMAT_R8_USCALED,VK_FORMAT_R8G8_USCALED,VK_FORMAT_R8G8B8_USCALED,VK_FORMAT_R8G8B8A8_USCALED},{VK_FORMAT_R8_SSCALED,VK_FORMAT_R8G8_SSCALED,VK_FORMAT_R8G8B8_SSCALED,VK_FORMAT_R8G8B8A8_SSCALED},
@@ -715,7 +792,6 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
             {VK_FORMAT_R8_UNORM,VK_FORMAT_R8G8_UNORM,VK_FORMAT_R8G8B8_UNORM,VK_FORMAT_R8G8B8A8_UNORM},{VK_FORMAT_R8_SNORM,VK_FORMAT_R8G8_SNORM,VK_FORMAT_R8G8B8_SNORM,VK_FORMAT_R8G8B8A8_SNORM},
             {VK_FORMAT_R16_UNORM,VK_FORMAT_R16G16_UNORM,VK_FORMAT_R16G16B16_UNORM,VK_FORMAT_R16G16B16A16_UNORM},{VK_FORMAT_R16_SNORM,VK_FORMAT_R16G16_SNORM,VK_FORMAT_R16G16B16_SNORM,VK_FORMAT_R16G16B16A16_SNORM},
             {VK_FORMAT_R16_SFLOAT,VK_FORMAT_R16G16_SFLOAT,VK_FORMAT_R16G16B16_SFLOAT,VK_FORMAT_R16G16B16A16_SFLOAT},{VK_FORMAT_R32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R32G32B32_SFLOAT,VK_FORMAT_R32G32B32A32_SFLOAT}};
-        if(a.stride%4||a.stride>limits.maxVertexInputBindingStride||uint64_t(a.data)%a.size)return VK_FORMAT_UNDEFINED;
         const VkFormat format=formats[a.format][a.components-1];
         auto [known,added]=vertex_formats.try_emplace(format,false);
         if(added){VkFormatProperties p;vkGetPhysicalDeviceFormatProperties(physical,format,&p);known->second=p.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;}
@@ -727,7 +803,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(scene.depth_cleared)return;
         pause();
         const VkClearDepthStencilValue value{scene.info.background_depth,scene.info.background_stencil};const VkImageSubresourceRange range{depth_aspects,0,1,0,1};
-        vkCmdClearDepthStencilImage(commands(),scene.depth.image,VK_IMAGE_LAYOUT_GENERAL,&value,1,&range);barrier();scene.depth_cleared=true;
+        record([this,value,range,image=scene.depth.image](VkCommandBuffer c){vkCmdClearDepthStencilImage(c,image,VK_IMAGE_LAYOUT_GENERAL,&value,1,&range);});barrier();scene.depth_cleared=true;
     }
     void resume(GpuScene& scene){
         if(rendering==&scene)return;
@@ -735,10 +811,13 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageLayout=depth.imageLayout=VK_IMAGE_LAYOUT_GENERAL;color.loadOp=depth.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;color.storeOp=depth.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         depth.imageView=scene.depth.view;
-        VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.layerCount=1;info.pDepthAttachment=info.pStencilAttachment=&depth;
-        info.renderArea.extent=extent(scene);
-        if(scene.has_color){color.imageView=scene.multisampled?scene.samples.view:scene.color->image.view;info.colorAttachmentCount=1;info.pColorAttachments=&color;}
-        vkCmdBeginRendering(commands(),&info);rendering=&scene;
+        if(scene.has_color)color.imageView=scene.multisampled?scene.samples.view:scene.color->image.view;
+        record([this,color,depth,area=extent(scene)](VkCommandBuffer c){
+            VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.layerCount=1;info.pDepthAttachment=info.pStencilAttachment=&depth;info.renderArea.extent=area;
+            if(color.imageView){info.colorAttachmentCount=1;info.pColorAttachments=&color;}
+            vkCmdBeginRendering(c,&info);
+        });
+        rendering=&scene;
     }
     static VkExtent2D extent(const GpuScene& scene){
         if(!scene.has_color)return {scene.info.target_width,scene.info.target_height};
@@ -764,11 +843,11 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     bool decline(std::string& reason,const char* why){reason=why;return false;}
 
 public:
-    bool start(std::string& reason,bool validate){return connect(reason,validate);}
+    bool start(std::string& reason,bool validate){if(!connect(reason,validate))return false;recorder.emplace();return true;}
     const std::string& device() const override {return device_name;}
     ~Vulkan() override {
         if(gpu){
-            vkDeviceWaitIdle(gpu);
+            recorder.reset();vkDeviceWaitIdle(gpu);
             for(auto& batch:batches){
                 for(auto& action:batch->garbage)action();
                 for(auto& chunk:batch->chunks)destroy(*chunk);
@@ -807,7 +886,9 @@ public:
             for(size_t page=first;page<end;page++)if(pages.flags[page]&GpuPages::watched){pages.written[page]=clock;pages.flags[page]&=uint8_t(~GpuPages::watched);}
         }
     }
+    void settle() override {recorder->drain();}
     void forget(GpuPages& pages) override {
+        settle();
         for(auto t=textures.begin();t!=textures.end();){
             if(std::none_of(t->second->source.ranges.begin(),t->second->source.ranges.end(),[&](const auto& r){return r.pages==&pages;})){++t;continue;}
             texture_bytes-=t->second->bytes;retire(t->second->image);t=textures.erase(t);
@@ -831,7 +912,7 @@ public:
             slot->image=make_image(formats[source.format],source.width,source.height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
                 (source.format==GpuTextureSource::r32f?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:0),VK_SAMPLE_COUNT_1_BIT,source.levels,source.faces,source.order);
             slot->bytes=size_t(source.width)*source.height*source.faces*bits[source.format]/8*4/3;texture_bytes+=slot->bytes;
-            slot->sampler=sampler(source.linear&&!source.red_only,source.mixed&&!source.red_only,source.repeat_u,source.repeat_v,source.levels,source.bias);
+            slot->sampler=sampler(source.linear&&(!source.red_only||linear_floats),source.mixed&&(!source.red_only||linear_floats),source.repeat_u,source.repeat_v,source.levels,source.bias,source.least,source.nearest_level);
         }
         slot->source=std::move(source);slot->last_use=scene_count;fill(m,*slot);
         slot->source.fill=nullptr;
@@ -857,7 +938,7 @@ public:
                 (s.newer||unchanged(s.range,s.synced))){
                 prepare_depth(scene);pause();s.last_use=scene_count;
                 VkImageCopy region{};region.srcSubresource=region.dstSubresource={VkImageAspectFlags(packed?VK_IMAGE_ASPECT_STENCIL_BIT:VK_IMAGE_ASPECT_DEPTH_BIT),0,0,1};region.extent={s.width,s.height,1};
-                vkCmdCopyImage(commands(),s.image.image,VK_IMAGE_LAYOUT_GENERAL,scene.depth.image,VK_IMAGE_LAYOUT_GENERAL,1,&region);barrier();
+                copy(s.image.image,scene.depth.image,region);barrier();
                 // S8D24 keeps the stencil, and depth in steps of 24 bits.
                 if(packed){pass(s.multisampled?std::span<const uint32_t>(round_samples_shader):round_depth_shader,s.image.view,scene.depth,s.multisampled);scene.stencil_used=true;}
                 return true;
@@ -880,11 +961,35 @@ public:
         upload(wide,depth);barrier();pass(contract_depth_shader,wide.view,scene.depth,true);retire(wide);
         return true;
     }
+    // Records what differs from the state before, or all of it.
+    void dynamic_state(VkCommandBuffer c,const Dynamic& was,const Dynamic& now,bool all){
+        const auto changed=[&](auto Dynamic::* part){return all||was.*part!=now.*part;};
+        if(changed(&Dynamic::constants))vkCmdPushConstants(c,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof now.constants,now.constants.data());
+        if(changed(&Dynamic::width)||changed(&Dynamic::height)){const VkViewport viewport{0,0,float(now.width),float(now.height),0,1};vkCmdSetViewport(c,0,1,&viewport);}
+        if(changed(&Dynamic::scissor)){const auto& s=now.scissor;const VkRect2D scissor{{s[0],s[1]},{uint32_t(s[2]),uint32_t(s[3])}};vkCmdSetScissor(c,0,1,&scissor);}
+        if(changed(&Dynamic::cull))vkCmdSetCullMode(c,now.cull);
+        if(changed(&Dynamic::topology))vkCmdSetPrimitiveTopology(c,now.topology);
+        if(changed(&Dynamic::depth))vkCmdSetDepthTestEnable(c,now.depth);
+        if(changed(&Dynamic::depth_write))vkCmdSetDepthWriteEnable(c,now.depth_write);
+        if(changed(&Dynamic::depth_func))vkCmdSetDepthCompareOp(c,VkCompareOp(now.depth_func));
+        if(changed(&Dynamic::bias))vkCmdSetDepthBias(c,0,0,float(now.bias));
+        // SceGxmStencilOp and SceGxmStencilFunc number their values like Vulkan.
+        // The clockwise side, the back of GXM, is Vulkan's front in these pipelines.
+        if(changed(&Dynamic::stencil))vkCmdSetStencilTestEnable(c,now.stencil);
+        if(changed(&Dynamic::stencil_words)||changed(&Dynamic::stencil_refs))for(uint32_t side=0;side<2;side++){
+            const uint32_t s=now.stencil_words[side];const VkStencilFaceFlags face=side?VK_STENCIL_FACE_FRONT_BIT:VK_STENCIL_FACE_BACK_BIT;
+            vkCmdSetStencilOp(c,face,VkStencilOp(s>>22&7),VkStencilOp(s>>16&7),VkStencilOp(s>>19&7),VkCompareOp(s>>25&7));
+            vkCmdSetStencilCompareMask(c,face,s>>8&255);vkCmdSetStencilWriteMask(c,face,s&255);vkCmdSetStencilReference(c,face,now.stencil_refs[side]);
+        }
+    }
     bool draw(Machine& m,Gxm::Context& context,const GpuDraw& draw,std::string& reason) override {
         auto& scene=*context.gpu;
         if(scene.has_color&&!scene.info.color.pages)throw Fault("GXM color surface was unmapped during its scene");
         Program* const vertex=program(*draw.vertex);Program* const fragment=draw.fragment?program(*draw.fragment):nullptr;
         if(!vertex||(draw.fragment&&!fragment))return decline(reason,"a program has no SPIR-V form");
+        if(draw.mixed_depth)return decline(reason,"front and back differ in depth state");
+        const bool lines=draw.primitive==0x04000000u;
+        if(lines&&draw.line_width!=1)return decline(reason,"a line is wider than one pixel");
         if(draw.vertex_uniforms.size_bytes()>uniform_range||draw.fragment_uniforms.size_bytes()>uniform_range||draw.vertex_buffer.size()>storage_range)return decline(reason,"uniform buffer size");
         if(fragment){
             // Two inputs cannot share a location, even when they read the same output.
@@ -901,20 +1006,22 @@ public:
             if(!t)return decline(reason,"a program reads an undeclared texture unit");
             if((t->source.faces==6)!=bool(p->cubes>>unit&1))return decline(reason,"texture type");
             const bool gathered=p->gathers>>unit&1,sampled=!gathered||p->sampled_gathers>>unit&1;
-            if((t->source.red_only&&sampled)||((t->source.levels>1||t->source.mixed)&&(gathered||p==vertex)))return decline(reason,"texture read form");
+            if((t->source.red_only&&sampled&&(p->whole>>unit&1||(t->source.linear&&!linear_floats)))||((t->source.levels>1||t->source.mixed)&&(gathered||p==vertex)))return decline(reason,"texture read form");
             images[image_count++]={(p==vertex?vertex_textures:fragment_textures)+unit,std::bit_cast<uint64_t>(t->image.view),std::bit_cast<uint64_t>(t->sampler)};
         }
-        // Streams: attributes that interleave share one copy.
-        struct Stream {const uint8_t *first,*last;uint32_t stride;bool instanced;};
-        std::vector<Stream> streams;std::vector<uint32_t> stream_of(vertex->attributes.size(),~0u);std::vector<const GpuAttribute*> sources(vertex->attributes.size());
-        std::vector<VkFormat> formats(vertex->attributes.size());
+        // Streams: attributes that interleave share one copy. The recorder copies them, as the GPU would read them: some time
+        // before the end of the scene, which waits for it. Until then the guest may not change them.
+        [[maybe_unused]] auto& [key,streams,stream_of,sources,formats,input,buffers,offsets]=scratch;const size_t taken=vertex->attributes.size();
+        streams.clear();stream_of.assign(taken,~0u);sources.assign(taken,nullptr);formats.assign(taken,VK_FORMAT_UNDEFINED);
+        input.bindings.clear();input.attributes.clear();buffers.clear();offsets.clear();
         for(const auto& a:draw.attributes){
             const auto found=std::find(vertex->attributes.begin(),vertex->attributes.end(),a.reg);
             if(found==vertex->attributes.end()){if(a.used)return decline(reason,"a vertex attribute starts inside a program input");continue;}
             const auto location=size_t(found-vertex->attributes.begin());
             if(sources[location])return decline(reason,"two vertex attributes fill one program input");
             sources[location]=&a;formats[location]=vertex_format(a);
-            if(formats[location]==VK_FORMAT_UNDEFINED)continue;
+            const bool aligned=!(a.stride%(coarse_strides?4:a.size)||uint64_t(a.data)%a.size)&&a.stride<=limits.maxVertexInputBindingStride;
+            if(formats[location]==VK_FORMAT_UNDEFINED||!aligned)continue;
             const uint8_t* const last=a.data+a.bytes;
             for(uint32_t i=0;i<streams.size()&&stream_of[location]==~0u;i++){
                 auto& s=streams[i];
@@ -940,20 +1047,29 @@ public:
             scene.color->copied.reset();
             touched=scene.color;
         }
-        Layout input;std::vector<VkBuffer> buffers;std::vector<VkDeviceSize> offsets;
         for(const auto& s:streams){
             const auto bytes=size_t(s.last-s.first),skew=size_t(s.first)&3;const auto to=reserve(bytes+skew);
-            std::memcpy(to.data+skew,s.first,bytes);
+            recorder->add([to=to.data+skew,from=s.first,bytes]{std::memcpy(to,from,bytes);});
             input.bindings.push_back({uint32_t(buffers.size()),s.stride,s.instanced?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX});buffers.push_back(to.chunk->buffer);offsets.push_back(to.offset+skew);
         }
         for(uint32_t location=0;location<sources.size();location++){
             const auto* a=sources[location];
             if(a&&stream_of[location]!=~0u){input.attributes.push_back({location,stream_of[location],formats[location],uint32_t(a->data-streams[stream_of[location]].first)});continue;}
-            const auto binding=uint32_t(buffers.size());input.attributes.push_back({location,binding,VK_FORMAT_R32G32B32A32_SFLOAT,0});
+            const auto binding=uint32_t(buffers.size());const bool packed=a&&formats[location]!=VK_FORMAT_UNDEFINED;
+            input.attributes.push_back({location,binding,packed?formats[location]:VK_FORMAT_R32G32B32A32_SFLOAT,0});
             if(!a){input.bindings.push_back({binding,0,VK_VERTEX_INPUT_RATE_VERTEX});buffers.push_back(zeros.buffer);offsets.push_back(0);continue;}
-            // Converted here: a layout this device does not fetch.
-            const size_t count=(a->bytes-size_t(a->size)*a->components)/std::max(a->stride,1u)+1;const auto to=reserve(16*count);
-            for(size_t i=0;i<count;i++){
+            const size_t width=size_t(a->size)*a->components,count=(a->bytes-width)/std::max(a->stride,1u)+1;
+            // PCSF00438 keeps halves at odd addresses in 19-byte vertices: a device wants them moved.
+            const size_t step=packed?(width+3)/4*4:16;const auto to=reserve(step*count);
+            if(packed)recorder->add([to=to.data,from=a->data,step,count,width,stride=a->stride]{
+                const auto move=[&]<size_t bytes>(){for(size_t i=0;i<count;i++)std::memcpy(to+step*i,from+i*stride,bytes);};
+                switch(width){
+                case 1:move.operator()<1>();break;case 2:move.operator()<2>();break;case 3:move.operator()<3>();break;case 4:move.operator()<4>();break;
+                case 6:move.operator()<6>();break;case 8:move.operator()<8>();break;case 12:move.operator()<12>();break;default:move.operator()<16>();break;
+                }
+            });
+            // Converted: a format this device does not fetch.
+            else for(size_t i=0;i<count;i++){
                 std::array<float,4> value{0,0,0,1};
                 for(uint32_t k=0;k<a->components;k++){
                     const uint8_t* const from=a->data+i*a->stride+size_t(k)*a->size;uint32_t raw=0;std::memcpy(&raw,from,a->size);
@@ -964,12 +1080,12 @@ public:
                 }
                 std::memcpy(to.data+16*i,value.data(),16);
             }
-            input.bindings.push_back({binding,a->stride?16u:0u,a->instanced?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX});buffers.push_back(to.chunk->buffer);offsets.push_back(to.offset);
+            input.bindings.push_back({binding,a->stride?uint32_t(step):0u,a->instanced?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX});buffers.push_back(to.chunk->buffer);offsets.push_back(to.offset);
         }
         // Indices; a fan becomes a list.
         const bool fan=draw.primitive==0x10000000u;const uint32_t size=draw.wide?4:2,triangles=draw.per_instance>2?draw.per_instance-2:0;
         const auto indices=reserve(std::max<size_t>(size_t(fan?3*triangles:draw.per_instance)*size,4));
-        if(!fan)std::memcpy(indices.data,draw.indices,size_t(draw.per_instance)*size);
+        if(!fan)recorder->add([to=indices.data,from=draw.indices,bytes=size_t(draw.per_instance)*size]{std::memcpy(to,from,bytes);});
         else for(uint32_t i=0;i<triangles;i++)for(uint32_t k=0;k<3;k++)std::memcpy(indices.data+size_t(3*i+k)*size,draw.indices+size_t(k?i+k:0)*size,size);
         // Uniforms, all three in one buffer.
         const VkDeviceSize align=std::max<VkDeviceSize>({limits.minUniformBufferOffsetAlignment,limits.minStorageBufferOffsetAlignment,16});
@@ -979,37 +1095,35 @@ public:
         std::memcpy(uniforms.data,draw.vertex_uniforms.data(),draw.vertex_uniforms.size_bytes());std::memcpy(uniforms.data+second,draw.fragment_uniforms.data(),draw.fragment_uniforms.size_bytes());
         std::memcpy(uniforms.data+third,draw.vertex_buffer.data(),draw.vertex_buffer.size());
         const auto set=descriptor_set(uniforms.chunk->buffer,{images.data(),image_count});
-        const auto topology=draw.primitive==0x0c000000u?VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        const auto topology=lines?VK_PRIMITIVE_TOPOLOGY_LINE_LIST:draw.primitive==0x0c000000u?VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         const auto made=pipeline(draw,scene,*vertex,fragment,input);
 
-        resume(scene);const auto c=commands();const auto area=extent(scene);
-        if(bound!=made){vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,made);bound=made;}
-        const uint32_t dynamic[3]{uint32_t(uniforms.offset),uint32_t(uniforms.offset+second),uint32_t(uniforms.offset+third)};
-        vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,3,dynamic);
-        if(!buffers.empty())vkCmdBindVertexBuffers(c,0,uint32_t(buffers.size()),buffers.data(),offsets.data());
-        vkCmdBindIndexBuffer(c,indices.chunk->buffer,indices.offset,draw.wide?VK_INDEX_TYPE_UINT32:VK_INDEX_TYPE_UINT16);
+        resume(scene);const auto area=extent(scene);
+        struct Streams {uint32_t first,count;std::array<VkBuffer,8> buffers;std::array<VkDeviceSize,8> offsets;};
+        for(size_t first=0;first<buffers.size();first+=8){
+            Streams s{uint32_t(first),uint32_t(std::min<size_t>(buffers.size()-first,8)),{},{}};
+            std::copy_n(buffers.begin()+ptrdiff_t(first),s.count,s.buffers.begin());std::copy_n(offsets.begin()+ptrdiff_t(first),s.count,s.offsets.begin());
+            record([this,s](VkCommandBuffer c){vkCmdBindVertexBuffers(c,s.first,s.count,s.buffers.data(),s.offsets.data());});
+        }
         // Window position = offset + scale * clip / w, in pixels with y down, as a clip-space position of the render area.
         const auto& v=draw.viewport;
-        const float constants[6]{float(2*v[1]/area.width),float(2*v[0]/area.width-1),float(2*v[3]/area.height),float(2*v[2]/area.height-1),float(v[5]),float(v[4]+draw.bias_units*0x1p-24)};
-        vkCmdPushConstants(c,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof constants,constants);
-        const VkViewport viewport{0,0,float(area.width),float(area.height),0,1};vkCmdSetViewport(c,0,1,&viewport);
         const int x0=std::max(draw.clip_x0,0),y0=std::max(draw.clip_y0,0),x1=std::min(draw.clip_x1+1,int(area.width)),y1=std::min(draw.clip_y1+1,int(area.height));
-        const VkRect2D scissor{{x0,y0},{uint32_t(std::max(x1-x0,0)),uint32_t(std::max(y1-y0,0))}};vkCmdSetScissor(c,0,1,&scissor);
-        vkCmdSetCullMode(c,draw.cull==1?VK_CULL_MODE_FRONT_BIT:draw.cull==2?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE);
-        vkCmdSetPrimitiveTopology(c,topology);
-        vkCmdSetDepthTestEnable(c,draw.depth);vkCmdSetDepthWriteEnable(c,draw.depth_write);vkCmdSetDepthCompareOp(c,VkCompareOp(draw.depth_func));
-        vkCmdSetDepthBias(c,0,0,float(draw.bias_factor));
-        // SceGxmStencilOp and SceGxmStencilFunc number their values like Vulkan.
-        const uint32_t s=draw.stencil_word;scene.stencil_used|=draw.stencil;
-        vkCmdSetStencilTestEnable(c,draw.stencil);
-        vkCmdSetStencilOp(c,VK_STENCIL_FACE_FRONT_AND_BACK,VkStencilOp(s>>22&7),VkStencilOp(s>>16&7),VkStencilOp(s>>19&7),VkCompareOp(s>>25&7));
-        vkCmdSetStencilCompareMask(c,VK_STENCIL_FACE_FRONT_AND_BACK,s>>8&255);vkCmdSetStencilWriteMask(c,VK_STENCIL_FACE_FRONT_AND_BACK,s&255);
-        vkCmdSetStencilReference(c,VK_STENCIL_FACE_FRONT_AND_BACK,draw.stencil_ref);
-        auto call=[&](uint32_t count,uint32_t instances,uint32_t first){
-            if(fan)count=count>2?3*(count-2):0;
-            if(count&&instances)vkCmdDrawIndexed(c,count,instances,0,-int32_t(draw.lowest),first);
-        };
-        call(draw.per_instance,draw.count/draw.per_instance,0);call(draw.count%draw.per_instance,1,draw.count/draw.per_instance);
+        const Dynamic now{{float(2*v[1]/area.width),float(2*v[0]/area.width-1),float(2*v[3]/area.height),float(2*v[2]/area.height-1),float(v[5]),float(v[4]+draw.bias_units*0x1p-24)},
+            area.width,area.height,{x0,y0,std::max(x1-x0,0),std::max(y1-y0,0)},VkCullModeFlags(draw.cull==1?VK_CULL_MODE_FRONT_BIT:draw.cull==2?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE),topology,
+            draw.depth,draw.depth_write,draw.stencil,draw.depth_func,draw.bias_factor,draw.stencil_words,draw.stencil_refs};
+        scene.stencil_used|=draw.stencil;
+        const std::array<uint32_t,3> places{uint32_t(uniforms.offset),uint32_t(uniforms.offset+second),uint32_t(uniforms.offset+third)};
+        // The instances, of which the last one may be incomplete.
+        const auto points=[&](uint32_t n){return fan?n>2?3*(n-2):0:n;};
+        const uint32_t complete=draw.count/draw.per_instance;const std::array<uint32_t,3> calls{points(draw.per_instance),complete,points(draw.count%draw.per_instance)};
+        record([this,made,set,places,now,calls,index_buffer=indices.chunk->buffer,index_offset=indices.offset,wide=draw.wide,lowest=draw.lowest](VkCommandBuffer c){
+            const bool fresh=!recorded.bound;if(recorded.bound!=made){vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,made);recorded.bound=made;}
+            vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,3,places.data());
+            vkCmdBindIndexBuffer(c,index_buffer,index_offset,wide?VK_INDEX_TYPE_UINT32:VK_INDEX_TYPE_UINT16);
+            dynamic_state(c,std::exchange(recorded.state,now),now,fresh);
+            if(calls[0]&&calls[1])vkCmdDrawIndexed(c,calls[0],calls[1],0,-int32_t(lowest),0);
+            if(calls[2])vkCmdDrawIndexed(c,calls[2],1,0,-int32_t(lowest),calls[1]);
+        });
         scene.drawn=true;draws++;
         return true;
     }
@@ -1038,7 +1152,7 @@ public:
                 scene.color=&color_surface(m,scene);pause();
                 VkImageResolve region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
                 region.srcOffset=region.dstOffset={int32_t(context.left),int32_t(context.top),0};region.extent={context.width-context.left,context.height-context.top,1};
-                vkCmdResolveImage(commands(),scene.samples.image,VK_IMAGE_LAYOUT_GENERAL,scene.color->image.image,VK_IMAGE_LAYOUT_GENERAL,1,&region);barrier();
+                record([this,region,from=scene.samples.image,to=scene.color->image.image](VkCommandBuffer c){vkCmdResolveImage(c,from,VK_IMAGE_LAYOUT_GENERAL,to,VK_IMAGE_LAYOUT_GENERAL,1,&region);});barrier();
             }
             mark_newer(m,*scene.color);
             // Copied now, the host does not wait for the whole drawing when it reads the surface.
@@ -1053,7 +1167,7 @@ public:
             std::swap(found->image,scene.depth);mark_newer(m,*found);
         }
         release_scene(scene);context.gpu.reset();
-        submit();
+        submit();recorder->settle();
     }
 };
 }

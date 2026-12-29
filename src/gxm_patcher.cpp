@@ -356,7 +356,6 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     const uint32_t program=m.read(record,4),flags=m.read(program+20,4);
     if(!(flags&1))return 0x805b0003;
     if(!(sdk_compatibility(m)&0x2000)&&(format>8||msaa>2))return 0x805b0003;
-    if(flags&0x10000)m.fault(c.r[15],flags,"GXP fragment program variants with flag 0x10000 are not audited");
     // SceGxm 3.74 0x81016d84: native color programs (0x40) ignore the blend info, and 0x8101ee1c skips the output
     // conversion. Those that read the stored color (0x80) must have been compiled for the MSAA mode (0x300).
     const bool native=flags&0x40;
@@ -365,7 +364,11 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
         blend=0;
         if((flags&0x2080)==0x2000)msaa=0;
     }
-    const bool native_msaa=native&&(flags&0x2080)!=0x2000;
+    // A program that writes no color (0x10000, 0x81016db4) ignores the blend too, and so does its output conversion
+    // (0x8101ee1c tests both flags at once).
+    const bool uncolored=!native&&flags&0x10000,unconverted=native||uncolored;
+    if(uncolored)blend=0;
+    const bool native_msaa=uncolored||(native&&(flags&0x2080)!=0x2000);
     // SceGxm 3.74 0x81017058/0x810174bc/0x81017670: a blend whose color and alpha both keep
     // the source (func NONE, or ADD/SUBTRACT with ONE and ZERO) under the full mask takes the
     // path of a null one. A kept blend reads the destination unless both parts ignore it
@@ -387,8 +390,8 @@ uint32_t create_fragment_program(Machine& m,Cpu& c,uint32_t patcher,uint32_t rec
     const uint32_t varyings=program+44+m.read(program+44,4);
     // SceGxm 3.74 0x8100f27c: output register (type,count) per SceGxmOutputRegisterFormat.
     static constexpr uint8_t output_types[9][2]={{9,0},{7,4},{8,4},{5,2},{6,2},{1,4},{1,2},{0,2},{0,1}};
-    uint32_t conversion=native?(flags>>2)&1:1;
-    if(format&&!native){
+    uint32_t conversion=unconverted?(flags>>2)&1:1;
+    if(format&&!unconverted){
         const uint32_t type=m.read(varyings+10,1),components=m.read(varyings+11,1);
         const auto [new_type,new_components]=output_types[format];
         if(!(new_components<=components&&new_type==type)){

@@ -1,9 +1,13 @@
 #pragma once
 #include <psvn/runtime.hpp>
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // The optional GPU renderer (D49). It draws from the same guest state as the software renderer: gxm_render.cpp checks
@@ -30,23 +34,39 @@ struct GpuRange {GpuPages* pages=nullptr;size_t first=0,last=0;
 };
 struct GpuTexture;
 struct GpuScene;
+// Pixels before (x,y) of a surface of row-major tiles of 32x32 pixels, and the pixels that a surface spans.
+// shortcut (inferred, not hardware-verified): the pixels of a tile are row-major too.
+inline size_t tiled_pixel(size_t x,size_t y,size_t stride){return (y/32*(stride/32)+x/32)*1024+y%32*32+x%32;}
+inline size_t surface_pixels(size_t width,size_t height,size_t stride,bool tiled){
+    return tiled?((height-1)/32*(stride/32)+(width+31)/32)*1024:stride*(height-1)+width;
+}
+// Copies rows of a surface to linear rows of its width, or back.
+template<bool back> void surface_rows(std::conditional_t<back,uint8_t,const uint8_t>* surface,std::conditional_t<back,const uint8_t,uint8_t>* rows,
+                                      size_t width,size_t first,size_t last,size_t stride,size_t bytes,bool tiled){
+    const size_t step=tiled?32:width;
+    for(size_t y=first;y<last;y++)for(size_t x=0;x<width;x+=step){
+        auto* const at=surface+bytes*(tiled?tiled_pixel(x,y,stride):y*stride);auto* const row=rows+bytes*(y*width+x);
+        const size_t size=bytes*std::min(step,width-x);
+        if constexpr(back)std::memcpy(at,row,size);else std::memcpy(row,at,size);
+    }
+}
 // One texture as the software renderer understands it, with what it takes to fill an image.
 struct GpuTextureSource {
     enum Format {rgba8,bc1,bc2,bc3,rgba16f,r32f} format=rgba8;
     uint32_t width=0,height=0,levels=1,faces=1;
     std::array<uint8_t,4> order{0,1,2,3}; // which stored component each of R, G, B and A reads; 4 one, 5 zero
-    bool linear=false,mixed=false,repeat_u=false,repeat_v=false,red_only=false,depth24=false,nearest_level=false;
+    bool linear=false,mixed=false,repeat_u=false,repeat_v=false,red_only=false,depth24=false,depth16=false,nearest_level=false;
     float bias=0,least=0;
     std::vector<GpuRange> ranges;
-    // The first texel and bytes per row of one plain linear level, or per row of tiles; without a pitch no surface can
-    // match the texture.
-    const uint8_t* first=nullptr;uint32_t pitch=0;
+    // The first texel and bytes per row of one plain linear or tiled level; without a pitch no surface can match the
+    // texture.
+    const uint8_t* first=nullptr;uint32_t pitch=0;bool tiled=false;
     std::function<void(uint32_t face,uint32_t level,uint8_t* to)> fill;
 };
 struct GpuAttribute {const uint8_t* data;size_t bytes;uint32_t stride,reg,components,size,format;bool instanced,used;};
 struct GpuDraw {
     const Gxm::ShaderPrimary* vertex=nullptr;const Gxm::ShaderPrimary* fragment=nullptr; // no fragment program: depth and stencil only
-    std::span<const uint32_t> vertex_uniforms,fragment_uniforms;std::span<const uint8_t> vertex_buffer;
+    std::span<const uint32_t> vertex_uniforms,fragment_uniforms;std::array<std::span<const uint8_t>,14> vertex_buffers; // each on 16 bytes after the one before
     std::array<uint8_t,10> routes{};                         // the varying slot each fragment TEXCOORD reads
     std::array<GpuTexture*,16> fragment_textures{},vertex_textures{};
     std::vector<GpuAttribute> attributes;
@@ -56,7 +76,7 @@ struct GpuDraw {
     bool mixed_depth=false; // the back has other depth state
     int bias_factor=0,bias_units=0;
     std::array<double,6> viewport{};                         // x, y and z offset and scale
-    bool blended=false,keep_alpha=false;uint32_t blend=0;
+    bool blended=false,keep_alpha=false,colorless=false;uint32_t blend=0;
     int clip_x0=0,clip_y0=0,clip_x1=0,clip_y1=0;             // inclusive
 };
 struct GpuSceneInfo {uint32_t target_width=0,target_height=0,depth_control=0,depth_word=0;float background_depth=1;uint8_t background_stencil=0;

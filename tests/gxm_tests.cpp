@@ -322,6 +322,7 @@ int main(){try{
         check(call("sceGxmColorSurfaceInit",{0x1300,0,0,scale,output,32,16,32,0x10000})==0&&
               m.read(0x1300,4)==(4u|scale)&&m.read(0x1304,4)==(0x10000u|(output<<25))&&
               m.read(0x131c,4)==output&&m.read(0x1324,4)==0x6c01f00f,"independent scale and output descriptor fields");
+        check(call("sceGxmColorSurfaceGetScaleMode",{0x1300})==scale&&!call("sceGxmColorSurfaceGetFormat",{0x1300}),"a surface tells its scale mode and format");
     }
     check(call("sceGxmColorSurfaceInit",{0x1300,0,0,2,0,32,16,32,0x10000})==0x805b0003&&
           call("sceGxmColorSurfaceInit",{0x1300,0,0,0,2,32,16,32,0x10000})==0x805b0003&&
@@ -330,9 +331,14 @@ int main(){try{
     check(m.read(0x1304,4)==0x10000&&m.read(0x1308,4)==0x10000&&m.read(0x130c,4)==15&&m.read(0x1318,4)==0xf01f,"PBE data, pitch and inclusive clip");
     check(m.read(0x1320,4)==0x03e00090&&m.read(0x1324,4)==0x6c01f00f&&m.read(0x1328,4)==0x10000&&m.read(0x132c,4)==0x80000000,"background texture uses aligned linear layout");
     check(call("sceGxmColorSurfaceInit",{0x1300,0,0,0,0,32,16,64,0x10000})==0&&m.read(0x1324,4)==0xcc01f00f,"background texture preserves explicit stride");
+    // TILED adds its bit to word 1, needs 32 pixels each way and describes itself as a tiled texture.
+    check(call("sceGxmColorSurfaceInit",{0x1300,0,0x04000000,0,0,48,40,64,0x10000})==0&&m.read(0x1304,4)==0x04010000&&m.read(0x130c,4)==31&&
+          m.read(0x1320,4)==0x03e00090&&m.read(0x1324,4)==0x8c02f027&&m.read(0x1328,4)==0x10000&&m.read(0x132c,4)==0x80000000,"tiled color surface");
+    check(call("sceGxmColorSurfaceInit",{0x1300,0,0x04000000,0,0,31,40,64,0x10000})==0x805b0003,"a tiled surface holds a tile");
     // F16F16F16F16 RGBA (libgxm table entry 32): only the 64-bit output register size, the
     // format bits in word 1 and an F16F16F16F16 RGBA background texture with byte stride.
     check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,0,32,16,32,0x10000})==0x805b0009,"F16 surface needs 64-bit output");
+    m.write(0x1304,0xffffffff,4);check(call("sceGxmColorSurfaceGetFormat",{0x1300})==0xf1b00000u,"the format is the base format and swizzle bits of word 1");
     check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,1,32,16,32,0x10000})==0&&m.read(0x1304,4)==0x01210000&&
           m.read(0x1324,4)==0x7b01f00f&&m.read(0x132c,4)==0xa0000000,"F16 surface format and background texture");
     check(call("sceGxmColorSurfaceInit",{0x1300,0x01200000,0,0,1,32,16,40,0x10000})==0&&m.read(0x1320,4)==0x00120e90&&
@@ -578,6 +584,11 @@ int main(){try{
                 check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,0})==0x805b0003&&
                       guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,2})==0&&p.read(p.read(0x1508,4)+108,4)==2,
                       "4X color input needs the 4X mode, which the variant keeps");
+                guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,p.read(0x1508,4)});
+                // A program without a color output ignores the blend as well, and keeps the MSAA mode.
+                p.write(0x1614,0x10001,4);
+                check(guest("sceGxmShaderPatcherCreateFragmentProgram",{patcher,record,1,2})==0&&!p.read(p.read(0x1508,4)+104,4)&&
+                      p.read(p.read(0x1508,4)+108,4)==2,"a program that writes no color has no blend copy");
                 guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,p.read(0x1508,4)});p.write(0x1614,1,4);
                 for(uint32_t object:{blended,blended,multisampled})guest("sceGxmShaderPatcherReleaseFragmentProgram",{patcher,object});
                 p.write(0x1636,0,2);

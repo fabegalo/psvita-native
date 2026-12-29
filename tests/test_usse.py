@@ -285,6 +285,9 @@ class ControlFlow(unittest.TestCase):
             data = bytearray(fx.tables(fx.fixture(0x190000, 12, 5, 4, [PHASE, *words, fx.EMIT]), 4,
                                        containers=[(14, 0, 0, 4), (19, 0, 4, resources)], buffer=(0, 0, 0xfffffffc)))
             struct.pack_into('<I', data, 0x18, 0x10000002)
+            struct.pack_into('<II', data, 0x24, 1, len(data) - 0x28)
+            data += struct.pack('<IHHII', 0, 0x94, 0, 64, 0)
+            struct.pack_into('<I', data, 8, len(data))
             return bytes(data)
 
         source = usse.generate(image(words))[1]
@@ -297,6 +300,27 @@ class ControlFlow(unittest.TestCase):
             usse.generate(image(words[:4] + words[5:]))
         with self.assertRaisesRegex(usse.ShaderError, 'uniform buffer layout'):
             usse.generate(image(words, 0))
+
+    def test_uniform_buffers_have_their_own_places(self):
+        # PCSG00568: a program with one buffer in SA and two in memory, and an element's number on its way to a load.
+        registers, lines = usse.primary_program(fx.arrays())
+        source = ' '.join(line.strip() for line in lines)
+        self.assertEqual(registers[1], 4)
+        for expected in ('sx[4]=psvn::usse_uniform_buffer(1)+0xfffffffcu;', 'sx[5]=psvn::usse_uniform_buffer(3)+0xfffffffcu;',
+                         'fi[8]=v0;', 'ix[1]=v0;', 'psvn::usse_indexed(sx,ix[1],1,0,4)',
+                         'psvn::usse_load(sx[5]+4u+psvn::usse_offset(pa[4]),&pa[4],4);'):
+            self.assertIn(expected, source)
+        self.assertEqual(spirv.buffer_offsets(fx.arrays()), ({1: 0, 3: 32}, 64))
+        spirv.program(fx.arrays(), registers, lines)
+        for changed, reason in (({'modes': 0x8d}, 'buffer or scratch state'), ({'modes': 0x88}, 'uniform buffer containers'),
+                                ({'entries': ((1, 0, 0), (2, 1, 0))}, 'uniform buffer layout'), ({'entries': ((1, 0, 0),)}, 'scratch state'),
+                                ({'sizes': ((0, 16), (1, 20))}, 'uniform buffer layout'),
+                                ({'containers': ((0, 0, 1, 3), (19, 0, 4, 2))}, 'uniform buffer containers')):
+            with self.assertRaisesRegex(usse.ShaderError, reason):
+                usse.generate(fx.arrays(**changed))
+        # The multiply-add leaves the high half of its result undefined: a whole read of it stops.
+        with self.assertRaisesRegex(usse.ShaderError, 'undefined register'):
+            usse.generate(fx.arrays([0xa0830946a080c102, 0xa8820886b0c0c804]))
 
     def test_the_default_buffer_loads_through_a_computed_address_too(self):
         # PCSF00438: two bone numbers in the halves of pa4, their stride in the literal sa17, base in sa16.

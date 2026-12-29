@@ -1720,6 +1720,8 @@ negative.
     adds or refreshes the in-memory peer 127.0.0.1:3658. Nothing is copied out,
     and a caller without a context gets -28;
   - close: frees the socket. The key and peer survive until the process ends.
+- **ioctl 0x802450c8** (0x81028000): IN, 36 bytes. It frees the process's peers of the kind
+  in byte 35. All modelled peers are of kind 0.
 - **Global control 0x20000020.** It stores a console word (0x8103119c) and
   returns 0.
 - **Global control 0x20000019** (0x81008ad2) copies in its buffer and copies
@@ -2349,7 +2351,9 @@ itself when the GPU renderer declines it. A session uses it when the host has a 
 - Guest memory stays the home of every surface. An image drawn on the GPU marks its pages
   newer, and `Machine::ptr` brings them back before anyone else reads or writes them. Pages
   behind a texture are watched, so a write makes its image stale. A stored depth surface
-  stays on the GPU for the scene that loads it; S8D24 depth is rounded to its 24 bits there.
+  stays on the GPU for the scene that loads it or the texture that shows it; S8D24 depth is
+  rounded to its 24 bits there. D16 is rounded to 16 bits for a texture, but a scene loads it
+  from guest memory.
 - One host helper thread, no guest core, records and submits the driver commands in the order of
   the draws, and copies their vertices and indices as the GPU would read them: before the end of
   the scene, a mid-scene flush, an unmap or the end of the process returns.
@@ -2927,9 +2931,10 @@ destinations, other formats, banks and opcodes also stop and name the word and f
 Denormal, infinite and NaN operands and overflowing results stop at run time and name the
 operands, except pow(0, y), whose LOG(0) is -infinity.
 Programs come from every module and, for a linked application, from its data files; each is matched
-at run time by its complete image. A skinning program computes the address of its bone rows from
-vertex attributes: the draw gives it the address of user uniform buffer 0, and only the bytes its
-parameter table declares are readable. Products, sums of products and EXP
+at run time by its complete image. A program may use several uniform buffers. Those that GXP
++0x18 marks resident become secondary attributes. The others it reads from memory: a skinning program
+computes the address of its bone rows from vertex attributes, and only the bytes its parameter table
+declares are readable. A buffer may cross GPU mappings that follow each other. Products, sums of products and EXP
 results below 2^-126 become zero with their sign (inferred, not hardware-verified).
 
 Native color programs (GXP flags 0x40, 0x80 and 0x2000) read the pixel's stored U8x4 color
@@ -2954,8 +2959,9 @@ precision is not hardware-verified. The texture's LOD bias counts eighths of a l
 The same level selects between the magnification and the reduction filter when they differ.
 Minimum LOD, F16 coordinates or a bias with a replaced LOD, a chain without the mip filter,
 paletted or non-power-of-two chains and a second dependent mip read stop.
-Textures may be linear, strided or swizzled, and UBC1-3 blocks are decoded. Tiled F32M shadow
-maps can only be gathered. A cube map holds one level of six swizzled faces, read by
+Textures may be linear, strided or swizzled, and UBC1-3 blocks are decoded. Color surfaces and
+textures of whole texels may also be tiled. Tiled F32M shadow maps can only be gathered; U16 ones are
+filtered like any texture. A cube map holds one level of six swizzled faces, read by
 three-coordinate queries and dependent reads; its face order and orientation are inferred.
 Other layouts stop. Stencil values are kept per depth sample beside the scene's depth
 and follow the surface's load and store flags. Color masks apply per channel on U8x4 surfaces.

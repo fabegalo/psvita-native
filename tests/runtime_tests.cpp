@@ -523,6 +523,9 @@ static void check_gxm_switch(Machine& m,int pid){
               !client(child,0x364c,0x895df2e9,"sceGxmSetVertexStream",ctx,1,0x43500)&&m.read(ctx+644,4)==0x43500&&
               !client(child,0x3650,0x29c34df5,"sceGxmSetFragmentTexture",ctx,0,0x43360)&&m.read(ctx+168,4)==0x46000,
               "child draw requires programs and binds its own stream and color texture");
+        check(!client(child,0x366c,0xea0fc310,"sceGxmSetFragmentUniformBuffer",ctx,13,0x43500)&&m.read(ctx+0x4c+4*13,4)==0x43500&&
+              client(child,0x366c,0xea0fc310,"sceGxmSetFragmentUniformBuffer",ctx,14,0x43500)==0x805b0003u&&
+              client(child,0x366c,0xea0fc310,"sceGxmSetFragmentUniformBuffer",ctx,0,0)==0x805b0004u,"fragment uniform buffers have 14 slots");
         // SceGxm 3.74 0x81004330: separate vertex slots at +0x2c0; P8 is excluded by the format table.
         m.write(0x435c0,0x80000000u,4);m.write(0x435c4,0x15000000u,4);m.write(0x435c8,0x47000,4);m.write(0x435cc,0,4);
         check(client(child,0x3668,0x9eb4380f,"sceGxmSetVertexTexture",ctx,0,0)==0x805b0004u&&
@@ -612,6 +615,15 @@ static void check_save_data(Machine& m,Cpu& cpu,const auto& invoke){
     };
     const auto describe=[&](const char* title,uint32_t status=0){std::memset(m.ptr(param,0x418,true),0,0x418);m.write(param+8,status,4);text(param+0xc,title);};
     const auto status=[&](uint32_t index){std::memset(m.ptr(param,0x1c,true),0,0x1c);return slot("_sceAppMgrSaveDataSlotGetStatus",0x1c,index)?~0u:m.read(param+8,4);};
+    {
+        const auto content=[&](const char* operation,uint32_t bytes,const char* drive){
+            std::memset(m.ptr(param,40,true),0,40);m.write(param,bytes,4);text(param+4,"DLC0000000000001");text(param+24,drive);
+            m.write(size,bytes,4);m.write(size+4,0,4);return invoke(cpu,0x8af17416,0,operation,{param,size,0,0});
+        };
+        check(content("_sceAppMgrDrmOpen",41,"addcont0:")==0x8002710bu&&content("_sceAppMgrDrmOpen",36,"addcont0:")==0x80800001u&&
+              content("_sceAppMgrDrmOpen",40,"addcont2:")==0x80800001u,"the add-on parameter and drive are checked");
+        check(content("_sceAppMgrDrmOpen",40,"addcont0:")==0x80800002u&&content("_sceAppMgrDrmClose",40,"addcont0:")==0x80010002u,"a title without add-on content has no drive for it");
+    }
     describe("one",5);
     check(slot("_sceAppMgrSaveDataSlotCreate",0x414,0)==0x80800001u&&slot("_sceAppMgrSaveDataSlotCreate",0x418,0,0,"savedata2:")==0x80800001u,"slot parameter size and mount are checked");
     describe("one",5);check(slot("_sceAppMgrSaveDataSlotCreate",0x418,0,0x419)==0x8002710bu&&slot("_sceAppMgrSaveDataSlotCreate",0x418,4)==0x80801084u,"a slot number stays below the count");
@@ -719,7 +731,7 @@ static void check_direct_application(){
     };
     const auto refused=[](const auto& action){try{action();}catch(const Fault&){return true;}return false;};
     std::vector<uint32_t> ended;uint32_t handler=0,once=0;bool queried=false;
-    int vblank_callback=0;uint32_t vblanks=0,vblank_calls=0;uint64_t delay_start=0;
+    int vblank_callback=0;uint32_t vblanks=0,vblank_calls=0;uint64_t delay_start=0,frame_start=0;
     m.native=[&](Machine& m,Cpu& cpu,unsigned){
         const uint32_t pc=cpu.r[15];
         if(pc==Machine::guest_return_address||pc==0xfffffffdu){m.dispatch(cpu,1);return;}
@@ -827,6 +839,13 @@ static void check_direct_application(){
         }else if(pc==0x1005){
             check(!cpu.r[0]&&m.microseconds>=delay_start+60000&&vblanks>=2&&vblanks<=(m.microseconds-delay_start)/16667+2&&vblank_calls,"a delay runs vblank callbacks and keeps its deadline");
             const auto unregister=[&]{return invoke(cpu,0x5ed8f994,0,"sceDisplayUnregisterVblankStartCallback",{uint32_t(vblank_callback),0,0,0});};
+            const auto calls=vblank_calls;
+            if(!frame_start){
+                frame_start=m.microseconds;cpu.r[14]=0x1005;
+                invoke(cpu,0x5ed8f994,0x78b41b92,"sceDisplayWaitVblankStartCB",{0,0,0,0});
+                return;
+            }
+            check(m.microseconds/16667>frame_start/16667&&calls,"a wait for the vblank runs its callbacks and ends in the next frame");
             check(!unregister()&&unregister()==0x800280a3u,"a vblank callback is removed once");
             invoke(cpu,1,4,"sceKernelExitThread",{9,0,0,0});
         }
@@ -1075,6 +1094,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             bool other=false;try{invoke();}catch(const Fault&){other=true;}
             check(other&&!k.path_launch,"other launch options are not accepted silently");
             m.write(0x1540,0,4);
+        }else{
+            // A game's memory expansion in MiB (+0x68) is accepted: the call goes on to look for the image.
+            m.write(0x1408,0x1500,4);m.write(0x1500,0x80,4);m.write(0x1568,0x4d,4);
+            std::string why;try{invoke();}catch(const Fault& fault){why=fault.what();}
+            check(why.find("requires the prepared image")!=std::string::npos,"a game may ask for more memory");
+            m.write(0x1568,0,4);m.write(0x1408,0,4);
         }
         bool stopped=false;
         try{invoke();}catch(const Fault&){stopped=true;}
@@ -3560,6 +3585,10 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             const auto first=contiguous(0x200000),second=contiguous(0x1800000);
             bool exhausted=false;try{contiguous(0x100000);}catch(const Fault&){exhausted=true;}
             check(int(first)>0&&int(second)>0&&!((base(first)|base(second))&0xfffff)&&exhausted,"contiguous blocks share a 26 MiB partition");
+            sys.write(0x1300,12,4);const auto sizes=[&]{return call("sceKernelGetFreeMemorySize",0x87cc580b,0x1300);};
+            check(sizes()==0x80020005u,"free memory needs its own size");
+            sys.write(0x1300,16,4);
+            check(!sizes()&&sys.read(0x1304,4)==(254u-0u)<<20&&sys.read(0x1308,4)==112u<<20&&!sys.read(0x130c,4),"free memory in whole MiB");
             close(second);const auto again=contiguous(0x1800000);
             check(int(again)>0&&!close(again)&&!close(first)&&k.processes.at(k.memory_process).contiguous_blocks.empty(),"freed contiguous memory returns to its partition");
             sys.process_budget=budget;
@@ -5405,6 +5434,14 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!apps.active_overlay[0]&&!apps.pending_overlay[0]&&!ipc.framebuffer,"at vblank the plane is off and the panel shows nothing");
         ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);
         check(!submit(0,0x1900)&&(ipc.microseconds+=16667,latch_overlays(ipc),apps.active_overlay[0]&&ipc.framebuffer==0x1900),"a later descriptor turns the plane back on");
+        // 0x81004376: without a recorded frame the immediate form applies at once and keeps the current vblank count.
+        auto& own=apps.processes.at(apps.display_owner[0][1]);const auto recorded=own.display_frames[0][1];own.display_frames[0][1]={};
+        check(!disable(0)&&!apps.active_overlay[0]&&!apps.pending_overlay[0]&&!ipc.framebuffer,"an immediate null descriptor turns the plane off now");
+        ipc.write(0x1820,1,4);ipc.write(0x1824,24,4);
+        check(!submit(0,0x1900)&&(ipc.microseconds+=16667,latch_overlays(ipc),ipc.framebuffer==0x1900),"and the plane can be used again");
+        check(!submit(0,0x1900)&&!submit(0,0x1940)&&(ipc.microseconds+=16667,latch_overlays(ipc),ipc.framebuffer==0x1940)&&!submit(0,0x1900)&&
+              (ipc.microseconds+=16667,latch_overlays(ipc),ipc.framebuffer==0x1900),"the last frame set before a vblank is the one shown");
+        own.display_frames[0][1]=recorded;
         apps.processes.at(1).submitted_framebuffer[0][0]=true;ipc.write(0x1804,0x1940,4);endpoint.r[15]=0x32ec;endpoint.r[0]=0;endpoint.r[1]=0;endpoint.r[2]=0x1800;endpoint.r[3]=0x1820;ipc.service(endpoint);
         check(!endpoint.r[0]&&!apps.pending_base[0]&&apps.processes.at(1).display_frames[0][0][1]==0x1940&&apps.processes.at(1).display_shown[0][0]&&
               ipc.framebuffer==0x1900,"a frame for the plane of another owner is recorded and not shown");
@@ -5490,6 +5527,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         ipc.service_redirected=false;std::this_thread::sleep_for(std::chrono::milliseconds(50));
         process.controls_read=1;const bool two=read(2)==2;
         check(two&&ipc.read(0x1720,4)-ipc.read(0x1700,4)==16667&&ipc.read(0x1728,4)==ipc.read(0x1708,4),"two vblanks give two samples, the older one first");
+        // The first form shares that count, and folds L1 and R1 into L and R.
+        ipc.imports.emplace(0x3228,Import{0x3228,0xd197e3c7,0x67e7ab83,"sceCtrlReadBufferPositive"});
+        const auto after=process.controls_read;ipc.buttons=0x100;process.controls_read=1;
+        endpoint.r[15]=0x3228;endpoint.r[0]=0;endpoint.r[1]=0x1700;endpoint.r[2]=2;ipc.service(endpoint);
+        const bool both=endpoint.r[0]==2&&process.controls_read>=after;const auto keys=ipc.read(0x1708,4);
+        endpoint.r[15]=0x3218;endpoint.r[0]=0;endpoint.r[1]=0x1700;endpoint.r[2]=1;ipc.service(endpoint);
+        check(both&&ipc.read(0x1708,4)==keys,"both reads share the count of a port");ipc.buttons=0;
         const auto suspended=std::exchange(process.suspended_time,16667*3);
         endpoint.r[15]=0x322c;ipc.service(endpoint);
         check(endpoint.r[0]==((ipc.microseconds/16667-3)&0xffffu),"the vblank count leaves out the time in suspension");
@@ -5934,9 +5978,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             // SceAvcodec 3.74 creates, decodes and deletes ATRAC9 decoders (0x8100100c, 0x8100221c, 0x81001a7c). The first
             // frame is own test data for the 12 kHz mono configuration fe1002f0: 96-byte superframes of four frames.
             const uint32_t ctrl=0x1100,info=0x1140,es=0x1200,pcm=0x1400;
-            auto audio=[&](uint32_t nid,uint32_t a0,uint32_t a1){
+            auto audio=[&](uint32_t nid,uint32_t a0,uint32_t a1,uint32_t a2=0){
                 signals.imports[0x3010]=Import{0x3010,0xa166c96e,nid,"audiodec"};
-                call.r[15]=0x3010;call.r[14]=0x4000;call.r[0]=a0;call.r[1]=a1;signals.service(call);return call.r[0];};
+                call.r[15]=0x3010;call.r[14]=0x4000;call.r[0]=a0;call.r[1]=a1;call.r[2]=a2;signals.service(call);return call.r[0];};
             auto create=[&](uint32_t type,uint32_t config){
                 const uint32_t words[]={40,0,es,0,0,pcm,0,0,16,info};
                 for(uint32_t i=0;i<10;i++)signals.write(ctrl+4*i,words[i],4);
@@ -5954,14 +5998,22 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             const uint8_t next[]={0xd8,0xd4,0x43,0x90,0x49,0xba,0x78,0x0c,0xff,0xe2,0xfe,0x9d,0x41,0xe2,0x49,0xb8}; // three times
             for(uint32_t i=0;i<96;i++)signals.write(es+i,i<24?first[i]:i<72?next[(i-24)%16]:0,1);
             signals.write(ctrl+4,handle,4);
-            uint32_t at=0,peak=0;
+            uint32_t at=0,peak=0;std::vector<uint8_t> whole;
             for(uint32_t frame=0;frame<4;frame++){
                 signals.write(ctrl+8,es+at,4);
                 check(!audio(0x7f5dd597,ctrl,0)&&word(ctrl+24)==128&&word(ctrl+12)==(frame==0?24u:frame<3?16u:40u),"each call decodes one frame and the last one takes the padding");
-                at+=word(ctrl+12);
+                at+=word(ctrl+12);whole.insert(whole.end(),signals.ptr(pcm,128),signals.ptr(pcm,128)+128);
                 for(uint32_t i=0;i<64&&!frame;i++)peak=std::max(peak,uint32_t(std::abs(int(int16_t(signals.read(pcm+2*i,2))))));
             }
             check(at==96&&peak>2000&&peak<3000,"a superframe is consumed whole and its PCM is not silent");
+            // 0x810027a4: 100 samples after the first 20 take two frames, and 70 after 30 the other two.
+            signals.write(ctrl+8,es,4);
+            check(audio(0xce1ab19a,ctrl,321,1)==0x807f0082u&&audio(0xce1ab19a,ctrl,0,513)==0x807f0083u,"a partial decode is limited to five skipped and eight written frames");
+            check(!audio(0x914cc7a7,ctrl,0)&&!audio(0xce1ab19a,ctrl,20,100)&&word(ctrl+12)==40&&word(ctrl+24)==200&&!std::memcmp(signals.ptr(pcm,200),whole.data()+40,200),
+                  "a partial decode writes the samples after the skipped ones");
+            signals.write(ctrl+8,es+40,4);
+            check(!audio(0xce1ab19a,ctrl,30,70)&&word(ctrl+12)==56&&word(ctrl+24)==140&&!std::memcmp(signals.ptr(pcm,140),whole.data()+256+60,140),
+                  "and leaves the stream after its last frame");
             signals.write(ctrl+20,pcm+1,4);
             check(audio(0x7f5dd597,ctrl,0)==0x807f0008u&&audio(0x4a9cda20,0x1003,0)==0x807f0006u,"PCM is aligned and the library waits for its decoders");
             check(!audio(0x914cc7a7,ctrl,0)&&!audio(0x5c548173,ctrl,0)&&audio(0x5c548173,ctrl,0)==0x807f000au,"a decoder is deleted once");
@@ -7350,7 +7402,13 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(ioctl(130,0x802450c9u,0x6c20)==0&&context.peers.size()==1&&context.peers[0].references==2,"the same key refreshes the loopback record");
             model_query.write(0x6c30,0x11111111u,4);
             check(ioctl(128,0x802450c9u,0x6c20)==0&&context.peers[0].references==1&&context.peers[0].key[0]==0x11,"a new key replaces the record's key");
-            check(stops([&]{ioctl(128,0x802450c8u,0x6c20);})&&stops([&]{ioctl(128,0xc020720au,0x6c20);}),"unaudited socket ioctls stop");
+            {
+                const auto kept=context.peers;const auto kind=model_query.read(0x6c43,1);
+                model_query.write(0x6c43,1,1);const bool other=!ioctl(128,0x802450c8u,0x6c20)&&context.peers.size()==1;
+                model_query.write(0x6c43,0,1);check(other&&!ioctl(128,0x802450c8u,0x6c20)&&context.peers.empty(),"0x802450c8 removes the peers of one kind");
+                model_query.write(0x6c43,kind,1);context.peers=kept;
+            }
+            check(stops([&]{ioctl(128,0x802450cbu,0x6c20);})&&stops([&]{ioctl(128,0xc020720au,0x6c20);}),"unaudited socket ioctls stop");
             k.processes.emplace(2,KernelObjects::Process{});k.thread_process[model_query.current]=2;
             check(ioctl(128,0x802450c9u,0x6c20)==uint32_t(-9)&&close(128)==uint32_t(-9)&&k.processes.at(2).net->peers.empty(),"another process cannot use the descriptor");
             check(icm(128,0x80)==uint32_t(-9)&&!k.net.sockets.at(128).icm_complete,"ICM cannot change another process's socket");

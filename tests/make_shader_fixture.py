@@ -278,6 +278,26 @@ def three_source():
             EMIT]
 
 
+# PCSG00568 finds an array element so: a number packs to U16, doubles, becomes an index register's value, which picks a
+# uniform word; that word is a byte offset (with 1 above its 16 bits) for a load from another buffer.
+ELEMENT = [0x40c10cc4ef800000, 0x60c100042fc03e01, 0xa08b0942a03f8081, 0x50c3000a20803000, 0xe8853084a0814200, 0xf920080000000000]
+
+
+def arrays(words=ELEMENT, modes=0x89, entries=((1, 0, 0xfffffffc), (3, 1, 0xfffffffc)), containers=((0, 0, 0, 4), (19, 0, 4, 2)),
+           sizes=((0, 16), (1, 20), (3, 32))):
+    """A vertex program with buffer 0 in SA0-3 and buffers 1 and 3 read from memory. The color comes from buffer 3."""
+    color, position = 0x3880152183080080, (0x08a5118590040001, 0x0883118190568001)
+    data = bytearray(tables(fixture(0x190000, 8, 6, 8, [PHASE, *words, color, *position, EMIT]), 0, containers=containers))
+    struct.pack_into('<I', data, 0x18, modes)
+    struct.pack_into('<II', data, 0x78, len(entries), len(data) - 0x7c)
+    data += b''.join(struct.pack('<HHI', *entry) for entry in entries)
+    struct.pack_into('<II', data, 0x24, 1 + len(sizes), len(data) - 0x28)
+    data += struct.pack('<IHHII', 0, 0x410, 0, 1, 0)
+    data += b''.join(struct.pack('<IHHII', 0, 0x94, 0, size, index) for index, size in sizes)
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data)
+
+
 def declared(data):
     """A vertex program with its primary registers in the parameter table, as vertex attributes of four components."""
     if struct.unpack_from('<I', data, 0x14)[0] & 1 or struct.unpack_from('<I', data, 0x24)[0]:
@@ -356,6 +376,7 @@ if __name__ == '__main__':
     programs.append(controlled())
     programs.append(fraction())
     programs.append(undefined_alpha())
+    programs.append(arrays())
     functions = [usse.generate(declared(data)) for data in programs]
     source = ''.join(source for _, source in functions)
     source += '\nvoid register_test_programs(psvn::Gxm& gxm){\n'

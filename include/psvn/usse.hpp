@@ -74,6 +74,7 @@ inline uint32_t usse_pack_u8n_f16(uint32_t low,uint32_t high) {
 
 // One lane of a normalized VPCK to U8, with the rounding above.
 inline uint32_t usse_unorm8(double value) {return uint32_t(usse_round_integer(std::clamp(value,0.0,1.0)*255.0));}
+inline uint32_t usse_unorm16(double value) {return uint32_t(usse_round_integer(std::clamp(value,0.0,1.0)*65535.0));}
 // An F32 operand of a normalized conversion.
 inline double usse_f32(uint32_t bits) {
     if(usse_unverified_f32(bits))usse_stop("USSE normalized VPCK of a denormal, infinity or NaN is unverified");

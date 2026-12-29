@@ -64,17 +64,35 @@ Program program(Machine& m,Cpu& c,uint32_t object){
     }
     return {&shaders[hint->second],gxp,gxp+44+m.read(gxp+44,4),m.read(gxp+100,4)};
 }
-// Default uniform buffer words are the program's secondary attributes from SA0.
-void uniforms(Machine& m,Cpu& c,const Program& p,uint32_t buffer,std::vector<uint32_t>& sa){
+// Guest bytes that may lie in several memory blocks, one after the other.
+void gather(Machine& m,uint32_t from,uint8_t* to,uint32_t bytes){
+    for(;bytes;){const uint32_t part=std::min(bytes,4096-(from&4095));std::memcpy(to,m.ptr(from,part),part);to+=part;from+=part;bytes-=part;}
+}
+// The program's secondary attributes from SA0: the default uniform buffer, or every buffer that GXP +0x18 marks resident
+// (two bits per buffer, see scripts/usse.py uniform_buffer_modes) at the place of its container. `slots` is the
+// context's address array of the stage's user buffers.
+void uniforms(Machine& m,Cpu& c,const Program& p,uint32_t slots,uint32_t buffer,std::vector<uint32_t>& sa){
     sa.resize(p.code->secondary);
-    if(p.code->secondary!=p.uniform_words)m.fault(c.r[15],p.address,"GXP secondary attributes beyond the default uniform buffer are not implemented");
-    if(sa.empty())return;
-    if(!buffer)m.fault(c.r[15],p.address,"GXM draw has no reserved default uniform buffer");
-    auto* to=reinterpret_cast<uint8_t*>(sa.data());
-    for(uint32_t left=uint32_t(sa.size())*4;left;){
-        const uint32_t part=std::min(left,4096-(buffer&4095));
-        std::memcpy(to,m.ptr(buffer,part),part);to+=part;buffer+=part;left-=part;
+    const auto copy=[&](uint32_t from,uint32_t first,uint32_t words){gather(m,from,reinterpret_cast<uint8_t*>(sa.data()+first),words*4);};
+    const uint32_t modes=p.address?m.read(p.address+0x18,4):0;
+    if(!(modes&0x0fffffffu)){
+        if(p.code->secondary!=p.uniform_words)m.fault(c.r[15],p.address,"GXP secondary attributes beyond the default uniform buffer are not implemented");
+        if(sa.empty())return;
+        if(!buffer)m.fault(c.r[15],p.address,"GXM draw has no reserved default uniform buffer");
+        return copy(buffer,0,uint32_t(sa.size()));
     }
+    const uint32_t count=m.read(p.address+0x90,4),table=p.address+0x94+m.read(p.address+0x94,4);
+    uint32_t filled=0;
+    for(uint32_t i=0;i<count;i++){
+        const uint32_t index=m.read(table+8*i,2),first=m.read(table+8*i+4,2),words=m.read(table+8*i+6,2);
+        if(index>14)continue;
+        const uint32_t from=index==14?buffer:m.read(slots+4*index,4);
+        if(first+words>sa.size()||!(modes>>2*index&1))m.fault(c.r[15],p.address,"GXP uniform buffer container disagrees with its program");
+        if(!from||from%4)m.fault(c.r[15],p.address,"GXM draw without a uniform buffer that its program reads");
+        if(index!=14&&!m.gxm.mapped(from,4*words,1))m.fault(c.r[15],from,"GXM uniform buffer is not GPU-readable mapped memory");
+        copy(from,first,words);filled+=words;
+    }
+    if(filled!=sa.size())m.fault(c.r[15],p.address,"GXP secondary attributes beyond the uniform buffers are not implemented");
 }
 
 // fixed_x and fixed_y are the window position in 1/256 pixel.
@@ -170,10 +188,17 @@ struct Texture {
         }
         copy=std::move(before);
     }
+    const uint8_t* at(uint32_t x,uint32_t y) const {return placed?placed+size_t(texel_bytes)*(columns[x]+lines[y]):rows[y]+size_t(texel_bytes)*x;}
+    double sixteen(uint32_t x,uint32_t y) const {uint16_t word;std::memcpy(&word,at(x,y),2);return word/65535.0;} // floats of two bytes: U16
     // Lanes R and G, then B and A, of a format whose texels are not bytes: exact F16 or F32 values.
     std::array<Pair,2> texel(uint32_t x,uint32_t y) const {
         // A swizzled texel is read as the first one of its own row.
-        const uint8_t* const row=placed?placed+size_t(texel_bytes)*(columns[x]+lines[y]):rows[y]+size_t(texel_bytes)*x;
+        const uint8_t* const row=at(x,y);
+        if(kind==floats&&texel_bytes==2){
+            const double value=sixteen(x,y);std::array<double,4> p;
+            for(unsigned k=0;k<4;k++)p[k]=order[k]==4?1:order[k]==5?0:value;
+            return {Pair(p.data()),Pair(p.data()+2)};
+        }
         if(kind==halves){
             std::array<double,4> p;
             for(unsigned k=0;k<4;k++){
@@ -301,7 +326,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     if(!strided&&w0&6)stop("GXM texture minimum LOD is not implemented");
     const uint32_t mag=(w0>>12)&3,min=strided?mag:(w0>>10)&3;
     if(min>1||mag>1)stop("GXM texture filters other than POINT and LINEAR are not implemented");
-    if(min!=mag&&(cube||tiled))stop("GXM cube and tiled textures with two filters are not implemented");
+    if(min!=mag&&cube)stop("GXM cube textures with two filters are not implemented");
     const bool powers=swizzled&&!arbitrary;
     Texture t{powers?1u<<(w1>>16&15):(w1>>12&0xfff)+1,powers?1u<<(w1&15):(w1&0xfff)+1,(w0>>6)&7,(w0>>3)&7,min==1};
     // shortcut (inferred, not hardware-verified): the field counts eighths of a level from 31, its initial value.
@@ -309,15 +334,15 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     t.nearest_level=!(w0&0x200);t.least=extra?std::min(least,extra):0;
     for(uint32_t mode:{t.u_mode,t.v_mode})if(mode!=0&&mode!=2)stop("GXM texture address modes other than REPEAT and CLAMP are not implemented");
     const uint32_t base=format&~0x7000u;
-    const bool nibbles=base==0x94000000u,indexed=nibbles||base==0x95000000u,half_single=base==0x0b000000u,single=base==0||half_single;
+    const bool nibbles=base==0x94000000u,indexed=nibbles||base==0x95000000u,half_single=base==0x0b000000u,sixteen=base==0x09000000u,single=base==0||half_single||sixteen;
     const bool half=half_single||base==0x1b000000u;
     const uint32_t block=base>=0x85000000u&&base<=0x87000000u?(base>>24)-0x84:0; // UBC1, UBC2, UBC3
-    if(tiled||base==0x13000000u){
+    if((tiled&&base==0x15000000u)||base==0x13000000u){
         // The depth surface of an earlier scene. X8U24_SD is S8D24.
         // shortcut (inferred, not hardware-verified): its first result is the normalized depth. The depth samplers of
         // PCSF00438 read that one alone and scale it to a fade between 0 and 1.
         const bool depth24=base==0x15000000u;
-        if(!tiled||(base!=0x13000000u&&!depth24)||format&0x7000u||extra||!(w3>>31))stop("GXM tiled textures other than F32M_R and X8U24_SD without mips are not implemented");
+        if(!tiled||(base!=0x13000000u&&!depth24)||format&0x7000u||extra||!(w3>>31))stop("GXM depth textures other than tiled F32M_R and X8U24_SD without mips are not implemented");
         const uint64_t size=uint64_t((t.width+31)&~31u)*((t.height+31)&~31u)*4;
         if(w2+size>0x100000000ull)stop("GXM texture stride or address range is invalid");
         t.kind=Texture::floats;t.texel_bytes=4;t.red_only=true;t.depth24=depth24;
@@ -348,12 +373,13 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     }
     const bool triple=base==0x98000000u; // U8U8U8: BGR or RGB, with a constant alpha
     if(!indexed&&!single&&!half&&!block&&!triple&&base!=0x0c000000u)
-        stop("GXM texture formats other than P4, P8, U8, F16, U8U8U8, U8U8U8U8, F16F16F16F16, UBC1-3 and YUV420P2 are not implemented");
+        stop("GXM texture formats other than P4, P8, U8, U16, F16, U8U8U8, U8U8U8U8, F16F16F16F16, UBC1-3 and YUV420P2 are not implemented");
     if(triple&&(!swizzled||format&0x6000u))stop("GXM U8U8U8 textures other than swizzled BGR and RGB are not implemented");
+    if(tiled&&(extra||(base!=0x0c000000u&&base!=0x1b000000u&&!sixteen)))stop("GXM tiled textures other than U8U8U8U8, U16 and F16F16F16F16 without mips are not implemented");
     if((block&&strided)||(nibbles&&swizzled))stop("GXM strided block-compressed and swizzled P4 textures are not implemented");
     // Swizzle names list the A, B, G and R results (ABGR is the identity). U8U8U8U8 and palette entries: ABGR,
     // ARGB, RGBA, BGRA, then 1BGR, 1RGB, RGB1 and BGR1. U8: R, 000R, 111R, RRRR, 0RRR, 1RRR,
-    // R000, R111 (F16 shares the one-component modes). Each row gives the little-endian
+    // R000, R111 (U16 and F16 share the one-component modes). Each row gives the little-endian
     // byte (F16 formats: half) holding R, G, B and A; 4 is the constant one and 5 the
     // constant zero.
     static constexpr std::array<std::array<uint8_t,4>,8> swizzles{{
@@ -367,7 +393,7 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
     // LOD bias and minimum LOD for stride in words minus one (see linear_texture).
     const uint32_t stride_bits=((w0>>9)&7)|((w0>>14)&0x1ff8)|((w0&6)<<12);
     // P4 packs two texels per byte, the first in the low nibble.
-    const uint32_t bytes=block?(block==1?8:16):half?(single?2:8):indexed||single?1:triple?3:4,row_bytes=nibbles?(t.width+1)/2:t.width*bytes;
+    const uint32_t bytes=block?(block==1?8:16):half?(single?2:8):sixteen?2:indexed||single?1:triple?3:4,row_bytes=nibbles?(t.width+1)/2:t.width*bytes;
     const uint32_t aligned=(t.width+7)&~7u,stride=strided?(stride_bits+1)*4:nibbles?aligned/2:aligned*bytes;
     if((!block&&!swizzled&&stride<row_bytes)||uint64_t(w2)+uint64_t(t.height-1)*stride+row_bytes>0x100000000ull)
         stop("GXM texture stride or address range is invalid");
@@ -378,9 +404,15 @@ Texture texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
             for(unsigned k=0;k<4;k++)t.colors[i][k]=order[k]==4?255:uint8_t(v>>(8*order[k]));
         }
     }
-    t.kind=block?Texture::Kind(Texture::ubc1+block-1):half?Texture::halves:nibbles?Texture::nibbles:indexed?Texture::indexed:Texture::bytes;
+    t.kind=block?Texture::Kind(Texture::ubc1+block-1):half?Texture::halves:sixteen?Texture::floats:nibbles?Texture::nibbles:indexed?Texture::indexed:Texture::bytes;
     t.texel_bytes=bytes;t.row_bytes=row_bytes;t.order=order;
     t.identity=t.kind==Texture::bytes&&!single&&order==std::array<uint8_t,4>{0,1,2,3};
+    if(tiled){
+        const uint64_t size=uint64_t(bytes)*((t.width+31)&~31u)*((t.height+31)&~31u);
+        if(w2+size>0x100000000ull)stop("GXM texture stride or address range is invalid");
+        t.place_tiled(m.ptr(w2,uint32_t(size)));
+        return t;
+    }
     if(block||swizzled){
         // Levels follow each other without padding, a compressed one in whole blocks; linear rows align to eight texels.
         if(extra&&(indexed||t.width&(t.width-1)||t.height&(t.height-1)))stop("GXM mip chains of paletted or non-power-of-two textures are not implemented");
@@ -518,8 +550,9 @@ std::array<double,4> sample(const Texture& t,double u,double v,double lod){
 static constinit thread_local bool fragment_killed=false;
 struct DrawSamplers {
     std::array<std::optional<Texture>,16> units;
-    // User uniform buffer 0 of the vertex program, for its loads through a computed address.
-    uint32_t buffer_address=0;std::span<const uint8_t> buffer;
+    // User uniform buffers that the vertex program reads from memory, for its loads through a computed address.
+    struct Buffer {uint32_t address=0;std::span<const uint8_t> bytes;};
+    std::array<Buffer,14> buffers;
     bool mips=false;
     // The mip-mapped dependent reads of the fragment being shaded, in program order: their coordinates at the
     // horizontal and vertical neighbours in the pixel's 2x2 quad, then at the pixel itself.
@@ -615,11 +648,11 @@ template<class Row> void in_row_groups(size_t first,size_t last,const Row& row){
     workers.run(unsigned((last-first+group-1)/group),[&](unsigned i){for(size_t y=first+i*group;y<std::min(last,first+(i+1)*group);y++)row(y);});
 }
 
-uint32_t depth_surface_bytes(uint32_t control,uint32_t rows){return 4*(((control>>3&255)+1)*32)*(control&0x11000u?(rows+31)&~31u:rows);}
+uint32_t depth_surface_bytes(uint32_t control,uint32_t rows){return (control&0x2000000u?2:4)*(((control>>3&255)+1)*32)*(control&0x11000u?(rows+31)&~31u:rows);}
 // Checks a depth surface that a scene loads or stores, and gives its size.
 uint32_t depth_surface_format(Machine& m,Cpu& c,const Gxm::Context& context,uint32_t control,uint32_t base,const Gxm::RenderTarget& target,uint32_t access){
     const uint32_t scale=context.multisampled?2:1,format=control&0x3eee000u,bytes=depth_surface_bytes(control,target.height*scale);
-    if(format!=0x44000u&&format!=0xcc000u&&format!=0x1266000u){
+    if(format!=0x44000u&&format!=0xcc000u&&format!=0x1266000u&&format!=0x2444000u){
         char detail[96];std::snprintf(detail,sizeof detail,"GXM depth surface format of a force load or store is not implemented (%08x)",control);
         m.fault(c.r[15],control,detail);
     }
@@ -629,7 +662,7 @@ uint32_t depth_surface_format(Machine& m,Cpu& c,const Gxm::Context& context,uint
 }
 
 // Force load (word 0 bit 1) and force store (bit 2) move the whole scene depth between the renderer and the surface
-// words the context keeps. DF32 holds the float, DF32M with the mask bit in place of its sign; S8D24 holds stencil in bits 24-31 and a 24-bit unsigned depth.
+// words the context keeps. DF32 holds the float, DF32M with the mask bit in place of its sign; S8D24 holds stencil in bits 24-31 and a 24-bit unsigned depth, D16 a 16-bit one.
 // shortcut (inferred, not hardware-verified): a tiled surface has row-major 32x32 tiles; a 4X target's surface is twice
 // as wide and high, each pixel's samples in the order of multisample_4x; depth rounds to nearest. A stencil that
 // was neither loaded nor tested is the background value (word 4), and so is the mask bit (word 4 bit 8), which
@@ -638,25 +671,25 @@ void transfer_depth(Machine& m,Cpu& c,Gxm::Context& context,uint32_t ctx,uint32_
     const uint32_t control=m.read(ctx+depth_surface,4),base=m.read(ctx+depth_surface+4,4);
     const uint32_t bytes=depth_surface_format(m,c,context,control,base,{width,height,0,0,0},load?1:2);
     const uint32_t stride=(((control>>3)&255)+1)*32;
-    const bool tiled=control&0x11000u,packed=control&0x1000000u;
+    const bool tiled=control&0x11000u,packed=control&0x1000000u,half=control&0x2000000u;const size_t bytes_each=half?2:4;
     const uint32_t scale=context.multisampled?2:1,columns=width*scale,rows=height*scale;
     const uint32_t format=control&0x3eee000u,mask=format==0xcc000u?(m.read(ctx+depth_surface+16,4)>>8&1)<<31:0;
     uint8_t* const surface=m.ptr(base,bytes,!load);
     auto& stencil=m.kernel_objects->gxm_stencil[ctx];
     if(stencil.empty())stencil.assign(context.depth.size(),uint8_t(m.read(ctx+depth_surface+16,4)));
     in_row_groups(0,rows,[&](size_t row){for(uint32_t y=uint32_t(row),x=0;x<columns;x++){
-        const size_t at=4*(tiled?size_t(y/32*(stride/32)+x/32)*1024+(y%32)*32+x%32:size_t(y)*stride+x);
+        const size_t at=bytes_each*(tiled?tiled_pixel(x,y,stride):size_t(y)*stride+x);
         const size_t sample=context.multisampled?4*(size_t(y/2)*width+x/2)+(y&1)*2+(x&1):size_t(y)*width+x;
-        uint32_t word;std::memcpy(&word,surface+at,4);
+        uint32_t word=0;std::memcpy(&word,surface+at,bytes_each);
         float& value=context.depth[sample];
         if(load){
             if(format==0xcc000u)word&=0x7fffffffu;
-            value=packed?float((word&0xffffffu)/16777215.0):std::bit_cast<float>(word);
+            value=packed?float((word&0xffffffu)/16777215.0):half?float(word/65535.0):std::bit_cast<float>(word);
             if(packed)stencil[sample]=uint8_t(word>>24);
         }
         else{
-            word=packed?uint32_t(double(value)*16777215.0+0.5)|uint32_t(stencil[sample])<<24:std::bit_cast<uint32_t>(value)|mask;
-            std::memcpy(surface+at,&word,4);
+            word=packed?uint32_t(double(value)*16777215.0+0.5)|uint32_t(stencil[sample])<<24:half?uint32_t(double(value)*65535.0+0.5):std::bit_cast<uint32_t>(value)|mask;
+            std::memcpy(surface+at,&word,bytes_each);
         }
     }});
 }
@@ -679,10 +712,12 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
         source.width=t.width;source.height=t.height;source.levels=uint32_t(t.mips.size())+1;source.faces=uint32_t(t.faces.size())+1;
         source.linear=t.linear;source.mixed=t.mixed;source.repeat_u=t.u_mode==0;source.repeat_v=t.v_mode==0;source.red_only=t.red_only;source.depth24=t.depth24;source.bias=float(t.bias);source.least=float(t.least);source.nearest_level=t.nearest_level;
         const bool block=t.kind>=Texture::ubc1,word=t.kind==Texture::bytes&&t.texel_bytes==4,plain=t.mips.empty()&&t.faces.empty()&&!t.placed;
+        source.tiled=(w1>>29)==4;
         const bool whole=word||(t.kind==Texture::halves&&t.texel_bytes==8)||(block&&gpu.compressed);
-        if(t.kind==Texture::floats){source.format=GpuTextureSource::r32f;source.first=t.placed;source.pitch=(t.width+31)/32*128;}
+        if(t.kind==Texture::floats){source.format=GpuTextureSource::r32f;source.depth16=t.texel_bytes==2;if(source.depth16)source.order=t.order;if(source.tiled){source.first=t.placed;source.pitch=((t.width+31)&~31u)*t.texel_bytes;}}
         else if(t.kind==Texture::halves)source.format=GpuTextureSource::rgba16f;
         else if(block&&gpu.compressed)source.format=GpuTextureSource::Format(int(GpuTextureSource::bc1)+int(t.kind)-int(Texture::ubc1));
+        if(whole&&source.tiled){source.first=t.placed;source.pitch=((t.width+31)&~31u)*t.texel_bytes;}
         if(whole){source.order=t.order;if(plain&&!block){source.first=t.rows[0];source.pitch=t.height>1?uint32_t(t.rows[1]-t.rows[0]):t.row_bytes;}}
         source.fill=[shared,whole](uint32_t face,uint32_t level,uint8_t* to){
             const Texture& t=level?shared->mips[level-1]:face?shared->faces[face-1]:*shared;
@@ -701,6 +736,7 @@ GpuTexture* gpu_texture(Machine& m,Cpu& c,uint32_t slot,uint32_t ctx){
                 }else if(t.kind==Texture::halves){
                     float lanes[4];const auto p=t.texel(x,uint32_t(y));p[0].store(lanes);p[1].store(lanes+2);
                     for(unsigned k=0;k<4;k++){const uint16_t half=uint16_t(usse_pack_f16(std::bit_cast<uint32_t>(lanes[k])));std::memcpy(to+8*at+2*k,&half,2);}
+                }else if(t.kind==Texture::floats&&t.texel_bytes==2){const float value=float(t.sixteen(x,uint32_t(y)));std::memcpy(to+4*at,&value,4);
                 }else if(t.kind==Texture::floats){float lanes[2];t.texel(x,uint32_t(y))[0].store(lanes);std::memcpy(to+4*at,lanes,4);}
                 else{const uint32_t value=t.word(x,uint32_t(y));std::memcpy(to+4*at,&value,4);}
             }});
@@ -800,13 +836,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     const uint32_t vobject=m.read(ctx+vertex_program,4),fobject=m.read(ctx+fragment_program,4);
     // Without a color surface a program matters only for the fragments it discards.
     static const Gxm::ShaderPrimary no_program{};
-    const bool colorless=!context.color,discards=m.read(m.read(fobject,4)+20,4)&8,depth_only=colorless&&!discards;
+    // A program with flag 0x10000 writes no color. shortcut (inferred, not hardware-verified): like a native program that
+    // leaves its output register alone, it keeps the stored pixel.
+    const uint32_t fragment_flags=m.read(m.read(fobject,4)+20,4);
+    const bool colorless=!context.color||fragment_flags&0x10000,discards=fragment_flags&8,depth_only=colorless&&!discards;
     // The tests run before the program here, so what a failed test changes cannot depend on a discard.
     if(discards)for(const auto& face:faces)if(face.stencil&255&&face.stencil&0x1f80000u)stop("GXM stencil operations of failed tests with a discarding program are not implemented");
     const auto vp=program(m,c,vobject),fp=depth_only?Program{&no_program,0,0,0}:program(m,c,fobject);
     // Kept from draw to draw for their memory; the workers of a draw see them through the references.
     static thread_local std::array<std::vector<uint32_t>,2> secondary;auto& [vsa,fsa]=secondary;
-    uniforms(m,c,vp,m.read(ctx+636,4),vsa);uniforms(m,c,fp,m.read(ctx+156,4),fsa);
+    uniforms(m,c,vp,ctx+0x22c,m.read(ctx+636,4),vsa);uniforms(m,c,fp,ctx+0x4c,m.read(ctx+156,4),fsa);
     // GXP +0x1c/+0x20 hold four texture-use bits per unit for either stage (the same words
     // SceGxm 0x81004330 tests). Vertex programs read their own units (ctx+0x2c0) by SMP.
     const uint64_t vertex_units=m.read(vp.address+0x1c,4)|uint64_t(m.read(vp.address+0x20,4))<<32;
@@ -1120,18 +1159,21 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 if(on_gpu){gpu_draw.vertex_textures[unit]=gpu_texture(m,c,ctx+0x2c0+16*unit,ctx);continue;}
                 vertex_samplers.units[unit]=texture(m,c,ctx+0x2c0+16*unit,ctx);
             }
-        // GXP +0x18 holds four access bits per user uniform buffer; 2 is a buffer read from memory, whose size is the
-        // element count of the program's category 4 parameter of the same container.
-        if((m.read(vp.address+0x18,4)&15)==2){
-            const uint32_t table=vp.address+0x28+m.read(vp.address+0x28,4),address=m.read(ctx+0x22c,4);
-            uint32_t bytes=0;
-            for(uint32_t i=0;i<m.read(vp.address+0x24,4);i++){
-                const uint32_t shape=m.read(table+16*i+4,4);
-                if((shape&15)==4&&!(shape>>12&15))bytes=m.read(table+16*i+8,4);
+        // The buffers that the program reads from memory (2 of their two bits at GXP +0x18). A category 4 parameter names
+        // one and its size.
+        const uint32_t buffer_modes=m.read(vp.address+0x18,4)&0x0fffffffu;
+        static thread_local std::array<std::vector<uint8_t>,14> buffer_copies;
+        if(buffer_modes&0x0aaaaaaau){
+            const uint32_t table=vp.address+0x28+m.read(vp.address+0x28,4),parameters=m.read(vp.address+0x24,4);
+            for(uint32_t i=0;i<parameters;i++){
+                const uint32_t index=m.read(table+16*i+12,4),bytes=m.read(table+16*i+8,4);
+                if((m.read(table+16*i+4,4)&15)!=4||index>13||(buffer_modes>>2*index&3)!=2)continue;
+                const uint32_t address=m.read(ctx+0x22c+4*index,4);
+                if(!address||!bytes||address%4)stop("GXM draw without the uniform buffer its vertex program reads");
+                if(!gxm.mapped(address,bytes,1))stop("GXM vertex uniform buffer is not GPU-readable mapped memory");
+                auto& copy=buffer_copies[index];copy.resize(bytes);gather(m,address,copy.data(),bytes);vertex_samplers.buffers[index]={address,copy};
             }
-            if(!address||!bytes||address%4)stop("GXM draw without the uniform buffer its vertex program reads");
-            if(!gxm.mapped(address,bytes,1))stop("GXM vertex uniform buffer is not GPU-readable mapped memory");
-            vertex_samplers.buffer_address=address;vertex_samplers.buffer={m.ptr(address,bytes),bytes};
+            for(unsigned i=0;i<14;i++)if((buffer_modes>>2*i&3)==2&&vertex_samplers.buffers[i].bytes.empty())stop("GXP uniform buffer without a size");
         }
         const uint8_t* const index_data=count?m.ptr(indices,per_instance*(wide?4:2)):nullptr;
         auto index_at=[&](uint32_t i){uint32_t index=0;std::memcpy(&index,index_data+size_t(i)*(wide?4:2),wide?4:2);return index;};
@@ -1160,8 +1202,8 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
             a.data=m.ptr(uint32_t(address),uint32_t(bytes));a.bytes=size_t(bytes);attribute_data.push_back(a);
         }
         if(on_gpu&&count){
-            gpu_draw.vertex=vp.code;if(!depth_only)gpu_draw.fragment=fp.code;
-            gpu_draw.vertex_uniforms=vsa;gpu_draw.fragment_uniforms=fsa;gpu_draw.vertex_buffer=vertex_samplers.buffer;
+            gpu_draw.vertex=vp.code;gpu_draw.colorless=colorless;if(!depth_only)gpu_draw.fragment=fp.code;
+            gpu_draw.vertex_uniforms=vsa;gpu_draw.fragment_uniforms=fsa;for(unsigned i=0;i<14;i++)gpu_draw.vertex_buffers[i]=vertex_samplers.buffers[i].bytes;
             gpu_draw.attributes.reserve(attribute_data.size());
             for(const auto& a:attribute_data)gpu_draw.attributes.push_back({a.data,a.bytes,a.stride,a.reg,a.components,a.size,a.format,a.instanced,a.used||a.fill});
             gpu_draw.primitive=primitive;gpu_draw.line_width=line_width;gpu_draw.indices=index_data;gpu_draw.wide=wide;gpu_draw.count=count;gpu_draw.per_instance=per_instance;gpu_draw.lowest=lowest;gpu_draw.highest=highest;
@@ -1317,8 +1359,16 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
         else if(primitive==0x10000000)for(uint32_t i=0;i+2<size;i++)emit(base,base+i+1,base+i+2);
         else for(uint32_t i=0;i+2<size;i++)i%2?emit(base+i+1,base+i,base+i+2):emit(base+i,base+i+1,base+i+2);
     }
-    const size_t surface_bytes=pixel_bytes*(context.stride*(context.height-1)+context.width);
-    uint8_t* const surface=colorless?nullptr:m.ptr(context.color,uint32_t(surface_bytes),true);
+    // A tiled surface is drawn as linear rows, which EndScene puts back.
+    const size_t surface_bytes=pixel_bytes*surface_pixels(context.width,context.height,context.stride,context.tiled),stride=context.tiled?context.width:context.stride;
+    uint8_t* surface=colorless?nullptr:m.ptr(context.color,uint32_t(surface_bytes),true);
+    if(surface&&context.tiled){
+        if(context.rows.empty()){
+            context.rows.resize(size_t(pixel_bytes)*context.width*context.height);
+            surface_rows<false>(surface,context.rows.data(),context.width,0,context.height,context.stride,pixel_bytes,true);
+        }
+        surface=context.rows.data();
+    }
     for(auto& unit:samplers.units)if(unit)unit->detach(surface,surface_bytes);
     for(auto& query:queries)query.texture.detach(surface,surface_bytes);
     // F16 lanes R, G, B and A land in the half each swizzle names (ABGR is the identity).
@@ -1339,7 +1389,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
     if(multisampled&&!colorless&&context.samples.empty()){
         context.samples.resize(size_t(context.width)*context.height*4);
         for(size_t y=0;y<context.height;y++)for(size_t x=0;x<context.width;x++){
-            uint32_t pixel;std::memcpy(&pixel,surface+4*(y*context.stride+x),4);
+            uint32_t pixel;std::memcpy(&pixel,surface+4*(y*stride+x),4);
             std::fill_n(context.samples.begin()+ptrdiff_t(4*(y*context.width+x)),4,pixel);
         }
     }
@@ -1643,7 +1693,7 @@ static void rasterise_draw(Machine& m,Cpu& c,uint32_t ctx,uint32_t primitive,uin
                 continue;
             }
             if(!covered(w0,w1,w2))continue;
-            uint8_t* at=surface+pixel_bytes*(size_t(y)*context.stride+size_t(first));
+            uint8_t* at=surface+pixel_bytes*(size_t(y)*stride+size_t(first));
             if(plain_spans){
                 const auto offset=first-x0;
                 if(!uniform_color)uniform_color=shade(int(first),y,w0+offset*d0,w1+offset*d1,w2+offset*d2);
@@ -1827,15 +1877,30 @@ std::array<uint32_t,6> usse_gather_2d_f32(unsigned unit,uint32_t u,uint32_t v){
 // The word the driver gives a program for its user uniform buffer; the program adds the table's base to it.
 uint32_t usse_uniform_buffer(unsigned index){
     const auto* draw=DrawSamplers::active;
-    if(index||!draw||draw->buffer.empty())throw Fault("USSE load without its bound uniform buffer");
-    return draw->buffer_address;
+    if(!draw||index>=draw->buffers.size()||draw->buffers[index].bytes.empty())throw Fault("USSE load without its bound uniform buffer");
+    return draw->buffers[index].address;
 }
-// VLDST LDR of consecutive F32 words. The guest computes the address, so only the declared buffer is readable.
+// VLDST LDR of consecutive F32 words. The guest computes the address, so only the declared buffers are readable.
 void usse_load(uint32_t address,uint32_t* words,unsigned count){
     const auto* draw=DrawSamplers::active;
-    const uint32_t offset=draw?address-draw->buffer_address:0,bytes=4*count;
-    if(!draw||offset%4||offset>=draw->buffer.size()||bytes>draw->buffer.size()-offset)throw Fault("USSE load outside its uniform buffer");
-    std::memcpy(words,draw->buffer.data()+offset,bytes);
+    const uint32_t bytes=4*count;
+    if(draw)for(const auto& buffer:draw->buffers){
+        const uint32_t offset=address-buffer.address;
+        if(offset%4||offset>=buffer.bytes.size()||bytes>buffer.bytes.size()-offset)continue;
+        std::memcpy(words,buffer.bytes.data()+offset,bytes);return;
+    }
+    throw Fault("USSE load outside its uniform buffer");
+}
+// A VLDST byte offset in a register has 1 above its 16 bits, as the literals of PCSF00438 do (see scripts/usse.py ldr).
+uint32_t usse_offset(uint32_t value){
+    if(value>>16!=1)throw Fault("USSE VLDST offset in another form is unverified");
+    return value&0xffffu;
+}
+// A uniform word named by the low half of an index register, which counts operands of `scale` words after `first`.
+uint32_t usse_indexed(std::span<const uint32_t> uniforms,uint32_t index,unsigned scale,unsigned first,unsigned count){
+    const uint32_t word=(index&0xffffu)*scale+first;
+    if(word>=count||word>=uniforms.size())throw Fault("USSE index beyond the uniform registers");
+    return uniforms[word];
 }
 // The same from the default uniform buffer, whose addresses count from its first byte.
 void usse_load_uniform(std::span<const uint32_t> uniforms,uint32_t address,uint32_t* words,unsigned count){
@@ -1944,11 +2009,11 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         for(unsigned i=0;i<4;i++)m.write(ctx+0x2c0+16*c.r[1]+4*i,m.read(c.r[2]+4*i,4)&(i?~0u:~0x60000000u),4);
         return 0;
     }
-    if(name=="sceGxmSetVertexUniformBuffer"){
-        // SceGxm 3.74 0x81004530: slot +0x22c + 4*index; a draw reads it only through its program's containers.
+    if(name=="sceGxmSetVertexUniformBuffer"||name=="sceGxmSetFragmentUniformBuffer"){
+        // SceGxm 3.74 0x81004530/0x810045b4: slot +0x22c or +0x4c + 4*index; a draw reads it only through its program's containers.
         if(!c.r[2])return 0x805b0004;
         if(c.r[1]>13)return 0x805b0003;
-        m.write(ctx+0x22c+4*c.r[1],c.r[2],4);
+        m.write(ctx+(name=="sceGxmSetVertexUniformBuffer"?0x22c:0x4c)+4*c.r[1],c.r[2],4);
         return 0;
     }
     if(name=="sceGxmReserveVertexDefaultUniformBuffer"||name=="sceGxmReserveFragmentDefaultUniformBuffer"){
@@ -1996,7 +2061,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         // without one, 0x81004bb8 uses zero control and background depth 1.0. Word 0 bits
         // 1 and 2 are the force load and force store modes (0x81019428, 0x8101944c), and
         // word 3 is the background depth (0x810193e0).
-        context.background_depth=1.0f;context.depth_ready=false;context.depth.clear();m.kernel_objects->gxm_stencil[ctx].clear();
+        context.background_depth=1.0f;context.depth_ready=false;context.depth.clear();context.rows.clear();m.kernel_objects->gxm_stencil[ctx].clear();
         for(unsigned i=0;i<5;i++)m.write(ctx+depth_surface+4*i,depth?m.read(depth+4*i,4):i==3?0x3f800000u:0,4);
         if(depth){
             m.ptr(depth,20);
@@ -2007,29 +2072,30 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(!color){
             // Only depth and stencil are drawn, over the whole render target.
             if(msaa==1)stop("GXM 2X multisampling is not implemented");
-            context.color=context.stride=context.pixel_bytes=context.swizzle=context.left=context.top=0;
+            context.color=context.stride=context.pixel_bytes=context.swizzle=context.left=context.top=0;context.tiled=false;
             context.width=gxm.render_targets.at(target).width;context.height=gxm.render_targets.at(target).height;
         }else{
             m.ptr(color,48);
             // Word 1 (see sceGxmColorSurfaceInit): 0x10000 with the format's bits 31-28, 24-23
             // and 21-20; A8B8G8R8 linear has none, F16F16F16F16 linear has 0x01000000.
-            const uint32_t layout=m.read(color+4,4);
+            const uint32_t stored=m.read(color+4,4),layout=stored&~0x04000000u;
             // Word 0 bit 0 resolves a multisampled target into a surface of the target's pixel size.
             const uint32_t control=m.read(color,4);
             if((control&~1u)!=4||(layout!=0x10000u&&(layout&~0x00300000u)!=0x01010000u)){
                 char detail[112];
-                std::snprintf(detail,sizeof detail,"GXM color surface format/layout is not implemented (control words %08x %08x)",m.read(color,4),layout);
+                std::snprintf(detail,sizeof detail,"GXM color surface format/layout is not implemented (control words %08x %08x)",m.read(color,4),stored);
                 stop(detail);
             }
             if(bool(control&1)!=bool(msaa)||msaa==1||(msaa&&layout!=0x10000u))
                 stop("GXM multisampling other than 4X downscaled into an A8B8G8R8 surface is not implemented");
-            context.pixel_bytes=layout==0x10000u?4:8;context.swizzle=(layout>>20)&3;
+            context.pixel_bytes=layout==0x10000u?4:8;context.swizzle=(layout>>20)&3;context.tiled=stored!=layout;
             // Words 5/6 hold the inclusive clip (sceGxmColorSurfaceSetClip), the rectangle this scene writes.
             const uint32_t origin=m.read(color+20,4),size=m.read(color+24,4);
             context.left=origin&0xfff;context.top=(origin>>12)&0xfff;
             context.color=m.read(color+8,4);context.stride=(m.read(color+12,4)+1)*2;
             context.width=(size&0xfff)+1;context.height=((size>>12)&0xfff)+1;
-            if(!gxm.mapped(context.color,context.pixel_bytes*(context.stride*(context.height-1)+context.width),2))
+            if(context.tiled&&context.stride%32)stop("GXM tiled color surface stride is not whole tiles");
+            if(!gxm.mapped(context.color,uint32_t(context.pixel_bytes*surface_pixels(context.width,context.height,context.stride,context.tiled)),2))
                 stop("GXM color surface is not GPU-writable mapped memory");
         }
         context.target=target;
@@ -2042,7 +2108,7 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         const uint32_t control=m.read(ctx+depth_surface,4);
         if(auto* const gpu=m.kernel_objects->gpu.get()){
             GpuSceneInfo info{rt.width,rt.height,control,m.read(ctx+depth_surface+16,4),context.background_depth,uint8_t(m.read(ctx+depth_surface+16,4)),{},{}};
-            if(color)info.color=gpu_range(m,context.color,context.pixel_bytes*(context.stride*(context.height-1)+context.width));
+            if(color)info.color=gpu_range(m,context.color,uint32_t(context.pixel_bytes*surface_pixels(context.width,context.height,context.stride,context.tiled)));
             if(control&6)info.depth=gpu_range(m,m.read(ctx+depth_surface+4,4),depth_surface_bytes(control,rt.height*(msaa?2:1)));
             context.gpu=gpu->begin(m,context,info);
         }
@@ -2074,10 +2140,11 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
         if(!context.samples.empty()){
             // shortcut (inferred, not hardware-verified): the downscale is a box filter per
             // component, rounded to nearest. Pixels with four equal samples are unchanged.
-            uint8_t* const surface=m.ptr(context.color,4*(context.stride*(context.height-1)+context.width),true);
+            uint8_t* const surface=context.tiled?context.rows.data():m.ptr(context.color,4*(context.stride*(context.height-1)+context.width),true);
+            const size_t stride=context.tiled?context.width:context.stride;
             in_row_groups(context.top,context.height,[&](size_t y){
                 const uint32_t* from=&context.samples[4*(y*context.width+context.left)];
-                uint8_t* to=surface+4*(y*context.stride+context.left);
+                uint8_t* to=surface+4*(y*stride+context.left);
                 for(size_t x=context.left;x<context.width;x++,from+=4,to+=4){
                     // Two components at a time, 16 bits apart: four bytes and the rounding fit in ten bits.
                     uint32_t even=0x20002u,odd=0x20002u;
@@ -2087,6 +2154,11 @@ uint32_t gxm_scene_service(Machine& m,Cpu& c,const Import& im){
                 }
             });
             m.memory_barrier();context.samples.clear();
+        }
+        if(!context.rows.empty()){
+            const auto pixels=surface_pixels(context.width,context.height,context.stride,true);
+            surface_rows<true>(m.ptr(context.color,uint32_t(context.pixel_bytes*pixels),true),context.rows.data(),context.width,0,context.height,context.stride,context.pixel_bytes,true);
+            m.memory_barrier();context.rows.clear();
         }
         if(on_host&&m.read(ctx+depth_surface,4)&4){
             const auto& rt=gxm.render_targets.at(context.target);

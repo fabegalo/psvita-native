@@ -73,8 +73,8 @@ SWIZZLE_CHANNELS = (X, Y, Z, W, '0', '1', '2', 'h')
 F16_CONSTANTS = {'0': '0x0000u', '1': '0x3c00u', '2': '0x4000u', 'h': '0x3800u'}
 NMAD_OPERATIONS = ('MUL', 'ADD', 'FRC', 'DSX', 'DSY', 'MIN', 'MAX', 'DP')
 # Register banks by [bank extension][bank select].
-DEST_BANKS = (('temp', 'out', 'pa', 'indexed'), ('sa', 'special', 'index', 'indexed'))
-SOURCE_BANKS = (('temp', 'out', 'pa', 'sa'), ('indexed', 'special', 'immediate', 'indexed'))
+DEST_BANKS = (('temp', 'out', 'pa', 'indexed1'), ('sa', 'special', 'index', 'indexed2'))
+SOURCE_BANKS = (('temp', 'out', 'pa', 'sa'), ('indexed1', 'special', 'immediate', 'indexed2'))
 FORMATS = ('U8', 'S8', 'O8', 'U16', 'S16', 'F16', 'F32', 'C10')
 U8, U16, S16, F16, F32 = 0, 3, 4, 5, 6
 
@@ -86,6 +86,8 @@ def operand(banks, extended, select, number, double, width=7):
     bank = banks[extended][select]
     if double and bank not in ('special', 'immediate'):
         number = (number << 1) & 0xff
+    if bank.startswith('indexed'):
+        return f'{bank} {2 if double else 1}' if width == 7 else 'wide indexed', number
     limit = (1 << width) - (8 if double else 4)
     if bank == 'temp' and number >= limit:
         return 'internal', (number - limit) >> int(double)
@@ -124,7 +126,7 @@ def opcode_name(word):
 # So do entries 2, 3, 16 (1/512, 1/1024, which continue entry 15) and 32: PCSF00438 counts lights past 0, 1 and 2 with entries 0, 2 and 4, gives meshes without a
 # color the magenta of a repeated move from 2, and a fragment the opaque black of the four halves of 32.
 ROM_WORDS = {0: (0, 0), 1: (0, 0x3f800000), 2: (0x3f800000, 0), 3: (0x3f800000, 0x3f800000), 32: (0, 0x3c000000), 16: (0x3b000000, 0x3a800000), 4: (0x40000000, 0x40800000), 12: (0x3f000000, 0x3e800000),
-             15: (0x3c000000, 0x3b800000), 22: (0x40490fdb, 0x3fc90fdb), 24: (0x40c90fdb, 0x41490fdb),
+             15: (0x3c000000, 0x3b800000), 11: (0x47000000, 0x47800000), 19: (0x38000000, 0x37800000), 22: (0x40490fdb, 0x3fc90fdb), 24: (0x40c90fdb, 0x41490fdb),
              29: (0x39888889, 0x3b2aaaab)}
 
 
@@ -166,6 +168,8 @@ class Lowering:
         self.known = {}  # registers that hold the immediate of a LIMM
         # SA register -> uniform buffer index and base byte offset, for buffers read through a computed address.
         self.uniform_buffers = {}
+        self.index_registers = False
+        self.uniform_words = 0  # SA words that hold uniforms, for operands with an index register
         self.half_product = None  # the operands of an I32MAD2 first step
         # Forward branches: target index -> definition sets of the branches reaching it.
         self.labels = {}
@@ -184,13 +188,19 @@ class Lowering:
     def bank(self, bank):
         return 'sa' if self.updating and bank == 'pa' else bank
 
+    def place(self, register, offset):
+        """The key of a register word in `poisoned`: internal registers count their four lanes."""
+        return self.bank(register[0]), register[1] * (4 if register[0] == 'internal' else 1) + offset
+
     def read(self, register, offset, halves=(0, 1)):
         """Expression for the 32-bit register `offset` words into a register
         operand, or lane `offset` of an internal register. `halves` names the
         16-bit halves the caller uses."""
         bank, number = register
-        if any((self.bank(bank), number + offset, half) in self.poisoned for half in halves):
-            raise ShaderError(f'reads {self.bank(bank)}[{number + offset}], computed from an undefined register')
+        if any((*self.place(register, offset), half) in self.poisoned for half in halves):
+            raise ShaderError('reads {}[{}], computed from an undefined register'.format(*self.place(register, offset)))
+        if bank.startswith('indexed'):
+            return self.indexed(bank, number, offset)
         if bank == 'internal':
             if (bank, number, offset) not in self.defined:
                 raise ShaderError(f'reads undefined internal register i{number}.{"xyzw"[offset]}')
@@ -215,10 +225,24 @@ class Lowering:
         self.secondary_read |= bank == 'sa'
         return f'{self.sa_name if bank == "sa" else bank}[{index}]'
 
+    def indexed(self, bank, number, offset):
+        """A uniform word chosen by index register 1 or 2: the operand names a bank (bits 6-5) and a first register, and
+        the index counts operands, which are pairs in the double-register forms. Both follow from the matrix rows and
+        pairs that the programs of PCSG00568 pick from arrays at known places. The number is checked when it runs."""
+        name, scale = bank.split()
+        which = int(name[-1])
+        if number >> 5 != 3 or not self.uniform_words or self.updating:
+            raise ShaderError('indexed register outside the uniforms is not implemented')
+        if ('index', which) not in self.defined:
+            raise ShaderError(f'reads undefined index register {which}')
+        self.secondary_read = True
+        return f'psvn::usse_indexed({self.sa_name},ix[{which}],{scale},{(number & 31) + offset},{self.uniform_words})'
+
     def target(self, register, offset):
         bank, number = register
         if bank == 'internal':
             self.internal = True
+            self.poisoned -= {(*self.place(register, offset), half) for half in (0, 1)}
             self.defined.add((bank, number, offset))
             return f'fi[{4 * number + offset}]'
         bank, index = self.bank(bank), number + offset
@@ -230,6 +254,10 @@ class Lowering:
             self.defined.add((bank, index))
             self.temps = max(self.temps, index + 1)
             return f'r[{index}]'
+        if bank == 'index' and index in (1, 2) and not self.updating:
+            self.defined.add((bank, index))
+            self.index_registers = True
+            return f'ix[{index}]'
         if bank not in (('sa',) if self.updating else ('pa', 'out')):
             raise ShaderError(f'{bank} destination bank is not implemented')
         if index >= self.limits[bank] or bank == 'sa' and index in self.sa_reserved:
@@ -588,6 +616,17 @@ class Lowering:
         infinite and denormal tests stop. An unconditional F32 move repeats up to four
         times (bits 45-44); each iteration moves both operands by their SMLSI steps, counted
         in register pairs, and internal registers stop there."""
+        if word & ~(1 << 43 | 3 << 30 | 3 << 28 | 1 << 49 | 1 << 48 | 1 << 34 | 3 << 32 | 1 << 51 | (1 << 24) - 1) == 0x388082a00f000000:
+            # The same by the mask's first byte for one 32-bit integer, whose fields count single registers.
+            dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 23, 18), False)
+            source = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 11, 6), False)
+            other = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 5, 0), False)
+            test = operand((('temp', 'pa'),), 0, word >> 34 & 1, bits(word, 17, 12), False)
+            if self.steps != UNIT_STEPS or 0 in self.undefined_bytes.get(self.place(test, 0), ()):
+                raise ShaderError('VMOV of an integer by this byte mask is not implemented')
+            value = self.read(test, 0, ())
+            self.block([f'float({value}&255u)!=0.0f?{self.read(source, 0)}:{self.read(other, 0)}'], [f'{self.target(dest, 0)}=v0'])
+            return
         # No predicate or synchronization.
         fields = ((1 << 55) | (1 << 51) | (1 << 50) | (1 << 49) | (1 << 43) | (1 << 40) | (15 << 35) | (15 << 30)
                   | (15 << 24) | (63 << 18) | (63 << 6))
@@ -692,36 +731,45 @@ class Lowering:
         (bit 46). PCSB00503 compares the four depths of a shadow gather with the fragment's depth this way.
         Type 0 writes one byte per lane, all ones or zero, into one register (inferred, not hardware-verified): a glow
         program of PCSF00438 compares green and blue with their thresholds this way and keeps each one by its byte with
-        a VMOV, as it does for red with a conditional VMOV."""
-        fields = ((3 << 54) | (1 << 51) | (3 << 48) | (1 << 46) | (31 << 39) | (3 << 36) | (3 << 32) | (15 << 28) |
+        a VMOV, as it does for red with a conditional VMOV. Bits 17-14 choose subtraction or addition and
+        bit 50 negates src1, as in VTST. The
+        destination counts register pairs: PCSG00568 tests the mask of field 5 in register 10 while 5 stays in use."""
+        operation = {2: '+', 14: '-'}.get(bits(word, 17, 14))
+        fields = (15 << 14) | (1 << 50) | ((3 << 54) | (1 << 51) | (3 << 48) | (1 << 46) | (31 << 39) | (3 << 36) | (3 << 32) | (15 << 28) |
                   (127 << 21) | (127 << 7) | 127)
         kind, compare = bits(word, 37, 36), TESTS.get((word >> 39 & 1, bits(word, 41, 40), bits(word, 43, 42)))
-        if word & ~fields != 0x7800800000138000 or kind not in (0, 2) or compare is None:
+        if word & ~fields != 0x7800800000100000 or kind not in (0, 2) or compare is None or operation is None:
             raise ShaderError('unverified VTSTMSK controls')
-        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), kind == 2, 8 if kind == 2 else 7)
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), True, 8)
         if (dest[0] == 'internal') != (kind == 2):
             raise ShaderError('VTSTMSK of this mask type and destination is not implemented')
         first = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), True, 8)
         second = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), True, 8)
         swizzle = (X, X, X, X) if word >> 46 & 1 else (X, Y, Z, W)
-        lanes = range(4 if kind == 2 else 2)
-        if kind == 0 and 'internal' in (first[0], second[0]):
-            raise ShaderError('VTSTMSK byte masks of internal registers are not implemented')
+        # Only internal registers and literals hold more than two lanes for a byte mask.
+        lanes = range(4 if kind == 2 or 'internal' in (first[0], second[0]) else 2)
         passed, dead = [], []
         for lane in lanes:
             try:
-                passed.append(f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(first, (X, Y, Z, W), lane)})){compare}'
-                              f'std::bit_cast<float>(psvn::usse_move_f32({self.channel(second, swizzle, lane)}))')
+                left, right = (f'std::bit_cast<float>(psvn::usse_move_f32({value}))' for value in
+                               (self.channel(first, (X, Y, Z, W), lane, False, bool(word >> 50 & 1)), self.channel(second, swizzle, lane)))
+                # Neither sum nor difference underflows to zero, so the operands compare like their result with it.
+                passed.append(f'{left}{compare}{right}' if operation == '-' else f'{left}{compare}-{right}')
             except ShaderError as error:
                 # A lane without a second operand (a one-word literal) stays undefined, so nothing can read it.
-                if kind == 0 or lane == 0 or not unknown(error) and 'before the secondary program writes it' not in str(error):
+                if kind == 0 and len(lanes) == 2 or lane == 0 or not unknown(error) and 'before the secondary program writes it' not in str(error):
                     raise
                 dead.append(lane)
         lanes = [lane for lane in lanes if lane not in dead]
         self.defined -= {(*dest, lane) for lane in dead}
         if kind == 0:
             values = [f'{test}?0x{255 << 8 * lane:08x}u:0u' for lane, test in zip(lanes, passed)]
-            self.block(values, [self.byte_write(dest, 3, '(v0|v1)')])
+            written = self.byte_write(dest, sum(1 << lane for lane in lanes), f'({"|".join(f"v{k}" for k in range(len(lanes)))})')
+            self.block(values, [written])
+            if dead:
+                key = self.bank(dest[0]), dest[1]
+                self.undefined_bytes[key] = self.undefined_bytes.get(key, set()) | set(dead)
+                self.poisoned |= {(*key, lane >> 1) for lane in dead}
             return
         values = [f'{test}?0x3f800000u:0u' for test in passed]
         self.block(values, [f'{self.target(dest, lane)}=v{index}' for index, lane in enumerate(lanes)])
@@ -894,8 +942,11 @@ class Lowering:
         operand by its SMLSI step. The end flag (bit 50) is accepted on the last instruction only."""
         operation = bits(word, 61, 59)
         unpredicated(bits(word, 58, 56))
-        if operation not in (2, 3) or word >> 34 & 1:
-            raise ShaderError('VBW shifts, rotates and 16-bit forms are not implemented')
+        # Operation 4 shifts left by an immediate: PCSG00568 doubles the numbers of two-word uniforms this way before
+        # it indexes with them. Bit 34 is set in all of its shifts and nowhere else.
+        shift = operation == 4 and not word >> 35 & 1
+        if operation not in (2, 3) and not shift or word >> 34 & 1 != shift:
+            raise ShaderError('VBW rotates, right shifts and 16-bit forms are not implemented')
         if bits(word, 53, 52):
             raise ShaderError('VBW syncstart is not implemented')
         repeats = bits(word, 47, 44)
@@ -916,6 +967,16 @@ class Lowering:
         src1 = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False)
         src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), False)
         rotate, invert = bits(word, 42, 38), word >> 43 & 1
+        if shift:
+            if src2[0] != 'immediate' or src2[1] > 15 or bits(word, 20, 14) or bits(word, 37, 36) or rotate or invert:
+                raise ShaderError('VBW shift by a register or by more than 15 bits is not implemented')
+            # The low half of the result does not depend on an undefined high one.
+            half = (*self.place(src1, 0), 1) in self.poisoned
+            source = self.read(src1, 0, (0,)) if half else self.read(src1, 0)
+            self.block([f'({source}&0xffffu)<<{src2[1]}u' if half else f'{source}<<{src2[1]}u'], [f'{self.target(dest, 0)}=v0'])
+            if half:
+                self.poisoned.add((*self.place(dest, 0), 1))
+            return
         if src2[0] == 'immediate':
             value = bits(word, 6, 0) | bits(word, 20, 14) << 7 | bits(word, 37, 36) << 14
             value = (value << rotate | value >> (32 - rotate)) & 0xffffffff if rotate else value
@@ -925,10 +986,27 @@ class Lowering:
                 raise ShaderError('VBW register source rotation is not implemented')
             right = self.read(src2, 0)
             right = f'~{right}' if invert else right
+        # An undefined high half stays one; the low halves do not depend on it.
+        half = (*self.place(src1, 0), 1) in self.poisoned
         symbol = {2: '|' if word >> 35 & 1 else '&', 3: '^'}[operation]
         if operation == 3 and word >> 35 & 1:
             raise ShaderError('VBW operation 3 with op2 set is not implemented')
-        self.block([f'{self.read(src1, 0)}{symbol}({right})'], [f'{self.target(dest, 0)}=v0'])
+        left = f'({self.read(src1, 0, (0,))}&0xffffu)' if half else self.read(src1, 0)
+        self.block([f'{left}{symbol}({right})'], [f'{self.target(dest, 0)}=v0'])
+        if half:
+            self.poisoned.add((*self.place(dest, 0), 1))
+
+    def mad_i16(self, word):
+        """I16MAD: the low half of src0 times an immediate plus an immediate, in 16 bits, whose high half counts as
+        undefined. PCSG00568 computes the numbers of its index registers this way."""
+        variable = (3 << 54) | (1 << 51) | (1 << 34) | (3 << 32) | (1 << 28) - 1
+        if word & ~variable != 0xa0030940a0000000:
+            raise ShaderError('unverified I16MAD controls')
+        dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), False)
+        src0 = operand((('temp', 'pa'),), 0, word >> 34 & 1, bits(word, 20, 14), False)
+        self.block([f'(({self.read(src0, 0, (0,))}&0xffffu)*{bits(word, 13, 7)}u+{bits(word, 6, 0)}u)&0xffffu'],
+                   [f'{self.target(dest, 0)}=v0'])
+        self.poisoned.add((*self.place(dest, 0), 1))
 
     def mad_i32(self, word):
         """I32MAD: a signed half of src0 (bit 56: the high one) times the low half of src1, plus the 32-bit src2. The
@@ -951,9 +1029,11 @@ class Lowering:
         """I32MAD2: src0 * src1 + src2 on 32-bit integers, issued as two steps (bits 53-52). The first leaves an
         intermediate in an internal register, which the second takes as src2 beside the same factors. As in the
         reference translator, the first step computes the result and the second only moves it (inferred, not
-        hardware-verified); a second step without its first one stops."""
+        hardware-verified); a second step without its first one stops. With bit 41 clear one instruction does it all:
+        PCSG00568 adds four times an element's number to the address of a buffer and loads that element."""
         variable = (1 << 55) | (1 << 54) | (1 << 52) | (1 << 51) | (15 << 47) | (1 << 34) | (15 << 30) | (3 << 28) | (1 << 28) - 1
-        if word & ~variable != 0xd000020000000000:
+        single = word & ~variable == 0xd000000000000000 and not word >> 52 & 1
+        if word & ~variable != 0xd000020000000000 and not single:
             raise ShaderError('unverified I32MAD2 controls')
         dest = operand(DEST_BANKS, word >> 51 & 1, bits(word, 33, 32), bits(word, 27, 21), False)
         src0 = operand((('temp', 'pa'), ('out', 'sa')), word >> 47 & 1, word >> 34 & 1, bits(word, 20, 14), False)
@@ -961,6 +1041,9 @@ class Lowering:
         src2 = operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), False)
         if src1[0] != 'immediate':
             raise ShaderError('I32MAD2 by a register is not implemented')
+        if single:
+            self.block([f'{self.read(src0, 0)}*{src1[1]}u+{self.read(src2, 0)}'], [f'{self.target(dest, 0)}=v0'])
+            return
         if word >> 52 & 1:
             if self.half_product != (src0, src1, src2, len(self.lines)):
                 raise ShaderError('I32MAD2 second step does not follow its first one')
@@ -982,13 +1065,17 @@ class Lowering:
                     (127 << 21) | (127 << 14) | (127 << 7))
         if word & ~variable != 0xe801000020000000:
             raise ShaderError('unverified VLDST controls')
-        at = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False)
+        at, computed = operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False), ''
         if at[0] == 'immediate':
             distance = 4 * at[1]
         else:
             place = self.bank(at[0]), at[1]
             distance = self.known.get(place)
-            if distance is None or distance >> 16 != 1:
+            if distance is None and self.uniform_buffers:
+                # PCSG00568 adds 0x10000 to a computed byte offset: the same form, checked when it runs.
+                computed = f'+psvn::usse_offset({self.read(at, 0)})'
+                distance = 1 << 16
+            elif distance is None or distance >> 16 != 1:
                 raise ShaderError('VLDST offset in a register that is not a literal is not implemented')
             distance &= 0xffff
         distance += 0 if word >> 53 & 1 else 4
@@ -997,9 +1084,9 @@ class Lowering:
             # The runtime checks each address against the bound buffers.
             words = bits(word, 47, 44) + 1
             dest = operand((('temp', 'pa'),), 0, word >> 39 & 1, bits(word, 27, 21), False)
-            if self.updating or dest[0] == 'internal' or dest[1] + words > (124 if dest[0] == 'temp' else 128):
+            if self.updating and dest[0] == 'temp' or dest[0] == 'internal' or dest[1] + words > (124 if dest[0] == 'temp' else 128):
                 raise ShaderError('VLDST destination range is not implemented')
-            address = f'{self.read(source, 0)}+{distance}u'
+            address = f'{self.read(source, 0)}+{distance}u{computed}'
             first = [self.target(dest, k) for k in range(words)][0]
             self.lines.append(f'    psvn::usse_load({address},&{first},{words});')
             self.pending(word >> 32 & 1, dest, words)
@@ -1219,16 +1306,27 @@ class Lowering:
 
     def vtst(self, word):
         """VTST of an F32 subtraction into a predicate register, without a register
-        write. Fixed: no predicate, repeat, once-only or sync start; ALU select 0
+        write. Under a predicate the register keeps its value where that one is false, which is how PCSG00568 joins the
+        tests of a rectangle. Fixed: no repeat, once-only or sync start; ALU select 0
         with operation 14 (SUB) or 2 (ADD: PCSF00438 adds a negated alpha reference), F32 (bit 47) or F16, whose exact
         result is tested. The tests name that result (TESTS):
         zero test 2 (non-zero) ANDed (bit 39) with sign test 1/2 (negative/positive) or none,
         or zero test 1 (zero) ORed with it. That reading matches the firmware's
         strict and inclusive compares; NaN and denormal differences stop. Bit 54 is
         NOSCHED, as in VPCK and VBW: firmware sets it where internal registers stay live."""
-        variable = ((3 << 54) | (1 << 50) | (1 << 49) | (1 << 48) | (1 << 46) | (31 << 39) | (7 << 36) |
+        variable = ((7 << 56) | (3 << 54) | (1 << 50) | (1 << 49) | (1 << 48) | (1 << 46) | (31 << 39) | (7 << 36) |
                     (3 << 34) | (3 << 30) | (3 << 28) | (127 << 7) | 127 | (1 << 47) | (15 << 14))
         operation = {2: '+', 14: '-'}.get(bits(word, 17, 14))
+        if word & ~(3 << 54 | 3 << 30 | 3 << 28 | 1 << 49 | 1 << 48 | 3 << 34 | (1 << 14) - 1) == 0x4808068100078000:
+            # ALU select 1, operation 14: a 32-bit integer subtraction of single registers, here only tested for a negative
+            # result. PCSG00568 asks this way whether a number that it converted by hand is below 16.
+            left = self.read(operand(SOURCE_BANKS, word >> 49 & 1, bits(word, 31, 30), bits(word, 13, 7), False), 0)
+            right = self.read(operand(SOURCE_BANKS, word >> 48 & 1, bits(word, 29, 28), bits(word, 6, 0), False), 0)
+            target = bits(word, 35, 34)
+            self.predicates = True
+            self.defined.add(('pred', target))
+            self.lines.append(f'    p[{target}]=float(({left}+~({right})+1u)>>31)!=0.0f;')
+            return
         if word & ~variable != 0x4808000100000000 or operation is None:
             raise ShaderError('unverified VTST controls')
         compare = TESTS.get((word >> 39 & 1, bits(word, 41, 40), bits(word, 43, 42)))
@@ -1241,14 +1339,30 @@ class Lowering:
         left = read(first, (X, Y, Z, W), lane, False, bool(word >> 50 & 1))
         right = read(second, (X, X, X, X) if word >> 46 & 1 else (X, Y, Z, W), lane, False, False)
         target = bits(word, 35, 34)
+        condition = self.condition(bits(word, 58, 56))
+        if condition:
+            if ('pred', target) not in self.defined:
+                raise ShaderError('VTST under a predicate leaves its undefined register unwritten')
+            condition = f'if({condition})'
         self.predicates = True
         self.defined.add(('pred', target))
         if not word >> 47 & 1:
-            self.lines.append(f'    p[{target}]={left}{operation}{right}{compare}0.0;')
+            self.lines.append(f'    {condition}p[{target}]={left}{operation}{right}{compare}0.0;')
             return
-        self.lines.append(f'    p[{target}]=std::bit_cast<float>(psvn::usse_move_f32(std::bit_cast<uint32_t>('
+        self.lines.append(f'    {condition}p[{target}]=std::bit_cast<float>(psvn::usse_move_f32(std::bit_cast<uint32_t>('
                           f'std::bit_cast<float>(psvn::usse_move_f32({left})){operation}'
                           f'std::bit_cast<float>(psvn::usse_move_f32({right})))))'f'{compare}0.0f;')
+
+    def condition(self, predicate):
+        """The test of an instruction's predicate field; empty for none."""
+        if not predicate:
+            return ''
+        if predicate == 7:
+            raise ShaderError('predicate PN is not implemented')
+        number = (predicate - 1) % 4 if predicate <= 4 else predicate - 5
+        if ('pred', number) not in self.defined:
+            raise ShaderError(f'undefined predicate p{number} is read')
+        return f'{"!" if predicate >= 5 else ""}p[{number}]'
 
     def branch(self, word, index, count):
         """Relative forward BR (bit 38): the target is the branch index plus the offset.
@@ -1262,29 +1376,22 @@ class Lowering:
             raise ShaderError('backward, secondary-program or out-of-program branches are not implemented')
         if self.waiting:
             raise ShaderError('branch with a pending data-ready counter')
-        if predicate == 0:
-            condition = None
-        elif predicate in (1, 2, 3, 4, 5, 6):
-            number = (predicate - 1) % 4 if predicate <= 4 else predicate - 5
-            if ('pred', number) not in self.defined:
-                raise ShaderError(f'branch reads undefined predicate p{number}')
-            condition = f'{"!" if predicate >= 5 else ""}p[{number}]'
-        else:
-            raise ShaderError('BR on predicate PN is not implemented')
-        self.labels.setdefault(index + offset, []).append(set(self.defined))
+        condition = self.condition(predicate)
+        self.labels.setdefault(index + offset, []).append((set(self.defined), set(self.poisoned), dict(self.undefined_bytes)))
         self.lines.append(f'    if({condition})goto L{index + offset};' if condition else f'    goto L{index + offset};')
-        if condition is None:
+        if not condition:
             self.reachable = False
 
     def merge(self, index):
-        """At a branch target, only registers defined on every incoming path stay defined."""
-        if self.poisoned and self.labels:
-            raise ShaderError('control flow with a half computed from an undefined register')
+        """At a branch target, only registers defined on every incoming path stay defined, and halves and bytes that are
+        undefined on one of them count as undefined."""
         if index in self.labels:
             if self.waiting:
                 raise ShaderError('branch target with a pending data-ready counter')
-            paths = self.labels.pop(index) + ([self.defined] if self.reachable else [])
-            self.defined = set.intersection(*paths)
+            paths = self.labels.pop(index) + ([(self.defined, self.poisoned, self.undefined_bytes)] if self.reachable else [])
+            self.defined = set.intersection(*(path[0] for path in paths))
+            self.poisoned = set.union(*(path[1] for path in paths))
+            self.undefined_bytes = {key: set().union(*(path[2].get(key, ()) for path in paths)) for path in paths for key in path[2]}
             self.reachable = True
             self.lines.append(f'  L{index}:;')
         elif not self.reachable:
@@ -1349,7 +1456,9 @@ class Lowering:
         """VPCK between U8, F16 and F32: dest lane i <- converted source selector i."""
         unpredicated(bits(word, 58, 56))
         normalized = U8 in (bits(word, 43, 41), bits(word, 40, 38))
-        for bit, label in ((53, 'unknown bit 53'), (52, 'syncstart'), (50, 'end flag'), *(() if normalized else ((18, 'scale'),))):
+        # Scaled U16 is normalized: PCSG00568 multiplies by 4/65535 before such a pack and indexes with the result.
+        scaled = word >> 18 & 1 and (bits(word, 43, 41), bits(word, 40, 38)) == (F32, U16) and not bits(word, 47, 44)
+        for bit, label in ((53, 'unknown bit 53'), (52, 'syncstart'), (50, 'end flag'), *(() if normalized or scaled else ((18, 'scale'),))):
             # The end flag on a program's last instruction ends it where it ends anyway.
             if word >> bit & 1 and not (bit == 50 and self.last):
                 raise ShaderError(f'VPCK {label} is not implemented')
@@ -1403,6 +1512,10 @@ class Lowering:
         if not mask:
             raise ShaderError('VPCK with an empty write mask is not implemented')
         lanes = [lane for lane in range(4) if mask >> lane & 1]
+        if source == F32 and target in (S16, U16):
+            # Integer packs name their sources in the order of the written lanes: PCSG00568 joins the low and high half of
+            # a 32-bit number by two of them, and the second (mask 2) has its source, the high half, in the first selector.
+            selectors = [selectors[lanes.index(lane)] if lane in lanes else 0 for lane in range(4)]
         # An F32 internal-register src1 holds four lanes; with an immediate src2 bank
         # the selectors index those lanes and src2 is unused (inferred from the
         # reference translator's operand rule, not hardware-verified).
@@ -1414,6 +1527,8 @@ class Lowering:
         convert = {(F32, F32): 'psvn::usse_move_f32({})', (F32, F16): 'psvn::usse_pack_f16({})',
                    (F16, F32): 'psvn::usse_unpack_f16({})', (F16, F16): '{}', (U16, U16): '{}',
                    (F32, S16): 'psvn::usse_pack_s16({})', (F32, U16): 'psvn::usse_pack_u16({})'}[source, target]
+        if scaled:
+            convert = 'psvn::usse_unorm16(psvn::usse_f32({}))'
         values, poisoned = [], []
         for lane in lanes:
             selected = selectors[lane]
@@ -1437,7 +1552,13 @@ class Lowering:
             writes = [f'{self.target(dest, lane)}=v{i}' for i, lane in enumerate(lanes)]
         else:
             if dest[0] == 'internal':
-                raise ShaderError(f'VPCK {FORMATS[target]} internal-register destinations are not implemented')
+                # An integer in the first register word, which the index and address arithmetic of PCSG00568 reads back as
+                # this half. The other half counts as undefined.
+                if target != U16 or len(lanes) != 1 or lanes[0] > 1 or poisoned:
+                    raise ShaderError(f'VPCK {FORMATS[target]} internal-register destinations are not implemented')
+                self.block(values, [f'{self.target(dest, 0)}=v0{"<<16" if lanes[0] else ""}'])
+                self.poisoned.add((*self.place(dest, 0), 1 - lanes[0]))
+                return
             writes = self.half_writes(dest, [lane for lane in lanes if lane not in poisoned], poisoned)
         self.block(values, writes)
 
@@ -1723,6 +1844,27 @@ def containers(data):
     return [struct.unpack_from('<4H', data, start + 8 * i) for i in range(count)]
 
 
+def uniform_buffer_modes(data):
+    """Where a program finds its uniform buffers, two bits each at +0x18, by index (14 is the default buffer): 1 the driver
+    copies it into its SA container, 2 the program reads it from memory, 3 the default buffer when only its start is in SA."""
+    word = struct.unpack_from('<I', data, 0x18)[0]
+    return {index: word >> 2 * index & 3 for index in range(16) if word >> 2 * index & 3}
+
+
+def resident_words(data, modes):
+    """The SA words the driver fills with buffers: their containers follow each other from the first word."""
+    total = 0
+    for index, _, base, size in sorted((entry for entry in containers(data) if entry[0] < 15), key=lambda entry: entry[2]):
+        if not modes.get(index, 0) & 1 or base != total or not size:
+            raise ShaderError('unsupported uniform buffer containers')
+        total += size
+        modes = {other: mode for other, mode in modes.items() if other != index}
+    # Programs without other buffers may leave out the container of the default one.
+    if any(mode & 1 and index != 14 for index, mode in modes.items()):
+        raise ShaderError('a uniform buffer in SA has no container')
+    return total if 14 not in modes else total or struct.unpack_from('<I', data, 0x64)[0]
+
+
 def literal_words(data, secondary):
     """Constant SA words: each literal names an offset into container 16, or else
     container 19 (data), and the raw 32-bit value the driver loads there."""
@@ -1774,11 +1916,11 @@ def dependent_samplers(data, units, secondary, literals=()):
     if u32(0x88) or u32(0x80) != 4 * len(expected):
         raise ShaderError('unsupported SA layout for dependent texture reads')
     table_ = containers(data)
-    default = [entry for entry in table_ if entry[0] == 14]
+    buffers = [entry for entry in table_ if entry[0] < 15]
     resources = [entry for entry in table_ if entry[0] == 19]
-    visible = default[0][3] if default else 0
-    if (len(resources) != 1 or len(default) + len(resources) != len(table_) or
-            default and default[0][1:3] != (0, 0) or resources[0][1:3] != (0, visible)
+    visible = sum(entry[3] for entry in buffers)
+    if (len(resources) != 1 or len(buffers) + len(resources) != len(table_) or
+            any(entry[1] for entry in buffers) or resources[0][1:3] != (0, visible)
             or visible + resources[0][3] > secondary):
         raise ShaderError('unsupported dependent sampler container layout')
     size = resources[0][3]
@@ -1819,13 +1961,15 @@ def primary_program(data):
     if flags & ~allowed:
         raise ShaderError('unsupported GXP program flags: ' + ', '.join(
             FLAG_NAMES.get(bit, f'bit {bit}') for bit in range(32) if (flags & ~allowed) >> bit & 1))
-    # Buffer flags 0x30000000 come with exactly one uniform buffer table entry in
-    # all 130 firmware images: the default buffer is longer than its SA container
-    # and the program loads the rest through a base address in container 19.
-    # A nibble 2 is another uniform buffer, read from memory only: the first one, in every skinning program of PCSB00503.
-    indexed = not fragment and u32(0x18) == 0x10000002
-    if (u32(0x18) not in (0, 0x10000000, 0x30000000) and not indexed or any(u32(p) for p in (0x50, 0x54, 0x58))
-            or (u32(0x18) == 0x30000000 or indexed) != bool(u32(0x78))):
+    # A default buffer longer than its SA container comes with exactly one uniform buffer table entry in
+    # all 130 firmware images: the program loads the rest through a base address in container 19.
+    # The buffers read from memory only have an entry each: up to four in the vertex programs of PCSG00568.
+    modes = uniform_buffer_modes(data)
+    indexed = [index for index, mode in modes.items() if mode == 2]
+    partial = modes.get(14) == 3
+    if (any(u32(p) for p in (0x50, 0x54, 0x58)) or 15 in modes or 14 in indexed or indexed and fragment or
+            any(mode == 3 and index != 14 for index, mode in modes.items()) or partial and len(modes) > 1 or
+            u32(0x78) != len(indexed) + partial):
         raise ShaderError('unsupported buffer or scratch state')
     # Texture units, four bits each: 1 non-dependent (fetched by the input iterator), 2 dependent.
     units = u32(0x1c) | u32(0x20) << 32
@@ -1851,27 +1995,33 @@ def primary_program(data):
     outputs = int(native) if fragment else data[varying + 19]
     count = u32(0x3c)
     start = 0x40 + u32(0x40)
-    if not 1 <= primary <= 128 or max(secondary, outputs) > 128 or not 1 <= count <= 4096:
+    # A program for draws without a color has no registers and only ends (PCSG00568).
+    empty = fragment and not primary and count == 1 and not updates and not u32(0x70)
+    if not 1 - empty <= primary <= 128 or max(secondary, outputs) > 128 or not 1 <= count <= 4096:
         raise ShaderError('unsupported register count or instruction count')
     if start % 4:
         raise ShaderError('unaligned primary USSE code')
 
     uniforms = block = u32(0x64)
     buffer, bases = None, {}
+    if any(index != 14 for index in modes):
+        # The draw supplies every resident buffer in the order of its container, the default one among them.
+        uniforms = block = resident_words(data, modes)
     if indexed:
-        # Its table entry gives the word of container 19 that the driver fills with the buffer's address plus a base,
+        # A table entry gives the word of container 19 that the driver fills with the buffer's address plus a base,
         # four bytes less than the buffer: a load without MOE expansion adds them back (see Lowering.ldr).
         entry = 0x7c + u32(0x7c)
         resources = [entry for entry in containers(data) if entry[0] == 19]
-        if u32(0x78) != 1 or len(resources) != 1 or entry % 4 or entry + 8 > len(data):
+        if len(resources) != 1 or entry % 4 or entry + 8 * len(indexed) > len(data):
             raise ShaderError('unsupported uniform buffer table')
-        index, register, base = struct.unpack_from('<HHI', data, entry)
-        if index or register >= resources[0][3] or resources[0][2] + register >= secondary or dependent:
+        for index, register, base in (struct.unpack_from('<HHI', data, entry + 8 * i) for i in range(len(indexed))):
+            place = resources[0][2] + register
+            if index not in indexed or register >= resources[0][3] or place >= secondary or place in bases or dependent:
+                raise ShaderError('unsupported uniform buffer layout')
+            bases[place] = (index, base)
+        if sorted(index for index, _ in bases.values()) != indexed or any(index not in spirv.buffer_offsets(data)[0] for index in indexed):
             raise ShaderError('unsupported uniform buffer layout')
-        bases = {resources[0][2] + register: (index, base)}
-    elif u32(0x78):
-        if u32(0x78) != 1:
-            raise ShaderError('several uniform buffer table entries are not implemented')
+    elif partial:
         entry = 0x7c + u32(0x7c)
         if entry % 4 or entry + 8 > len(data):
             raise ShaderError('invalid GXP uniform buffer table range')
@@ -1895,12 +2045,13 @@ def primary_program(data):
         secondary = uniforms  # arithmetic sees uniforms only, never texture control words
     lowering = Lowering(primary, secondary, outputs)
     lowering.samplers = dict(samplers)
+    lowering.uniform_words = block
     lowering.known = {('sa', index): value for index, value in literals.items()}
     lowering.sampler_components = sampler_components(data) if samplers else {}
     if native:
         lowering.defined.add(('out', 0))
     if flags & 8:
-        lowering.discard = [u32(0x64)]
+        lowering.discard = [uniforms]
     if samplers:
         lowering.sa_reserved = {start + k for start in samplers for k in range(4)}
     lowering.uniform_buffers = bases
@@ -1958,6 +2109,7 @@ def primary_program(data):
         raise ShaderError('the program ends with a half computed from an undefined register')
     lines = (['    bool p[4]{};'] if lowering.predicates else []) + \
         (['    uint32_t fi[16]{};'] if lowering.internal else []) + \
+        (['    uint32_t ix[3]{};'] if lowering.index_registers else []) + \
         ([f'    uint32_t r[{lowering.temps}]{{}};'] if lowering.temps else [])
     if lowering.buffer_read:
         update_lines.insert(0, f'    sx[{buffer[0]}]=0x{buffer[1]:08x}u;')
@@ -1969,7 +2121,7 @@ def primary_program(data):
         return (primary, uniforms, outputs, undefined), lines + lowering.lines
     lines += lowering.lines
     # Some programs reserve SA space without a default buffer and never read it.
-    used_secondary = secondary if lowering.secondary_read or u32(0x64) else 0
+    used_secondary = secondary if lowering.secondary_read or uniforms else 0
     return (primary, used_secondary, outputs, undefined), lines
 
 
@@ -2001,6 +2153,8 @@ def lower(lowering, word, index, count, fragment, primary, secondary, outputs):
         return lowering.limm(word)
     if word >> 59 == 0b10101:
         return lowering.mad_i32(word)
+    if word >> 59 == 0b10100:
+        return lowering.mad_i16(word)
     if word >> 59 == 0b11010:
         return lowering.mad2_i32(word)
     if lowering.discard is not None and not lowering.updating and lowering.discarded(word, index):
@@ -2106,6 +2260,8 @@ def generate(data):
             ('usse_load', 'void usse_load(uint32_t,uint32_t*,unsigned);'),
             ('usse_load_uniform', 'void usse_load_uniform(std::span<const uint32_t>,uint32_t,uint32_t*,unsigned);'),
             ('usse_pack_u16', 'uint32_t usse_pack_u16(uint32_t);'),
+            ('usse_indexed', 'uint32_t usse_indexed(std::span<const uint32_t>,uint32_t,unsigned,unsigned,unsigned);'),
+            ('usse_offset', 'uint32_t usse_offset(uint32_t);'),
             ('usse_pack_s16', 'uint32_t usse_pack_s16(uint32_t);'),
             ('usse_kill', 'bool usse_kill();'),
             ('usse_dot_f32', 'uint32_t usse_dot_f32(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,'

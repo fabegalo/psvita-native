@@ -62,10 +62,14 @@ constexpr VkImageAspectFlags depth_aspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_AS
 // Descriptor bindings of set 0, shared with scripts/spirv.py.
 constexpr uint32_t fragment_uniforms=1,fragment_textures=3,vertex_textures=19,bindings=35; // 0 vertex uniforms, 2 vertex buffer
 constexpr uint32_t uniform_range=16384,storage_range=65536;
+// The buffers of a draw follow each other in one storage buffer, as buffer_offsets of scripts/spirv.py places them.
+constexpr size_t up16(size_t bytes){return (bytes+15)&~size_t(15);}
+size_t buffer_bytes(const GpuDraw& draw){size_t all=0;for(const auto& buffer:draw.vertex_buffers)all+=up16(buffer.size());return all;}
 
 struct Block {VkDeviceMemory memory;VkDeviceSize size;uint32_t type;std::map<VkDeviceSize,VkDeviceSize> free;};
 struct Placement {Block* block=nullptr;VkDeviceSize offset=0,size=0;};
-struct Image {VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE,stencil_view=VK_NULL_HANDLE;Placement memory;VkFormat format{};uint32_t width=0,height=0;};
+// `other_view` is the stencil of a depth image, or the plain channels of a drawable color image whose view reorders them.
+struct Image {VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE,other_view=VK_NULL_HANDLE;Placement memory;VkFormat format{};uint32_t width=0,height=0;};
 // Host-visible memory the commands of one submission read or write.
 struct Chunk {VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;uint8_t* data=nullptr;VkDeviceSize size=0,used=0;};
 struct Slice {Chunk* chunk;VkDeviceSize offset;uint8_t* data;};
@@ -118,19 +122,21 @@ namespace {
 struct Surface {
     GpuRange range;bool depth=false,newer=false,multisampled=false;
     uint32_t width=0,height=0,stride=0; // pixels
-    uint32_t pixel_bytes=4,swizzle=0;   // color
+    uint32_t pixel_bytes=4,swizzle=0;bool tiled=false; // color
     uint32_t control=0,word=0;          // depth: SceGxmDepthStencilSurface words 0 and 4
     Image image;uint64_t synced=0,last_use=0;
     // Its bytes on the way to the host since the end of a scene, once the host has read such a surface before.
     struct Copy {Slice at;size_t batch;uint64_t serial;};
     bool host_reads=false;std::optional<Copy> copied;
+    void redrawn(){if(copied){copied.reset();host_reads=true;}} // the copy is old: the next end of a scene makes another
     bool packed() const {return control&0x1000000u;} // depth: S8D24
+    bool half() const {return control&0x2000000u;}   // depth: D16
 };
 }
 struct GpuScene {
     GpuSceneInfo info;Surface* color=nullptr;bool has_color=false,multisampled=false;
     Image samples,depth;bool depth_cleared=false,drawn=false,stencil_used=false;
-    uint32_t color_width=0,color_height=0,stride=0,pixel_bytes=4,swizzle=0;
+    uint32_t color_width=0,color_height=0,stride=0,pixel_bytes=4,swizzle=0;bool tiled=false;
 };
 namespace {
 // How the bytes of the two color formats order R, G, B and A: the lane each component is stored in.
@@ -364,7 +370,8 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(order!=std::array<uint8_t,4>{0,1,2,3})view.components={lanes[order[0]],lanes[order[1]],lanes[order[2]],lanes[order[3]]};
         view.subresourceRange={VkImageAspectFlags(depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,levels,0,faces};
         check(vkCreateImageView(gpu,&view,nullptr,&made.view),"image view creation");
-        if(depth){view.subresourceRange.aspectMask=VK_IMAGE_ASPECT_STENCIL_BIT;check(vkCreateImageView(gpu,&view,nullptr,&made.stencil_view),"image view creation");}
+        if(!depth&&usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT&&order!=std::array<uint8_t,4>{0,1,2,3}){view.components={};check(vkCreateImageView(gpu,&view,nullptr,&made.other_view),"image view creation");}
+        if(depth){view.subresourceRange.aspectMask=VK_IMAGE_ASPECT_STENCIL_BIT;check(vkCreateImageView(gpu,&view,nullptr,&made.other_view),"image view creation");}
         pause();
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_GENERAL;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
@@ -395,7 +402,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         begin();batches[current]->garbage.push_back([this,old=image]{destroy(old);});image={};
     }
     void destroy(const Image& image){
-        vkDestroyImageView(gpu,image.view,nullptr);if(image.stencil_view)vkDestroyImageView(gpu,image.stencil_view,nullptr);
+        vkDestroyImageView(gpu,image.view,nullptr);if(image.other_view)vkDestroyImageView(gpu,image.other_view,nullptr);
         vkDestroyImage(gpu,image.image,nullptr);release(image.memory);
     }
 
@@ -530,7 +537,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
             const VkDynamicState dynamic[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
             pipeline=make_pipeline(stages,2,input,&target,tests,to.format,multisampled,dynamic,false);
         }
-        VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=to.view;target.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+        VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=!depth&&to.other_view?to.other_view:to.view;target.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
         target.loadOp=depth?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         const std::array<uint64_t,3> image{fragment_textures,std::bit_cast<uint64_t>(from),std::bit_cast<uint64_t>(sampler(false,false,false,false,1,0))};
         const auto set=descriptor_set(zeros.buffer,{&image,1});
@@ -607,7 +614,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         else{
             Image wide=make_image(stencil?VK_FORMAT_R8_UINT:from.format==depth_format?VK_FORMAT_R32_SFLOAT:from.format,from.width*2,from.height*2,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-            pass(stencil?std::span<const uint32_t>(expand_stencil_shader):expand_shader,stencil?from.stencil_view:from.view,wide);
+            pass(stencil?std::span<const uint32_t>(expand_stencil_shader):expand_shader,stencil?from.other_view:from.view,wide);
             copy_to_buffer(wide,VK_IMAGE_ASPECT_COLOR_BIT,to);retire(wide);
         }
         barrier();return to;
@@ -623,20 +630,20 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         uint8_t* const to=s.range.pages->data+s.range.first;
         if(s.depth){
             const uint32_t width=s.width*(s.multisampled?2:1),height=s.height*(s.multisampled?2:1),mask=(s.control&0x3eee000u)==0xcc000u?(s.word>>8&1)<<31:0;
-            const bool tiled=s.control&0x11000u;
+            const bool tiled=s.control&0x11000u,half=s.half();const size_t bytes=half?2:4;
             for(uint32_t y=0;y<height;y++)for(uint32_t x=0;x<width;x+=tiled?32:width){
                 const uint32_t* row=reinterpret_cast<const uint32_t*>(from.data)+size_t(y)*width+x;const uint32_t count=std::min(tiled?32u:width,width-x);
-                uint8_t* at=to+4*(tiled?size_t(y/32*(s.stride/32)+x/32)*1024+(y%32)*32:size_t(y)*s.stride);
+                uint8_t* at=to+bytes*(tiled?tiled_pixel(x,y,s.stride):size_t(y)*s.stride+x);
                 const uint8_t* const beside=stencil?stencil->data+size_t(y)*width+x:nullptr;
                 for(uint32_t k=0;k<count;k++){
-                    const uint32_t word=beside?uint32_t(double(std::bit_cast<float>(row[k]))*16777215.0+0.5)|uint32_t(beside[k])<<24:row[k]|mask;
-                    std::memcpy(at+4*k,&word,4);
+                    const uint32_t word=beside?uint32_t(double(std::bit_cast<float>(row[k]))*16777215.0+0.5)|uint32_t(beside[k])<<24:half?uint32_t(double(std::bit_cast<float>(row[k]))*65535.0+0.5):row[k]|mask;
+                    std::memcpy(at+bytes*k,&word,bytes);
                 }
             }
-        }else for(uint32_t y=0;y<s.height;y++){
-            const uint8_t* row=from.data+size_t(y)*s.width*s.pixel_bytes;uint8_t* at=to+size_t(y)*s.stride*s.pixel_bytes;
-            if(s.pixel_bytes==4||!s.swizzle){std::memcpy(at,row,size_t(s.width)*s.pixel_bytes);continue;}
-            for(uint32_t x=0;x<s.width;x++)for(unsigned k=0;k<4;k++)std::memcpy(at+8*x+2*half_positions[s.swizzle][k],row+8*x+2*k,2);
+        }else if(s.pixel_bytes==4||!s.swizzle)surface_rows<true>(to,from.data,s.width,0,s.height,s.stride,s.pixel_bytes,s.tiled);
+        else for(uint32_t y=0;y<s.height;y++)for(uint32_t x=0;x<s.width;x++){
+            const uint8_t* const row=from.data+8*(size_t(y)*s.width+x);uint8_t* const at=to+8*(s.tiled?tiled_pixel(x,y,s.stride):size_t(y)*s.stride+x);
+            for(unsigned k=0;k<4;k++)std::memcpy(at+2*half_positions[s.swizzle][k],row+2*k,2);
         }
         clear_newer(s);
     }
@@ -650,11 +657,11 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
     Surface& color_surface(Machine& m,GpuScene& scene){
         const auto& range=scene.info.color;Surface* found=nullptr;
         for(auto& s:surfaces)if(!s.depth&&s.range.pages==range.pages&&s.range.first==range.first&&s.width==scene.color_width&&s.height==scene.color_height&&
-            s.stride==scene.stride&&s.pixel_bytes==scene.pixel_bytes&&s.swizzle==scene.swizzle)found=&s;
+            s.stride==scene.stride&&s.pixel_bytes==scene.pixel_bytes&&s.swizzle==scene.swizzle&&s.tiled==scene.tiled)found=&s;
         if(!found){
             surfaces.emplace_back();found=&surfaces.back();
             found->range=range;found->width=scene.color_width;found->height=scene.color_height;found->stride=scene.stride;
-            found->pixel_bytes=scene.pixel_bytes;found->swizzle=scene.swizzle;
+            found->pixel_bytes=scene.pixel_bytes;found->swizzle=scene.swizzle;found->tiled=scene.tiled;
             found->image=make_image(scene.pixel_bytes==4?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_R16G16B16A16_SFLOAT,found->width,found->height,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         }
@@ -662,10 +669,10 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(!s.synced||(!s.newer&&!unchanged(s.range,s.synced))){
             bring_back(s.range);pause();
             const auto rows=reserve(VkDeviceSize(s.width)*s.height*s.pixel_bytes);const uint8_t* from=s.range.host();
-            for(uint32_t y=0;y<s.height;y++){
-                uint8_t* row=rows.data+size_t(y)*s.width*s.pixel_bytes;const uint8_t* at=from+size_t(y)*s.stride*s.pixel_bytes;
-                if(s.pixel_bytes==4||!s.swizzle){std::memcpy(row,at,size_t(s.width)*s.pixel_bytes);continue;}
-                for(uint32_t x=0;x<s.width;x++)for(unsigned k=0;k<4;k++)std::memcpy(row+8*x+2*k,at+8*x+2*half_positions[s.swizzle][k],2);
+            if(s.pixel_bytes==4||!s.swizzle)surface_rows<false>(from,rows.data,s.width,0,s.height,s.stride,s.pixel_bytes,s.tiled);
+            else for(uint32_t y=0;y<s.height;y++)for(uint32_t x=0;x<s.width;x++){
+                uint8_t* const row=rows.data+8*(size_t(y)*s.width+x);const uint8_t* const at=from+8*(s.tiled?tiled_pixel(x,y,s.stride):size_t(y)*s.stride+x);
+                for(unsigned k=0;k<4;k++)std::memcpy(row+2*k,at+2*half_positions[s.swizzle][k],2);
             }
             upload(s.image,rows);barrier();uploads++;s.synced=clock;watch(m,s.range,false);
         }
@@ -681,11 +688,11 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         if(t.levels!=1||t.faces!=1||!t.pitch||std::less<>()(t.first,s.range.host())||!std::less<>()(t.first,s.range.pages->data+s.range.last))return std::nullopt;
         const auto at=size_t(t.first-s.range.host());const uint32_t scale=s.multisampled?2:1;
         if(s.depth){
-            if(at||s.packed()!=t.depth24||t.format!=GpuTextureSource::r32f||!(s.control&0x11000u)||t.pitch!=4*s.stride||t.width>s.width*scale||t.height>s.height*scale)return std::nullopt;
+            if(at||s.half()!=t.depth16||(s.half()&&s.multisampled)||s.packed()!=t.depth24||t.format!=GpuTextureSource::r32f||!(s.control&0x11000u)||t.pitch!=(s.half()?2:4)*s.stride||t.width>s.width*scale||t.height>s.height*scale)return std::nullopt;
             return VkOffset3D{};
         }
         const size_t row=size_t(s.stride)*s.pixel_bytes,x=at%row/s.pixel_bytes,y=at/row;
-        if(at%s.pixel_bytes||t.format!=(s.pixel_bytes==4?GpuTextureSource::rgba8:GpuTextureSource::rgba16f)||s.swizzle||t.pitch!=row||x+t.width>s.width||y+t.height>s.height)return std::nullopt;
+        if(t.tiled!=s.tiled||(s.tiled&&at)||at%s.pixel_bytes||t.format!=(s.pixel_bytes==4?GpuTextureSource::rgba8:GpuTextureSource::rgba16f)||s.swizzle||t.pitch!=row||x+t.width>s.width||y+t.height>s.height)return std::nullopt;
         return VkOffset3D{int32_t(x),int32_t(y),0};
     }
     void fill(Machine& m,GpuTexture& t){
@@ -701,7 +708,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
                     Image wide=make_image(VK_FORMAT_R32_SFLOAT,drawn->width*2,drawn->height*2,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
                     pass(expand_shader,drawn->image.view,wide);copy(wide,t.image);retire(wide);
                 }
-            }else if(drawn->depth)pass(copy_shader,drawn->image.view,t.image);
+            }else if(drawn->depth)pass(drawn->half()?std::span<const uint32_t>(round_sixteen_shader):copy_shader,drawn->image.view,t.image);
             else copy(drawn->image,t.image,at);
             barrier();
         }else{
@@ -751,7 +758,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         const VkFormat format=!scene.has_color?VK_FORMAT_UNDEFINED:scene.pixel_bytes==4?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_R16G16B16A16_SFLOAT;
         const uint32_t blend=draw.blended?draw.blend:0;
         auto& key=scratch.key;key.clear();auto add=[&](const auto& value){key.append(reinterpret_cast<const char*>(&value),sizeof value);};
-        add(vertex_module);add(fragment_module);add(format);add(blend);add(uint32_t(draw.blended)|uint32_t(draw.keep_alpha)<<1|uint32_t(scene.multisampled)<<2|uint32_t(draw.primitive==0x04000000u)<<3|uint32_t(input.bindings.size())<<8);
+        add(vertex_module);add(fragment_module);add(format);add(blend);add(uint32_t(draw.blended)|uint32_t(draw.keep_alpha)<<1|uint32_t(scene.multisampled)<<2|uint32_t(draw.primitive==0x04000000u)<<3|uint32_t(draw.colorless)<<31|uint32_t(input.bindings.size())<<8);
         for(const auto& b:input.bindings)add(b);
         for(const auto& a:input.attributes)add(a);
         auto& found=pipeline_table[key];if(found)return found;
@@ -762,7 +769,7 @@ class Vulkan final : public GpuRenderer,public std::enable_shared_from_this<Vulk
         VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vertices.vertexBindingDescriptionCount=uint32_t(input.bindings.size());vertices.pVertexBindingDescriptions=input.bindings.data();
         vertices.vertexAttributeDescriptionCount=uint32_t(input.attributes.size());vertices.pVertexAttributeDescriptions=input.attributes.data();
-        VkPipelineColorBlendAttachmentState target{};target.colorWriteMask=draw.keep_alpha?7:15;
+        VkPipelineColorBlendAttachmentState target{};target.colorWriteMask=draw.colorless?0:draw.keep_alpha?7:15;
         if(draw.blended){
             // SceGxmBlendInfo: the mask's bits 0-3 are A, R, G, B; factors 0-9 are Vulkan's first ones up to the
             // destination's color, whose complement and alpha follow in the same order.
@@ -912,7 +919,7 @@ public:
             slot->image=make_image(formats[source.format],source.width,source.height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|
                 (source.format==GpuTextureSource::r32f?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:0),VK_SAMPLE_COUNT_1_BIT,source.levels,source.faces,source.order);
             slot->bytes=size_t(source.width)*source.height*source.faces*bits[source.format]/8*4/3;texture_bytes+=slot->bytes;
-            slot->sampler=sampler(source.linear&&(!source.red_only||linear_floats),source.mixed&&(!source.red_only||linear_floats),source.repeat_u,source.repeat_v,source.levels,source.bias,source.least,source.nearest_level);
+            slot->sampler=sampler(source.linear&&(source.format!=GpuTextureSource::r32f||linear_floats),source.mixed&&(source.format!=GpuTextureSource::r32f||linear_floats),source.repeat_u,source.repeat_v,source.levels,source.bias,source.least,source.nearest_level);
         }
         slot->source=std::move(source);slot->last_use=scene_count;fill(m,*slot);
         slot->source.fill=nullptr;
@@ -921,7 +928,7 @@ public:
     std::shared_ptr<GpuScene> begin(Machine&,Gxm::Context& context,const GpuSceneInfo& info) override {
         auto scene=std::make_shared<GpuScene>();
         scene->info=info;scene->has_color=context.color;scene->multisampled=context.multisampled;
-        scene->color_width=context.width;scene->color_height=context.height;scene->stride=context.stride;scene->pixel_bytes=context.pixel_bytes;scene->swizzle=context.swizzle;
+        scene->color_width=context.width;scene->color_height=context.height;scene->stride=context.stride;scene->pixel_bytes=context.pixel_bytes;scene->swizzle=context.swizzle;scene->tiled=context.tiled;
         const uint32_t limit=limits.maxImageDimension2D;
         if(info.target_width>limit||info.target_height>limit||context.width>limit||context.height>limit)return nullptr;
         std::erase_if(live,[](const auto& entry){return entry.expired();});live.push_back(scene);
@@ -932,7 +939,7 @@ public:
         const auto& info=scene.info;
         if(!context){
             const bool packed=info.depth_control&0x1000000u;
-            if(packed&&scene.multisampled&&!sample_shading)return false;
+            if((packed&&scene.multisampled&&!sample_shading)||info.depth_control&0x2000000u)return false; // D16: its rounded values, from guest memory
             for(auto& s:surfaces)if(s.depth&&s.range.pages==info.depth.pages&&s.range.first==info.depth.first&&s.range.last==info.depth.last&&
                 !((s.control^info.depth_control)&~6u)&&s.width==info.target_width&&s.height==info.target_height&&s.multisampled==scene.multisampled&&
                 (s.newer||unchanged(s.range,s.synced))){
@@ -990,7 +997,7 @@ public:
         if(draw.mixed_depth)return decline(reason,"front and back differ in depth state");
         const bool lines=draw.primitive==0x04000000u;
         if(lines&&draw.line_width!=1)return decline(reason,"a line is wider than one pixel");
-        if(draw.vertex_uniforms.size_bytes()>uniform_range||draw.fragment_uniforms.size_bytes()>uniform_range||draw.vertex_buffer.size()>storage_range)return decline(reason,"uniform buffer size");
+        if(draw.vertex_uniforms.size_bytes()>uniform_range||draw.fragment_uniforms.size_bytes()>uniform_range||buffer_bytes(draw)>storage_range)return decline(reason,"uniform buffer size");
         if(fragment){
             // Two inputs cannot share a location, even when they read the same output.
             uint32_t seen=0;
@@ -1006,7 +1013,7 @@ public:
             if(!t)return decline(reason,"a program reads an undeclared texture unit");
             if((t->source.faces==6)!=bool(p->cubes>>unit&1))return decline(reason,"texture type");
             const bool gathered=p->gathers>>unit&1,sampled=!gathered||p->sampled_gathers>>unit&1;
-            if((t->source.red_only&&sampled&&(p->whole>>unit&1||(t->source.linear&&!linear_floats)))||((t->source.levels>1||t->source.mixed)&&(gathered||p==vertex)))return decline(reason,"texture read form");
+            if((sampled&&((t->source.red_only&&p->whole>>unit&1)||(t->source.format==GpuTextureSource::r32f&&t->source.linear&&!linear_floats)))||((t->source.levels>1||t->source.mixed)&&(gathered||p==vertex)))return decline(reason,"texture read form");
             images[image_count++]={(p==vertex?vertex_textures:fragment_textures)+unit,std::bit_cast<uint64_t>(t->image.view),std::bit_cast<uint64_t>(t->sampler)};
         }
         // Streams: attributes that interleave share one copy. The recorder copies them, as the GPU would read them: some time
@@ -1044,7 +1051,7 @@ public:
         if(scene.color&&!scene.multisampled){
             if(!scene.color->newer)mark_newer(m,*scene.color);
             if(touched!=scene.color)stamp();
-            scene.color->copied.reset();
+            scene.color->redrawn();
             touched=scene.color;
         }
         for(const auto& s:streams){
@@ -1091,9 +1098,12 @@ public:
         const VkDeviceSize align=std::max<VkDeviceSize>({limits.minUniformBufferOffsetAlignment,limits.minStorageBufferOffsetAlignment,16});
         auto up=[&](VkDeviceSize v){return (v+align-1)/align*align;};
         const VkDeviceSize second=up(draw.vertex_uniforms.size_bytes()),third=second+up(draw.fragment_uniforms.size_bytes());
-        const auto uniforms=reserve(third+draw.vertex_buffer.size(),align,third+storage_range);
+        const auto uniforms=reserve(third+buffer_bytes(draw),align,third+storage_range);
         std::memcpy(uniforms.data,draw.vertex_uniforms.data(),draw.vertex_uniforms.size_bytes());std::memcpy(uniforms.data+second,draw.fragment_uniforms.data(),draw.fragment_uniforms.size_bytes());
-        std::memcpy(uniforms.data+third,draw.vertex_buffer.data(),draw.vertex_buffer.size());
+        for(size_t at=0;const auto& buffer:draw.vertex_buffers){
+            if(!buffer.empty())std::memcpy(uniforms.data+third+at,buffer.data(),buffer.size());
+            at+=up16(buffer.size());
+        }
         const auto set=descriptor_set(uniforms.chunk->buffer,{images.data(),image_count});
         const auto topology=lines?VK_PRIMITIVE_TOPOLOGY_LINE_LIST:draw.primitive==0x0c000000u?VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         const auto made=pipeline(draw,scene,*vertex,fragment,input);
@@ -1149,7 +1159,7 @@ public:
         auto& scene=*context.gpu;pause();
         if(scene.color){
             if(scene.multisampled){
-                scene.color=&color_surface(m,scene);pause();
+                scene.color=&color_surface(m,scene);scene.color->redrawn();pause();
                 VkImageResolve region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
                 region.srcOffset=region.dstOffset={int32_t(context.left),int32_t(context.top),0};region.extent={context.width-context.left,context.height-context.top,1};
                 record([this,region,from=scene.samples.image,to=scene.color->image.image](VkCommandBuffer c){vkCmdResolveImage(c,from,VK_IMAGE_LAYOUT_GENERAL,to,VK_IMAGE_LAYOUT_GENERAL,1,&region);});barrier();

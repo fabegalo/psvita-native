@@ -85,7 +85,16 @@ bool Gxm::mapped(uint32_t address,uint32_t size,uint32_t attributes) const {
         return mapping.kind==MemoryKind::data&&address>=base&&uint64_t(address)+size<=uint64_t(base)+mapping.size&&(mapping.attributes&attributes)==attributes;};
     // Nearly always the mapping that starts last before the address.
     const auto next=mappings.upper_bound(address);
-    return (next!=mappings.begin()&&holds(*std::prev(next)))||std::any_of(mappings.begin(),mappings.end(),holds);
+    if((next!=mappings.begin()&&holds(*std::prev(next)))||std::any_of(mappings.begin(),mappings.end(),holds))return true;
+    // The GPU sees pages, so mappings that follow each other are one range: PCSG00568 keeps a uniform buffer across two.
+    if(!size)return false;
+    for(uint64_t at=address,end=at+size;at<end;){
+        const auto found=std::find_if(mappings.begin(),mappings.end(),[&](const auto& item){const auto& [base,mapping]=item;
+            return mapping.kind==MemoryKind::data&&at>=base&&at<uint64_t(base)+mapping.size&&(mapping.attributes&attributes)==attributes;});
+        if(found==mappings.end())return false;
+        at=uint64_t(found->first)+found->second.size;
+    }
+    return true;
 }
 std::string Gxm::pinned_by(uint32_t address,uint32_t size) const {
     Range block{address,size};
@@ -212,7 +221,7 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
     if(name.starts_with("sceGxmShaderPatcher"))return gxm_patcher_service(m,c,im);
     static constexpr std::string_view scenes[]{"sceGxmBeginScene","sceGxmEndScene","sceGxmDraw","sceGxmDrawInstanced","sceGxmDrawPrecomputed","sceGxmMidSceneFlush","sceGxmSetVertexProgram","sceGxmSetFragmentProgram",
         "sceGxmSetFragmentTexture","sceGxmSetVertexTexture","sceGxmReserveVertexDefaultUniformBuffer","sceGxmReserveFragmentDefaultUniformBuffer","sceGxmFinish",
-        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish","sceGxmSetVertexUniformBuffer","sceGxmNotificationWait"};
+        "sceGxmDisplayQueueAddEntry","sceGxmDisplayQueueFinish","sceGxmSetVertexUniformBuffer","sceGxmSetFragmentUniformBuffer","sceGxmNotificationWait"};
     if(std::find(std::begin(scenes),std::end(scenes),im.name)!=std::end(scenes))return gxm_scene_service(m,c,im);
     if(name=="sceGxmPushUserMarker"||name=="sceGxmPopUserMarker"||name=="sceGxmSetUserMarker"){
         // libgxm 3.74 0x81005ed4, 0x810060bc and 0x81006218: only inside a scene (+0x3d8; a deferred context has its own
@@ -596,10 +605,11 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         // libgxm 3.74 0x81018b30: the format table at 0x81021acc (index: format bits 23-24
         // and 28-31) gives, per output register size, word 1's output bits or an error,
         // the bits per pixel and the texture base format; bits 20-21 pick the swizzle.
-        // Linear U8U8U8U8 ABGR and F16F16F16F16 are implemented.
+        // U8U8U8U8 ABGR and F16F16F16F16 are implemented, LINEAR and TILED.
         const uint32_t format=c.r[1],scale=c.r[3],output=argument(4);
         const bool half=(format&~0x00300000u)==0x01000000u;
-        if(c.r[2]||(format&&!half)){
+        const bool tiled=c.r[2]==0x04000000u;
+        if((c.r[2]&&!tiled)||(format&&!half)){
             char detail[96];
             std::snprintf(detail,sizeof detail,"GXM color surface format 0x%08x or type 0x%08x is not implemented",format,c.r[2]);
             stop(detail);
@@ -610,16 +620,20 @@ uint32_t Gxm::service(Machine& m,Cpu& c,const Import& im) {
         auto width=argument(5),height=argument(6),stride=argument(7),data=argument(8);
         if(!width||width>4096||!height||height>4096)return 0x805b0003;
         if(stride&1)return 0x805b0005;
-        if(width>stride||stride*pixel_bytes>131072||(data&3))return 0x805b0003;
-        auto texture=linear_texture(data,width,height,1,stride==align_up(width,8)?0:stride*pixel_bytes,texture_format);
+        if(width>stride||(data&3)||(tiled?width<32||height<32:stride*pixel_bytes>131072))return 0x805b0003;
+        // 0x81018e3c: the texture words of sceGxmTextureInitTiled with one level.
+        const auto texture=tiled?std::array<uint32_t,4>{0x03e00090u,0x80000000u|(texture_format&0x1f000000u)|(width-1)<<12|(height-1),data,0x80000000u|(texture_format&0x7000u)<<16}:
+            linear_texture(data,width,height,1,stride==align_up(width,8)?0:stride*pixel_bytes,texture_format);
         uint32_t tile_x=std::bit_width((width+15)/16)-1,tile_y=std::bit_width((height+15)/16)-1;
-        std::array<uint32_t,8> pbe={4u|scale,0x10000u|(half?format:output<<25),data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
+        std::array<uint32_t,8> pbe={4u|scale,0x10000u|c.r[2]|(half?format:output<<25),data,stride/2-1,0,(tile_x<<24)|(tile_y<<28),
             (width-1)|((height-1)<<12),output};
         m.ptr(c.r[0],48,true);
         for(unsigned i=0;i<pbe.size();i++)m.write(c.r[0]+i*4,pbe[i],4);
         for(unsigned i=0;i<texture.size();i++)m.write(c.r[0]+32+i*4,texture[i],4);
         return 0;
     }
+    if(name=="sceGxmColorSurfaceGetFormat")return m.read(c.r[0]+4,4)&0xf1b00000u; // libgxm 3.74 0x810190e8
+    if(name=="sceGxmColorSurfaceGetScaleMode")return m.read(c.r[0],4)&3; // libgxm 3.74 0x81019028
     if(name=="sceGxmColorSurfaceGetStrideInPixels")return ((m.read(c.r[0]+12,4)&0x3fff)+1)*2; // libgxm 3.74 0x81019224
     if(name=="sceGxmDepthStencilSurfaceSetForceLoadMode"||name=="sceGxmDepthStencilSurfaceSetForceStoreMode") {
         // libgxm 3.74 0x81019428/0x8101944c: bit 1 or 2 of word 0. No validation; r0 holds the new word.

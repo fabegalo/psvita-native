@@ -222,6 +222,44 @@ static void rgba_texture(psvn::Machine& m,bool strided,uint32_t last,uint32_t fo
     m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
 }
 
+// A tiled 48x40 texture with one color in its lower right quarter, which fills the surface. The same draw then covers that
+// quarter of a tiled surface, and a third one shows a texel of it.
+static void tiled_texture(psvn::Machine& m){
+    using namespace psvn;
+    m.map(0x10000,0x8000,6);m.gxm.mappings.emplace(0x10000,Gxm::Mapping{0x8000,3});
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x14000;c.r[2]=0x0c000000;c.r[3]=48;c.r[13]=0x5900;m.write(0x5900,40,4);m.write(0x5904,0,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitTiled"}))throw Fault("initialize tiled texture");
+    for(uint32_t y=20;y<40;y++)for(uint32_t x=24;x<48;x++)m.write(0x14000+4*((y/32*2+x/32)*1024+y%32*32+x%32),0x80402010,4);
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+static void tiled_surface(psvn::Machine& m){
+    using namespace psvn;
+    constexpr uint32_t ctx=0x1000;auto& context=m.gxm.contexts.at(ctx);
+    const auto scene=[&](uint32_t color,uint32_t width,uint32_t height,uint32_t stride){
+        context.color=color;context.width=width;context.height=height;context.stride=stride;context.tiled=stride==64;
+        context.depth.clear();context.depth_ready=false;context.samples.clear();m.kernel_objects->gxm_stencil[ctx].clear();
+        m.gxm.render_targets.at(1)={width,height,1,0,0};context.target=1;m.write(ctx+984,1,1);
+        for(unsigned i=0;i<4;i++){
+            m.write(ctx+496+4*i,std::bit_cast<uint32_t>(float(i<2?width:height)/2),4);
+            const float least=stride==64?0.f:-1.f;
+            m.write(0x5000+8*i,std::bit_cast<uint32_t>(i&1?1.f:least),4);m.write(0x5004+8*i,std::bit_cast<uint32_t>(i&2?1.f:least),4);
+        }
+        if(gpu)context.gpu=gpu->begin(m,context,{width,height,0,0,1,0,gpu_range(m,color,stride==64?0x4000u:4*stride*height),{}});
+        Cpu c;c.r[0]=ctx;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;m.write(0x5200,4,4);
+        if(m.gxm.service(m,c,Import{0x8001,0xf76b66bd,1,"sceGxmDraw"}))throw Fault("draw on a tiled surface");
+        c.r[0]=ctx;c.r[1]=c.r[2]=0;if(m.gxm.service(m,c,Import{0x8001,0xfe300e2f,1,"sceGxmEndScene"}))throw Fault("end of a tiled scene");
+    };
+    for(uint32_t i=0;i<0x1000;i++)m.write(0x10000+4*i,0x01000000u+i,4);
+    const auto before=gpu?gpu->readbacks:0;
+    scene(0x10000,48,40,64);m.write(ctx+160+8,0x10000,4);scene(0x7000,16,8,20);
+    if(gpu&&gpu->readbacks!=before)throw Fault("a tiled surface left the GPU to be sampled");
+    for(uint32_t y=0;y<8;y++)for(uint32_t x=0;x<16;x++)if(m.read(0x7000+4*(20*y+x),4)!=0x80402010u)throw Fault("texels of a tiled surface");
+    for(uint32_t y=0;y<64;y++)for(uint32_t x=0;x<64;x++){
+        const uint32_t at=(y/32*2+x/32)*1024+y%32*32+x%32;
+        if(m.read(0x10000+4*at,4)!=(x>=24&&x<48&&y>=20&&y<40?0x80402010u:0x01000000u+at))throw Fault("pixels of a tiled surface");
+    }
+}
+
 // A 32x4 four-level chain at 0x6800, each level one opaque color: red 0, 0x80, 0xc0, 0xff.
 // Level offsets are 0, 512, 640 and 672 bytes: 4- and 8-texel rows both take 32 bytes.
 namespace psvn {
@@ -250,6 +288,25 @@ static void half_texture(psvn::Machine& m){
     m.write(c.r[13],2,4);m.write(c.r[13]+4,1,4);
     if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitLinear"}))throw Fault("initialize F16 texture");
     for(uint32_t at:{0x6808u,0x6848u}){m.write(at,0x30002c00,4);m.write(at+4,0x38003400,4);}
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+
+// U16 RRRR: texels (1,0) and (1,1) hold 0x4000, which is 0x40 of 255 in every lane.
+static void sixteen_texture(psvn::Machine& m){
+    using namespace psvn;
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x6800;c.r[2]=0x09003000;c.r[3]=2;c.r[13]=0x5900;
+    m.write(c.r[13],2,4);m.write(c.r[13]+4,1,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitLinear"}))throw Fault("initialize U16 texture");
+    m.write(0x6802,0x4000,2);m.write(0x6812,0x4000,2);
+    m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
+}
+// The same from a tile, where a D16 depth surface also lies.
+static void sixteen_tile(psvn::Machine& m){
+    using namespace psvn;
+    Cpu c;c.r[0]=0x1000+160;c.r[1]=0x7800;c.r[2]=0x09003000;c.r[3]=32;c.r[13]=0x5900;
+    m.write(c.r[13],32,4);m.write(c.r[13]+4,0,4);
+    if(m.gxm.service(m,c,Import{0x8001,0,1,"sceGxmTextureInitTiled"}))throw Fault("initialize tiled U16 texture");
+    for(uint32_t i=0;i<1024;i++)m.write(0x7800+2*i,0x4000,2);
     m.write(0x6000,0x3c003c00,4);m.write(0x6004,0x3c003c00,4);
 }
 
@@ -319,7 +376,7 @@ int main() {
         psvn::Gxm gxm;
         register_test_programs(gxm);
         auto check=[](bool result,const char* label){if(!result)throw std::runtime_error(label);};
-        check(gxm.shaders.size()==23,"shader registration");
+        check(gxm.shaders.size()==24,"shader registration");
         check(gxm.shaders[22].undefined_lanes==8&&gxm.shaders[4].undefined_lanes==0,"undefined fragment result lanes are registered");
         auto stopped=[](auto probe){try{probe();return false;}catch(const psvn::Fault&){return true;}};
         // Its RGB is zero; the undefined alpha keeps each covered pixel's alpha byte.
@@ -877,12 +934,15 @@ int main() {
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,false,0);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,true,52);});
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,tiled_texture,nullptr,false,0x0c000000,tiled_surface);
         // Texel word 0x80402010 as ARGB is R=0x40 G=0x20 B=0x10 A=0x80; as RGB1, R=0x80 G=0x40 B=0x20 A=1.
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80102040u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c001000);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff204080u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c006000);});
         // U8 rows align to eight bytes: 1RRR is opaque luminance, R111 white with alpha.
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0xff808080u,0,0,[](psvn::Machine& m){u8_texture(m,0x00005000);});
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80402010u,0,0,half_texture);
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x40404040u,0,0,sixteen_texture);
+        check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x40404040u,0,0,sixteen_tile);
         check_packed_draw(gxm.shaders[9],gxm.shaders[12],0x80000000u,0,0,half_alpha_texture);
         // The constant fragment output (1, 1/2, 0, 1) stored as F16 in each surface swizzle.
         check_half_draw(gxm.shaders[0],gxm.shaders[4],5,0,0x3c00000038003c00ull);
@@ -1316,8 +1376,9 @@ int main() {
             std::vector<uint8_t> image(skinned.gxp.begin(),skinned.gxp.end());
             auto put=[&](size_t at,uint32_t value){std::memcpy(image.data()+at,&value,4);};
             const uint32_t table=uint32_t(image.size()+3)&~3u;
-            image.resize(table+16);put(8,uint32_t(image.size()));put(0x18,2);put(0x24,1);put(0x28,table-0x28);
+            image.resize(table+16);put(8,uint32_t(image.size()));put(0x18,0x10000002);put(0x24,1);put(0x28,table-0x28);
             put(table+4,0x10094);put(table+8,32);
+            put(table+12,0);
             skinned.gxp=image;
             static uint32_t offset;
             skinned.execute=[](std::span<uint32_t> pa,std::span<const uint32_t> sa,std::span<uint32_t> out){
@@ -1379,6 +1440,29 @@ int main() {
         check(psvn::usse_unpack_f16(0x0001u)==u(0x1p-24f)&&psvn::usse_unpack_f16(0xc000u)==u(-2.f),"F16 to F32 is exact");
         check(psvn::usse_pack_f16(0x7f800000u)==0x7c00u&&psvn::usse_pack_f16(0xff800000u)==0xfc00u&&stopped([]{psvn::usse_pack_f16(0x7fc00000u);})&&
               psvn::usse_rcp_f32(psvn::usse_unpack_f16(psvn::usse_pack_f16(psvn::usse_rsq_f32(0))))==0,"F16 RCP(RSQ(+0)) is +0 and NaNs stop");
+        // Three uniform buffers of one program: SA0 of buffer 0 is an element's number, SA3 the byte offset 16 in buffer 3.
+        const auto arrays=[](psvn::Machine& m){
+            m.write(0x1000+636,0,4); // no default buffer
+            for(unsigned i:{0u,1u,3u})m.write(0x1000+0x22c+4*i,0x5400+0x100*i,4);
+            m.write(0x5400,0x3f800000,4);m.write(0x540c,0x10010,4);
+            for(unsigned i=0;i<8;i++)m.write(0x5700+4*i,i<4?0x3e800000u:i==5?0x3f000000u:i==6?0u:0x3f800000u,4);
+        };
+        const auto& element=gxm.shaders[23];const auto& interpolated=gxm.shaders[6];
+        check_packed_draw(element,interpolated,0xff0080ffu,0,0,arrays);
+        // A buffer in two mappings that follow each other is one range for the GPU; with a page missing it is not.
+        const auto halves=[](psvn::Machine& m){auto& maps=m.gxm.mappings;const auto whole=maps.find(0x1000)->second;maps.erase(0x1000);
+            maps.emplace(0x1000,psvn::Gxm::Mapping{0x4710,whole.attributes});maps.emplace(0x5710,psvn::Gxm::Mapping{whole.size-0x4710,whole.attributes});};
+        static void(*arranged)(psvn::Machine&);static void(*split)(psvn::Machine&);arranged=arrays;split=halves;
+        check_packed_draw(element,interpolated,0xff0080ffu,0,0,[](psvn::Machine& m){arranged(m);split(m);});
+        check(fault_text([&]{check_packed_draw(element,interpolated,0,0,0,[](psvn::Machine& m){arranged(m);split(m);
+            const auto last=m.gxm.mappings.find(0x5710)->second;m.gxm.mappings.erase(0x5710);m.gxm.mappings.emplace(0x5714,last);});}).find("not GPU-readable")!=std::string::npos,"a gap between two mappings stops");
+        for(const auto& [at,value,text]:std::initializer_list<std::tuple<uint32_t,uint32_t,const char*>>{
+                {0x540c,0x10014,"USSE load outside its uniform buffer"},{0x540c,0x10,"offset in another form"},{0x5400,0x40000000,"index beyond the uniform registers"},
+                {0x1000+0x22c,0,"without a uniform buffer"},{0x1000+0x230,0,"without the uniform buffer"},{0x1000+0x238,0x20000,"not GPU-readable"}}){
+            static uint32_t place,word;place=at;word=value;static void(*base)(psvn::Machine&);base=arrays;
+            check(fault_text([&]{check_packed_draw(element,interpolated,0,0,0,[](psvn::Machine& m){base(m);m.write(place,word,4);});}).find(text)!=std::string::npos,text);
+        }
+        check(psvn::usse_unorm16(1.0)==0xffff&&psvn::usse_unorm16(-1.0)==0&&psvn::usse_unorm16(double(std::bit_cast<float>(0x38800080u))*3)==12,"U16 normalizes");
         // The GPU renderer draws the same quads from the SPIR-V form of the same programs (D49).
         std::string no_gpu;gpu=psvn::GpuRenderer::create(no_gpu);
         if(!gpu)std::printf("GPU renderer not checked: %s\n",no_gpu.c_str());
@@ -1403,12 +1487,26 @@ int main() {
                 m.write(0x2204,0x0208,4);m.write(0x2210,4,4);
                 for(unsigned i=0;i<4;i++)m.write(0x5000+4*i,(i&1?0x3c00u:0xbc00u)|(i&2?0x3c000000u:0xbc000000u),4);});
             check_packed_draw(varying,textured,0x80402010u,0,0,[](psvn::Machine& m){rgba_texture(m,true,52);});
+            check_packed_draw(varying,textured,0x80402010u,0,0,tiled_texture,nullptr,false,0x0c000000,tiled_surface);
             check_packed_draw(varying,textured,0x80102040u,0,0,[](psvn::Machine& m){rgba_texture(m,false,1,0x0c001000);});
             check_packed_draw(varying,textured,0x80402010u,0,0,half_texture);
+            check_packed_draw(varying,textured,0x40404040u,0,0,sixteen_texture);
+            // A D16 depth surface is sampled from the GPU's copy, in steps of 16 bits.
+            check_packed_draw(varying,textured,0x40404040u,0,0,sixteen_tile,nullptr,false,0x0c000000,[](psvn::Machine& m){
+                auto& context=m.gxm.contexts.at(0x1000);const auto before=gpu->readbacks;
+                context.gpu=gpu->begin(m,context,{32,32,0x2555004,0,0.75f,0,psvn::gpu_range(m,0x7000,4*8*20),psvn::gpu_range(m,0x7800,2*32*32)});
+                gpu->end(m,context,true);context.gpu=gpu->begin(m,context,{16,8,0,0,1,0,psvn::gpu_range(m,0x7000,4*8*20),{}});
+                psvn::Cpu c;c.r[0]=0x1000;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;
+                if(m.gxm.service(m,c,psvn::Import{0x8001,0xf76b66bd,1,"sceGxmDraw"}))throw psvn::Fault("draw with a D16 texture");
+                gpu->end(m,context,false);context.gpu.reset();
+                if(gpu->readbacks!=before)throw psvn::Fault("a D16 depth surface left the GPU to be sampled");
+                if(m.read(0x7000,4)!=0xbfbfbfbfu||m.read(0x7800,2)!=49151)throw psvn::Fault("texels of a D16 depth surface");
+            });
             check_packed_draw(varying,textured,0x4000ff00u,0,0,[](psvn::Machine& m){p8_texture(m,0,1);});
             check_packed_draw(varying,textured,0x6080ff80u,0,0,[](psvn::Machine& m){p4_texture(m,1,2);});
             check_packed_draw(varying,gxm.shaders[16],0xff0000ffu,0,0,dependent);
             check_packed_draw(varying,gxm.shaders[17],0xff0000ffu,0,0,dependent);
+            check_packed_draw(element,interpolated,0xff0080ffu,0,0,arrays);
             // A host write between two scenes reaches the surface the GPU keeps: the second draw replaces only red and green.
             check_packed_draw(quad,plain,0xff0080ffu,0,0,nullptr,nullptr,false,0x0c000000,[](psvn::Machine& m){
                 m.write(0x7000,0x44332211,4);m.write(0x2100+104,0x2180,4);m.write(0x2180,6,4);
@@ -1418,6 +1516,19 @@ int main() {
                 const auto result=m.gxm.service(m,c,psvn::Import{0x8001,0xf76b66bd,1,"sceGxmDraw"});
                 gpu->end(m,context,false);context.gpu.reset();const auto before=gpu->readbacks;
                 if(result||m.read(0x7000,4)!=0x443380ffu||m.read(0x7004,4)!=0xff0080ffu||gpu->readbacks!=before+1)throw psvn::Fault("surface shared by host and GPU");
+            });
+            // Two multisampled scenes on a surface the host reads each time: it sees the second one.
+            check_packed_draw(quad,plain,0xff0080ffu,0,0,nullptr,nullptr,false,0x0c000000,[](psvn::Machine& m){
+                m.write(0x7000,0x44332211,4);m.write(0x2180,6,4);
+                auto& context=m.gxm.contexts.at(0x1000);context.multisampled=true;m.gxm.render_targets.at(1).msaa=2;
+                for(const uint32_t blend:{0x2180u,0u}){
+                    m.write(0x2100+104,blend,4);
+                    context.gpu=gpu->begin(m,context,{16,8,0,0,1,0,psvn::gpu_range(m,0x7000,4*8*20),{}});
+                    psvn::Cpu c;c.r[0]=0x1000;c.r[1]=0x0c000000;c.r[3]=0x5100;c.r[13]=0x5200;
+                    if(m.gxm.service(m,c,psvn::Import{0x8001,0xf76b66bd,1,"sceGxmDraw"}))throw psvn::Fault("multisampled draw");
+                    gpu->end(m,context,false);context.gpu.reset();
+                }
+                if(m.read(0x7000,4)!=0xff0080ffu)throw psvn::Fault("the host reads an older multisampled scene");
             });
             // Depth and stencil stay on the GPU between two scenes that store and load an S8D24 surface, and reach guest memory packed.
             check_packed_draw(quad,plain,0xff0080ffu,0,0,nullptr,nullptr,false,0x0c000000,[](psvn::Machine& m){

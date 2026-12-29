@@ -101,24 +101,40 @@ uint32_t create(Machine& m,std::vector<Decoder>& decoders,uint32_t address,uint3
     *slot=std::move(next);
     return 0;
 }
-// 0x8100221c: one frame. The slot counts what is left of its superframe (0x810049d4), whose last frame also takes the
-// padding, so that a caller that advances by inputEsSize lands on the next superframe.
-uint32_t decode(Machine& m,Decoder& decoder,const Control& control){
-    if(!control.data)return 0x807f0008u;
+// One frame of the stream at `data`, and the bytes that it takes. The slot counts what is left of its superframe
+// (0x810049d4), whose last frame also takes the padding, so that a caller that advances by inputEsSize lands on the next one.
+uint32_t decode_frame(Machine& m,Decoder& decoder,const uint8_t* source,std::array<int16_t,2*256>& pcm){
     const uint32_t available=decoder.frames_left?decoder.data_left:decoder.superframe;
-    const uint8_t* source=m.ptr(control.data,available);
-    if(!control.pcm||(control.pcm&1))return 0x807f0008u;
-    uint8_t* target=m.ptr(control.pcm,decoder.frame_pcm,true);
     std::vector<uint8_t> data(available+AT9_DECODER_PADDING);std::memcpy(data.data(),source,available);
-    std::array<int16_t,2*256> pcm{};uint32_t used=0;
+    uint32_t used=0;
     const int status=at9_decoder_frame(decoder.stream.get(),data.data(),pcm.data(),&used);
     // The codec processor's error codes, which sceAudiodecGetInternalError returns, are not known.
     if(status||used>available)m.fault(0,uint32_t(status),"ATRAC9 frame is damaged; the codec's error result is not audited");
     if(!decoder.frames_left)decoder.frames_left=decoder.frames;
     if(!--decoder.frames_left)used=available;
     decoder.data_left=available-used;
-    std::memcpy(target,pcm.data(),decoder.frame_pcm);
-    m.write(control.address+12,used,4);m.write(control.address+24,decoder.frame_pcm,4);
+    return used;
+}
+// 0x8100221c: one frame. 0x810027a4: the frames that hold the `count` samples after the first `skipped` ones, which
+// alone are written.
+uint32_t decode(Machine& m,Decoder& decoder,const Control& control,uint32_t skipped,uint32_t count){
+    const uint32_t sample=2*decoder.channels,samples=decoder.frame_pcm/sample;
+    if(skipped>5*samples)return 0x807f0082u;
+    if(count>8*samples)return 0x807f0083u;
+    const uint32_t frames=(skipped+count+samples-1)/samples;
+    if(!frames)m.fault(0,0,"a partial decode of no samples is not audited");
+    if(!control.data)return 0x807f0008u;
+    const uint32_t left=decoder.frames_left,rest=left?decoder.data_left:0;
+    const uint8_t* source=m.ptr(control.data,left>=frames?rest:rest+(frames-left+decoder.frames-1)/decoder.frames*decoder.superframe);
+    if(!control.pcm||(control.pcm&1))return 0x807f0008u;
+    uint8_t* target=m.ptr(control.pcm,count*sample,true);
+    std::array<int16_t,2*256> pcm{};uint32_t used=0;std::vector<uint8_t> decoded;
+    for(uint32_t i=0;i<frames;i++){
+        used+=decode_frame(m,decoder,source+used,pcm);
+        const auto* bytes=reinterpret_cast<const uint8_t*>(pcm.data());decoded.insert(decoded.end(),bytes,bytes+decoder.frame_pcm);
+    }
+    std::memcpy(target,decoded.data()+size_t(skipped)*sample,size_t(count)*sample);
+    m.write(control.address+12,used,4);m.write(control.address+24,count*sample,4);
     return 0;
 }
 
@@ -223,7 +239,12 @@ bool audiodec_service(Machine& m,uint32_t nid,uint32_t pid,const uint32_t* r,uin
             return true;
         }
         result=find_decoder(m,decoders,r[0],nid,control,decoder);
-        if(!result)result=decode(m,*decoder,control);
+        if(!result)result=decode(m,*decoder,control,0,decoder->frame_pcm/(2*decoder->channels));
+        return true;
+    case 0xce1ab19au: // _sceAudiodecPartlyDecode
+        if(is_aac(m,r[0]))m.fault(0,nid,"a partial decode of AAC is not implemented");
+        result=find_decoder(m,decoders,r[0],nid,control,decoder);
+        if(!result)result=decode(m,*decoder,control,r[1],r[2]);
         return true;
     case 0x914cc7a7u: // _sceAudiodecClearContext 0x8100301c: the next frame starts a superframe with no history
         result=find_decoder(m,decoders,r[0],nid,control,decoder);

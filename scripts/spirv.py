@@ -339,18 +339,31 @@ class Evaluator:
             return 'u', g.bits(g.make('exp2', self.floats(arguments)[0]))
         if name == 'unorm8':
             return 'u', self.unorm8(self.number(arguments[0]))
+        if name == 'unorm16':
+            return 'u', self.unorm8(self.number(arguments[0]), 65535.0)
+        if name == 'indexed':
+            array, scale, first, count = arguments[0][1], *(argument[1] for argument in arguments[2:])
+            index = g.binary('add', g.binary('mul', g.binary('and', self.word(arguments[1]), g.word(0xffff)), g.word(scale)), g.word(first))
+            value = g.make('uniform', index)
+            for word in range(count if array == 'sx' else 0):  # those that the update program replaced
+                now = self.register('sx', word)
+                if now != self.register('sa', word):
+                    value = g.make('selectu', g.make('equal', index, g.word(word)), now, value)
+            return 'u', value
+        if name == 'offset':
+            return 'u', g.binary('and', self.word(arguments[0]), g.word(0xffff))
         if name in ('pack_s16', 'pack_u16'):
             return 'u', g.binary('and', g.make('toint', self.floats(arguments)[0]), g.word(0xffff))
         if name == 'uniform_buffer':
-            return 'u', g.word(0)  # addresses count from the buffer's first byte
+            return 'u', g.word(g.buffers[arguments[0][1]])  # addresses count from the first byte of all buffers
         if name == 'sop2':
             return 'u', self.sop2(template, *map(self.word, arguments))
         raise Unsupported(f'unknown operation {name}')
 
-    def unorm8(self, value):
+    def unorm8(self, value, scale=255.0):
         g = self.graph
         clamped = g.make('clamp', value, g.real(0.0), g.real(1.0))
-        return g.make('toword', g.make('roundeven', g.make('fmul', clamped, g.real(255.0))))
+        return g.make('toword', g.make('roundeven', g.make('fmul', clamped, g.real(scale))))
 
     def sop2(self, template, first, second):
         """psvn::usse_sop2 of include/psvn/usse.hpp."""
@@ -378,6 +391,7 @@ class Evaluator:
     SAMPLE = re.compile(r'const auto rgba=psvn::usse_(sample_2d|sample_cube|gather_2d)(_f32)?(_replaced)?\((.*)\);')
     LOAD = re.compile(r'psvn::usse_load\((.*),&(\w+)\[(\d+)\],(\d+)\);')
     LOAD_UNIFORM = re.compile(r'psvn::usse_load_uniform\(sa,(.*),&(\w+)\[(\d+)\],(\d+)\);')
+    PREDICATED = re.compile(r'if\((!?)p\[(\d)\]\)p\[(\d)\]=(.*);')
     ASSIGN = re.compile(r'(\w+)\[(\d+)\]=(.*);')
 
     def sample(self, match):
@@ -432,6 +446,18 @@ class Evaluator:
             for k in range(int(match[4])):
                 self.assign(match[2], int(match[3]) + k,
                             self.graph.make(operation, self.graph.binary('add', self.graph.binary('shr', address, self.graph.word(2)), self.graph.word(k))))
+            return
+        match = self.PREDICATED.fullmatch(line)
+        if match:
+            g, index = self.graph, int(match[3])
+            test, old = self.register('p', int(match[2])), self.register('p', index)
+            kind, value = self.evaluate(parse(match[4]))
+            if kind != 'b':
+                raise Unsupported(f'unexpected type in {line!r}')
+            held = g.make('lnot', test) if not match[1] else test
+            # (held or value) and (not held or old), without a conjunction among the operations
+            self.assign('p', index, g.make('lnot', g.make('lor', g.make('lnot', g.make('lor', held, value)),
+                                                          g.make('lnot', g.make('lor', g.make('lnot', held), old)))))
             return
         match = self.ASSIGN.fullmatch(line)
         if not match:
@@ -616,6 +642,8 @@ class Module:
             return self.emit(COMPARE_OPS[args[0]], boolean, value(args[1]), value(args[2]))
         if operation in ('selectu', 'selectf'):
             return self.emit(169, uint if operation == 'selectu' else real, *map(value, args))
+        if operation == 'equal':
+            return self.emit(170, boolean, value(args[0]), value(args[1]))
         if operation == 'lnot':
             return self.emit(168, boolean, value(args[0]))
         if operation == 'lor':
@@ -773,12 +801,29 @@ def split_blocks(lines):
     return [(body, condition, None if target is None else labels[target]) for body, condition, target in blocks]
 
 
+def buffer_offsets(data):
+    """The uniform buffers a program reads from memory, as the draw joins them (gxm_render.cpp): the offset of each by its
+    index, in ascending order and on 16 bytes, and the size of all. A category 4 parameter gives a buffer's size."""
+    mode, count, start = (struct.unpack_from('<I', data, field)[0] for field in (0x18, 0x24, 0x28))
+    sizes = {}
+    for index in range(count):
+        shape, size, buffer = struct.unpack_from('<III', data, 0x28 + start + 16 * index + 4)
+        if shape & 15 == 4 and buffer < 14 and mode >> 2 * buffer & 3 == 2:
+            sizes[buffer] = size
+    offsets, total = {}, 0
+    for buffer in sorted(sizes):
+        offsets[buffer] = total
+        total += sizes[buffer] + 15 & ~15
+    return offsets, total
+
+
 def program(data, registers, lines):
     primary, secondary, outputs, undefined = registers
     fragment = bool(struct.unpack_from('<I', data, 0x14)[0] & 1)
     if fragment and outputs:
         raise Unsupported('native color program')
     graph = Graph()
+    graph.buffers = buffer_offsets(data)[0]
     module = Module(graph, fragment, secondary)
     void, vec4, real = module.type('void'), module.type('vec4'), module.type('float')
     initial, interface = {}, []

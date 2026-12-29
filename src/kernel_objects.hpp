@@ -367,7 +367,7 @@ struct KernelObjects {
         std::optional<uint32_t> stop_reason{};
         // Entry +0x138: 1 for the game class, 0 for a system application. Launch options +0x30 and +0x34 rest at
         // entry +0x1ba4 and +0x548 and come back in the status.
-        uint32_t application_class=1,option_30=0,option_34=1;
+        uint32_t application_class=1,option_30=0,option_34=1,expansion=0;
         // Ring at +0xafc, four strings. Reserving the entry (0x8100b748 -> 0x81012144) queues the launch string,
         // empty when the caller gave none.
         std::deque<std::string> parameters{};
@@ -385,7 +385,7 @@ struct KernelObjects {
     // Copied syscall inputs survive the return from the native batch. The
     // shell receives the adopted PID before starting the new process.
     struct PathLaunch {int caller;uint32_t pc,nid;std::string path,name;
-        uint32_t application_class=1,option_30=0,option_34=1,status=0; // status: guest block of launch option +0x28
+        uint32_t application_class=1,option_30=0,option_34=1,expansion=0,status=0; // status: guest block of launch option +0x28
         int staged_pid=0;std::optional<Startup> startup;size_t slot=0;bool replied=false;
         int activation_caller=0,preload_thread=0;size_t preload_module=0;
         std::optional<size_t> reserved{}; // the entry of a launch by name, reserved before

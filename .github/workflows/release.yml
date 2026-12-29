@@ -73,20 +73,10 @@ jobs:
           }
           "QT_PREFIX=$((Get-ChildItem $qt -Recurse -Filter windeployqt.exe | Select-Object -First 1).Directory.Parent.FullName -replace '\\', '/')" >> $env:GITHUB_ENV
 
-      - name: Enter the C++ environment
+      - name: Build the runtime, tools and launcher with the pinned LLVM
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
-          foreach ($name in "INCLUDE", "LIB", "LIBPATH", "PATH") { "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV }
-
-      - name: Build the runtime, tools and launcher
-        shell: bash
-        run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
-            -DPSVITA_NATIVE_LAUNCHER=ON "-DCMAKE_PREFIX_PATH=$QT_PREFIX"
+          ./scripts/configure_windows.ps1 -QtPrefix $env:QT_PREFIX
           cmake --build build --parallel 4
 
       - name: Run every test

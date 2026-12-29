@@ -2,8 +2,10 @@
 
 ## Checks available now
 
-The CI builds with MSVC (`cmake -S . -B build -A x64`, then
-`cmake --build build --config Release` and `ctest -C Release`). MSVC stops at
+CI and release builds use the LLVM compiler pinned for AOT. On Windows x64,
+run `./scripts/configure_windows.ps1` (add `-QtPrefix <Qt 6.8 folder>` to build the
+launcher), followed by `cmake --build build` and `ctest --test-dir build`.
+MSVC stops at
 128 nested blocks, and an `else if` chain counts as nesting. The repository
 test `test_service_dispatch_stays_within_msvc_nesting` therefore fails when any
 brace scope in `src/*.cpp` reaches 64 `else` links. `service_call` reached 152 at

@@ -11,16 +11,17 @@ jobs:
   metadata:
     name: C++ contracts and repository checks (no Vita certification)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - name: Check local links and locked metadata
         run: python -m unittest discover -s tests -v
-      - name: Configure C++20 targets
-        run: cmake -S . -B build -A x64
-      - name: Build native targets and AOT contract fixture
-        run: cmake --build build --config Release --parallel 3
+      - name: Build native targets and the AOT fixture with the pinned LLVM
+        shell: pwsh
+        run: |
+          ./scripts/configure_windows.ps1
+          cmake --build build --parallel 3
       - name: Check CPU, memory and generated native contracts
         run: ctest --test-dir build -C Release --output-on-failure

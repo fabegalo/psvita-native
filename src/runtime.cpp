@@ -112,7 +112,7 @@ void load_registry_store(Machine& machine,const std::string& file,const std::str
                 kernel.registry_strings.at(pending)=std::move(bytes);
             }
             // 0x810056b2 clears the pool. 0x81003220 filters by mode, then 0x810032c0 loads stored lengths.
-            const unsigned mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1;
+            const unsigned mode=kernel.dolce()?4:1;
             for(const auto& [key,entry]:kernel.registry_attributes){
                 if(entry.slot>=kernel.registry_cache.size()||(entry.modes&&(entry.modes&mode)!=mode))continue;
                 const auto& bytes=kernel.registry_strings.at(key);
@@ -300,6 +300,18 @@ void register_system_module(Machine& machine,uint32_t identifier,uint32_t flags,
         entry.modules.push_back(list[i]);
     }
     machine.kernel_objects->system_modules.emplace(identifier,std::move(entry));
+}
+// motion_dummy.skprx 3.74, the motion driver of a PS TV: fixed answers, all of them zeros except the diagonal of the two
+// calibrations. `one` is the offset of the first 1.0f, which repeats every 20 bytes.
+struct DummyMotion{std::string_view name;uint32_t size,one;};
+static const DummyMotion* dummy_motion(const Import& im){
+    static constexpr std::array<DummyMotion,12> answers{{{"sceMotionDevGetDeviceInfo",44,0},{"sceMotionDevGetGyroCalibData",108,16},
+        {"sceMotionDevGetAccCalibData",96,4},{"sceMotionDevGetGyroBias",16,0},{"sceMotionDevGetDeviceLocation",48,0},
+        {"sceMotionDevGetCurrentMagnCalibData",52,0},{"sceMotionDevSetSamplingMode",0,0},{"sceMotionDevSamplingStart",0,0},
+        {"sceMotionDevSamplingStop",0,0},{"sceMotionDevMagnSamplingStart",0,0},{"sceMotionDevMagnSamplingStop",0,0},{"sceMotionDevRead",240,0}}};
+    if(im.library!=0x1f766ac7u)return nullptr;
+    const auto found=std::ranges::find(answers,std::string_view(im.name),&DummyMotion::name);
+    return found==answers.end()?nullptr:&*found;
 }
 // ACMgr 3.74 ksceSblACMgrIsGameProgram2 0x81000738.
 static bool game_program(uint64_t auth){return (auth>>52)==0x210||auth==0x2f00000000000001ull;}
@@ -527,9 +539,13 @@ static uint32_t empty_slot_error(Machine& m,Cpu& c,uint32_t nid,const char* slot
 static uint32_t absent_partition_error(Machine& m,Cpu& c,uint32_t nid,const std::string& partition);
 // Bit 0 of the Syscon NVS byte at 0x486 (SblSsMgr item 5): ux0 is the removable card, not the internal memory card.
 // SceShell keeps it that way (0x811c8e92): it sets the bit when ux0 moves to the card and clears it when ux0 moves inside.
-// The console profile decides it: no internal-memory-card hardware and no userext partition leave only the card.
+// The console profile decides it: no internal-memory-card hardware and no userext partition leave only the card. With
+// both, the Shell settles on the card whenever one is inserted.
 static bool external_memory_card(Machine& m,Cpu& c,uint32_t nid){
-    if(m.kernel_objects->internal_memory_card)m.fault(c.r[15],nid,"memory card selection of a console with an internal memory card is not established");
+    if(m.kernel_objects->internal_memory_card){
+        if(!m.kernel_objects->ux0)m.fault(c.r[15],nid,"ux0 on the internal memory card is not implemented (D53)");
+        return true;
+    }
     absent_partition_error(m,c,nid,"userext");
     return true;
 }
@@ -544,14 +560,16 @@ static std::optional<uint32_t> unmounted_media(Machine& m,Cpu& c,uint32_t nid,co
     if(device=="pd0"&&m.kernel_objects->pd0_data.empty())return absent_partition_error(m,c,nid,"pidata");
     // ud0: is sdstor0:int-lp-ign-updater. A console without the partition declares it absent.
     if(device=="ud0"&&!m.kernel_objects->ud0)return absent_partition_error(m,c,nid,"updater");
+    if(device=="tm0"&&!m.kernel_objects->tm0)return absent_partition_error(m,c,nid,"vtrm"); // D53
     if(device=="ux0"&&m.kernel_objects->ux0)return std::nullopt; // D45
     if(released_mount_device(m,device))return 0x80010013u;
     const char* slot=device=="ux0"?"mcd":device=="gro0"||device=="grw0"?"gcd":nullptr;
     if(!slot)return std::nullopt;
+    if(device=="ux0"&&m.kernel_objects->internal_memory_card)m.fault(c.r[15],nid,"ux0 on the internal memory card is not implemented (D53)");
     return empty_slot_error(m,c,nid,slot);
 }
-// D34/D37/D45 writable mounts: ur0 and ux0 (exFAT), vd0 and ud0 (FAT16). Any other device stops for the named operation.
-static bool writable_device(const std::string& device){return device=="ur0"||device=="vd0"||device=="ud0"||device=="ux0";}
+// D34/D37/D45/D53 writable mounts: ur0 and ux0 (exFAT), vd0, ud0 and tm0 (FAT16). Any other device stops for the named operation.
+static bool writable_device(const std::string& device){return device=="ur0"||device=="vd0"||device=="ud0"||device=="ux0"||device=="tm0";}
 // D45: the application of a direct entry comes from the read-only D44 tree. A card without installed applications (D46)
 // does not show it and never answers that it is absent.
 static void card_guard(Machine& m,Cpu& c,uint32_t nid,const VfsPath& path){
@@ -566,6 +584,10 @@ static void card_guard(Machine& m,Cpu& c,uint32_t nid,const VfsPath& path){
 static void registry_guard(Machine& m,Cpu& c,uint32_t nid,const VfsPath& path){
     if(path.device=="vd0"&&!path.components.empty()&&fold_ascii(path.components.front())=="REGISTRY")
         m.fault(c.r[15],nid,"direct vd0:registry access: the registry is kept by D10 and its vd0 storage format is not audited");
+    // D53: tm0 also holds the update token (D40), activation and pairing data, which the volume does not have. Only the
+    // directory the Shell keeps its launch list in is served, so no answer about the others is invented.
+    if(path.device=="tm0"&&(path.components.empty()||fold_ascii(path.components.front())!="TELEPORT"))
+        m.fault(c.r[15],nid,"tm0 outside tm0:teleport is not part of the virtual partition (D40, D53)");
 }
 static WritableMount& writable_mount(Machine& m,Cpu& c,uint32_t nid,const VfsPath& path,const char* operation){
     auto& k=*m.kernel_objects;
@@ -1392,7 +1414,7 @@ static uint32_t stop_usb_mtp(Machine& m){
 static uint32_t registry_access_error(Machine& machine,Cpu& cpu,const std::string& path,uint32_t nid){
     const auto& kernel=*machine.kernel_objects;auto found=kernel.registry_attributes.find(path);
     if(found==kernel.registry_attributes.end())machine.fault(cpu.r[15],nid,("registry store has no RegMgr attributes for "+path).c_str());
-    unsigned access=found->second.access&~0x6000u,mode=(kernel.dip_switches[152/32]>>(152%32))&1u?4:1,modes=found->second.modes;
+    unsigned access=found->second.access&~0x6000u,mode=kernel.dolce()?4:1,modes=found->second.modes;
     return access<=15?0x800d0015u:modes&&(modes&mode)!=mode?0x800d000eu:0u;
 }
 static void read_registry_bytes(Machine& machine,Cpu& cpu,uint32_t nid,const std::string& path,
@@ -1491,7 +1513,14 @@ static void notify_registry_change(Machine& machine,const std::string& path){
     }
 }
 // AVConfig 3.74 0x81001690: the suspend, dim and display-off intervals for one setting in seconds; zero disables all three.
-static std::array<uint64_t,3> suspend_intervals(uint32_t seconds){
+// A PS TV leaves the second timer (0x810016ca) to its dimming_interval (0x81001708).
+static std::array<uint64_t,3> suspend_intervals(const KernelObjects& kernel,uint32_t seconds){
+    if(kernel.genuine_dolce()){
+        const uint64_t dimming=kernel.idle_intervals?(*kernel.idle_intervals)[1]:0;
+        auto intervals=std::array<uint64_t,3>{seconds==60?75000000:uint64_t(uint32_t(seconds+15))*1000000,dimming,uint64_t(seconds)*1000000};
+        if(!seconds)intervals[0]=0;
+        return intervals;
+    }
     if(!seconds)return {};
     if(seconds==60)return {75000000,45000000,60000000};
     return {uint64_t(uint32_t(seconds+15))*1000000,60000000,uint64_t(seconds)*1000000};
@@ -1499,8 +1528,9 @@ static std::array<uint64_t,3> suspend_intervals(uint32_t seconds){
 static void initialize_avconfig(Machine& machine,Cpu& cpu){
     auto& kernel=*machine.kernel_objects;
     if(kernel.avconfig)return;
-    if(kernel.startup_context!=StartupContext::direct_entry||kernel.model_info!=0x10100||kernel.panel_hardware_flags||kernel.idu_mode||
-       (kernel.dip_switches[152/32]&(1u<<(152%32))))machine.fault(cpu.r[15],0,"AVConfig startup profile is not audited");
+    // AVConfig reads only the IDU bit of the hardware word (0x81000324) and no panel flag.
+    if(kernel.startup_context!=StartupContext::direct_entry||!kernel.audited_model()||kernel.swapped_heads()||kernel.idu_mode||
+       kernel.dolce_override())machine.fault(cpu.r[15],0,"AVConfig startup profile is not audited");
     // AVConfig 3.74 0x81000300: optional factory modes; absence follows the original error branches.
     const auto& panel=idstorage_leaf(machine,cpu,0x118);
     if(panel&&(*panel)[0]==1)machine.fault(cpu.r[15],0x118,"AVConfig special factory mode initialization is not audited");
@@ -1514,7 +1544,12 @@ static void initialize_avconfig(Machine& machine,Cpu& cpu){
         kernel.avconfig->sound=KernelObjects::AvConfig::Sound{level->second,mute->second,avls->second};
     // 0x81000476 starts the idle timers from the same snapshot; an unreadable key means 180 s (0x81002aba).
     const auto suspend=reg.find("/CONFIG/POWER_SAVING/suspend_interval");
-    kernel.suspend_seconds=suspend==reg.end()?180:uint32_t(suspend->second);kernel.idle_intervals=suspend_intervals(kernel.suspend_seconds);
+    kernel.suspend_seconds=suspend==reg.end()?180:uint32_t(suspend->second);
+    if(kernel.genuine_dolce()){
+        const auto dimming=reg.find("/CONFIG/DISPLAY/dimming_interval"); // 900 s when unreadable (0x81002aec)
+        kernel.idle_intervals.emplace()[1]=(dimming==reg.end()?900:uint64_t(uint32_t(dimming->second)))*1000000;
+    }
+    kernel.idle_intervals=suspend_intervals(kernel,kernel.suspend_seconds);
 }
 // D42: the virtual cores of an affinity mask. Core 3 serves only a mask that names it alone (shortcut: with user cores
 // in the mask, the thread keeps to those).
@@ -1967,6 +2002,7 @@ static void record_startup(std::ostream& out,const Machine& m){
     if(kernel.wakeup_factor)out<<"0x"<<std::hex<<*kernel.wakeup_factor<<std::dec;
     else out<<"unspecified";
     if(kernel.power_state)out<<" power_status=0x"<<std::hex<<kernel.power_state->status()<<std::dec;
+    for(const auto& model:KernelObjects::console_models)if(model.model_info==kernel.model_info)out<<" console_model="<<model.name;
     out<<"\nregistry_store="<<(kernel.registry_store?"loaded":"none")<<" registry_values="<<kernel.registry.size()<<" idstorage_leaves=";
     if(kernel.idstorage)out<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return leaf.second.has_value();})
         <<" idstorage_absent="<<std::count_if(kernel.idstorage->begin(),kernel.idstorage->end(),[](auto& leaf){return !leaf.second;});
@@ -2078,7 +2114,9 @@ static void load_assets(KernelObjects& kernel,std::map<std::string,KernelObjects
         file.bytes.resize(size);
         if(!input.read(reinterpret_cast<char*>(file.bytes.data()),std::streamsize(size))||input.peek()!=EOF)
             throw Fault("system asset file changed or unreadable");
-        if(exclude_images&&size>=4&&(!std::memcmp(file.bytes.data(),"SCE\0",4)||!std::memcmp(file.bytes.data(),"\x7f" "ELF",4))){
+        // Another category than 1 (SELF) is a signed data file, such as the launch list of a PS TV.
+        const bool signed_data=size>=0x80&&!std::memcmp(file.bytes.data(),"SCE\0",4)&&file.bytes[10]!=1;
+        if(exclude_images&&!signed_data&&size>=4&&(!std::memcmp(file.bytes.data(),"SCE\0",4)||!std::memcmp(file.bytes.data(),"\x7f" "ELF",4))){
             uint64_t header=0;
             if(file.bytes[0]=='S'&&size>=0x80){
                 std::memcpy(&header,file.bytes.data()+16,8);
@@ -2209,6 +2247,7 @@ void FrontPointer::release(KernelObjects& k,uint64_t now){
     down=false;
 }
 void FrontPointer::update(KernelObjects& k,uint64_t now,bool press,int x,int y,int width,int height){
+    if(k.genuine_dolce())return; // a PS TV has no panel, and touches from a controller's pad are not produced
     if(press)release(k,now);
     if(!press&&!down)return;
     if(width<=0||height<=0||x<0||x>=width||y<0||y>=height||(!press&&!k.front_contact)){
@@ -2868,8 +2907,8 @@ static void run_thread_end_handlers(Machine& m,Cpu& c,std::function<void(Machine
     }
     then(m,c);
 }
-// D16: retain each destination independently. Only the built-in panel
-// feeds the host window. Latch descriptors, not copies of guest pixels.
+// D16: retain each destination independently. Only the default head feeds the host
+// window: the built-in panel, or HDMI on a PS TV. Latch descriptors, not copies of guest pixels.
 void latch_overlays(Machine& m){
     auto& k=*m.kernel_objects;
     for(unsigned head=0;head<2;head++){
@@ -2882,9 +2921,9 @@ void latch_overlays(Machine& m){
         };
         const bool base=latch(0,k.pending_base[head],k.active_base[head]);
         const bool overlay=latch(1,k.pending_overlay[head],k.active_overlay[head]);
-        if(head||(!base&&!overlay))continue;
+        if(head!=k.primary_head()||(!base&&!overlay))continue;
         // Apply both flips before selecting the top plane. Disabling one leaves the other intact.
-        const auto& plane=k.active_overlay[0]?k.active_overlay[0]:k.active_base[0];
+        const auto& plane=k.active_overlay[head]?k.active_overlay[head]:k.active_base[head];
         if(!plane){m.framebuffer=m.pitch=m.width=m.height=0;continue;}
         m.framebuffer=plane->base;m.pitch=plane->pitch;m.width=plane->width;m.height=plane->height;
     }
@@ -2944,18 +2983,19 @@ void finish_frame_captures(Machine& m){
 // Returns whether the image differs from the last one: guests keep a frame up for several vblanks.
 static bool update_panel(Machine& m){
     auto& k=*m.kernel_objects;
-    if(k.display_viewport[0][0]||k.display_viewport[0][1])m.fault(0,0,"display viewport scaling is not implemented");
+    const unsigned head=k.primary_head();
+    if(k.display_viewport[head][0]||k.display_viewport[head][1])m.fault(0,0,"display viewport scaling is not implemented");
     int owner=k.memory_process;
     std::vector<uint32_t> merged;
-    if(k.display_merge_configured||k.display_color_configured||k.active_overlay[0]||k.active_base[0]){
-        const bool overlay=k.active_overlay[0].has_value();
-        const auto& plane=overlay?k.active_overlay[0]:k.active_base[0];
+    if(k.display_merge_configured||k.display_color_configured||k.active_overlay[head]||k.active_base[head]){
+        const bool overlay=k.active_overlay[head].has_value();
+        const auto& plane=overlay?k.active_overlay[head]:k.active_base[head];
         // Until the vblank after a change of owner, the plane still shows the former one.
-        const auto shown=[&](const auto& active,const auto& pending,unsigned index){return !active||pending||k.display_owner[0][index]==active->owner;};
-        if(!plane||!shown(k.active_base[0],k.pending_base[0],0)||!shown(k.active_overlay[0],k.pending_overlay[0],1)||plane->base!=m.framebuffer||
-           k.display_merge_conf[0]!=std::array<uint32_t,2>{2,256})
+        const auto shown=[&](const auto& active,const auto& pending,unsigned index){return !active||pending||k.display_owner[head][index]==active->owner;};
+        if(!plane||!shown(k.active_base[head],k.pending_base[head],0)||!shown(k.active_overlay[head],k.pending_overlay[head],1)||plane->base!=m.framebuffer||
+           k.display_merge_conf[head]!=std::array<uint32_t,2>{2,256})
             m.fault(0,0,"IFTU merge/color-conversion requires full-alpha planes");
-        if(k.display_invert[0]>1)m.fault(0,k.display_invert[0],"unsupported panel color-conversion mode");
+        if(k.display_invert[head]>1)m.fault(0,k.display_invert[head],"unsupported panel color-conversion mode");
         owner=plane->owner;
         // Both planes are active while the Shell hands the panel to an application. Display 0x81002be8 gives the
         // overlay constant alpha 256 (Lowio 0x810062b4 selects 1.0) and enables its blending with control 2, and
@@ -2963,11 +3003,11 @@ static bool update_panel(Machine& m){
         // the zero pixels with which the Shell clears its plane to reveal the application add nothing to it.
         // shortcut (inferred, not hardware-verified): the Shell fades its plane out over a starting game with premultiplied
         // colors (one alpha for the frame, white equal to it), so a translucent pixel adds to the base scaled by 1 - alpha.
-        if(overlay&&k.active_base[0]){
-            if(plane->width!=k.active_base[0]->width||plane->height!=k.active_base[0]->height)
+        if(overlay&&k.active_base[head]){
+            if(plane->width!=k.active_base[head]->width||plane->height!=k.active_base[head]->height)
                 m.fault(0,plane->base,"merging IFTU planes of different sizes is not implemented");
             const auto* top=panel_source(m,owner,plane->base,plane->pitch*plane->height*4);
-            const auto& below=*k.active_base[0];const uint8_t* base=nullptr;
+            const auto& below=*k.active_base[head];const uint8_t* base=nullptr;
             for(unsigned y=0;y<plane->height;y++)for(unsigned x=0;x<plane->width;x++){
                 uint32_t pixel;std::memcpy(&pixel,top+(size_t(y)*plane->pitch+x)*4,4);
                 const uint32_t through=255-(pixel>>24);
@@ -2989,7 +3029,7 @@ static bool update_panel(Machine& m){
     }
     // Display 3.74 0x810030be/0x810031c8: full-range RGB has diagonal
     // coefficients 512/512. Inversion negates them and adds full scale.
-    const auto mask=k.display_invert[0]==1?255u:0u;
+    const auto mask=k.display_invert[head]==1?255u:0u;
     const uint32_t pitch=merged.empty()?m.pitch:m.width;
     const size_t source_size=size_t(pitch)*m.height*4;
     const auto* source=merged.empty()?panel_source(m,owner,m.framebuffer,uint32_t(source_size)):reinterpret_cast<const uint8_t*>(merged.data());
@@ -3838,6 +3878,7 @@ static void close_process_files(Machine& m,Cpu& c,int pid){
     const auto owned=[&](const auto& item){return int(item.second.owner)==pid;};
     for(auto it=k.writable_handles.begin();it!=k.writable_handles.end();){const auto item=it++;if(owned(*item))close_writable(m,c,0,item->first);}
     std::erase_if(k.asset_handles,owned);std::erase_if(k.directory_handles,owned);
+    std::erase_if(k.raw_partitions,[&](const auto& raw){return int(raw.second)==pid;});
 }
 void app_mount_teardown(Machine& m,Cpu& c,uint32_t nid,int pid){
     auto& mounts=m.kernel_objects->app_mounts;
@@ -3850,7 +3891,7 @@ void app_mount_teardown(Machine& m,Cpu& c,uint32_t nid,int pid){
 // then opens tm0:utoken/utoken.dat (0x8100b5d8). Any open error becomes 0x80010002, and the caller (0x8100b6da ->
 // 0x8100b70c) frees the buffer and returns 0, so every UT flag keeps its zero initial value. Only the token parser
 // (0x8100b13c, called solely at 0x8100b706) writes them: the NP-test hook (0x8100b01c) returns byte 0x81013a62
-// (set at 0x8100b2fe, 0x8100b312) and ksceSblUtMgrHasStoreFlag (0x8100b89c) byte 0x81013951 (0x8100b23c). tm0 is exFAT on
+// (set at 0x8100b2fe, 0x8100b312) and ksceSblUtMgrHasStoreFlag (0x8100b89c) byte 0x81013951 (0x8100b23c). tm0 is FAT16 on
 // SdStor vtrm: a console whose map declares vtrm absent has no tm0 (open 0x80010013), and a mounted tm0 without the
 // file gives 0x80010002. A token that exists would need utoken_sm verification, which is not implemented.
 static bool update_token_flag(Machine& m,Cpu& c,uint32_t nid){
@@ -4541,6 +4582,52 @@ bool Machine::services_threadmgr_objects(Cpu& c,ServiceCall& call){
                 fault(r[15],im.nid,"deleting a mutex with bound condition variables is not modelled");
             mutexes.erase(found);
         }
+    }
+    else if(im.library==0x31406c49u&&(im.nid==0x4c06f41cu||im.nid==0xbd677f5au||im.nid==0xc1792a1cu||im.nid==0xf403143eu||im.nid==0x4897ad56u)){
+        // sceSblUsAllocateBuffer, ReleaseBuffer, ExtractSpackage, GetStatus and GetExtractSpackage (UpdateMgr 3.74 0x810009f0,
+        // 0x81000a6c, 0x810008ac, 0x81000ad4, 0x81000954). The Shell of a PS TV opens its signed launch list with them. The
+        // extraction, a kernel thread on the console, is over at once here.
+        auto& k=*kernel_objects;const int pid=int(process_id(*this,c));
+        const auto owned=[&](uint32_t address){const auto buffer=k.update_buffers.find(address);return buffer!=k.update_buffers.end()&&buffer->second==pid;};
+        if(!is_system_program(*this,c,im.nid))result=0x800f022cu;
+        else if(im.nid==0x4c06f41cu){
+            if(!r[0]||!r[1])result=0x800f0216u;
+            else if(k.update_buffers.size()>=4)result=0x800f020cu;
+            else{
+                ptr(r[1],4,true);
+                const uint32_t buffer=allocate((r[0]+4095)&~4095u,6);
+                k.update_buffers.emplace(buffer,pid);write(r[1],buffer,4);result=0;
+            }
+        }else if(im.nid==0xbd677f5au){
+            if(!r[0])result=0x800f0216u;
+            else if(!owned(r[0]))result=0x800f0202u;
+            else{k.update_buffers.erase(r[0]);unmap(r[0]);result=0;}
+        }else if(im.nid==0xc1792a1cu){
+            // {44, type, buffer, size, flags}: a launch list, type 27, opened with flags 9.
+            if(!r[1]||!r[2])result=0x800f0216u;
+            else if(const uint32_t buffer=read(r[1]+8,4),size=read(r[1]+12,4);!owned(buffer))result=buffer?0x800f0202u:0x800f0216u;
+            else{
+                const auto list=k.vs0.find("data/internal/launch/list_launch_teleport.dat");
+                const auto package=ptr(buffer,size,true);uint64_t header=0;
+                if(r[0]!=27||read(r[1]+4,4)!=27||read(r[1]+16,4)!=9||k.launch_list.empty()||list==k.vs0.end()||list->second.bytes.size()!=size||
+                   std::memcmp(package,list->second.bytes.data(),size))
+                    fault(r[15],im.nid,"only the launch list of the installed firmware can be opened");
+                std::memcpy(&header,package+16,8);
+                if(header>size||size-header!=0x80+k.launch_list.size())fault(r[15],im.nid,"the launch list does not match its package");
+                std::memcpy(package+header+0x80,k.launch_list.data(),k.launch_list.size());
+                k.extraction=KernelObjects::Extraction{k.extraction?k.extraction->handle+1:1,buffer};
+                ptr(r[2],4,true);write(r[2],k.extraction->handle,4);result=0;
+            }
+        }else if(!r[2]||r[0]!=3)result=0x800f0216u; // 3 is an extraction; 1 and 2, an inspection and an update, never ran
+        else if(!k.extraction)result=0x800f0229u;
+        else if(k.extraction->handle!=r[1])result=0x800f0202u;
+        else if(im.nid==0xf403143eu){
+            // 0x81006d54: changes so far (1 started, 2 working, 3 done), error, state 5 for finished, and an unused word.
+            const std::array<uint32_t,4> status{3,0,5,0};
+            for(uint32_t i=0;i<4;i++){const uint32_t out=read(r[2]+28+i*4,4);ptr(out,4,true);write(out,status[i],4);}
+            result=0;
+        }else if(!owned(k.extraction->buffer))result=0x800f0202u;
+        else{ptr(r[2],44,true);write(r[2]+8,k.extraction->buffer,4);result=0;}
     }
     else if(n=="sceSblUsGetSpkgInfo"){
         // UpdateMgr 3.74 0x81000b94 checks ACMgr capability bit 1 before the
@@ -5937,6 +6024,20 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
         const auto id=kernel_objects->motion_device_info_id;
         result=id>=0x1010&&id<0x1200;
     }
+    else if(kernel_objects->genuine_dolce()&&dummy_motion(im)){
+        const auto& answer=*dummy_motion(im);result=0;
+        if(im.name=="sceMotionDevRead"){
+            // 0x810021b0 checks only the upper limit; 0x8100153c clears the samples and a flag word, and returns the count.
+            if(!r[0]||!r[2]||int(r[1])>64)result=0x80360001u;
+            else if(int(r[1])<0)fault(r[15],r[1],"negative motion sample count");
+            else{if(r[1])std::memset(ptr(r[0],r[1]*answer.size,true),0,r[1]*answer.size);write(r[2],0,4);result=r[1];}
+        }
+        else if(answer.size&&!r[0])result=0x80360001u;
+        else if(answer.size){
+            std::memset(ptr(r[0],answer.size,true),0,answer.size);
+            if(answer.one)for(unsigned i=0;i<3;i++)write(r[0]+answer.one+20*i,0x3f800000u,4);
+        }
+    }
     else if(im.library==0x1f766ac7u&&im.nid==0xaab4b41fu){
         // sceMotionDevGetCurrentMagnCalibData 0x81007c9c -> 0x81006c68: 0x80360105 until the device start loads a calibration.
         if(!r[0])result=0x80360001u;
@@ -5945,7 +6046,7 @@ bool Machine::services_threadmgr_scheduling(Cpu& c,ServiceCall& call){
     }
     else if(n=="sceMotionDevIsReady"){
         auto state=kernel_objects->motion_state;
-        result=(state==1||state==2)?1u:state==128?0x80360006u:0u;
+        result=kernel_objects->genuine_dolce()||state==1||state==2?1u:state==128?0x80360006u:0u; // motion_dummy 0x8100144c
     }
     else if(n=="sceKernelDelayThread"){
         if(!r[0])fault(r[15],im.nid,"zero-delay scheduling contract is not implemented");
@@ -6078,8 +6179,10 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         if(invalid_port||invalid_arg)result=0x80350001u;
         else{
             auto& k=*kernel_objects;
-            if(k.model_info!=0x10100||k.panel_hardware_flags||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
-                fault(r[15],im.nid,"touch is only verified for the retail PCH-1000 Wi-Fi panel");
+            // Touch 3.74 0x8100164c: only boards 0x30 and 0x31 have other densities, and it reads no panel flag.
+            // A PS TV loads touch_dummy.skprx instead: the same answers for two panels that never see a finger (0x810002d4).
+            if(!k.audited_model()||k.swapped_heads()||k.idu_mode||k.dolce_override())
+                fault(r[15],im.nid,"touch is only verified for the retail Wi-Fi handheld panels");
             if(force){
                 auto& mask=k.processes.at(int(process_id(*this,c))).touch_force_mask;const auto bit=uint8_t(1u<<r[0]);
                 mask=im.nid==0xb18370c2u?uint8_t(mask|bit):uint8_t(mask&~bit);result=0;
@@ -6201,12 +6304,12 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         // highest request; the runtime has no clock or backlight limit to change.
         // shortcut: guest speed does not follow the clocks.
         struct Mode {uint32_t id,arm,xbar,gpu,clear,set;};
-        static constexpr std::array<Mode,5> modes{{{0x80,333,111,111,0x30,3},{0x800,333,166,166,3,0x30},{0x1080,333,166,111,0x30,3},
-            {0x10800,333,166,166,0x30,3},{0x10080,444,166,166,0x12,0x21}}};
+        static constexpr std::array<Mode,6> modes{{{0x80,333,111,111,0x30,3},{0x800,333,166,166,3,0x30},{0x1080,333,166,111,0x30,3},
+            {0x10800,333,166,166,0x30,3},{0x10080,444,166,166,0x12,0x21},{0x10880,444,166,166,0x30,3}}};
         const auto mode=std::find_if(modes.begin(),modes.end(),[&](const auto& item){return item.id==r[0];});
         // 0x10880 exists only on PS TV (0x81005af6).
-        if(kernel_objects->model_info!=0x10100)fault(r[15],r[0],"power configuration modes of this console model are not audited");
-        if(mode==modes.end())result=0x802b0000u;
+        if(!kernel_objects->audited_model()||kernel_objects->dolce_override())fault(r[15],r[0],"power configuration modes of this console model are not audited");
+        if(mode==modes.end()||(mode->id==0x10880&&!kernel_objects->genuine_dolce()))result=0x802b0000u;
         else if(mode->id==0x10080)fault(r[15],r[0],"the process attribute that allows the 444 MHz mode (ProcessMgr +0x40a bit 1) is not modelled");
         else{
             auto& process=process_clocks(*this,c,im.nid);
@@ -6292,6 +6395,11 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         else if(r[0]+1>0x81||r[1]+1>0x81)result=0x80340001u;
         else{for(unsigned i=0;i<2;i++)kernel_objects->idle_cancel_threshold[i]=r[i]==0xffffffffu?0x81:r[i];result=0;}
     }
+    else if(im.library==0x35c5acd4u&&im.nid==0x59f24c78u){
+        // vshCtrlSetVibrationSetting, VshBridge 3.74 0x810006c4 -> Ctrl 0x81005dc0: Ctrl only keeps the value, for the
+        // actuator requests that are not implemented here.
+        result=is_system_program(*this,c,im.nid)?0u:0x80010058u;
+    }
     else if(im.library==0x35c5acd4u&&im.nid==0x9dfa6d33u){
         // _vshSblSsGetNvsData(item, out, unit, {size, ?}), VshBridge 3.74 0x8100418c and SblSsMgr 0x8100013c: a zeroed 0x20-byte
         // buffer is copied out whatever the result. Item 5 is the byte at 0x486, whose bit 0 D13 deduces.
@@ -6360,8 +6468,8 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             else if(mode>4)result=0x803f0141u;
             else{
                 if(!mode){
-                    if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"PS button LED of this model is not established");
-                    mode=1;config={8,9};
+                    if(!kernel_objects->audited_model())fault(r[15],im.nid,"PS button LED of this model is not established");
+                    if(!kernel_objects->slim_board()){mode=1;config={8,9};}
                 }
                 kernel_objects->ps_led={mode,config};result=0;
             }
@@ -6370,7 +6478,7 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
     else if(im.library==0x35c5acd4u&&im.nid==0xcec8b917u){
         // VshBridge 3.74 0x81000e00: system check, then bit 1 of ksceSysconGetHardwareInfo.
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
-        else if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"WWAN profile for this model is not established");
+        else if(!kernel_objects->audited_model())fault(r[15],im.nid,"WWAN profile for this model is not established");
         else result=kernel_objects->wwan_present;
     }
     else if(im.library==0xd197e3c7u&&(im.nid==0x0a06b7e4u||im.nid==0x103eb2b0u)){
@@ -6462,7 +6570,7 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         // ksceKernelCheckDipsw(159).
         result=is_system_program(*this,c,im.nid)?(kernel_objects->dip_switches[159/32]>>(159%32))&1u:0u;
     }
-    else if(n=="vshKernelCheckModelCapability"||n=="vshNpDrmIsLooseAccountBind"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"||n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag"||n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel"||n=="vshSblQafMgrIsAllowKeepCoreFile"||n=="vshSblQafMgrIsAllowLoadMagicGate"||n=="vshSblQafMgrIsAllowSystemAppDebug"||n=="vshIoDeleteMountEvent"||n=="vshIoDeleteErrorEvent"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="_vshRtcSetCurrentTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="vshSysconIsMCEmuCapable"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="vshDisplaySetInvertColors"||n=="vshDisplayRegisterFrameBufCallback"||n=="_vshDisplaySetViewportConf"){
+    else if(n=="vshKernelCheckModelCapability"||n=="vshNpDrmIsLooseAccountBind"||n=="vshRtcRegisterCallback"||n=="vshSblAimgrIsDolce"||n=="vshSblAimgrIsTest"||n=="vshSblAimgrIsTool"||n=="vshSblAimgrIsDEX"||n=="vshSblAimgrIsCEX"||n=="vshSblUtMgrHasStoreFlag"||n=="vshSblUtMgrHasComTestFlag"||n=="vshSblQafMgrIsAllowShowTitleUpgradeInfo"||n=="vshSblQafMgrIsAllowFakeACInstall"||n=="vshSblQafMgrIsAllowLiblocationChangeModel"||n=="vshSblQafMgrIsAllowKeepCoreFile"||n=="vshSblQafMgrIsAllowLoadMagicGate"||n=="vshSblQafMgrIsAllowSystemAppDebug"||n=="vshIoDeleteMountEvent"||n=="vshIoDeleteErrorEvent"||n=="vshPowerSetPowerSwMode"||n=="_vshRtcSetAlarmTick"||n=="_vshRtcSetCurrentTick"||n=="vshPowerGetWakeupFactor"||n=="sceRegMgrGetKeyInt"||n=="sceSblPmMgrGetCurrentMode"||n=="vshSysconIsIduMode"||n=="vshSysconIsMCEmuCapable"||n=="sceRegMgrRegisterCallback"||n=="sceRegMgrAddRegistryCallback"||n=="sceRegMgrStartCallback"||n=="sceRegMgrSetKeyInt"||n=="_vshAppMgrSystemParamDateTimeSetConf"||n=="vshRtcSetConf"||n=="vshIdStorageLookup"||n=="vshIoCreateMountEvent"||n=="vshIoCreateErrorEvent"||n=="_vshIoMount"||n=="vshIoUmount"||n=="vshDisplaySetInvertColors"||n=="vshDisplayRegisterFrameBufCallback"||n=="_vshDisplaySetViewportConf"){
         uint64_t alarm_tick=0;
         // VshBridge 3.74 copies the 20-byte configuration from user memory before its system-program check.
         std::array<uint8_t,20> date_time_conf{};
@@ -6478,6 +6586,8 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
                 ptr(r[2],20);viewport.emplace();for(unsigned i=0;i<5;i++)(*viewport)[i]=read(r[2]+4*i,4);
             }
         }
+        // VshBridge 3.74 0x81003df4 copies the last three arguments of a mount before the same check.
+        if(n=="_vshIoMount")ptr(r[3],0x18);
         if(viewport_oversize)result=0x8002710bu;
         else if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         // VshBridge 3.74 returns bit 7 of the Syscon hardware info word.
@@ -6504,9 +6614,9 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             const int owner=callback==k.callbacks.end()?uid:callback->second.thread;
             if(!k.thread_process.contains(owner)||k.thread_process.at(owner)!=pid)result=0xc0024501u;
             else if(callback==k.callbacks.end())result=0x800280a1u;
-            else if(k.model_info!=0x10100||k.panel_hardware_flags)
+            else if(!k.audited_model()||k.swapped_heads())
                 fault(r[15],im.nid,"default display callback head is not audited for this model");
-            else k.framebuffer_callback[0]=uid;
+            else k.framebuffer_callback[k.primary_head()]=uid;
         }
         else if(n=="vshDisplaySetInvertColors"){
             // VshBridge 3.74 0x81000568 -> Display 0x81002ff4: head check, raw enable stored, CSC reconfigured.
@@ -6633,6 +6743,21 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             else if(mount>0xe00||(mount&0xff))fault(r[15],mount,"mount point registration for this ID is not audited");
             else{int uid=next_id++;kernel_objects->mount_events.emplace(uid,KernelObjects::MountEvent{mount,mask});result=uint32_t(uid);}
         }
+        else if(n=="_vshIoMount"||n=="vshIoUmount"){
+            // ksceIoMount (0x810191fc) and ksceIoUmount (0x8101927c) 3.74: mount point 0 or a nonzero reserved argument is
+            // 0x80010016. Only imc0:, the internal memory card of D53 (record 0x8101df1c), is mounted by request here.
+            auto& k=*kernel_objects;const bool mounting=n=="_vshIoMount";
+            const auto reserved=mounting?read(r[3]+8,4)|read(r[3]+16,4):r[2]|r[3];
+            if(!r[0]||reserved)result=0x80010016u;
+            else{
+                if(r[0]!=0xd00||!k.internal_memory_card)fault(r[15],r[0],"mounting or unmounting this mount point is not implemented");
+                if(r[1]||(mounting&&(r[2]||read(r[3],4))))fault(r[15],r[0],"mount options other than the mount point's own are not audited");
+                if(k.internal_card_mounted==mounting)fault(r[15],r[0],"repeating a mount or unmount is not audited");
+                if(std::ranges::any_of(k.mount_events,[](const auto& event){return event.second.mount==0xd00;}))
+                    fault(r[15],r[0],"events of the internal memory card's mount point are not implemented");
+                k.internal_card_mounted=mounting;result=0;
+            }
+        }
         else if(n=="vshIoDeleteMountEvent"||n=="vshIoDeleteErrorEvent"){
             // VshBridge 3.74 0x8100202c and 0x81002154 -> IoFileMgr 0x8101941c and 0x810157c8 close the caller's event.
             const auto found=kernel_objects->mount_events.find(int(r[0]));
@@ -6709,15 +6834,15 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
             result=*kernel_objects->wakeup_factor;
         }
         else{
-            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"model service profile is not implemented for this model_info");
+            if(!kernel_objects->audited_model())fault(r[15],im.nid,"model service profile is not implemented for this model_info");
             if(n=="vshSblAimgrIsDolce"){
-                // Sysmem 3.74: the retail PCH-1000 product is not Dolce; DIP 152 overrides it.
-                result=(kernel_objects->dip_switches[152/32]>>(152%32))&1u;
+                // Sysmem 3.74: a retail handheld is not Dolce; DIP 152 overrides it.
+                result=kernel_objects->dolce();
             }else{
             unsigned index=r[0]&255;
-            // KBL 3.74 combines model_info 0x10100's 0x604 mask with its panel flags.
-            if(index==13)fault(r[15],im.nid,"PCH-1000 secondary boot hardware flags are not established");
-            uint32_t mask=0x604u|((kernel_objects->panel_hardware_flags&9)?0x100u:0x80u);
+            // KBL 3.74 combines the 0x604 mask of model_info 0x10100 and 0x10200 with the panel flags (0x400214c4).
+            if(index==13)fault(r[15],im.nid,"secondary boot hardware flags are not established");
+            const uint32_t mask=kernel_objects->genuine_dolce()?0x1232u:0x604u|((kernel_objects->panel_hardware_flags&9)?0x100u:0x80u);
             result=index<32?((mask>>index)&1u):0u;
             }
         }
@@ -6782,14 +6907,106 @@ bool Machine::services_profile(Cpu& c,ServiceCall& call){
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         else if(!r[0])result=0x803a0102u;
         else{
-            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"HDMI profile for this model is not established");
-            ptr(r[0],im.nid==0x1dd86805u?64:im.nid==0x4d0ab59fu?32:8);result=0x803a0109u;
+            if(!kernel_objects->audited_model()||kernel_objects->dolce_override())fault(r[15],im.nid,"HDMI profile for this model is not established");
+            ptr(r[0],im.nid==0x1dd86805u?64:im.nid==0x4d0ab59fu?32:8);
+            if(!kernel_objects->genuine_dolce())result=0x803a0109u;
+            // D53: a PS TV has no television, so the driver never read a monitor description (0x810072ec, 0x81004954).
+            else if(im.nid==0x1dd86805u)result=read(r[0],4)>64?0x803a0101u:0x803a010au;
+            else if(im.nid==0x4d0ab59fu){
+                // Hdmi 0x81004900: a size word, the time of the first event and counters. Only CEC messages change them, and
+                // without a television there are none.
+                if(read(r[0],4)>32)result=0x803a0101u;
+                else{
+                    std::memset(ptr(r[0],32,true),0,32);
+                    if(const auto& cleared=kernel_objects->cec_cleared){write(r[0],32,4);write(r[0]+8,uint32_t(*cleared),4);write(r[0]+12,uint32_t(*cleared>>32),4);}
+                }
+            }
+            else if(read(r[0],4)>8)result=0x803a0101u;
+            else{
+                // 0x81004834: the registry's scale in billionths, or 0.9 when it is unreadable or outside 0.8 to 1.2.
+                const auto& registry=kernel_objects->registry;const auto ratio=registry.find("/CONFIG/DISPLAY/hdmi_out_scaling_ratio");
+                write(r[0]+4,ratio!=registry.end()&&uint32_t(ratio->second)-800000000u<=400000000u?uint32_t(ratio->second):900000000u,4);
+            }
         }
+    }
+    else if(kernel_objects->genuine_dolce()&&im.library==0x79e0f03fu&&n=="sceAVConfigHdmiSetOutScalingRatio"){
+        // AVConfig 3.74 0x810023b8 -> 0x810047d8 -> Display 0x81002b38: how much a television crops. The host window shows the
+        // whole frame at any scale.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!r[0])result=0x803a0102u;
+        else{ptr(r[0],8);result=read(r[0],4)>8?0x803a0101u:read(r[0]+4,4)-800000000u<=400000000u?0u:0x80290001u;}
+    }
+    else if(im.library==0xd197e3c7u&&im.nid==0xa2a56685u){
+        // sceCtrlGetProcessStatus, Ctrl 3.74 0x81006d9c -> 0x81005fa0: whether the process takes the PS button for itself.
+        const auto process=kernel_objects->processes.find(int(r[0]));
+        if(!r[1])result=0x80340001u;
+        else if(process==kernel_objects->processes.end())result=0x80340002u;
+        else{ptr(r[1],4,true);write(r[1],process->second.button_intercept,4);result=0;}
+    }
+    else if(im.library==0x35c5acd4u&&im.nid==0x77aa1e8bu&&kernel_objects->genuine_dolce()){
+        // _vshTouchSetTouchEmulationData, VshBridge 3.74 0x81003a08 -> touch_dummy 0x81002b2c: the Shell turns a controller
+        // into fingers. The frames replace what each panel sees until the next call (0x81000bc0).
+        std::array<std::array<uint8_t,0x90>,2> frames{};
+        for(int port=0;port<2;port++)if(r[port])std::memcpy(frames[size_t(port)].data(),ptr(r[port],0x90),0x90);
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else if(!r[0]&&!r[1])result=0;
+        else if(!r[0]||!r[1])fault(r[15],im.nid,"touch emulation of one panel only is not audited");
+        else{
+            uint32_t front,rear;std::memcpy(&front,frames[0].data()+12,4);std::memcpy(&rear,frames[1].data()+12,4);
+            if(front>1||rear)fault(r[15],im.nid,"touch emulation is only implemented for one finger on the front panel");
+            auto& k=*kernel_objects;sample_touch_panels(k,microseconds);
+            if(!front)k.front_contact.reset();
+            else{
+                const uint8_t id=frames[0][16];uint16_t x,y;std::memcpy(&x,frames[0].data()+18,2);std::memcpy(&y,frames[0].data()+20,2);
+                if(!k.front_contact||k.front_contact->id!=id)k.front_contact=touch_hit(k,id,x,y);
+                else{k.front_contact->x=x;k.front_contact->y=y;}
+            }
+            result=0;
+        }
+    }
+    else if(im.library==0x35c5acd4u&&im.nid==0x85745035u){
+        // vshPowerSetStandbyButtonPushTime, VshBridge 3.74 0x81000958 -> Power 0x81002584: how long the power button is held
+        // for a shutdown. The host has no such hold, so the time only has to be accepted.
+        result=is_system_program(*this,c,im.nid)?0u:0x80010058u;
+    }
+    else if(im.library==0x5ed8f994u&&im.nid==0x7178fadau&&kernel_objects->audited_model()&&!kernel_objects->swapped_heads()){
+        result=kernel_objects->primary_head(); // sceDisplayGetPrimaryHead, Display 3.74 0x81002060
+    }
+    else if(im.library==0x5ed8f994u&&im.nid==0xfefeb240u&&kernel_objects->genuine_dolce()){
+        // _sceDisplayGetResolutionInfoInternal, Display 3.74 0x81007b54: r2 points to the size. AVConfig turns head 1 on for
+        // a television, and there is none (D53).
+        const uint32_t size=read(r[2],4);
+        if(size>28)result=0x8002710bu;
+        else if(r[0]>2)result=0xc0290000u;
+        else if(!r[1]||read(r[1],4)!=28)result=0xc0290001u;
+        else if(r[0]!=1)fault(r[15],r[0],"resolution of a display head other than HDMI is not audited");
+        else result=0xc0290009u;
+    }
+    else if(kernel_objects->genuine_dolce()&&im.library==0x79e0f03fu&&n=="sceAVConfigHdmiClearCecInfo"){
+        // AVConfig 3.74 0x81002618 -> Hdmi 0x81004938.
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else{poll();kernel_objects->cec_cleared=microseconds;result=0;}
+    }
+    else if(kernel_objects->genuine_dolce()&&(n=="vshCtrlGetActiveControllerPort"||n=="vshCtrlIsBdRemoconConnected"||n=="sceCtrlGetBatteryInfo")){
+        // VshBridge 3.74 0x81000724 and 0x81000750, Ctrl 0x81006ba4. SceDs3 0x81002ae4 gives one bit per port in use, and
+        // 0x81002e14 the battery of the controller on a port: 0-5, or 0xef for a charged one on a cable, which D53 declares.
+        if(n!="sceCtrlGetBatteryInfo")result=!is_system_program(*this,c,im.nid)?0x80010058u:n=="vshCtrlGetActiveControllerPort"?2u:0u;
+        else if(!r[1])result=0x80340001u;
+        else if(r[0]!=1)result=0x80340020u;
+        else{write(r[1],0xef,1);result=0;}
+    }
+    else if(kernel_objects->genuine_dolce()&&im.library==0x79e0f03fu&&n=="sceAVConfigHdmiSetResolution"){
+        // AVConfig 3.74 0x81002300 -> 0x81004204: the modes it knows, or automatic. Without a television nothing is
+        // applied (0x810042d0).
+        static constexpr std::array<uint32_t,9> modes{0x10000000,0x8300,0x8480,0x8500,0x8580,0x8600,0x8680,0x8710,0x8730};
+        if(!is_system_program(*this,c,im.nid))result=0x80010058u;
+        else result=std::ranges::find(modes,r[0])!=modes.end()?0u:0x803a0101u;
     }
     else if(im.library==0x79e0f03fu&&im.nid==0x32a0cecfu){
         // sceAVConfigGetConnectedAudioDevice, AVConfig 3.74 0x81002664, has no caller check. 0x810028ec: the built-in speaker
         // and microphone (0x100) are always there; no headset, HDMI or Bluetooth device ever is.
-        ptr(r[0],4,true);write(r[0],0x100,4);result=0;
+        // A PS TV has neither (0x810028f0).
+        ptr(r[0],4,true);write(r[0],kernel_objects->genuine_dolce()?0u:0x100u,4);result=0;
     }
     else if(n=="scePowerCancelRequest"){
         // Power 3.74 0x81002654 returns and forgets the request its worker still holds. Requests here are carried out at once.
@@ -7783,12 +8000,14 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
     }
     else if(im.library==0x79e0f03fu&&im.nid==0x764ca1b3u){
         // sceAVConfigSetAutoSuspend2, AVConfig 3.74 0x81001ab8.
-        // PCH uses the same 64-bit interval for slots 0, 1 and 2.
+        // PCH uses the same 64-bit interval for slots 0, 1 and 2; a PS TV skips slot 1 (0x81001aea).
         // Power 0x81005fbe writes only the interval, not the activity epoch.
         if(!is_system_program(*this,c,im.nid))result=0x80010058u;
         else{
             initialize_avconfig(*this,c);
-            kernel_objects->idle_intervals.emplace().fill(uint64_t(r[0])*1000000u);
+            if(!kernel_objects->idle_intervals)kernel_objects->idle_intervals.emplace();
+            auto& intervals=*kernel_objects->idle_intervals;const auto dimming=intervals[1];
+            intervals.fill(uint64_t(r[0])*1000000u);if(kernel_objects->genuine_dolce())intervals[1]=dimming;
         }
     }
     else if(im.library==0x79e0f03fu&&(im.nid==0xbd9c52b1u||im.nid==0x5023700fu)){
@@ -7798,7 +8017,7 @@ bool Machine::services_appmgr_registry(Cpu& c,ServiceCall& call){
         else{
             initialize_avconfig(*this,c);auto& k=*kernel_objects;
             if(im.nid==0x5023700fu)k.suspend_seconds=r[0];
-            poll();mark_activity(*this);k.idle_intervals=suspend_intervals(k.suspend_seconds);result=0;
+            poll();mark_activity(*this);k.idle_intervals=suspend_intervals(k,k.suspend_seconds);result=0;
         }
     }
     else if(n=="sceAVConfigDisplayOn"){
@@ -8857,6 +9076,29 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
     }()){
         result=0x80010016u;
     }
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&
+            ((kernel_objects->ux0&&user_path(0)=="sdstor0:xmc-lp-ign-entire")||(kernel_objects->internal_memory_card&&user_path(0)=="sdstor0:int-lp-ign-userext"))){
+        // D53: SceShell opens the internal memory card partition and then the inserted card only to learn that they exist
+        // (0x811c8e60, 0x811c8ea2), and closes both.
+        if(r[1]!=1||!is_system_program(*this,c,im.nid))fault(r[15],im.nid,("raw partition access is not implemented: "+user_path(0)).c_str());
+        if(n=="_sceIoOpen")ptr(r[3],8);
+        const int fd=next_id++;kernel_objects->raw_partitions.emplace(fd,process_id(*this,c));result=uint32_t(fd);
+    }
+    else if((n=="sceIoRead"||n=="_sceIoPread"||n=="_sceIoLseek"||n=="sceIoLseek32"||n=="sceIoClose"||n=="sceIoWrite"||n=="_sceIoPwrite"||n=="_sceIoGetstatByFd"||n=="_sceIoIoctl")
+            &&kernel_objects->raw_partitions.contains(int(r[0]))){
+        if(n!="sceIoClose")fault(r[15],im.nid,"raw partition contents are not available");
+        if(kernel_objects->raw_partitions.at(int(r[0]))!=process_id(*this,c))result=0x80010009u;
+        else{kernel_objects->raw_partitions.erase(int(r[0]));result=0;}
+    }
+    else if((n=="sceIoOpen"||n=="_sceIoOpen")&&kernel_objects->internal_memory_card&&user_path(0).starts_with("imc0:")){
+        // D53: the internal memory card is formatted and empty, so a mounted imc0: has no file to read.
+        VfsPath target;const auto error=parse_vfs_path(user_path(0),target);
+        if(n=="_sceIoOpen")ptr(r[3],8);
+        if(!kernel_objects->internal_card_mounted)result=0x80010013u;
+        else if(error||target.components.empty()||(r[1]&~io_close_on_suspend)!=1)
+            fault(r[15],im.nid,("only reading files of the empty internal memory card is implemented: "+user_path(0)).c_str());
+        else result=0x80010002u;
+    }
     else if((n=="sceIoOpen"||n=="_sceIoOpen")&&user_path(0)=="sdstor0:xmc-lp-ign-entire"){
         // D13: SdStor 3.74 resolves xmc to the handheld memory card slot (0x81001566).
         // Without a medium the lookup has no partition (0x810014a6 -> 0x81003354 -> 0x8100342c).
@@ -9206,7 +9448,11 @@ bool Machine::services_libkernel_io(Cpu& c,ServiceCall& call){
                     if(!input.seekg(pos)||!input.read(reinterpret_cast<char*>(ptr(r[1],result,true)),result))
                         fault(r[15],im.nid,("application file changed or unreadable: "+handle.file->source.filename().string()).c_str());
                 }
-                else if(uint64_t(pos)+result>data.size())fault(r[15],im.nid,"reading a system executable image past its SELF header is not supported");
+                else if(uint64_t(pos)+result>data.size()){
+                    const auto file=std::ranges::find_if(kernel_objects->vs0,[&](const auto& entry){return &entry.second==handle.file;});
+                    fault(r[15],im.nid,("reading a system executable image past its SELF header is not supported"+
+                          (file==kernel_objects->vs0.end()?std::string():": vs0:"+file->first)).c_str());
+                }
                 else std::memcpy(ptr(r[1],result,true),data.data()+pos,result);
                 *handle.bytes_read+=result;
                 if(n=="sceIoRead")handle.position+=result;
@@ -9361,8 +9607,10 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // sceBtGetConfiguration 0x810010bc returns the low byte after initialization
         // (0x81014692). No connection, radio traffic or configuration changes implied.
         const auto& k=*kernel_objects;
-        if(k.model_info!=0x10100||k.wwan_present||k.idu_mode||(k.dip_switches[152/32]&(1u<<(152%32))))
-            fault(r[15],im.nid,"Bluetooth setup is only audited for retail Wi-Fi PCH-1000");
+        // The board byte only changes the packet types of a connection (0x8100e2d8).
+        // On a PS TV 0x81006336 sets bit 16, which this answer leaves out.
+        if(!k.audited_model()||k.wwan_present||k.idu_mode||k.dolce_override())
+            fault(r[15],im.nid,"Bluetooth setup is only audited for the retail Wi-Fi consoles");
         if(!k.bt_boot_configuration)fault(r[15],im.nid,"Bluetooth configuration requires the console boot settings");
         result=*k.bt_boot_configuration;
     }
@@ -9682,12 +9930,14 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
     }
     else if(n=="_sceDisplayGetMaximumFrameBufResolution"){
         const auto& process=kernel_objects->processes.at(int(process_id(*this,c)));
-        if(kernel_objects->model_info!=0x10100||(kernel_objects->dip_switches[152/32]&(1u<<(152%32)))||!process.display_flags)
+        if(!kernel_objects->audited_model()||kernel_objects->dolce_override()||!process.display_flags)
             fault(r[15],im.nid,"maximum framebuffer resolution requires an audited display profile and process launch flags");
         // Display 3.74 0x81004074; D18 direct entry has flags 0 and no Sysroot title lookup/override.
         // 0x810040bc..0x8100413a: the firmware's own list (0x81009854) of retail titles that also get flag 0.
         static constexpr std::string_view wide_titles[]={"PCSG80001","PCSG80007","PCSG00318","PCSG00319","PCSG00320","PCSG00321","PCSH00059"};
         auto flags=*process.display_flags;
+        // 0x8100409e: every program of a PS TV that is not a game may use the largest size.
+        if(kernel_objects->genuine_dolce()&&!game_program(process.auth_id.value_or(0)))flags|=3;
         if(process.sysroot_title_id&&std::ranges::find(wide_titles,std::string_view(*process.sysroot_title_id))!=std::end(wide_titles))flags|=1;
         const uint32_t maximum_width=flags&2?1920u:flags&1?1280u:960u,maximum_height=flags&2?1088u:flags&1?725u:544u;
         // The original user wrapper copies width before height, including when their destinations alias.
@@ -9772,18 +10022,19 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         }
     }
     else if(n=="sceDisplaySetFrameBuf"){auto a=r[0];if(r[1]>1)fault(r[15],im.nid,"unsupported framebuffer sync mode");
-        if(kernel_objects->active_overlay[0]||kernel_objects->pending_overlay[0]||kernel_objects->active_base[0]||kernel_objects->pending_base[0])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
+        const unsigned head=kernel_objects->primary_head();
+        if(kernel_objects->active_overlay[head]||kernel_objects->pending_overlay[head]||kernel_objects->active_base[head]||kernel_objects->pending_base[head])fault(r[15],a,"base plane with active IFTU overlay is not implemented");
         if(!a){if(r[1])fault(r[15],im.nid,"deferred framebuffer disable is not implemented");framebuffer=pitch=width=height=0;present();}
         else{if(read(a,4)!=24||read(a+12,4)!=0)fault(r[15],im.nid,"unsupported framebuffer contract");framebuffer=read(a+4,4);pitch=read(a+8,4);width=read(a+16,4);height=read(a+20,4);if(width>960||height>544||pitch<width||pitch>2048)fault(r[15],im.nid,"invalid framebuffer geometry");
-            framebuffer_submitted(*this,int(process_id(*this,c)),0,0);present();}
+            framebuffer_submitted(*this,int(process_id(*this,c)),head,0);present();}
         // Display 3.74 0x810043e4/0x8100452e: a frame set with sync shows at the next vblank, an immediate one now.
-        poll();kernel_objects->processes[int(process_id(*this,c))].set_frame_vcount[0]=uint32_t(microseconds/16667)+r[1];}
+        poll();kernel_objects->processes[int(process_id(*this,c))].set_frame_vcount[head]=uint32_t(microseconds/16667)+r[1];}
     else if(n=="sceDisplayWaitSetFrameBuf"||n=="sceDisplayWaitSetFrameBufMulti"){
         // Display 3.74 0x81006588: the count starts at the vblank that shows the process's last frame, compared in 16 bits.
         const uint32_t count=n=="sceDisplayWaitSetFrameBuf"?1:r[0];
         if(count-1>0xfffeu)result=0x80290001u;
         else{
-            poll();const auto now=uint32_t(microseconds/16667),shown=kernel_objects->processes[int(process_id(*this,c))].set_frame_vcount[0];
+            poll();const auto now=uint32_t(microseconds/16667),shown=kernel_objects->processes[int(process_id(*this,c))].set_frame_vcount[kernel_objects->primary_head()];
             uint32_t left=0;
             if(shown==now+1)left=count;else if(const auto passed=uint16_t(now-shown);passed<count-1)left=count-1-passed;
             if(left){auto& thread=threads.at(current);thread.wake=(microseconds/16667+left)*16667;thread.state=Thread::waiting;}
@@ -9840,10 +10091,13 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // Ctrl 3.74 0x81006c0c/0x81005e10: null fails; with no virtual controller
         // driver (only PS TV's psp2config loads ds3.skprx) the 16 bytes are
         // cleared and port 0 reports the built-in controller (type 1).
+        // SceDs3 0x81002ca0 answers on a PS TV: no built-in controls (type 2), then the controller on each port.
+        // D53: the host's controls are a DualShock 4 (type 8) on port 1.
         if(!r[0])result=0x80340001u;
         else{
-            if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"controller ports for this model_info are not implemented");
+            if(!kernel_objects->audited_model()||kernel_objects->dolce_override())fault(r[15],im.nid,"controller ports for this model_info are not implemented");
             std::array<uint8_t,16> info{};info[0]=1;
+            if(kernel_objects->genuine_dolce()){info[0]=2;info[1]=8;}
             std::memcpy(ptr(r[0],16,true),info.data(),16);
         }
     }
@@ -9872,10 +10126,13 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // shoulders into L/R (0x100/0x200); Positive2 returns them raw.
         // Ctrl 3.74 0x810063f0/0x810067d0 reject a null buffer or a count outside
         // 1..64, and ports 1-4 unless SysrootCheckModelCapability(1); the
-        // PCH-1000 capability mask (0x604 with panel bits 7/8) lacks bit 1.
+        // handheld capability mask (0x604 with panel bits 7/8) lacks bit 1. On a PS TV port 0 adds the controls of
+        // port 1 to its own (0x810010b4, 0x81001b98), and a port without a controller reads as untouched (0x81001a88).
         if(!r[1]||r[2]-1u>63u){result=0x80340001u;}
-        else if(r[0]){if(kernel_objects->model_info!=0x10100)fault(r[15],im.nid,"controller ports for this model_info are not implemented");result=0x80340001u;}
+        else if(r[0]&&!kernel_objects->audited_model())fault(r[15],im.nid,"controller ports for this model_info are not implemented");
+        else if(r[0]>(kernel_objects->genuine_dolce()?4u:0u))result=0x80340001u;
         else{
+        const bool connected=r[0]<2;
         uint32_t samples=1;
         if(n=="sceCtrlReadBufferPositive"||n=="sceCtrlReadBufferPositive2"){
             // 0x810032c4 and 0x8100449c, which share the count of a port: waits until the process has a sample that it did not read, one per vblank, then returns the newest.
@@ -9888,7 +10145,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         const auto& k=*kernel_objects;
         // Ctrl 3.74 0x8100142c drops the PS button from every program's buffer. ScePower hides START from
         // the others while PS is held (0x81000d6c, ksceCtrlUpdateMaskForNonShell).
-        uint32_t visible=buttons&~0x10000u;
+        uint32_t visible=connected?buttons&~0x10000u:0;
         if(k.ps_button.start_hidden&&int(process_id(*this,c))!=k.shell_pid)visible&=~8u;
         // 0x81001904..0x810016ae still samples for the processes without the input, marked as intercepted
         // (bit 16), and 0x810040cc hides their keys.
@@ -9909,7 +10166,7 @@ bool Machine::services_process_devices(Cpu& c,ServiceCall& call){
         // owner and for a system program that waits for its first turn with the controls; hidden keys do not (0x810040cc).
         const auto& reader=k.processes.at(int(process_id(*this,c)));
         const uint32_t mode=n=="sceCtrlPeekBufferPositiveExt2"?reader.extended_sampling_mode:uint32_t(sampling_mode);
-        const bool centred=!mode||(owns&&k.foreground[6])||
+        const bool centred=!connected||!mode||(owns&&k.foreground[6])||
             (owner!=-1&&!owns&&!reader.owned_input&&is_system_program(*this,c,im.nid));
         for(unsigned j=0;j<4;j++)write(a+12+j,centred?128:k.sticks[j],1);
         input_reads++;input_nonzero_reads+=buttons!=0;seen_buttons|=buttons;result=samples;
@@ -10152,6 +10409,7 @@ static bool private_child_service(const Import& im){
         return (im.nid==0x9b38eaecu&&im.name=="vshKernelCheckModelCapability")||
                (im.nid==0x334e9fd3u&&im.name=="vshMotionNoiseFilterIsAvailable")||
                // Console profile queries.
+               (im.nid==0xb0132625u&&im.name=="vshCtrlGetActiveControllerPort")||
                (im.nid==0x58ba5a8du&&im.name=="vshIdStorageLookup")||
                (im.nid==0xe493eff4u&&im.name=="vshSysconIsIduMode")||
                (im.nid==0x32d0951du&&im.name=="vshSysconIsMCEmuCapable")||
@@ -10161,6 +10419,8 @@ static bool private_child_service(const Import& im){
                (im.nid==0xaf6a2745u&&im.name=="_vshRtcGetCurrentSecureTick")||
                // Mount and error events belong to their creator; the mount points are the console's.
                (im.nid==0x025ad398u&&im.name=="vshIoCreateMountEvent")||
+               (im.nid==0x3c522c35u&&im.name=="_vshIoMount")||
+               (im.nid==0x35bc26acu&&im.name=="vshIoUmount")||
                (im.nid==0x57f63369u&&im.name=="vshIoDeleteMountEvent")||
                (im.nid==0x0d2a63ddu&&im.name=="vshIoCreateErrorEvent")||
                (im.nid==0x86ebb9fdu&&im.name=="vshIoDeleteErrorEvent")||
@@ -10382,7 +10642,9 @@ static bool private_child_service(const Import& im){
                (im.nid==0x26bac23du&&im.name=="sceBtReadEvent")||
                (im.nid==0x9b1f2964u&&im.name=="sceBtSetConfiguration");
     // The console's single audio and video configuration.
-    if(im.library==0x79e0f03fu)return im.nid==0x1dd86805u&&im.name=="sceAVConfigHdmiGetMonitorInfo";
+    if(im.library==0x79e0f03fu)
+        return (im.nid==0x1dd86805u&&im.name=="sceAVConfigHdmiGetMonitorInfo")||
+               (im.nid==0x0de7ceabu&&im.name=="sceAVConfigHdmiSetOutScalingRatio");
     // Ordinary handheld input. Touch rings belong to the current PID.
     if(im.library==0xd197e3c7u)
         return (im.nid==0xa497b150u&&im.name=="sceCtrlSetSamplingMode")||
@@ -10415,7 +10677,7 @@ static bool private_child_service(const Import& im){
                (im.nid==0x13cdfc43u&&im.name=="sceTouchSetSamplingStateExt")||
                (im.nid==0xdc8671eau&&im.name=="sceTouchGetSamplingStateExt")||
                (im.nid==0x2cf6d7e2u&&im.name=="sceTouchPeekRegionExt");
-    if(im.library==0x1f766ac7u)return im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady";
+    if(im.library==0x1f766ac7u)return (im.nid==0xe8a3e48eu&&im.name=="sceMotionDevIsReady")||dummy_motion(im);
     if(im.library==0x859a24b1u)
         return (im.nid==0xce6b49d8u&&im.name=="_sceKernelRegisterThreadEventHandler")||
                (im.nid==0xb373d8a1u&&im.name=="_sceKernelGetThreadInfo")||
@@ -11559,7 +11821,8 @@ static void release_process_objects(Machine& m,int pid){
     // Without its owner the base plane shows nothing below the Shell's overlay.
     for(auto* planes:{&k.pending_base,&k.active_base,&k.pending_overlay,&k.active_overlay})
         for(auto& plane:*planes)if(plane&&plane->owner==pid)plane.reset();
-    if(const auto& plane=k.active_overlay[0]?k.active_overlay[0]:k.active_base[0]){
+    const unsigned head=k.primary_head();
+    if(const auto& plane=k.active_overlay[head]?k.active_overlay[head]:k.active_base[head]){
         m.framebuffer=plane->base;m.pitch=plane->pitch;m.width=plane->width;m.height=plane->height;
     }else m.framebuffer=m.pitch=m.width=m.height=0;
     if(k.front_contact&&k.front_contact->owner==pid)k.front_contact.reset();
@@ -11879,8 +12142,18 @@ void Machine::run(uint32_t entry,unsigned seconds){
     receipt<<"module_list_queries="<<module_list_queries<<" module_list_type="<<module_list_type<<" module_list_matches="<<module_list_matches<<" module_list_returned="<<module_list_returned<<"\n";
     write_frame(*this);
 }
+// D53: the console's hardware model, fixed before the guest starts.
+void select_console_model(KernelObjects& kernel,std::string_view name){
+    const auto& models=KernelObjects::console_models;
+    const auto model=std::ranges::find(models,name,&KernelObjects::ConsoleModel::name);
+    if(model==models.end())throw Fault("unknown console model: "+std::string(name));
+    if(model->internal_memory_card&&kernel.emmc_absent&&kernel.emmc_absent->contains("userext"))
+        throw Fault("this console model has an internal memory card, but its partition map declares userext absent (D53)");
+    kernel.model_info=model->model_info;kernel.panel_hardware_flags=model->panel_hardware_flags;kernel.internal_memory_card=model->internal_memory_card;
+    kernel.power_state=KernelObjects::PowerState::initial(kernel.model_info);
+}
 int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&,unsigned),uint32_t entry){try{for(auto name:{"session.txt","aot-stop.txt","frame.ppm","clock-change.txt"})std::remove(name);std::ofstream stages("runtime-stages.txt");
-    if(argc>26)throw Fault("unexpected runtime arguments");
+    if(argc>29)throw Fault("unexpected runtime arguments");
     auto startup=StartupContext::unspecified;
     if(argc>4){std::string context=argv[4];if(context=="direct-entry")startup=StartupContext::direct_entry;else if(context!="unspecified")throw Fault("unsupported console startup context");}
     Machine m(startup);stages<<"runtime created\n"<<std::flush;
@@ -11888,8 +12161,13 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
     if(argc>8&&argv[8][0])load_idstorage(m,argv[8]);
     if(argc>9&&argv[9][0])load_declarations(m.kernel_objects->emmc_absent,argv[9],"psvn-emmc","absent");
     if(argc>10&&argv[10][0])load_declarations(m.kernel_objects->media_empty,argv[10],"psvn-media","empty");
+    if(argc>26&&argv[26][0])select_console_model(*m.kernel_objects,argv[26]);
     if(argc>11&&argv[11][0])load_assets(*m.kernel_objects,m.kernel_objects->sa0,"sa0:",argv[11],false);
     if(argc>12&&argv[12][0])load_assets(*m.kernel_objects,m.kernel_objects->vs0,"vs0:",argv[12],true);
+    if(argc>27&&argv[27][0]){
+        std::ifstream list(std::filesystem::path(reinterpret_cast<const char8_t*>(argv[27])),std::ios::binary);
+        m.kernel_objects->launch_list.assign(std::istreambuf_iterator<char>(list),{});
+    }
     if(argc>13&&argv[13][0]){
         auto ur0=WritableMount::open(argv[13],fold_ascii);
         if(ur0.volume.fat16())throw Fault("ur0 metadata does not describe an exFAT volume (D35)");
@@ -11924,9 +12202,9 @@ int run_app(int argc,char** argv,void(*load)(Machine&),void(*code)(Machine&,Cpu&
             m.kernel_objects->pd0_entries.insert(asset_key(item->path().lexically_relative(root).generic_string())+(item->is_directory()?"/":""));
         }
     }
-    for(auto [index,name]:{std::pair{14,"vd0"},std::pair{20,"ud0"}})if(argc>index&&argv[index][0]){
+    for(auto [index,name]:{std::pair{14,"vd0"},std::pair{20,"ud0"},std::pair{28,"tm0"}})if(argc>index&&argv[index][0]){
         auto volume=WritableMount::open(argv[index],fold_ascii);
-        if(!volume.volume.fat16())throw Fault(std::string(name)+" metadata does not describe a FAT16 volume (D37)");
+        if(!volume.volume.fat16())throw Fault(std::string(name)+" metadata does not describe a FAT16 volume (D37, D53)");
         m.kernel_objects->writable(name)=std::move(volume);
     }
     if(argc>6&&argv[6][0]){

@@ -48,6 +48,18 @@ def defaults(data,key):
 RETAIL_REGIONS={0x103:'J1',0x104:'UC2',0x105:'CEL',0x106:'KR2',0x107:'CEK',0x108:'MX2',0x109:'AU3',0x10a:'E12',0x10b:'TW1',0x10c:'RU3',0x10d:'CN9'}
 
 
+def dolce_settings(settings):
+    """The settings of a PS TV: RegMgr 3.74 0x810021f0 also applies a REG-BAS_D section there, which replaces a record."""
+    applied={}
+    for path,rows in settings.items():
+        if 'REG-BAS_D' in rows:
+            # The file order against a region section decides nothing today: no key has both.
+            if any(section[4:] in RETAIL_REGIONS.values() for section in rows):raise psvn.ContentError('registry key has both a Dolce and a region default')
+            rows={**rows,'REG-BAS':rows['REG-BAS_D']}
+        applied[path]=rows
+    return applied
+
+
 def invariant_keys(settings,product_code=None):
     """D10 initial console store: integer keys whose default agrees in every overlay,
     or, for a retail non-Dolce product code, RegMgr's REG-BAS section followed by its region section."""

@@ -54,6 +54,13 @@ QtObject {
     // Texts produced by the backend and the importer are English; the catalog translates them.
     function tr(text) { return text ? qsTranslate("Backend", text) : "" }
 
+    function modelName(model) { return model === "vte-1000" ? "PlayStation TV" : model === "pch-2000" ? "PCH-2000 Slim" : "PCH-1000" }
+    // The hardware model of the console in use.
+    function currentModel() {
+        const found = (Launcher.system.consoles || []).find(console => console.id === Launcher.system.console)
+        return found ? found.model : ""
+    }
+
     // What a library entry offers next, from Launcher.actions(id).
     function nextAction(actions) {
         return !actions ? "" : actions.canPlay ? "play" : actions.canInstall ? "install" : actions.canPrepare ? "prepare"

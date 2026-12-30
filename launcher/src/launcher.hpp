@@ -163,6 +163,8 @@ public:
     // Files given while the tools are being installed follow afterwards.
     Q_INVOKABLE bool setup(const QList<QUrl>& files);
     bool setupPaths(const QStringList& files);
+    // One more virtual console of a model of session.py: "pch-1000", "pch-2000" or "vte-1000".
+    Q_INVOKABLE bool createConsole(const QString& model);
     Q_INVOKABLE bool prepare(const QString& id);
     Q_INVOKABLE bool play(const QString& id);
     Q_INVOKABLE void stopJob();

@@ -27,7 +27,7 @@ Flickable {
         PageHeader {
             Layout.fillWidth: true
             title: qsTr("Console")
-            subtitle: qsTr("PCH-1000 · Firmware %1").arg(page.system.version || "3.74")
+            subtitle: qsTr("%1 · Firmware %2").arg(Theme.modelName(Theme.currentModel())).arg(page.system.version || "3.74")
             AppButton { text: qsTr("Check again"); iconName: "refresh"; compact: true; busy: Launcher.checking; onClicked: Launcher.checkSystem() }
         }
 
@@ -121,10 +121,10 @@ Flickable {
                                 Text { width: parent.width; text: row.modelData.id; textFormat: Text.PlainText; color: Theme.text; font.pixelSize: Theme.bodySize - 1; font.weight: Font.DemiBold; elide: Text.ElideRight }
                                 Text {
                                     width: parent.width
-                                    text: row.modelData.problem ? Theme.tr(row.modelData.problem)
-                                        : !row.modelData.card ? qsTr("No memory card: games cannot be installed here")
+                                    text: row.modelData.problem ? Theme.tr(row.modelData.problem) : Theme.modelName(row.modelData.model) + " · " + (
+                                        !row.modelData.card ? qsTr("No memory card: games cannot be installed here")
                                         : row.modelData.titles.length > 0 ? qsTr("Memory card · %1 game(s): %2").arg(row.modelData.titles.length).arg(row.modelData.titles.join(", "))
-                                        : qsTr("Memory card · no games")
+                                        : qsTr("Memory card · no games"))
                                     color: row.modelData.problem ? Theme.danger : Theme.textFaint
                                     font.pixelSize: Theme.captionSize
                                     elide: Text.ElideRight
@@ -150,6 +150,27 @@ Flickable {
                     color: Theme.textFaint
                     font.pixelSize: Theme.captionSize + 1
                     wrapMode: Text.WordWrap
+                }
+                SettingRow {
+                    Layout.fillWidth: true
+                    visible: setup.firmware
+                    title: qsTr("New console")
+                    description: qsTr("Starts empty, with its own memory card. The original initial setup opens the first time.")
+                    iconName: "handheld"
+                    RowLayout {
+                        spacing: 8
+                        Repeater {
+                            model: ["pch-1000", "pch-2000", "vte-1000"]
+                            delegate: AppButton {
+                                required property string modelData
+                                text: Theme.modelName(modelData)
+                                compact: true
+                                available: !Launcher.jobRunning
+                                reason: qsTr("Another job is running")
+                                onClicked: Launcher.createConsole(modelData)
+                            }
+                        }
+                    }
                 }
             }
         }

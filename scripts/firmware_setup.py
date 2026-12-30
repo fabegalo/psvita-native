@@ -105,6 +105,8 @@ def decrypt_package(data):
     header = SceHeader.unpack(source)
     with contextlib.redirect_stdout(io.StringIO()):
         (version, kind), second = sceutils.get_key_type(source, header, True)
+        # A launch list (package type 27) is signed with the other package key.
+        second = second or psvn.u32(data, header.header_length + 4) == 27
         segments = sceutils.get_segments(source, header, version, kind, silent=True, use_spkg2=second)
     if 2 not in segments:
         raise psvn.ContentError('the package has no payload segment')
@@ -370,27 +372,32 @@ def install_preinstalled(pup):
 
 # --- console ------------------------------------------------------------------------------------
 
-def create_console(name='pch-1000', preinstalled=False):
-    """A new virtual PCH-1000 with an empty memory card (D51). The first session runs the original initial setup.
+def create_console(model='pch-1000', preinstalled=False):
+    """A new virtual console with an empty memory card (D51). The first session runs the original initial setup.
 
-    Without preinstalled data the console has no `pidata` partition (D14).
+    Without preinstalled data the console has no `pidata` partition (D14). Only a PCH-1000 has no internal memory card,
+    the `userext` partition (D53).
     """
+    if model not in psvn.CONSOLE_MODELS:
+        raise psvn.ContentError(f'unknown console model: {model}')
+    absent = (['userext'] if model == 'pch-1000' else []) + ([] if preinstalled else ['pidata'])
     root = psvn.LOCAL / 'consoles'
-    folder, number = root / name, 1
+    folder, number = root / model, 1
     while folder.exists():
         number += 1
-        folder = root / f'{name}-{number}'
+        folder = root / f'{model}-{number}'
     pending = root / f'{folder.name}.new-{os.getpid()}'
     files = {
         'idstorage/leaves.txt': 'psvn-idstorage-leaves 1\n0x112 absent\n0x116 absent\n0x118 absent\n0x11b absent\n',
-        'emmc/partitions.txt': 'psvn-emmc-partitions 1\nuserext absent\n' + ('' if preinstalled else 'pidata absent\n'),
+        'emmc/partitions.txt': 'psvn-emmc-partitions 1\n' + ''.join(f'{name} absent\n' for name in absent),
         'tm0/files.txt': 'psvn-tm0-files 1\nutoken/utoken.dat absent\n',
         'media/slots.txt': 'psvn-media-slots 1\nmcd virtual\ngcd empty\n',
     }
     for path, text in files.items():
         (pending / path).parent.mkdir(parents=True)
         (pending / path).write_bytes(text.encode('ascii'))
-    # Model 0x0104 and the word VIRTUAL: it can never be taken for a real console's identity.
+    (pending / 'model.txt').write_bytes(f'psvn-console-model 1\n{model}\n'.encode('ascii'))
+    # Product code 0x0104 and the word VIRTUAL: it can never be taken for a real console's identity.
     (pending / 'consoleid.bin').write_bytes(bytes.fromhex('0000000101040000') + b'VIRTUAL\0')
     (pending / 'openpsid.bin').write_bytes(os.urandom(16))
     os.replace(pending, folder)

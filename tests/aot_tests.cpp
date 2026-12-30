@@ -1012,6 +1012,15 @@ int main(){try{
     if(partitioned.r[1]!=11||partitioned.r[15]!=0x5001||partitioned.r[5]!=0x12345678)throw Fault("split native module changed execution state");
     partitioned.r[15]=0x41001;split_code(split,partitioned,1);
     if(partitioned.r[0]!=42)throw Fault("split native module lost its final translation unit");
+    // A byte, a halfword and a word at one address are the same memory, whichever registers hold the address.
+    Machine shared;shared.map(0x3000,4096,6);shared.write(0x3000,0x11223344,4);
+    for(const bool warm:{false,true}){
+        shared.write(0x3000,0x11223344,4);
+        Cpu cpu;cpu.r[15]=0x1011;cpu.r[14]=0x1001;cpu.r[5]=cpu.r[6]=0x3000;cpu.r[1]=0x55667788;cpu.r[3]=0x99;
+        split_code(shared,cpu,64);
+        if(cpu.r[0]!=0x44||cpu.r[2]!=0x88||cpu.r[4]!=0x55667788||cpu.r[7]!=0x55667799||cpu.r[3]!=0x00447799)
+            throw Fault(warm?"accesses of different sizes were reordered in a run":"accesses of different sizes were reordered");
+    }
     // While a dispatch lends the stub pages, blocks continue in each other, up to the budget and never past a stub.
     const auto onward=[](Machine& g,unsigned budget){
         g.map(0x3000,4096,6);g.lend_stubs();

@@ -758,7 +758,11 @@ static void check_direct_application(){
             check(m.blocks.contains(small)&&m.blocks.contains(aligned)&&!(m.blocks.at(aligned).first&0xfffff),"an aligned CDRAM block");
             check(!invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x800,0,0,0})&&invoke(cpu,1,6,"scePowerGetArmClockFrequency",{0,0,0,0})==333&&
                   invoke(cpu,1,7,"scePowerGetGpuClockFrequency",{0,0,0,0})==166&&invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x81,0,0,0})==0x802b0000u&&
+                  invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x10880,0,0,0})==0x802b0000u&&
                   refused([&]{invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x10080,0,0,0});}),"power configuration modes");
+            const auto handheld=objects.model_info;objects.model_info=0x20100;
+            check(!invoke(cpu,1,5,"scePowerSetConfigurationMode",{0x10880,0,0,0})&&invoke(cpu,1,6,"scePowerGetArmClockFrequency",{0,0,0,0})==444,"a PS TV has one more power mode");
+            objects.model_info=handheld;
             // Kernel libc time: seconds since 1970, and mktime carries out-of-range fields.
             const int zone=objects.rtc_time_zone_minutes;objects.rtc_time_zone_minutes=120;
             m.write(0x5200,951782400,4); // 2000-02-29 00:00:00 UTC, a Tuesday
@@ -2873,6 +2877,31 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(!av(0x6aba67f4u,0x1000)&&console.read(0x1000,4)==0x10000&&av(0x6aba67f4u,0)==0x803a0102u,"full brightness is available");
         check(av(0x1dd86805u,0x1000)==0x803a0109u&&av(0x1dd86805u,0)==0x803a0102u,"a handheld has no HDMI monitor");
         check(!av(0x32a0cecfu,0x1000)&&console.read(0x1000,4)==0x100,"only the built-in speaker and microphone are connected");
+        k.model_info=0x20100;
+        const auto tv=[&](const char* name,uint32_t a0=0,uint32_t a1=0){return call(name[0]=='v'?0x35c5acd4u:name[3]=='C'?0xd197e3c7u:0x79e0f03fu,1,name,{a0,a1,0,0});};
+        check(tv("vshCtrlGetActiveControllerPort")==2&&!tv("vshCtrlIsBdRemoconConnected")&&!tv("sceCtrlGetBatteryInfo",1,0x1000)&&console.read(0x1000,1)==0xef&&
+              tv("sceCtrlGetBatteryInfo",2,0x1000)==0x80340020u&&tv("sceCtrlGetBatteryInfo",1,0)==0x80340001u,"the controller of a PS TV is a charged one on port 1");
+        console.write(0x1000,32,4);
+        check(!av(0x4d0ab59fu,0x1000)&&!console.read(0x1000,4)&&!tv("sceAVConfigHdmiClearCecInfo")&&!av(0x4d0ab59fu,0x1000)&&console.read(0x1000,4)==32&&
+              !console.read(0x1010,4)&&!tv("sceAVConfigHdmiSetResolution",0x8600,1)&&tv("sceAVConfigHdmiSetResolution",1,1)==0x803a0101u,"without a television a PS TV has no CEC events");
+        console.write(0x1000,28,4);console.write(0x1040,28,4);
+        check(!call(0x35c5acd4u,0x59f24c78u,"",{1,0,0,0})&&!call(0x35c5acd4u,0x85745035u,"",{5000000,0,0,0})&&call(0x5ed8f994u,0x7178fadau,"",{0,0,0,0})==1&&
+              call(0x5ed8f994u,0xfefeb240u,"",{1,0x1000,0x1040,0})==0xc0290009u&&call(0x5ed8f994u,0xfefeb240u,"",{3,0x1000,0x1040,0})==0xc0290000u,
+              "HDMI is the default head of a PS TV and stays off without a television");
+        for(uint32_t i=0;i<0x120;i+=4)console.write(0x1000+i,0,4);
+        console.write(0x100c,1,4);console.write(0x1010,5,1);console.write(0x1012,960,2);console.write(0x1014,544,2);
+        check(!call(0xd197e3c7u,0xa2a56685u,"",{1,0x1200,0,0})&&!console.read(0x1200,4)&&call(0xd197e3c7u,0xa2a56685u,"",{99,0x1200,0,0})==0x80340002u,
+              "a process says whether it takes the PS button");
+        const auto emulate=[&]{return call(0x35c5acd4u,0x77aa1e8bu,"",{0x1000,0x1090,0,0});};
+        check(!emulate()&&k.front_contact&&k.front_contact->id==5&&k.front_contact->x==960,"a PS TV controller acts as a finger");
+        console.write(0x100c,0,4);check(!emulate()&&!k.front_contact,"and lifts it");
+        console.write(0x1000,8,4);console.write(0x1004,950000000,4);
+        check(!tv("sceAVConfigHdmiSetOutScalingRatio",0x1000)&&!av(0x5910a9cbu,0x1000)&&console.read(0x1004,4)==900000000&&
+              tv("sceAVConfigHdmiSetOutScalingRatio",0)==0x803a0102u,"the picture scale of a PS TV comes from the registry");
+        console.write(0x1004,1300000000,4);check(tv("sceAVConfigHdmiSetOutScalingRatio",0x1000)==0x80290001u,"a picture scale has limits");
+        console.write(0x1000,64,4);
+        check(av(0x1dd86805u,0x1000)==0x803a010au&&!av(0x32a0cecfu,0x1000)&&!console.read(0x1000,4),"a PS TV without a television has no monitor or audio device");
+        k.model_info=0x10100;
 
         // Error codes and their history
         const auto code=[&](uint32_t value){call(0x5cd2cad1u,0x85747003u,"SceError",{0x1000,value,0,0});return console.string(0x1000);};
@@ -3386,9 +3415,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                   "enabled force reads 0x80 from a panel that does not measure it");
             sampling(true,0,0);k.processes.at(1).compiled_sdk=sdk;
         }
-        touch.kernel_objects->panel_hardware_flags=1;
+        select_console_model(*touch.kernel_objects,"pch-2000");
+        check(!density(0x1000,0x1004)&&touch.read(0x1000,4)==0x418c51ec&&touch.read(0x1004,4)==0x418c51ec,"PCH-2000 boards take the same density branch");
+        select_console_model(*touch.kernel_objects,"vte-1000");k.front_contact.reset();
+        pointer.update(k,at(5),true,10,10,1920,1088);
+        check(!density(0x1000,0x1004)&&touch.read(0x1000,4)==0x418c51ec&&!k.front_contact&&!pointer.down,"a PS TV answers for a panel that is never touched");
+        select_console_model(*touch.kernel_objects,"pch-2000");
+        touch.kernel_objects->panel_hardware_flags=8;
         bool failed=false;try{density(0x1008,0x100c);}catch(const Fault&){failed=true;}
-        check(failed&&!touch.read(0x1008,4),"alternate panels do not inherit the OLED density");
+        check(failed&&!touch.read(0x1008,4),"a panel on the other display head does not inherit the density");
     }
     {
         Machine sys;Cpu cpu;auto& k=*sys.kernel_objects;
@@ -5057,6 +5092,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         check(call("_sceIoGetstat",{path("ud0:/PSP2UPDATE"),0x30300})==0x80010002u&&call("_sceIoMkdir",{path("ud0:/PSP2UPDATE"),6})==0
               &&call("_sceIoGetstat",{path("ud0:/PSP2UPDATE"),0x30300})==0&&ipc.read(0x30300,4)==0x1006&&!k.vd0->find({"PSP2UPDATE"}),"ud0 keeps its own directories");
         k.ud0.reset();
+        // D53: tm0 (sdstor0:int-lp-ign-vtrm) keeps the Shell's launch list and answers for nothing else.
+        k.tm0=WritableMount::open(make("vtrm"),fold_ascii);
+        check(call("_sceIoGetstat",{path("tm0:teleport/force.dat"),0x30300})==0x80010002u&&call("_sceIoMkdir",{path("tm0:teleport"),6})==0
+              &&call("_sceIoGetstat",{path("tm0:teleport"),0x30300})==0&&ipc.read(0x30300,4)==0x1006&&!k.vd0->find({"teleport"}),"tm0 keeps the launch list directory");
+        for(const char* other:{"tm0:utoken/utoken.dat","tm0:"}){
+            bool stopped=false;try{call("_sceIoGetstat",{path(other),0x30300});}catch(const Fault&){stopped=true;}
+            check(stopped,"other tm0 paths stop instead of reading as absent");
+        }
+        k.tm0.reset();
         // Reload on the next boot.
         k.vd0=WritableMount::open(base/"one"/"vd0",fold_ascii);
         const auto reader=open("vd0:network/ifstat.bin",1);
@@ -5508,8 +5552,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               "PCH-1000 port info reports only the built-in controller without a virtual driver");
         apps.model_info=0x20000;blocked=false;
         try{port_info(0x1700);}catch(const Fault&){blocked=true;}
-        check(blocked,"PS TV loads ds3.skprx, so its port info stops until the driver is modelled");
-        apps.model_info=0x10100;
+        check(blocked,"a board without an audited model has no port info");
+        select_console_model(apps,"vte-1000");
+        check(!port_info(0x1700)&&ipc.read(0x1700,4)==0x802&&!ipc.read(0x1704,1),"a PS TV has a DualShock 4 on port 1 and no built-in controls");
+        select_console_model(apps,"pch-2000");
+        check(!port_info(0x1700)&&ipc.read(0x1700,4)==1,"the PCH-2000 has only its built-in controller too");
+        select_console_model(apps,"pch-1000");
     }
     for(auto [index,name]:{std::pair<unsigned,const char*>{0,"sceCtrlPeekBufferPositive"},{1,"sceCtrlPeekBufferPositive2"}}){
         ipc.imports.emplace(0x3218+index*4,Import{0x3218+index*4,1,1,name});
@@ -5522,6 +5570,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         auto peek=[&](uint32_t port,uint32_t buffer,uint32_t count){endpoint.r[15]=0x3218+index*4;endpoint.r[0]=port;endpoint.r[1]=buffer;endpoint.r[2]=count;ipc.service(endpoint);return endpoint.r[0];};
         check(peek(1,0x1700,1)==0x80340001u&&peek(0,0,1)==0x80340001u&&peek(0,0x1700,0)==0x80340001u&&peek(0,0x1700,65)==0x80340001u&&
               ipc.read(0x1708,4)==7,"PCH-1000 has no extra controller ports and rejects invalid buffers without sampling");
+        ipc.kernel_objects->model_info=0x20100;
+        const auto keys=[&](uint32_t port){return peek(port,0x1700,1)==1?ipc.read(0x1708,4):0xffffffffu;};
+        check(keys(0)==(index?0x4c18u:0x4318u)&&keys(1)==keys(0)&&!keys(2)&&!keys(4)&&ipc.read(0x170c,4)==0x80808080u&&peek(5,0x1700,1)==0x80340001u,
+              "ports 0 and 1 of a PS TV share its controller, and the others are untouched");
+        ipc.kernel_objects->model_info=0x10100;
     }
     ipc.input_replay.clear();ipc.buttons=0;
     {
@@ -5571,6 +5624,21 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     ipc.imports.emplace(0x3210,Import{0x3210,1,1,"sceMotionDevIsReady"});endpoint.r[15]=0x3210;ipc.service(endpoint);
     check(!endpoint.r[0],"uninitialized motion device cannot report readiness");
     ipc.kernel_objects->motion_state=128;endpoint.r[15]=0x3210;ipc.service(endpoint);check(endpoint.r[0]==0x80360006,"motion initialization failure preserves the firmware error");
+    {
+        ipc.kernel_objects->model_info=0x20100;std::memset(ipc.ptr(0x1700,256,true),0xaa,256);
+        auto motion=[&](const char* name,uint32_t first,uint32_t second=0,uint32_t third=0){
+            ipc.imports.insert_or_assign(0x3228,Import{0x3228,0x1f766ac7,1,name});
+            endpoint.r[15]=0x3228;endpoint.r[0]=first;endpoint.r[1]=second;endpoint.r[2]=third;ipc.service(endpoint);return endpoint.r[0];};
+        endpoint.r[15]=0x3210;ipc.service(endpoint);
+        check(endpoint.r[0]==1&&motion("sceMotionDevGetDeviceInfo",0)==0x80360001u&&!motion("sceMotionDevGetDeviceInfo",0x1700)&&!ipc.read(0x1728,4)&&
+              ipc.read(0x172c,4)==0xaaaaaaaau&&!motion("sceMotionDevGetAccCalibData",0x1700)&&ipc.read(0x1704,4)==0x3f800000u&&
+              ipc.read(0x1718,4)==0x3f800000u&&ipc.read(0x172c,4)==0x3f800000u&&!ipc.read(0x1740,4)&&!motion("sceMotionDevGetGyroCalibData",0x1700)&&
+              ipc.read(0x1738,4)==0x3f800000u&&!ipc.read(0x1704,4),"the motion driver of a PS TV gives fixed answers");
+        ipc.write(0x17f0,7,4);
+        check(motion("sceMotionDevRead",0x1700,1,0x17f0)==1&&!ipc.read(0x17f0,4)&&!ipc.read(0x1738,4)&&motion("sceMotionDevRead",0x1700,65,0x17f0)==0x80360001u&&
+              !motion("sceMotionDevSamplingStart",0),"motion samples of a PS TV are always zero");
+        ipc.kernel_objects->model_info=0x10100;
+    }
     ipc.imports.emplace(0x3214,Import{0x3214,0x35c5acd4,0x334e9fd3,"vshMotionNoiseFilterIsAvailable"});
     auto filter=[&](){endpoint.r[15]=0x3214;ipc.service(endpoint);return endpoint.r[0];};
     auto& device_id=ipc.kernel_objects->motion_device_info_id;
@@ -6360,6 +6428,28 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
               !packages.read(0x1108,4)&&!packages.read(0x110c,4)&&packages.read(0x1110,4)==0xaaaaaaaa,"SA0 info is exactly 16 bytes with zero status and reserved word");
         check(stops(1,0x1100),"an os0 version without its PUP is not assumed");k.system_version_source="pup";
         check(!query(1,0x1100)&&packages.read(0x1100,4)==16&&packages.read(0x1104,4)==0x03740000u&&!packages.read(0x1108,4),"the os0 package reports the installed system version");
+        // The signed launch list of a PS TV (D53)
+        const auto update=[&](uint32_t nid,uint32_t a0,uint32_t a1=0,uint32_t a2=0){
+            packages.imports.insert_or_assign(0x3010,Import{0x3010,0x31406c49,nid,""});
+            cpu.r[15]=0x3010;cpu.r[14]=0x4000;cpu.r[0]=a0;cpu.r[1]=a1;cpu.r[2]=a2;packages.service(cpu);return cpu.r[0];
+        };
+        auto& signed_list=k.vs0["data/internal/launch/list_launch_teleport.dat"].bytes;
+        signed_list.assign(0x184,7);signed_list[16]=0;signed_list[17]=1;for(int i=18;i<24;i++)signed_list[size_t(i)]=0;
+        k.launch_list={'l','i','s','t'};
+        check(!update(0x4c06f41cu,0x184,0x1200),"allocate an update buffer");
+        const uint32_t package=packages.read(0x1200,4);
+        for(uint32_t i=0;i<signed_list.size();i++)packages.write(package+i,signed_list[i],1);
+        const auto parameters=[&](std::initializer_list<uint32_t> words){uint32_t at=0x1300;for(const auto word:words){packages.write(at,word,4);at+=4;}};
+        parameters({44,27,package,0x184,9});
+        check(!update(0xc1792a1cu,27,0x1300,0x1204)&&packages.read(package+0x180,4)==0x7473696cu,"the launch list is opened in place");
+        const uint32_t handle=packages.read(0x1204,4);
+        parameters({44,0,0,0,0,0,0,0x1210,0x1214,0x1218,0x121c});
+        check(!update(0xf403143eu,3,handle,0x1300)&&packages.read(0x1218,4)==5&&!packages.read(0x1214,4)&&update(0xf403143eu,3,handle+1,0x1300)==0x800f0202u,"a finished extraction is in state 5");
+        check(!update(0x4897ad56u,3,handle,0x1300)&&packages.read(0x1308,4)==package,"and returns its buffer");
+        parameters({44,27,package,0x184,9});
+        bool other=false;try{update(0xc1792a1cu,27,0x1300,0x1204);}catch(const Fault&){other=true;}
+        check(other,"any other package stops");
+        check(!update(0xbd677f5au,package)&&update(0xbd677f5au,package)==0x800f0202u,"an update buffer is released once");
     }
     {
         // D41: SceModulemgr 3.74 sceKernelGetSystemSwVersion (0x810086e4 / 0x81003d10) over the console's version record.
@@ -6783,6 +6873,15 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
         for(auto& slot:av_kernel.pending_idle_activity)slot=av_query.microseconds;
         expire_timers(av_query);check(av_kernel.panel==KernelObjects::Panel::on,"activity lights a dark panel");
         check(!av_call(0x5023700f,60)&&*av_kernel.idle_intervals==Intervals{75000000,45000000,60000000}&&!av_call(0x5023700f,0)&&*av_kernel.idle_intervals==Intervals{},"one minute and never have their own intervals");
+        // A PS TV reads its dimming time at startup and the suspend setting leaves it alone.
+        const auto config=av_kernel.avconfig;const auto registry=av_kernel.registry;av_kernel.avconfig.reset();av_kernel.model_info=0x20100;
+        av_kernel.registry["/CONFIG/POWER_SAVING/suspend_interval"]=7200;av_kernel.registry["/CONFIG/DISPLAY/dimming_interval"]=600;
+        check(!av_call(0xbd9c52b1,0)&&*av_kernel.idle_intervals==Intervals{7215000000,600000000,7200000000}&&!av_call(0x5023700f,0)&&
+              *av_kernel.idle_intervals==Intervals{0,600000000,0}&&!av_call(auto_suspend,30)&&*av_kernel.idle_intervals==Intervals{30000000,600000000,30000000},
+              "the suspend setting of a PS TV leaves its dimming timer alone");
+        av_kernel.registry.erase("/CONFIG/DISPLAY/dimming_interval");av_kernel.avconfig.reset();
+        check(!av_call(0xbd9c52b1,0)&&(*av_kernel.idle_intervals)[1]==900000000,"an unreadable dimming time means 15 minutes");
+        av_kernel.avconfig=config;av_kernel.registry=registry;av_kernel.model_info=0x10100;av_kernel.idle_intervals=Intervals{};av_kernel.suspend_seconds=0;
         av_query.microseconds=start;av_kernel.idle_epoch=before;for(auto& slot:av_kernel.pending_idle_activity)slot.reset();av_kernel.idle_expired={};
     }
     expire_timers(av_query);
@@ -6868,7 +6967,11 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     display_process.display_flags=0;display_process.sysroot_title_id="OWNED0001";
     check(maximum()==0&&maximum_query.read(0x1000,4)==960,"an ordinary title keeps the default limit");display_process.sysroot_title_id="PCSG00318";
     check(maximum()==0&&maximum_query.read(0x1000,4)==1280&&maximum_query.read(0x1004,4)==725,"titles on the firmware's own list get the flag 1 limit");
-    display_process.sysroot_title_id.reset();display_process.display_flags.reset();blocked=false;
+    display_process.sysroot_title_id.reset();maximum_query.kernel_objects->model_info=0x20100;
+    display_process.auth_id=0x2100000000000001ull;check(maximum()==0&&maximum_query.read(0x1000,4)==960,"a game keeps the default limit on a PS TV");
+    display_process.auth_id=0x2800000000000001ull;check(maximum()==0&&maximum_query.read(0x1000,4)==1920&&maximum_query.read(0x1004,4)==1088,"other programs of a PS TV get the largest one");
+    display_process.auth_id.reset();maximum_query.kernel_objects->model_info=0x10100;
+    display_process.display_flags.reset();blocked=false;
     try{maximum();}catch(const Fault&){blocked=true;}check(blocked,"unknown process display flags are not silently initialized to zero");
     model_query.imports.emplace(0x3040,Import{0x3040,0xc436f916,0x16ddf3dc,"sceRegMgrGetKeyInt"});
     model_query.map(0x4000,512,6);std::memset(model_query.ptr(0x4000,512,true),'x',512);
@@ -6961,7 +7064,7 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             check(card_id(0x3ff4,1,0x41c0)==0&&id()==0x5566778811223344ull,"a given ID reads back");
             k.ux0.reset();k.memory_card_id={};remove_tree(folder);
         }
-        k.internal_memory_card=true;check(stops(0),"an internal memory card leaves the selection open");k.internal_memory_card=false;
+        k.emmc_absent.emplace();select_console_model(k,"pch-2000");check(stops(0),"ux0 on the internal memory card stops");select_console_model(k,"pch-1000");
         k.media_empty.reset();k.emmc_absent.reset();
     }
     model_query.imports.emplace(0x3074,Import{0x3074,0x35c5acd4,0xcec8b917,"vshSysconHasWWAN"});
@@ -7154,6 +7257,9 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
                 model_cpu.r[15]=0x3f4c;model_cpu.r[0]=id;model_cpu.r[1]=mode;model_cpu.r[2]=config;model_cpu.r[3]=0xa000;model_query.service(model_cpu);return model_cpu.r[0];};
             check(!led(2,4,0xa010,8)&&k.ps_led.mode==4&&k.ps_led.config==std::array<uint32_t,2>{8,0x21}&&led(2,4,0xa010,9)==0x8002710bu&&led(8,4,0,0)==0x803f0140u&&
                 led(2,5,0,0)==0x803f0141u&&k.ps_led.mode==4&&!led(2,0,0,0)&&k.ps_led.mode==1&&k.ps_led.config==std::array<uint32_t,2>{8,9},"the PS button LED keeps its mode and configuration");
+            const auto card=k.emmc_absent;k.emmc_absent.reset();select_console_model(k,"pch-2000");
+            check(!led(2,0,0xa010,8)&&!k.ps_led.mode&&k.ps_led.config==std::array<uint32_t,2>{8,0x21},"mode 0 of a PCH-2000's PS button LED stays as given");
+            select_console_model(k,"pch-1000");k.emmc_absent=card;
             model_query.imports.erase(0x3f4c);
         }
         {   // A multi-vblank wait counts from the thread's previous one and always takes the next vblank.
@@ -7210,6 +7316,35 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
             blocked=false;try{open(0x9040);}catch(const Fault&){blocked=true;}check(blocked,"a console without a partition map cannot report a missing partition");
             k.emmc_absent.emplace(std::set<std::string>{"userext"});
             check(open(0x9040)==0x80010013u,"a partition declared absent fails like a missing eMMC partition");
+            {
+                bool refused=false;try{select_console_model(k,"pch-2000");}catch(const Fault&){refused=true;}
+                bool unknown=false;try{select_console_model(k,"pch-3000");}catch(const Fault&){unknown=true;}
+                check(refused&&unknown&&k.model_info==0x10100&&!k.internal_memory_card,"a model that contradicts the partition map, or is unknown, changes nothing");
+                const auto absent=k.emmc_absent;k.emmc_absent.emplace();select_console_model(k,"pch-2000");
+                model_query.imports.insert_or_assign(0x3fdc,Import{0x3fdc,0xf2ff276e,0xc70b8886,"sceIoClose"});model_query.imports.insert_or_assign(0x3fd8,Import{0x3fd8,0xf2ff276e,0x34efd876,"sceIoWrite"});
+                auto file=[&](uint32_t import,uint32_t fd){model_cpu.r[15]=import;model_cpu.r[0]=fd;model_cpu.r[1]=0x9000;model_cpu.r[2]=4;model_query.service(model_cpu);return model_cpu.r[0];};
+                const auto raw=open(0x9040);
+                check(raw<0x80000000u&&k.raw_partitions.size()==1,"the internal memory card partition of a PCH-2000 opens");
+                bool contents=false;try{file(0x3fd8,raw);}catch(const Fault&){contents=true;}
+                check(contents&&!file(0x3fdc,raw)&&k.raw_partitions.empty(),"its contents stop and its descriptor closes");
+                bool internal=false;try{model_query.write(0x9078,0x3a307875,4);model_query.write(0x907c,0,1);open(0x9078);}catch(const Fault&){internal=true;}
+                check(internal,"ux0 of a PCH-2000 without a card is not reported as an empty slot");
+                auto bridge=[&](uint32_t nid,const char* name,uint32_t mount,uint32_t r2){model_query.imports.insert_or_assign(0x3fd8,Import{0x3fd8,0x35c5acd4,nid,name});
+                    for(unsigned i=0;i<6;i++)model_query.write(0x9100+4*i,0,4);
+                    model_cpu.r[15]=0x3fd8;model_cpu.r[0]=mount;model_cpu.r[1]=0;model_cpu.r[2]=r2;model_cpu.r[3]=nid==0x3c522c35u?0x9100:0;model_query.service(model_cpu);return model_cpu.r[0];};
+                auto mount=[&](uint32_t id){return bridge(0x3c522c35,"_vshIoMount",id,0);};
+                auto unmount=[&](uint32_t id,uint32_t reserved){return bridge(0x35bc26ac,"vshIoUmount",id,reserved);};
+                for(unsigned i=0;i<12;i++)model_query.write(0x9078+i,"imc0:id.dat"[i],1);
+                check(open(0x9078)==0x80010013u&&mount(0)==0x80010016u&&!mount(0xd00)&&k.internal_card_mounted,"the internal memory card mounts on request");
+                check(open(0x9078)==0x80010002u&&unmount(0xd00,1)==0x80010016u&&!unmount(0xd00,0)&&open(0x9078)==0x80010013u,"it is empty, and unmounting removes its device");
+                bool twice=false;try{unmount(0xd00,0);}catch(const Fault&){twice=true;}
+                bool card=false;try{mount(0xe00);}catch(const Fault&){card=true;}
+                check(twice&&card,"other mounts still stop");
+                select_console_model(k,"pch-1000");
+                bool original=false;try{mount(0xd00);}catch(const Fault&){original=true;}
+                check(original,"a PCH-1000 has no internal memory card to mount");
+                k.emmc_absent=absent;model_query.imports.erase(0x3fdc);model_query.imports.erase(0x3fd8);
+            }
             blocked=false;try{open(0x9060);}catch(const Fault&){blocked=true;}check(blocked,"an undeclared partition stops instead of opening");
             model_query.imports.emplace(0x3fe4,Import{0x3fe4,0xf2ff276e,0x8e7e11f2,"_sceIoGetstat"});
             constexpr char preinstall[]="pd0:/data/test.bin",raw[]="sdstor0:int-lp-ign-pidata";
@@ -8032,6 +8167,12 @@ int main(){std::set_terminate([]{try{throw;}catch(const std::exception& e){std::
     }
     for(auto [index,expected]:std::array<std::pair<uint32_t,uint32_t>,9>{{{1,0},{2,1},{5,0},{6,0},{9,1},{10,1},{31,0},{32,0},{258,1}}}){
         model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"model capability uses original low-byte ARM shift and established PCH-1000 bits");
+        select_console_model(*model_query.kernel_objects,"pch-2000");
+        model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==expected,"the PCH-2000 has the same base capabilities");
+        for(unsigned panel:{7u,8u}){model_cpu.r[15]=0x3000;model_cpu.r[0]=panel;model_query.service(model_cpu);check(model_cpu.r[0]==uint32_t(panel==8),"the PCH-2000 has an LCD panel");}
+        select_console_model(*model_query.kernel_objects,"vte-1000");
+        model_cpu.r[15]=0x3000;model_cpu.r[0]=index;model_query.service(model_cpu);check(model_cpu.r[0]==((index&255u)<32?0x1232u>>(index&255u)&1u:0u),"PS TV capabilities");
+        select_console_model(*model_query.kernel_objects,"pch-1000");
     }
     for(unsigned panel_flags:{0u,1u,8u}){
         model_query.kernel_objects->panel_hardware_flags=uint8_t(panel_flags);

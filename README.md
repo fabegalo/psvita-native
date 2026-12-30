@@ -55,6 +55,8 @@ python scripts/session.py prepare PCSB00000
 python scripts/session.py play PCSB00000
 ```
 
+The first console is a PCH-1000. The Console page, or `python scripts/session.py create-console pch-2000` (or `vte-1000`), adds a PCH-2000 (Slim) or a PlayStation TV with its own memory card; `--console NAME` chooses the console to prepare and play on.
+
 <details>
 <summary>Controls and local files</summary>
 

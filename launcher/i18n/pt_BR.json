@@ -213,7 +213,6 @@
   "Open folder": "Abrir pasta",
   "Open project data": "Abrir dados do projeto",
   "PARAM.SFO outside its size budget": "PARAM.SFO grande demais",
-  "PCH-1000 · Firmware %1": "PCH-1000 · Firmware %1",
   "PS Vita firmware (*.PUP *.pup)": "Firmware do PS Vita (*.PUP *.pup)",
   "PS Vita packages and homebrew (*.pkg *.self *.velf *.elf)": "Pacotes e homebrew de PS Vita (*.pkg *.self *.velf *.elf)",
   "PS button": "Botão PS",
@@ -359,5 +358,11 @@
   "Left stick": "Analógico esquerdo",
   "Right stick": "Analógico direito",
   "Game controller": "Controle",
-  "Xbox, PlayStation, 8BitDo and similar controllers work as soon as they are connected, also during a game. The buttons keep their places on the console: the lower one is Cross. L1 and L2 are both L, R1 and R2 are both R, and the central button is PS.": "Controles de Xbox, PlayStation, 8BitDo e parecidos funcionam assim que são conectados, inclusive durante o jogo. Os botões ficam nos mesmos lugares do console: o de baixo é o X. L1 e L2 são o L, R1 e R2 são o R, e o botão central é o PS."
+  "Xbox, PlayStation, 8BitDo and similar controllers work as soon as they are connected, also during a game. The buttons keep their places on the console: the lower one is Cross. L1 and L2 are both L, R1 and R2 are both R, and the central button is PS.": "Controles de Xbox, PlayStation, 8BitDo e parecidos funcionam assim que são conectados, inclusive durante o jogo. Os botões ficam nos mesmos lugares do console: o de baixo é o X. L1 e L2 são o L, R1 e R2 são o R, e o botão central é o PS.",
+  "%1 · Firmware %2": "%1 · Firmware %2",
+  "New console": "Novo console",
+  "On the home screen, choose the game's icon with the controller or keyboard.": "Na tela inicial, escolha o ícone do jogo com o controle ou o teclado.",
+  "choose the game's icon with the controller or keyboard": "escolha o ícone do jogo com o controle ou o teclado",
+  "Starts empty, with its own memory card. The original initial setup opens the first time.": "Começa vazio, com seu próprio cartão de memória. A configuração inicial original abre na primeira vez.",
+  "The firmware files are needed before a console can be created": "Os arquivos de firmware são necessários antes de criar um console"
 }

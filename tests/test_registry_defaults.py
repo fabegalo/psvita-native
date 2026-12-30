@@ -277,6 +277,16 @@ class RegistryDefaultsChecks(unittest.TestCase):
             self.assertEqual(psvn.console_ud0(base/'other',emmc),'')
             self.assertFalse((base/'other').exists())
 
+    def test_console_tm0_volume_is_kept_beside_the_declarations(self):
+        psvn.LOCAL.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=psvn.LOCAL) as directory:
+            base=Path(directory);emmc=base/'emmc';tm0=base/'tm0';tm0.mkdir()
+            self.assertEqual(psvn.console_tm0_volume(tm0,emmc),str(tm0.resolve()/'volume'))
+            self.assertTrue((tm0/'volume.entries').read_bytes().startswith(b'psvn-exfat-entries 3\nvolume fat16 virtual 4816896 65536 512 8 '))
+            emmc.mkdir();(emmc/'partitions.txt').write_text('psvn-emmc-partitions 1\nvtrm absent\n')
+            self.assertEqual(psvn.console_tm0_volume(base/'other',emmc),'')
+            self.assertFalse((base/'other').exists())
+
     def test_sa0_is_bound_to_one_installed_revision(self):
         with tempfile.TemporaryDirectory() as directory:
             original=psvn.ROOT
@@ -461,6 +471,14 @@ class RegistryDefaultsChecks(unittest.TestCase):
                 if kind==1:
                     self.assertEqual(result['strings'],[(path_name,b'15\0')] if source==1 else [])
                     if source==128:self.assertEqual(result['attributes'],[])
+
+    def test_playstation_tv_defaults_replace_the_base_ones(self):
+        def fields(value):return ['0','4','1','8224','0']+['0']*9+['1',str(value),'']
+        rows={'/CONFIG/POWER_SAVING/suspend_interval':{'REG-BAS':fields(180),'REG-BAS_D':fields(7200)},'/CONFIG/SOUND/avls':{'REG-BAS':fields(0)}}
+        self.assertEqual(registry.invariant_keys(registry.dolce_settings(rows),0x104),[('/CONFIG/POWER_SAVING/suspend_interval',7200),('/CONFIG/SOUND/avls',0)])
+        self.assertEqual(registry.invariant_keys(rows,0x104)[0][1],180)
+        rows['/CONFIG/SOUND/avls'].update({'REG-BAS_D':fields(1),'REG-UC2':fields(2)})
+        with self.assertRaisesRegex(ValueError,'both a Dolce and a region'):registry.dolce_settings(rows)
 
     def test_terminal_category_ranges_are_bounded_and_unambiguous(self):
         def fields(kind,size,source,value):

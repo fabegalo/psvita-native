@@ -22,9 +22,12 @@ DEFAULT_SECTORS=0x10000
 # A 256 MiB updater partition after the virtual vd0, also a configuration choice.
 UD0_OFFSET=DEFAULT_OFFSET+DEFAULT_SECTORS
 UD0_SECTORS=0x80000
+# A 32 MiB vtrm partition after the virtual ud0, also a configuration choice.
+TM0_OFFSET=UD0_OFFSET+UD0_SECTORS
+TM0_SECTORS=0x10000
 
 SECTOR=512
-CLUSTER=0x1000      # vd0 partition table entry 0x812cca78: cluster 0x1000
+CLUSTER=0x1000      # vd0 partition table entry 0x812cca78 and tm0's 0x812cca60: cluster 0x1000
 UD0_CLUSTER=0x4000  # updater entry 0x812cca84; 0x811c7656 keeps the cluster as alignment on sdstor0:int-
 ROOT_ENTRIES=0x200  # 0x811c6cc0
 

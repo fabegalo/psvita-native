@@ -105,5 +105,8 @@ data+=bytes.fromhex(
     'cfe099ef6382aaff6ba691ff49caafef4eea704700bf102a8cf3154a8ff2300adff2132afff2144ac8f2376ae0f30283f2f30323b6f30043baf30002b4f36202f0f3e022f8f3'
     '0656b8f3e646f0f3c484d6f36f7096f2eea8e8f3cfe0eff2638299f26ba6aaf349ca91f34eeaaff21eff2fe1')
 if len(sys.argv)>2:
-    data=bytes.fromhex('0b217047')+bytes(262140)+bytes.fromhex('2a207047')
+    # At 0x1010, reached through r5 and r6: ldrb r0,[r6]; str r1,[r5]; ldrb r2,[r6]; ldr r4,[r5]; strb r3,[r6]; ldr r7,[r5];
+    # strh r0,[r5,#2]; ldr r3,[r5]; bx lr.
+    overlap=bytes.fromhex('307829603278' '2c6833702f68' '68802b687047')
+    data=bytes.fromhex('0b217047')+bytes(12)+overlap+bytes(262128-len(overlap))+bytes.fromhex('2a207047')
 Path(sys.argv[1]).write_bytes(data)

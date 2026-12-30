@@ -88,7 +88,8 @@ Rectangle {
                     width: parent.width
                     text: dock.running
                           ? Theme.tr(Launcher.jobStage) + (Launcher.jobProgress >= 0 ? "  " + Math.round(Launcher.jobProgress * 100) + "%" : "")
-                            + (dock.started && Launcher.jobEntryId.length > 5 && Launcher.jobEntryId.startsWith("vita:") ? "  ·  " + qsTr("touch the game's icon on the home screen") : "")
+                            + (dock.started && Launcher.jobEntryId.length > 5 && Launcher.jobEntryId.startsWith("vita:") ? "  ·  " + (Theme.currentModel() === "vte-1000"
+                                ? qsTr("choose the game's icon with the controller or keyboard") : qsTr("touch the game's icon on the home screen")) : "")
                           : Theme.tr(Launcher.jobMessage)
                     color: dock.running ? Theme.textMuted : dock.tone
                     font.pixelSize: Theme.captionSize + 1

@@ -256,13 +256,12 @@ private:
     }();
 };
 struct Machine;
-// Guest data in host memory, as translated code reads and writes it. Types of its own tell the compiler that it is no
-// part of Cpu or NativeMachine, so that guest registers stay in host registers across a store.
-enum class GuestByte:uint8_t {};
-enum class GuestHalf:uint16_t {};
+// Guest data in host memory, as translated code reads and writes it. A type of its own tells the compiler that it is no
+// part of Cpu or NativeMachine, so that guest registers stay in host registers across a store. It must be the only one:
+// with a type for each size the compiler takes a byte for no part of a word and moves its load before the word's store.
 enum class GuestWord:uint32_t {};
 #pragma pack(push,1)
-template<class T> struct GuestPlace {std::conditional_t<sizeof(T)==4,GuestWord,std::conditional_t<sizeof(T)==2,GuestHalf,GuestByte>> value;};
+struct GuestPlace {GuestWord value;};
 #pragma pack(pop)
 // The part of Machine that translated code reaches.
 struct NativeMachine {
@@ -283,12 +282,17 @@ struct NativeMachine {
     template<class T> PSVN_INLINE bool quick_load(uint32_t& to,uint32_t address){
         const uintptr_t host=readable[address>>12];
         if(!host||address&(sizeof(T)-1))[[unlikely]]return false;
-        to=uint32_t(reinterpret_cast<const GuestPlace<T>*>(host+address)->value);return true;
+        // The word around an aligned byte or halfword lies in the same page.
+        static_assert(std::endian::native==std::endian::little);
+        to=T(uint32_t(reinterpret_cast<const GuestPlace*>(host+(address&~3u))->value)>>8*(address&(4-sizeof(T))));return true;
     }
     template<class T> PSVN_INLINE bool quick_store(uint32_t address,uint32_t value){
         const uintptr_t host=writable[address>>12];
         if(!host||address&(sizeof(T)-1))[[unlikely]]return false;
-        auto& place=reinterpret_cast<GuestPlace<T>*>(host+address)->value;place=std::remove_reference_t<decltype(place)>(T(value));return true;
+        // Another thread may write the rest of the word, so a smaller store stays small; memcpy tells no type.
+        if constexpr(sizeof(T)==4)reinterpret_cast<GuestPlace*>(host+address)->value=GuestWord(value);
+        else{const auto part=T(value);std::memcpy(reinterpret_cast<void*>(host+address),&part,sizeof(T));}
+        return true;
     }
     // Any address, as long as the access stays inside its page.
     template<class T> PSVN_FAR uint32_t far_load(uint32_t address){

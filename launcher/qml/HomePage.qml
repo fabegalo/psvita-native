@@ -96,7 +96,7 @@ Flickable {
                 width: hero.width * 0.5 - 52
                 spacing: 10
                 Text {
-                    text: "PCH-1000"
+                    text: Theme.modelName(Theme.currentModel())
                     color: Theme.text
                     font.pixelSize: 27
                     font.weight: Font.Bold
@@ -117,7 +117,8 @@ Flickable {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
                     color: Theme.accentBright
-                    text: page.nextAction === "play" && page.game.id ? qsTr("On the home screen, touch the game's icon.")
+                    text: page.nextAction === "play" && page.game.id ? (Theme.currentModel() === "vte-1000"
+                            ? qsTr("On the home screen, choose the game's icon with the controller or keyboard.") : qsTr("On the home screen, touch the game's icon."))
                         : page.nextAction === "prepare" ? qsTr("Prepare the native code once before starting.") : ""
                     font.pixelSize: Theme.bodySize - 1
                 }

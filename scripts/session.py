@@ -2,6 +2,8 @@
 
     python scripts/session.py status                       what this checkout can prepare and start, as JSON
     python scripts/session.py setup [FILE...]              converts your firmware files and creates a console, whatever is still missing
+    python scripts/session.py create-console [MODEL]       creates another console: pch-1000 (default),
+                                                           pch-2000 or vte-1000 (PlayStation TV)
     python scripts/session.py identify PATH...             one JSON record per file; nothing is written or executed
     python scripts/session.py install GAME.pkg             decrypts and installs a package offline (D44) and puts it on the memory card (D46)
     python scripts/session.py prepare [TITLE|FILE.self]    links the Shell with one installed game, or one homebrew
@@ -81,8 +83,9 @@ def consoles():
     for path in sorted((psvn.LOCAL / 'consoles').glob('*')):
         if not all((path / part).exists() for part in CONSOLE_PARTS):
             continue
-        console = dict(id=path.name, path=path, card=False, titles=[], problem='')
+        console = dict(id=path.name, path=path, model='', card=False, titles=[], problem='')
         try:
+            console['model'] = psvn.console_model(path / 'model.txt')
             records = card_records(path)
             console['card'] = records is not None
             console['titles'] = sorted(match[1] for match in (re.fullmatch(r'APP/([A-Z0-9]{9})', key) for key in records or ()) if match)
@@ -188,16 +191,19 @@ def status(console=None):
 
 # --- first setup --------------------------------------------------------------------------------
 
+def preinstalled_data():
+    return any(path.is_dir() for base in (psvn.LOCAL, ROOT / 'firmware') for path in base.glob('pd0*/pd0'))
+
+
 def setup_steps(shell, found):
     """What a new installation needs, in order: `id`, `done`, `optional` and the official `url` of a file the user brings."""
     data = any((ROOT / 'firmware').glob('sa0-*/sa0'))
-    preinstalled = any(path.is_dir() for base in (psvn.LOCAL, ROOT / 'firmware') for path in base.glob('pd0*/pd0'))
     card = any(console['card'] and not console['problem'] for console in found['consoles'])
     steps = [dict(id='compiler', done=found['tools']['ready'], url=''),
              dict(id='converter', done=firmware_setup.tools_present(), url=''),
              dict(id='system', done=bool(found['firmware']), url=shell['sources']['system']),
              dict(id='data', done=data, url=shell['sources']['data']),
-             dict(id='preinstalled', done=preinstalled, url=shell['sources']['preinstalled']),
+             dict(id='preinstalled', done=preinstalled_data(), url=shell['sources']['preinstalled']),
              dict(id='console', done=card, url='')]
     return [dict(step, optional=step['id'] == 'preinstalled') for step in steps]
 
@@ -233,6 +239,15 @@ def setup(files):
         toolchain.prepare()
     for step in setup_steps(shell, status()):
         print(f'{"done    " if step["done"] else "optional" if step["optional"] else "missing "} {step["id"]}')
+
+
+def create_console(model):
+    """One more console (D53). Its partitions depend on the installed firmware files, as in the first setup."""
+    done = {step['id']: step['done'] for step in setup_steps(profile(), status())}
+    if not done['system'] or not done['data']:
+        raise SessionError('The firmware files are needed before a console can be created')
+    stage('Creating the console')
+    print(f'Created the console {firmware_setup.create_console(model, done["preinstalled"])}')
 
 
 # --- library ------------------------------------------------------------------------------------
@@ -400,6 +415,7 @@ def shell_arguments(command, title, console, renderer='auto', seconds=0):
                       '--clock-store', str(root / 'clock.txt'), '--registry-store', str(root / 'registry.txt'), '--memory-card', str(root / 'ux0')]
         for part in ('idstorage', 'emmc', 'snvs', 'tm0', 'media', 'ur0', 'vd0', 'ud0'):
             arguments += ['--' + part, str(root / part)]
+        arguments += ['--model', str(root / 'model.txt')]
         for part in ('sa0', 'vs0', 'pd0'):
             if part == 'pd0' and 'pidata' in (psvn.declared_absent(root / 'emmc') or ()):
                 continue  # a console created without this partition (D14) stays without it
@@ -493,7 +509,7 @@ def export_save(console, name, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=['status', 'setup', 'identify', 'install', 'prepare', 'play', 'saves', 'export-save'])
+    parser.add_argument('command', choices=['status', 'setup', 'create-console', 'identify', 'install', 'prepare', 'play', 'saves', 'export-save'])
     parser.add_argument('target', nargs='*')
     parser.add_argument('--console', help='console folder name under .local/consoles (default: the one whose memory card has the game)')
     parser.add_argument('--license', type=Path, help='install: license (work.bin) of the package (default: found beside it)')
@@ -510,11 +526,13 @@ def main():
     if args.command == 'setup':
         setup([Path(name) for name in args.target])
         return
-    if len(args.target) > 1 or (args.command in ('install', 'export-save')) != (len(args.target) == 1) and args.command not in ('prepare', 'play'):
+    if len(args.target) > 1 or (args.command in ('install', 'export-save')) != (len(args.target) == 1) and args.command not in ('prepare', 'play', 'create-console'):
         parser.error('unexpected number of targets')
     target = args.target[0] if args.target else ''
     if args.command == 'status':
         print(json.dumps(status(args.console), ensure_ascii=False))
+    elif args.command == 'create-console':
+        create_console(target or psvn.CONSOLE_MODELS[0])
     elif args.command == 'install':
         install(Path(target), args.license, args.console)
     elif args.command in ('prepare', 'play'):

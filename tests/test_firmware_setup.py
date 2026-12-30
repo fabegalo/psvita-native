@@ -204,8 +204,43 @@ class FirmwareSetupTests(unittest.TestCase):
         self.assertNotEqual((first / 'openpsid.bin').read_bytes(), (second / 'openpsid.bin').read_bytes())
         name = firmware_setup.create_console(preinstalled=True)
         self.assertEqual(psvn.declared_absent(psvn.LOCAL / 'consoles' / name / 'emmc'), {'userext'})
+        self.assertEqual(psvn.console_model(psvn.LOCAL / 'consoles' / name / 'model.txt'), 'pch-1000')
         found = session.select_console(None)
         self.assertEqual((found['card'], found['titles'], found['problem']), (True, [], ''))
+
+    def test_slim_console_has_an_internal_memory_card(self):
+        self.assertEqual(firmware_setup.create_console('pch-2000', preinstalled=True), 'pch-2000')
+        folder = psvn.LOCAL / 'consoles/pch-2000'
+        self.assertEqual(psvn.declared_absent(folder / 'emmc'), set())
+        self.assertEqual(psvn.console_model(folder / 'model.txt'), 'pch-2000')
+        self.assertEqual((session.select_console(None)['model'], session.select_console(None)['problem']), ('pch-2000', ''))
+        with self.assertRaisesRegex(psvn.ContentError, 'unknown console model'):
+            firmware_setup.create_console('pch-3000')
+
+    def test_playstation_tv_console(self):
+        self.assertEqual(firmware_setup.create_console('vte-1000', preinstalled=True), 'vte-1000')
+        self.assertEqual(psvn.declared_absent(psvn.LOCAL / 'consoles/vte-1000/emmc'), set())
+        self.assertEqual((session.select_console(None)['model'], session.select_console(None)['problem']), ('vte-1000', ''))
+
+    def test_model_file(self):
+        folder = psvn.LOCAL / 'consoles/old'
+        folder.mkdir(parents=True)
+        self.assertEqual(psvn.console_model(folder / 'model.txt'), 'pch-1000')  # created before the choice existed
+        for text in ('', 'psvn-console-model 1\npch-3000\n', 'psvn-console-model 2\npch-2000\n', 'psvn-console-model 1\npch-2000 x\n'):
+            (folder / 'model.txt').write_text(text)
+            with self.assertRaisesRegex(psvn.ContentError, 'console model'):
+                psvn.console_model(folder / 'model.txt')
+
+    def test_create_console_needs_the_firmware_files(self):
+        with patch.object(session, 'tools', return_value=dict(ready=False, problem='')), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(session.SessionError, 'firmware files'):
+                session.create_console('pch-2000')
+            self.assertEqual(session.consoles(), [])
+            steps = [dict(id=name, done=True) for name in ('system', 'data')] + [dict(id='preinstalled', done=False)]
+            with patch.object(session, 'setup_steps', return_value=steps):
+                session.create_console('pch-2000')
+        self.assertEqual([(item['id'], item['model']) for item in session.consoles()], [('pch-2000', 'pch-2000')])
+        self.assertEqual(psvn.declared_absent(psvn.LOCAL / 'consoles/pch-2000/emmc'), {'pidata'})
 
     def test_setup_reports_what_is_missing_and_keeps_what_is_done(self):
         steps = lambda: {step['id']: step['done'] for step in session.status()['setup']}

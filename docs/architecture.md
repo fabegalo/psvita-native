@@ -47,8 +47,8 @@ firmware restrictions need matching executable/behavioral evidence.
 | Family | Real differences that the profile must preserve | Evidence status here |
 | --- | --- | --- |
 | PCH-1000 OLED | 5-inch OLED 960×544; front/rear touch, sticks/buttons, cameras/motion; removable Vita memory card; do not expose Slim's internal user memory card | Limited shared model descriptor; panel/device execution is not certified. PCH-1100 cellular variants need distinct capability records |
-| PCH-2000 Slim | 5-inch LCD 960×544; front/rear touch, cameras/motion; nominal 1 GB internal memory card plus removable storage; micro USB | Not implemented |
-| VTE / PlayStation TV | HDMI 480p/720p/1080i output, external DualShock 3/4, USB/LAN, nominal 1 GB internal memory card and removable storage; no built-in handheld touch panels/display/cameras | Not implemented; controller touch substitutions must follow matching firmware behavior |
+| PCH-2000 Slim | 5-inch LCD 960×544; front/rear touch, cameras/motion; nominal 1 GB internal memory card plus removable storage; micro USB | Virtual console with an inserted memory card (D53); `ux0:` on the internal card is not implemented |
+| VTE / PlayStation TV | HDMI 480p/720p/1080i output, external DualShock 3/4, USB/LAN, nominal 1 GB internal memory card and removable storage; no built-in handheld touch panels/display/cameras | Virtual console without a television (D53). Not implemented: monitor modes, touch from a controller's pad, `ux0:` on the internal card, LAN |
 
 Sources: [Sony handheld specification, 2011](https://www.sony.com/ja/SonyInfo/IR/news/110914_01.pdf),
 [Sony PCH-2000 specification](https://sonyinteractive.com/en/press-releases/sony-computer-entertainment-to-introduce--new-slimmer-and-lighter-playstationvita-wi-fi-model--with-internal-memory-card/),
@@ -85,7 +85,9 @@ A block is one function made of such runs, which start wherever offline discover
 with its exact code, one instruction at a time. In a run, an access to a page without a pointer,
 an unusual floating-point value or a stop goes over to the exact code of its instruction, which
 goes back at the next run, so guest registers stay in host registers. `GuestWord` keeps guest memory and the CPU state apart for the compiler;
-only translated units are built with strict aliasing.
+only translated units are built with strict aliasing. It is the one type of guest memory: bytes and halfwords
+are read out of their word and written without a type, because with a type for each size the compiler
+moved a byte load ahead of the store of the word that holds it.
 The page tables belong to their address space and survive process switches.
 Translated blocks are 1 KiB of code. A block continues in the next one by a tail call
 while instructions are left, and returns to the dispatcher at the import stubs of its own
@@ -385,7 +387,7 @@ The firmware defaults contain no `[REG-BR2` section. On a non-Dolce unit RegMgr
 applies `[BASE`, `[REG-BAS` and the region section, in file order, and the region
 section overrides BAS. On Dolce units (`ksceSblAimgrIsDolce`) it uses the `_D`
 sections. `registry_defaults.invariant_keys` can select the overlay for a
-retail product code. On 2026-12-09 the maintainer chose retail product code 0x104
+retail product code, and `dolce_settings` the five `_D` integers of a PS TV (D53). On 2026-12-09 the maintainer chose retail product code 0x104
 (UC2) for the PCH-1000 profile. `psvn.py run --product-code` defaults to it. The
 store header records the code, and the store holds the 307 REG-BAS + REG-UC2
 integer defaults. A store created for another code stops.
@@ -1055,7 +1057,8 @@ against the selected firmware inventory. Original Paf and Shell code must
 request and process the assets. SCE and ELF images are listed for getstat. SceShell
 reads the plain header of each system application's SELF when it rebuilds app.db
 (0x8103301c), so a SELF serves its header and stops at the first byte after it.
-Opening an ELF stops. Installed directories answer getstat too: the database
+Opening an ELF stops. SCE files of another category than SELF are signed data and are served whole (D53).
+Installed directories answer getstat too: the database
 recovery finds each application by its directory. The extraction keeps no
 directory allocation, so their size is 0. Opening one as a file or listing it
 stops. Writes and executable loading through this mount remain unsupported.
@@ -2087,7 +2090,7 @@ opens `tm0:utoken/utoken.dat` (0x8100b5d8):
 - Any open error becomes 0x80010002.
 - The caller (0x8100b6da -> 0x8100b70c) then frees its buffer and returns 0, so
   start continues with every UT flag still zero.
-- tm0 is exFAT on SdStor `vtrm` (IoFileMgr's mount table). A console whose D14
+- tm0 is FAT16 on SdStor `vtrm` (IoFileMgr's mount table and safemode 0x812cca60). A console whose D14
   map declares `vtrm` absent has no tm0, so the open fails with 0x80010013. A
   mounted tm0 without the file fails with 0x80010002. Both leave the flag clear.
 
@@ -2444,6 +2447,52 @@ installer, administrator rights or change to the system.
 - C libraries differ in details the guest can see: that of Zig on Windows drops the raised
   floating-point flags when the rounding changes, so x64 code changes MXCSR itself.
 - There is no pinned SDL2 for Windows ARM64 yet, so games are refused there.
+
+### D53 — Console models (requested 2026-12-29)
+
+A console's `model.txt` names its hardware model, `pch-1000`, `pch-2000` or `vte-1000` (PlayStation TV); without the
+file it is a PCH-1000. `session.py create-console MODEL` and the launcher's Console page create one. The model is fixed
+when the console is created, and prepared code does not depend on it.
+
+- KBL 3.74 (0x4002145e) maps hardware board byte 0x80 to `model_info` 0x10200 and 0x82 to 0x10220. Both share
+  the PCH-1000's capability mask 0x604. The `pch-2000` profile is the 0x80 board, which keeps the motion sensor
+  path of the PCH-1000 (SceMotion 0x81003ca4); no source here ties a board byte to a retail model number.
+- Hardware flags 0 and 3 load `lcd.skprx` instead of `oled.skprx` (psp2bootconfig 0x8100009a). Flag 3 also swaps
+  the display heads, so the profile sets flag 0 alone (inferred). Guest programs see capability 8, not 7.
+- Touch, AVConfig, Bluetooth, controller ports, power modes and HDMI take the same branches on both models.
+  VshBridge 0x810008ba leaves mode 0 of the PS button LED as given from board 0x80 on.
+- The internal memory card (hardware-info bit 4) is the eMMC partition `userext`, which only a PCH-1000 declares
+  absent (D14). SceShell opens it and the inserted card without reading them, and keeps `ux0:` on the card
+  whenever one is inserted (0x811c8e92). A new console has a virtual card (D45), so that is its settled state.
+  Without a card, `ux0:` would be the internal one: that stops, as does reading the raw partition.
+- The internal card is formatted and empty. DbRecovery mounts it as `imc0:` (mount point 0xd00, 0x8100ccb6) at each
+  start to read its `id.dat`, and unmounts it. Copying content to or from it is not implemented.
+- The virtual ConsoleId and region are those of D51 for every model. LCD color is not simulated.
+
+The `vte-1000` profile is board byte 0x70 (`model_info` 0x20100, capability mask 0x1232), the first of the boards that
+Sysmem 0x8101f2bc calls a genuine Dolce. Again no source here ties the byte to a retail number. What it changes:
+
+- `psp2config_dolce` loads the dummy touch, motion and camera drivers and adds ds3, usbaudio and umass. The dummies give
+  the fixed answers of an untouched panel and a still, uncalibrated sensor, so the host's mouse does nothing.
+- The host's controls are a wired, charged DualShock 4 on port 1 (declared). SceDs3 0x81002ca0 reports no built-in
+  controls; ports 0 and 1 read the same buttons and ports 2 to 4 are empty. L2, R2, L3, R3 and the touch pad are not
+  passed on.
+- Display 0x810019e2 makes head 1, HDMI, the default one, and the host window shows that head. Programs other than games
+  may use frame buffers up to 1920×1088 (0x8100417c).
+- No television is described, because its EDID would be invented: AVConfig 0x81004954 then has no monitor information,
+  resolutions are accepted without effect, and there are no CEC events. The picture therefore stays 960×544. The HDMI
+  head reports itself off (0xc0290009), and the picture scale is only kept.
+- The Shell turns a controller into a finger and hands it to touch_dummy (`_vshTouchSetTouchEmulationData`, 0x81002b2c),
+  which serves it as a contact. One finger on the front panel is implemented; more, or the rear panel, stop.
+- Only this Shell copies `vs0:data/internal/launch/list_launch_teleport.dat`, a signed package of type 27, and opens it
+  with SceSblUpdateMgr. The launcher decrypts it with the setup tools, and the runtime, which holds no keys, returns that
+  text for exactly this file. Any other package stops.
+- `tm0:teleport` holds a newer list the Shell saved, and `force.dat` makes it drop that copy. At start the Shell only
+  looks for `force.dat` (0x810a7178). tm0 is mounted like vd0 (D37) and formatted with the same 4 KiB clusters. `tm0/volume` holds a virtual 32 MiB volume beside the D40 declarations. Its other directories hold tokens,
+  activation and pairing data that the volume does not have, so any path outside `tm0:teleport` stops.
+- RegMgr 0x810021f0 applies `[REG-BAS_D`, and the registry runs in mode 4. AVConfig 0x81001708 takes the dimming time from
+  the registry. Power 0x81005af6 adds the mode 0x10880.
+- It has the internal memory card of the PCH-2000, with the same limits.
 
 ### Named kernel objects
 

@@ -773,6 +773,15 @@ bool Launcher::setupPaths(const QStringList& files) {
     run_job(kConsole, QStringLiteral("PS Vita"), QStringLiteral("setup"), QStringList{QStringLiteral("setup")} + files);
     return true;
 }
+bool Launcher::createConsole(const QString& model) {
+    if (jobRunning() || !python_.ready()) {
+        emit notify(QStringLiteral("warning"), QStringLiteral("Cannot start"),
+                    jobRunning() ? QStringLiteral("Another job is running") : problem(), {});
+        return false;
+    }
+    run_job(kConsole, QStringLiteral("PS Vita"), QStringLiteral("setup"), {QStringLiteral("create-console"), model});
+    return true;
+}
 bool Launcher::prepare(const QString& id) { return start_job(id, QStringLiteral("prepare")); }
 bool Launcher::play(const QString& id) { return start_job(id, QStringLiteral("play")); }
 

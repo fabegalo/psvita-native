@@ -52,8 +52,19 @@ Unblended constant-color triangles now fill exact scanline spans. Against b3d882
 | God of War Collection PCSF00438 | PKG and its public PARAM.SFO agree on content ID EP9000-PCSF00438_00-GOWCEU060100SHIP | Version 01.00, category gd, system version word 0x03010000 | Installed from the PKG and its license file (D44): 858 files, every PFS page and sector HMAC verified. `eboot.bin`, `gow1.self` and `gow2.self` prepare with their libraries, the firmware closure and the original Shell (D46). From its LiveArea the collection's menu starts either game, and both reach their first fight: scripted touches and buttons attack, the hits are counted, and the pictures were checked by eye. With the GPU renderer (D49) on an 8-core host with a discrete GPU, both fights held an average of 29.9 frames per second in 23 (GoW1) and 28 seconds of scripted play, with 20 to 22 ms of work per 33 ms frame on the busiest thread and no declined draw. The same GoW2 fight fell to 23 while other programs kept 10 of the 16 hardware threads busy. The sound was produced but not compared or heard. Videos, saves, the rest of both games, other GPUs and Linux or macOS sessions were not checked |
 | Bullet Girls 2 PCSG00568 | PKG and its public PARAM.SFO agree on content ID JP0367-PCSG00568_00-BULLETGIRLS20000 | Version 01.00, category gd, Japan | Installed from the PKG and its license file (D44) and prepared with the original Shell (D46). From its LiveArea it shows the original dialog that asks for a network account, which Cancel closes. It then reaches its title, menu, story dialogues, team selection and first tutorial mission, where scripted buttons walk, aim, shoot and pause, and the shadow map is drawn. Its automatic save is read back in a new session. The PS button returns to the LiveArea and Continue resumes the game, in its menu and in the mission. With the GPU renderer (D49) on an 8-core host with a discrete GPU, 76 seconds of scripted play in that mission held 59.5 frames per second. No draw was declined in an earlier session of the same mission. Pictures were checked by eye. The sound was produced but not compared or heard. The mission was not finished; later missions, trophies, add-on content and network play were not checked |
 
-PCH-1000 is the initial semantic target. PCH-2000, PS TV and physical reset have not
-been validated. Homebrews use direct module entry and HLE without firmware boot.
+PCH-1000 is the initial semantic target. On 2026-12-29 the virtual PCH-2000 (D53) ran the original
+Shell on Windows x64: a new console reached the initial setup, and an already configured one its
+LiveArea. LEGO The Hobbit (PCSB00503) then started from that LiveArea with scripted input, saved on the
+card and entered its first level in a 220-second session without a declined draw.
+The virtual PS TV (D53) ran the Shell the same day: a configured console, with controller buttons only, showed both
+home pages, opened application pages, and started Settings, entered one of its options and went back. A new one went
+through the first setup screens up to the one after the date and time. LEGO The Hobbit then started from the LiveArea of
+the configured console with controller buttons only, saved on the card and entered its first level, where the directional
+buttons moved the character, in a 228-second session. The GPU renderer declined 1102 of 309969 draws, which the software
+renderer drew. Setup was not completed, and there is no television: the picture stays 960×544. Labels that used to be missing there, such as Browser, are drawn since
+translated code keeps the order of memory accesses of different sizes; the PCH-1000 lacked that label too and its home
+screen was not looked at again. Physical reset has not been validated.
+Homebrews use direct module entry and HLE without firmware boot.
 
 Hosts on 2026-12-24, with the self-installed tools (D52). Release packages exist only for Windows x64.
 

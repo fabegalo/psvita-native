@@ -263,6 +263,7 @@ def main():
     parser.add_argument('--console-id',type=Path,help='optional 16-byte ConsoleId file under .local, kept private')
     parser.add_argument('--idstorage',type=Path,default=LOCAL/'consoles/pch-1000/idstorage',help='read-only console IdStorage (D12): leaves.txt plus imported 512-byte leaves')
     parser.add_argument('--emmc',type=Path,default=LOCAL/'consoles/pch-1000/emmc',help='read-only console internal partition map (D14): partitions.txt with partitions declared absent')
+    parser.add_argument('--model',type=Path,default=LOCAL/'consoles/pch-1000/model.txt',help='hardware model of the console (D53); a console without the file is a PCH-1000')
     parser.add_argument('--snvs',type=Path,default=LOCAL/'consoles/pch-1000/snvs',help='authentic Syscon NVS data imported from the console (D41); its absence selects the firmware PUP version')
     parser.add_argument('--tm0',type=Path,default=LOCAL/'consoles/pch-1000/tm0',help='console tm0 contents (D40): files.txt with files declared absent')
     parser.add_argument('--media',type=Path,default=LOCAL/'consoles/pch-1000/media',help='console removable-media slots: slots.txt with slots declared empty (D13) or `mcd virtual` (D45)')
@@ -1563,7 +1564,7 @@ def module_lifecycles(modules,parameter):
     return mask,systems
 
 
-def registry_manifest(path,product_code=None):
+def registry_manifest(path,product_code=None,dolce=False):
     if path is None:return None
     if not path.is_file() or path.stat().st_size>2*1024*1024:raise ContentError('registry manifest outside budget')
     raw=path.read_bytes()
@@ -1586,6 +1587,7 @@ def registry_manifest(path,product_code=None):
         paths=tuple(registry_defaults.parameter_paths(elf,info,**tables))
         checked,unresolved=registry_defaults.integer_defaults(paths,settings)
         if values!=checked or record['unresolved']!=unresolved:raise ContentError('registry manifest does not match original firmware defaults')
+        if dolce:settings=registry_defaults.dolce_settings(settings)
         keys=registry_defaults.invariant_keys(settings,product_code)
         resolved,_=registry_defaults.integer_defaults(paths,settings,product_code)
         string_paths=registry_defaults.string_keys(settings,product_code,include_generated=True)
@@ -1740,6 +1742,9 @@ def console_idstorage(directory,output):
 EMMC_PARTITIONS={'idstor','sloader','os','vsh','vshdata','vtrm','user','userext','gamero','gamerw','updater','sysdata','mediaid','pidata'}
 
 
+CONSOLE_MODELS=('pch-1000','pch-2000','vte-1000')
+
+
 def declared_absent(directory):
     """D14 partition names declared absent, or None when the console has no partition map."""
     directory=directory.resolve()
@@ -1768,7 +1773,7 @@ def console_emmc(directory,output):
 
 
 def console_tm0(directory,emmc,output):
-    """D40: files the maintainer declares absent from the console's tm0 (exFAT on SdStor `vtrm`). Nothing is imported."""
+    """D40: files the maintainer declares absent from the console's tm0 (FAT16 on SdStor `vtrm`). Nothing is imported."""
     directory=directory.resolve()
     if not directory.is_relative_to(LOCAL.resolve()):raise ContentError('console tm0 declarations must remain in ignored local storage')
     manifest=directory/'files.txt'
@@ -1850,6 +1855,13 @@ def console_ud0(directory,emmc):
     return fat16_partition(local_partition(directory,'ud0'),'ud0',vd0_volume.UD0_OFFSET,vd0_volume.UD0_SECTORS,vd0_volume.UD0_CLUSTER)
 
 
+def console_tm0_volume(directory,emmc):
+    """D53: the console's writable tm0 partition (FAT16 on SdStor `vtrm`), kept in `volume` beside the D40 declarations."""
+    import vd0_volume
+    if 'vtrm' in (declared_absent(emmc) or ()):return ''
+    return fat16_partition(local_partition(directory,'tm0')/'volume','tm0',vd0_volume.TM0_OFFSET,vd0_volume.TM0_SECTORS,vd0_volume.CLUSTER)
+
+
 def local_partition(directory,name):
     directory=directory.resolve()
     if not directory.is_relative_to(LOCAL.resolve()):raise ContentError(f'{name} must remain in ignored local storage')
@@ -1893,6 +1905,19 @@ def console_vs0(directory,inventory):
             raise ContentError('vs0 resource identity or size mismatch')
     if expected or not total:raise ContentError('incomplete vs0 resource installation')
     return str(root)
+
+
+def console_launch_list(inventory,model,output):
+    """The text of the signed launch list that only the Shell of a PS TV opens (D53)."""
+    if not inventory or console_model(model)!='vte-1000':return ''
+    import firmware_setup
+    record=json.loads(inventory.read_bytes())
+    entry=next((f for f in record['files'] if f['path']=='vs0/data/internal/launch/list_launch_teleport.dat'),None)
+    if not entry:return ''
+    data=(Path(record['source'])/entry['path']).read_bytes()
+    if hashlib.sha256(data).hexdigest()!=entry['sha256']:raise ContentError('launch list does not belong to the selected firmware')
+    output.write_bytes(firmware_setup.decrypt_package(data))
+    return str(output)
 
 
 def console_error_table(inventory):
@@ -1955,6 +1980,17 @@ def console_media(directory,output):
     empty=[name for name,state in slots.items() if state=='empty']
     output.write_bytes(('psvn-media 1\n'+''.join(f'{name} empty\n' for name in sorted(empty))).encode('ascii'))
     return str(output)
+
+
+def console_model(path):
+    """D53: the console's hardware model. Consoles created before the choice existed have no file and are PCH-1000s."""
+    path=path.resolve()
+    if not path.is_relative_to(LOCAL.resolve()):raise ContentError('console model must remain in ignored local storage')
+    if not path.is_file():return CONSOLE_MODELS[0]
+    fields=path.read_bytes()[:64].decode('ascii','replace').split()
+    if len(fields)!=3 or fields[:2]!=['psvn-console-model','1'] or fields[2] not in CONSOLE_MODELS:
+        raise ContentError('unsupported console model file')
+    return fields[2]
 
 
 def console_clock(path,pinned=None):
@@ -2339,7 +2375,7 @@ def prepare(args,elf,info):
     original=firmware_module(info)
     modules,bindings=bundle(elf,info,supplied,args.application_modules,firmware_layout(original[2]) if original else None)
     parameters,inhibit,systems=image_lifecycle(modules)
-    registry=registry_manifest(args.registry_defaults,args.product_code)
+    registry=registry_manifest(args.registry_defaults,args.product_code,console_model(args.model)=='vte-1000')
     elf,info=modules[0]
     process=args.application_process or (firmware_process(args.firmware_inventory,info) if args.firmware_inventory else (dict(auth_id=info['auth_id'],self_sha256=info['sha256']) if 'auth_id' in info else None))
     linked=[]
@@ -2422,6 +2458,9 @@ def prepare(args,elf,info):
         command.append(console_card(args.memory_card,args.media,args.memory_card_sectors))
         command.append(args.renderer)
         command.append(console_error_table(args.firmware_inventory))
+        command.append(console_model(args.model))
+        command.append(console_launch_list(args.firmware_inventory,args.model,folder/'launch-list.txt'))
+        command.append(console_tm0_volume(args.tm0,args.emmc))
         # Outside Windows a stop reaches the whole process group. The session closes itself; this waits to keep its state.
         previous=signal.signal(signal.SIGTERM,lambda *_:None)
         try:subprocess.run(command,cwd=folder,check=True)

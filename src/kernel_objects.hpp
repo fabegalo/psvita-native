@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <filesystem>
 #include <cstdint>
 #include <array>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "avc_decoder.hpp"
 #include "storage.hpp"
@@ -201,9 +203,29 @@ struct KernelObjects {
     struct ReplayedTouch {uint64_t at;std::optional<std::pair<int,int>> point;};
     std::vector<ReplayedTouch> touch_replay;std::size_t touch_replayed=0;
     uint64_t touch_frame=0;
-    // D6's initial virtual console: model_info 0x10100, original OLED panel, no alternate panel/connector flags.
+    // D53 console models. KBL 3.74 (0x4002145e) turns the board byte of the hardware word into model_info: 0x80 gives
+    // 0x10200, and boards it does not list, such as those of the PCH-1000, 0x10100. Both get the capability mask 0x604.
+    // Panel flags 0 and 3 make psp2bootconfig (0x8100009a) load lcd.skprx instead of oled.skprx; flag 3 also swaps the
+    // display heads (Display 0x81001ea6), so an LCD on the usual head has flag 0 alone (inferred).
+    // PlayStation TV: board 0x70 (or 0x51) gives 0x20100 with the capability mask 0x1232 and no panel bit (0x400214d4).
+    // Sysmem 0x8101f2bc calls the same boards Dolce. No firmware source ties the board to a retail name (inferred).
+    struct ConsoleModel {std::string_view name;uint32_t model_info;uint8_t panel_hardware_flags;bool internal_memory_card;};
+    static constexpr std::array<ConsoleModel,3> console_models{{{"pch-1000",0x10100,0,false},{"pch-2000",0x10200,1,true},{"vte-1000",0x20100,0,true}}};
     uint8_t panel_hardware_flags=0;
     uint32_t model_info=0x10100;
+    // The consoles whose model-dependent firmware branches are audited: the Wi-Fi handhelds and the PS TV.
+    bool audited_model() const {return std::ranges::any_of(console_models,[&](const auto& model){return model.model_info==model_info;});}
+    bool genuine_dolce() const {return (model_info>>16)==2;}
+    bool audited_handheld() const {return audited_model()&&!genuine_dolce();}
+    // Sysmem 3.74 0x8101f378: DIP 152 makes a handheld answer as a PS TV.
+    bool dolce_override() const {return dip_switches[152/32]&(1u<<(152%32));}
+    bool dolce() const {return genuine_dolce()||dolce_override();}
+    // Display 3.74 0x810019e2: with HDMI set up, a PS TV makes head 1 the default one. The host window shows that head.
+    std::optional<uint64_t> cec_cleared; // when a PS TV last cleared its CEC event counters
+    unsigned primary_head() const {return genuine_dolce()?1:0;}
+    bool swapped_heads() const {return panel_hardware_flags&8;}
+    // The board byte is 0x80 or more, the test of ScePower, VshBridge and SceMotion for a PCH-2000 or later.
+    bool slim_board() const {return model_info==0x10200;}
     // KBL parameter DIP switches (offset 0x60, 256 bits). Retail profile: all clear.
     std::array<uint32_t,8> dip_switches{};
     // KBL parameter QA flags (offset 0x20, 16 bytes), cached by SblSsMgr 3.74 0x81000648. Retail profile: all clear.
@@ -226,7 +248,7 @@ struct KernelObjects {
     std::optional<uint32_t> error_history_format;
     // SceError 3.74 0x81002040: ten records, newest first here. shortcut: vd0:history/data.bin is neither read nor written.
     std::deque<std::array<uint8_t,432>> error_history;uint8_t error_history_id=1;
-    // Syscon hardware-info bits 1, 7 and 4. D6 starts with a retail Wi-Fi PCH-1000, which has no internal memory card.
+    // Syscon hardware-info bits 1, 7 and 4. Only the PCH-1000 has no internal memory card.
     bool wwan_present=false;
     bool idu_mode=false;
     bool internal_memory_card=false;
@@ -525,6 +547,12 @@ struct KernelObjects {
     std::map<std::string,SystemFile> sa0,vs0,pd0_data,app0;
     // SceIoStat of each installed asset directory, by mount and asset key ("vs0:app/npxs10000").
     std::map<std::string,std::array<uint8_t,0x58>> asset_directories;
+    // UpdateMgr 3.74: buffers of sceSblUsAllocateBuffer by address, and its last extraction. `launch_list` is the text of
+    // the one signed package that is opened here, which the launcher decrypts (D53).
+    std::map<uint32_t,int> update_buffers;
+    struct Extraction {uint32_t handle,buffer;};
+    std::optional<Extraction> extraction;
+    std::vector<uint8_t> launch_list;
     // D43: names of the pd0 installation outside data/; directories end in '/'. Never served.
     std::set<std::string> pd0_entries;
     uint64_t sa0_bytes_read=0,vs0_bytes_read=0,pd0_bytes_read=0,app0_bytes_read=0;
@@ -535,6 +563,8 @@ struct KernelObjects {
     std::string renderer="software";std::shared_ptr<GpuRenderer> gpu;GpuPeek* gpu_peek=nullptr; // D49: empty while the software renderer draws
     std::map<uint32_t,size_t> gxp_programs; // guest GXP address: its last index in Gxm::shaders
     std::map<int,ReadHandle> asset_handles;
+    bool internal_card_mounted=false; // D53: imc0:
+    std::map<int,uint32_t> raw_partitions; // descriptors of raw SdStor partitions, by owner; only opened and closed
     // Sysmem publishes a name separately from the debug label of a private allocation.
     struct NamedBlock {int source;uint32_t owner,access;std::array<uint32_t,8> required_capabilities;};
     std::map<std::string,NamedBlock> named_blocks;
@@ -559,11 +589,13 @@ struct KernelObjects {
     std::optional<WritableMount> vd0;
     // D37 writable updater partition (ud0:, FAT16 on sdstor0:int-lp-ign-updater).
     std::optional<WritableMount> ud0;
+    // D53 writable vtrm partition (tm0:, FAT16 on sdstor0:int-lp-ign-vtrm). Only tm0:teleport is served.
+    std::optional<WritableMount> tm0;
     // D45 virtual memory card (ux0:, exFAT on sdstor0:xmc-lp-ign-userext), shared by every process of this console.
     std::optional<WritableMount> ux0;
     std::array<uint8_t,0x700> download_queue{}; // AppMgr 0x81083e24: the background download status the Shell publishes
     std::array<uint8_t,8> memory_card_id{}; // AppMgr 0x81083e68: the card's media ID, all zero until this boot read or wrote it
-    std::optional<WritableMount>& writable(const std::string& device){return device=="ur0"?ur0:device=="vd0"?vd0:device=="ux0"?ux0:ud0;}
+    std::optional<WritableMount>& writable(const std::string& device){return device=="ur0"?ur0:device=="vd0"?vd0:device=="ux0"?ux0:device=="tm0"?tm0:ud0;}
     // Permission a kernel service set for its own file operations (ksceKernelSetPermission) and, for a path inside a PFS
     // save data drive (mode 5), how many leading components are the drive's source. Both last one service call.
     // `sealed` marks a path inside an application's package drive (mode 2), which holds no writable node.
@@ -760,6 +792,7 @@ struct KernelObjects {
 // 0x81045340 drops the contacts of a panel whose newest timestamp advanced by 200 ms or more between two reads. Brings the
 // rings up to the vblank before now; a process also receives the empty frames that precede its start.
 void sample_touch_panels(KernelObjects&,uint64_t now);
+void select_console_model(KernelObjects&,std::string_view name);
 // SceAvcodec audio decoder calls (src/audiodec.cpp); false for a call that is not implemented.
 void resume_light_wait(Machine&,Thread&); // before a thread that a light condition woke runs
 bool audiodec_service(Machine&,uint32_t nid,uint32_t pid,const uint32_t* arguments,uint32_t& result);

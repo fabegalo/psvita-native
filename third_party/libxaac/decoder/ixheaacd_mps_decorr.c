@@ -560,8 +560,8 @@ static VOID ixheaacd_decorr_filt_apply(
         temp_1 = ixheaacd_mps_mult32_shr_14(temp5, numerator_real[0]);
         temp_2 = ixheaacd_mps_mult32_shr_14(temp6, numerator_real[0]);
 
-        *output_real = temp_1 + state_real[0];
-        *output_imag = temp_2 + state_imag[0];
+        *output_real = ixheaac_add32_sat(temp_1, state_real[0]);
+        *output_imag = ixheaac_add32_sat(temp_2, state_imag[0]);
 
         temp7 = *output_real;
         temp8 = *output_imag;
@@ -575,10 +575,10 @@ static VOID ixheaacd_decorr_filt_apply(
           temp4 = ixheaacd_mps_mult32x16_shr_16(temp8, denominator_real[j]);
           temp_1 -= temp_2;
 
-          state_real[j - 1] = state_real[j] + (temp_1 << 2);
+          state_real[j - 1] = ixheaac_add32_sat(state_real[j], (temp_1 << 2));
           temp3 -= temp4;
 
-          state_imag[j - 1] = state_imag[j] + (temp3 << 2);
+          state_imag[j - 1] = ixheaac_add32_sat(state_imag[j], (temp3 << 2));
         }
       }
     }
@@ -623,7 +623,8 @@ static VOID ixheaacd_ducker_apply_71(
   WORD16 one_by_5 = ONE_BY_FIVE_Q16;
 
   duck_gain = scratch;
-  q_duck_gain = (WORD16 *)scratch + PARAMETER_BANDSX2;
+  q_duck_gain = (WORD16 *)scratch + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                        PARAMETER_BANDSX2, sizeof(*q_duck_gain), BYTE_ALIGN_8);
 
   p_input_real = input_real;
   p_input_imag = input_imag;
@@ -642,10 +643,10 @@ static VOID ixheaacd_ducker_apply_71(
       v4 = p_output_imag[qs];
 
       pb = hybrid_2_param_28[qs];
-      direct_nrg[pb] +=
-          (WORD64)((WORD64)v1 * (WORD64)v1) + (WORD64)((WORD64)v2 * (WORD64)v2);
-      reverb_nrg[pb] +=
-          (WORD64)((WORD64)v3 * (WORD64)v3) + (WORD64)((WORD64)v4 * (WORD64)v4);
+      direct_nrg[pb] = ixheaac_add64_sat(direct_nrg[pb], ixheaac_mult32x32in64(v1, v1));
+      direct_nrg[pb] = ixheaac_add64_sat(direct_nrg[pb], ixheaac_mult32x32in64(v2, v2));
+      reverb_nrg[pb] = ixheaac_add64_sat(reverb_nrg[pb], ixheaac_mult32x32in64(v3, v3));
+      reverb_nrg[pb] = ixheaac_add64_sat(reverb_nrg[pb], ixheaac_mult32x32in64(v4, v4));
     }
 
     for (; qs < num_bands_2; qs++) {
@@ -654,10 +655,10 @@ static VOID ixheaacd_ducker_apply_71(
       v3 = p_output_real[qs];
       v4 = p_output_imag[qs];
 
-      direct_nrg[27] +=
-          (WORD64)((WORD64)v1 * (WORD64)v1) + (WORD64)((WORD64)v2 * (WORD64)v2);
-      reverb_nrg[27] +=
-          (WORD64)((WORD64)v3 * (WORD64)v3) + (WORD64)((WORD64)v4 * (WORD64)v4);
+      direct_nrg[27] = ixheaac_add64_sat(direct_nrg[27], ixheaac_mult32x32in64(v1, v1));
+      direct_nrg[27] = ixheaac_add64_sat(direct_nrg[27], ixheaac_mult32x32in64(v2, v2));
+      reverb_nrg[27] = ixheaac_add64_sat(reverb_nrg[27], ixheaac_mult32x32in64(v3, v3));
+      reverb_nrg[27] = ixheaac_add64_sat(reverb_nrg[27], ixheaac_mult32x32in64(v4, v4));
     }
 
     for (pb = 0; pb < parameter_bands; pb++) {
@@ -792,7 +793,8 @@ static VOID ixheaacd_ducker_apply(
   WORD16 one_by_5 = ONE_BY_FIVE_Q16;
 
   duck_gain = scratch;
-  q_duck_gain = (WORD16 *)scratch + PARAMETER_BANDSX2;
+  q_duck_gain = (WORD16 *)scratch + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                        PARAMETER_BANDSX2, sizeof(*q_duck_gain), BYTE_ALIGN_8);
 
   p_input_real = input_real;
   p_input_imag = input_imag;
@@ -811,10 +813,10 @@ static VOID ixheaacd_ducker_apply(
       v4 = p_output_imag[qs];
 
       pb = hybrid_2_param_28[qs];
-      direct_nrg[pb] +=
-          (WORD64)((WORD64)v1 * (WORD64)v1) + (WORD64)((WORD64)v2 * (WORD64)v2);
-      reverb_nrg[pb] +=
-          (WORD64)((WORD64)v3 * (WORD64)v3) + (WORD64)((WORD64)v4 * (WORD64)v4);
+      direct_nrg[pb] = ixheaac_add64_sat(direct_nrg[pb], ixheaac_mult32x32in64(v1, v1));
+      direct_nrg[pb] = ixheaac_add64_sat(direct_nrg[pb], ixheaac_mult32x32in64(v2, v2));
+      reverb_nrg[pb] = ixheaac_add64_sat(reverb_nrg[pb], ixheaac_mult32x32in64(v3, v3));
+      reverb_nrg[pb] = ixheaac_add64_sat(reverb_nrg[pb], ixheaac_mult32x32in64(v4, v4));
     }
 
     for (pb = 0; pb < parameter_bands; pb++) {
@@ -1012,7 +1014,8 @@ VOID ixheaacd_decorr_apply(ia_heaac_mps_state_struct *pstr_mps_state, WORD32 len
   WORD32 length1;
   VOID *free_scratch;
 
-  free_scratch = (WORD32 *)pstr_mps_state->mps_scratch_mem_v + MAX_TIMESLOTSX2;
+  free_scratch = (WORD32 *)pstr_mps_state->mps_scratch_mem_v +
+                 IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_TIMESLOTSX2, sizeof(WORD32), BYTE_ALIGN_8);
 
   if (decorr_ptr != NULL) {
     p_input_real = input_real;

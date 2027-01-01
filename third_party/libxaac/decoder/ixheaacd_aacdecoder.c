@@ -144,6 +144,7 @@ WORD32 ixheaacd_aacdec_decodeframe(
 
   aac_dec_handle = p_state_enhaacplus_dec->pstr_aac_dec_info[*ch_idx];
   it_bit_buff = p_state_enhaacplus_dec->ptr_bit_stream;
+  p_obj_exhaacplus_dec->aac_config.str_prog_config.alignment_bits = it_bit_buff->bit_pos;
 
   ptr_adts_crc_info = it_bit_buff->pstr_adts_crc_info;
 
@@ -277,13 +278,15 @@ WORD32 ixheaacd_aacdec_decodeframe(
     }
     if ((object_type == AOT_ER_AAC_LD) || (object_type == AOT_AAC_LTP)) {
       if (aac_dec_handle->samples_per_frame <= 512) {
+        aac_dec_handle->pstr_aac_dec_ch_info[ch]->str_ics_info.ltp2.lag =
+            aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag_1;
         aac_dec_handle->pstr_aac_dec_ch_info[ch]->str_ics_info.ltp.lag =
-            aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag;
+            aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag_2;
       }
       aac_dec_handle->pstr_aac_dec_ch_info[ch]->ltp_buf =
           aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_buf;
       aac_dec_handle->pstr_aac_dec_ch_info[ch]->ltp_lag =
-          aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag;
+          aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag_1;
     }
 
     aac_dec_handle->pstr_aac_dec_ch_info[ch]->scratch_buf_ptr = work_buffer_2;
@@ -897,7 +900,9 @@ WORD32 ixheaacd_aacdec_decodeframe(
 
   if (object_type == AOT_ER_AAC_LD) {
     for (ch = 0; ch < channel; ch++) {
-      aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag =
+      aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag_1 =
+          aac_dec_handle->pstr_aac_dec_ch_info[ch]->str_ics_info.ltp2.lag;
+      aac_dec_handle->ptr_aac_dec_static_channel_info[ch]->ltp_lag_2 =
           aac_dec_handle->pstr_aac_dec_ch_info[ch]->str_ics_info.ltp.lag;
     }
   }
@@ -1120,8 +1125,10 @@ WORD32 ixheaacd_extension_payload(ia_bit_buf_struct *it_bit_buff, WORD32 *cnt,
       ixheaacd_read_bits_buf(it_bit_buff, 2);/*anc_type*/
       ixheaacd_read_bits_buf(it_bit_buff, 2);/*anc_start_stop*/
 
-      err = ixheaacd_ld_mps_frame_parsing(self, it_bit_buff);
-      if (err) return err;
+      if (self->ldmps_config.ldmps_present_flag == 1) {
+        err = ixheaacd_ld_mps_frame_parsing(self, it_bit_buff);
+        if (err) return err;
+      }
 
       *cnt = it_bit_buff->cnt_bits;
       break;

@@ -17,18 +17,18 @@ unchanged and hash-checked, behind the own adapter `src/at9_decoder.c`.
 The third is the C++ H.264 decoder of OpenH264 2.7.0 at
 `1bca62311e447fd9c39fc93de2c4b96cd5ce971c`, copyright 2013 Cisco Systems, under its
 [BSD-2-Clause notice](third_party/openh264/LICENSE). The fourth is the C AAC decoder of
-libxaac 0.1.9 at `10a262f43c6e7113e1f67a2a034c4ff2e1d3f01a`, from Ittiam Systems and
+libxaac 0.1.14 at `2fbadd57bca46693b7a077bcf1513131106d960c`, from Ittiam Systems and
 the Android Open Source Project, under the [Apache License 2.0](third_party/libxaac/LICENSE)
 with its [notice file](third_party/libxaac/NOTICE). Both are linked into the runtime (D48)
 behind the own adapters `src/avc_decoder.cpp` and `src/aac_decoder.c`. Encoders, assembly,
-tests and build files are left out, and neither needs another library. Two files of each
-are modified; the patches are [OpenH264's](third_party/openh264/psvita-native.patch) and
+tests and build files are left out, and neither needs another library. Two OpenH264 files
+and one libxaac file are modified. The patches are [OpenH264's](third_party/openh264/psvita-native.patch) and
 [libxaac's](third_party/libxaac/psvita-native.patch), and the lock file pins the patch,
 base and result hashes. These licenses do not settle patents on H.264 or AAC: Cisco's
 patent coverage is for the binaries that it distributes itself, not for builds from source.
 
-The fifth is the C headers of Vulkan-Headers 1.4.363 at
-`6802bb4733b63ed5efd3adb308a6c885ef180ea1`, copyright The Khronos Group, which are
+The fifth is the C headers of Vulkan-Headers 1.4.372 at
+`b32b336a4e540ca06c830c48deee337b6f5bca20`, copyright The Khronos Group, which are
 Apache-2.0 or MIT; they are used under the [Apache License 2.0](third_party/vulkan-headers/LICENSE).
 They are unchanged and compiled into the GPU renderer (D49). The Vulkan loader and driver
 are the host's own: they are opened at run time and nothing of them is distributed.

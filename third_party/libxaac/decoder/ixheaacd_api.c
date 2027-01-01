@@ -122,10 +122,49 @@
 
 #define NUM_AAC_TABLES 8
 
-#define IXHEAACD_CCE_DEC_INFO_MEM_SIZE (610)
-#define IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 (IXHEAACD_CCE_DEC_INFO_MEM_SIZE + 8)
-
 #define LD_OBJ -2
+
+#define SCR_BASE_SCR_8K_SIZE \
+  (IXHEAAC_GET_SIZE_ALIGNED((2 * CHANNELS * MAX_BINS_LONG * sizeof(WORD32)), BYTE_ALIGN_8))
+#define SCR_EXTRA_SCR_4K_0_SIZE                                                           \
+  (2 * IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_channel_info_struct), sizeof(WORD32)) + \
+   2 * IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_sfb_code_book_struct), sizeof(WORD32)) +    \
+   IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_pns_stereo_data_struct), sizeof(WORD32)))
+#define SCR_EXTRA_SCR_4K_2_SIZE \
+  (IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD32)), BYTE_ALIGN_8))
+#define SCR_EXTRA_SCR_4K_3_SIZE \
+  (IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD32)), BYTE_ALIGN_8))
+#define SCR_OUT_DATA_SIZE \
+  (IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD32)), BYTE_ALIGN_8))
+#define SCR_IN_DATA_SIZE                                                                \
+  (2 * IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD32)), \
+                                BYTE_ALIGN_8))
+#define SCR_INTER_SCR_SIZE                                                          \
+  (MAX_CHANNEL_COUNT *                                                              \
+   IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD16)), \
+                            BYTE_ALIGN_8))
+#define SCR_COUP_CH_OUT_SIZE                                                        \
+  (MAX_CHANNEL_COUNT *                                                              \
+   IXHEAAC_GET_SIZE_ALIGNED((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * sizeof(WORD16)), \
+                            BYTE_ALIGN_8))
+
+#define P_IND_CH_INFO_OFFSET \
+  (SCR_BASE_SCR_8K_SIZE + SCR_EXTRA_SCR_4K_0_SIZE + SCR_EXTRA_SCR_4K_2_SIZE)
+
+#define HEAACV2_MAX_SIZE                                                          \
+  (max(SCR_BASE_SCR_8K_SIZE + SCR_EXTRA_SCR_4K_0_SIZE + SCR_EXTRA_SCR_4K_2_SIZE + \
+           SCR_INTER_SCR_SIZE + SCR_COUP_CH_OUT_SIZE,                             \
+       MPS_SCRATCH_MEM_SIZE))
+#define ELDV2_MAX_SIZE                                                            \
+  (max(SCR_BASE_SCR_8K_SIZE + SCR_EXTRA_SCR_4K_0_SIZE + SCR_EXTRA_SCR_4K_2_SIZE + \
+           SCR_EXTRA_SCR_4K_3_SIZE + SCR_INTER_SCR_SIZE + SCR_COUP_CH_OUT_SIZE,   \
+       MPS_SCRATCH_MEM_SIZE))
+#define LD_MAX_SIZE                                                                          \
+  (max(SCR_BASE_SCR_8K_SIZE + SCR_EXTRA_SCR_4K_0_SIZE + SCR_EXTRA_SCR_4K_2_SIZE +            \
+           SCR_OUT_DATA_SIZE + SCR_IN_DATA_SIZE + SCR_INTER_SCR_SIZE + SCR_COUP_CH_OUT_SIZE, \
+       MPS_SCRATCH_MEM_SIZE))
+
+#define MAX_SCR_SIZE (max(max(HEAACV2_MAX_SIZE, ELDV2_MAX_SIZE), LD_MAX_SIZE))
 
 IA_ERRORCODE ixheaacd_dec_mem_api(ia_exhaacplus_dec_api_struct *p_obj_exhaacplus_dec,
                                   WORD32 i_cmd, WORD32 i_idx, VOID *pv_value) {
@@ -153,17 +192,18 @@ IA_ERRORCODE ixheaacd_dec_mem_api(ia_exhaacplus_dec_api_struct *p_obj_exhaacplus
           (UWORD32 *)p_obj_exhaacplus_dec->p_mem_info_aac + i_idx;
       UWORD32 pers_size = meminfo[0];
       p_temp = p_temp + pers_size -
-               (sizeof(ia_dec_data_struct) +
-                sizeof(ia_audio_specific_config_struct) + (8300));
+               (IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8) +
+                IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_audio_specific_config_struct), BYTE_ALIGN_8) +
+                IXHEAAC_GET_SIZE_ALIGNED(MAX_HEADER_BUF_SIZE, BYTE_ALIGN_8));
       p_obj_exhaacplus_dec->p_state_aac = pv_value;
       memset(p_obj_exhaacplus_dec->p_state_aac, 0,
-             sizeof(ia_aac_dec_state_struct));
+             IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_state_struct), BYTE_ALIGN_8));
       p_obj_exhaacplus_dec->p_state_aac->pstr_dec_data = p_temp;
       p_obj_exhaacplus_dec->p_state_aac->ia_audio_specific_config =
-          p_temp + sizeof(ia_dec_data_struct);
+          p_temp + IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8);
       p_obj_exhaacplus_dec->p_state_aac->header_ptr =
-          p_temp + sizeof(ia_dec_data_struct) +
-          sizeof(ia_audio_specific_config_struct);
+          p_temp + IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8) +
+          IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_audio_specific_config_struct), BYTE_ALIGN_8);
     }
 
   } else {
@@ -255,63 +295,50 @@ static VOID ixheaacd_allocate_aac_scr(
     ia_aac_dec_scratch_struct *aac_scratch_struct, VOID *base_scratch_ptr,
     VOID *output_ptr, WORD channel, WORD max_channel,
     WORD32 audio_object_type) {
+  WORD32 scratch_used = 0;
   aac_scratch_struct->base_scr_8k = base_scratch_ptr;
   aac_scratch_struct->extra_scr_4k[1] = (WORD8 *)base_scratch_ptr;
+  scratch_used += SCR_BASE_SCR_8K_SIZE;
   if (channel == 1) {
-    aac_scratch_struct->extra_scr_4k[0] =
-        (WORD8 *)base_scratch_ptr + (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) +
-        (4 * 1024);
+    aac_scratch_struct->extra_scr_4k[0] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_0_SIZE;
+    aac_scratch_struct->extra_scr_4k[2] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_2_SIZE;
   } else {
     aac_scratch_struct->extra_scr_4k[0] = output_ptr;
 
     if (max_channel > 2) {
-      aac_scratch_struct->extra_scr_4k[0] =
-          (WORD8 *)base_scratch_ptr +
-          (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) + (8 * 1024);
+      aac_scratch_struct->extra_scr_4k[0] = (WORD8 *)base_scratch_ptr + scratch_used;
+      scratch_used += SCR_EXTRA_SCR_4K_0_SIZE;
     }
+    aac_scratch_struct->extra_scr_4k[2] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_2_SIZE;
   }
 
-  aac_scratch_struct->extra_scr_4k[2] =
-      (WORD8 *)base_scratch_ptr + (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) +
-      (46 * 1024);
+  if (audio_object_type == AOT_ER_AAC_ELD || audio_object_type == AOT_ER_AAC_LD) {
+    aac_scratch_struct->extra_scr_4k[0] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_0_SIZE;
 
-  if (audio_object_type == AOT_ER_AAC_ELD ||
-      audio_object_type == AOT_ER_AAC_LD) {
-    aac_scratch_struct->extra_scr_4k[0] =
-        (WORD8 *)base_scratch_ptr + (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) +
-        (4 * 1024);
+    aac_scratch_struct->extra_scr_4k[2] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_2_SIZE;
 
-    aac_scratch_struct->extra_scr_4k[2] =
-        (WORD8 *)base_scratch_ptr + (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) +
-        (46 * 1024);
-
-    aac_scratch_struct->extra_scr_4k[3] =
-        (WORD8 *)base_scratch_ptr + (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) +
-        (54 * 1024);
+    aac_scratch_struct->extra_scr_4k[3] = (WORD8 *)base_scratch_ptr + scratch_used;
+    scratch_used += SCR_EXTRA_SCR_4K_3_SIZE;
   }
-  if ((audio_object_type == AOT_ER_AAC_LD) ||
-      (audio_object_type == AOT_AAC_LTP)) {
-    aac_scratch_struct->in_data =
-        (WORD32 *)((WORD8 *)base_scratch_ptr +
-                   (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) + (62 * 1024) +
-                   (4 * 16));
-    aac_scratch_struct->out_data =
-        (WORD32 *)((WORD8 *)base_scratch_ptr +
-                   (IXHEAACD_CCE_DEC_INFO_MEM_SIZE_8 * 1024) + (56 * 1024) +
-                   (4 * 16));
+  if ((audio_object_type == AOT_ER_AAC_LD) || (audio_object_type == AOT_AAC_LTP)) {
+    aac_scratch_struct->out_data = (WORD32 *)((WORD8 *)base_scratch_ptr + scratch_used);
+    scratch_used += SCR_OUT_DATA_SIZE;
+
+    aac_scratch_struct->in_data = (WORD32 *)((WORD8 *)base_scratch_ptr + scratch_used);
+    scratch_used += SCR_IN_DATA_SIZE;
   }
 }
 
-VOID ixheaacd_allocate_sbr_scr(ia_sbr_scr_struct *sbr_scratch_struct,
-                               VOID *base_scratch_ptr, VOID *output_ptr,
-                               WORD total_elements, WORD ch_fac,
-                               WORD32 audio_object_type, WORD32 total_channels,
-                               WORD8 *p_qshift_arr, UWORD8 slot_pos,
-                               UWORD8 num_ch) {
-  WORD32 temp = 0;
+VOID ixheaacd_allocate_sbr_scr(ia_sbr_scr_struct *sbr_scratch_struct, VOID *base_scratch_ptr,
+                               VOID *output_ptr, WORD32 total_channels, WORD8 *p_qshift_arr,
+                               UWORD8 slot_pos, UWORD8 num_ch) {
   WORD32 j, i;
   sbr_scratch_struct->ptr_work_buf_core = base_scratch_ptr;
-  sbr_scratch_struct->ptr_work_buf = (WORD8 *)base_scratch_ptr + (18 * 1024);
 
   if (p_qshift_arr != NULL && *p_qshift_arr != LD_OBJ) {
     WORD32 *tmp_buf = (WORD32 *)output_ptr;
@@ -338,34 +365,6 @@ VOID ixheaacd_allocate_sbr_scr(ia_sbr_scr_struct *sbr_scratch_struct,
                   *(tmp_buf + total_channels * i + j), *(p_qshift_arr + j)));
         }
       }
-    }
-  }
-  if (total_elements > 1) {
-    sbr_scratch_struct->extra_scr_1k[0] =
-        (WORD8 *)base_scratch_ptr + (18 * 1024);
-
-    sbr_scratch_struct->extra_scr_1k[1] =
-        (WORD8 *)base_scratch_ptr + (19 * 1024);
-  }
-
-  else {
-    if (ch_fac == 1) {
-      temp = 2;
-    } else {
-      temp = 4;
-    }
-
-    if (audio_object_type != AOT_ER_AAC_ELD) {
-      sbr_scratch_struct->extra_scr_1k[0] = (WORD8 *)output_ptr + (temp * 1024);
-
-      sbr_scratch_struct->extra_scr_1k[1] =
-          (WORD8 *)base_scratch_ptr + (18 * 1024);
-    } else {
-      sbr_scratch_struct->extra_scr_1k[0] =
-          (WORD8 *)base_scratch_ptr + (18 * 1024);
-
-      sbr_scratch_struct->extra_scr_1k[1] =
-          (WORD8 *)base_scratch_ptr + (19 * 1024);
     }
   }
 }
@@ -475,13 +474,17 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
           p_obj_exhaacplus_dec->aac_config.ui_pce_found_in_hdr = 0;
           p_obj_exhaacplus_dec->aac_config.loas_present = 0;
           p_obj_exhaacplus_dec->aac_config.ld_decoder = 0;
-          p_obj_exhaacplus_dec->aac_config.ui_drc_boost = 0;
-          p_obj_exhaacplus_dec->aac_config.ui_drc_cut = 0;
+          p_obj_exhaacplus_dec->aac_config.ui_drc_boost = 100;
+          p_obj_exhaacplus_dec->aac_config.ui_drc_cut = 100;
+          p_obj_exhaacplus_dec->aac_config.ui_drc_mode_cut = 0;
+          p_obj_exhaacplus_dec->aac_config.ui_drc_mode_boost = 0;
           p_obj_exhaacplus_dec->aac_config.ui_drc_target_level = 108;
           p_obj_exhaacplus_dec->aac_config.ui_drc_set = 0;
           p_obj_exhaacplus_dec->aac_config.ui_flush_cmd = 0;
           p_obj_exhaacplus_dec->aac_config.output_level = -1;
-
+#ifdef LOUDNESS_LEVELING_SUPPORT
+          p_obj_exhaacplus_dec->aac_config.ui_loudness_leveling_flag = 1;
+#endif
           p_obj_exhaacplus_dec->aac_config.ui_max_channels = 6;
 
           p_obj_exhaacplus_dec->aac_config.ui_coupling_channel = 0;
@@ -519,6 +522,9 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
             err_code = IA_FATAL_ERROR;
           } else {
             err_code = ixheaacd_dec_init(p_obj_exhaacplus_dec);
+            if (err_code && p_obj_exhaacplus_dec->p_state_aac->s_adts_hdr_present) {
+              p_obj_exhaacplus_dec->p_state_aac->header_dec_done = 0;
+            }
             if (p_obj_exhaacplus_dec->aac_config.ui_err_conceal && err_code) {
               if (err_code & IA_FATAL_ERROR) {
                 err_code = IA_XHEAAC_DEC_INIT_FATAL_EC_INIT_FAIL;
@@ -622,10 +628,12 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
         }
         case IA_XHEAAC_DEC_CONFIG_PARAM_DRC_CUT: {
           p_obj_exhaacplus_dec->aac_config.ui_drc_set = 1;
-          if (*pf_value > 1) {
+          if (*pf_value > 1 || *pf_value < 0) {
             p_obj_exhaacplus_dec->aac_config.ui_drc_cut = 0;
             return (IA_XHEAAC_DEC_CONFIG_NONFATAL_INVALID_DRC_CUT);
           }
+
+          p_obj_exhaacplus_dec->aac_config.ui_drc_mode_cut = 1;
           p_obj_exhaacplus_dec->aac_config.ui_drc_cut =
               (WORD32)((*pf_value) * 100);
           break;
@@ -633,10 +641,12 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
 
         case IA_XHEAAC_DEC_CONFIG_PARAM_DRC_BOOST: {
           p_obj_exhaacplus_dec->aac_config.ui_drc_set = 1;
-          if (*pf_value > 1) {
+          if (*pf_value > 1 || *pf_value < 0) {
             p_obj_exhaacplus_dec->aac_config.ui_drc_boost = 0;
             return (IA_XHEAAC_DEC_CONFIG_NONFATAL_INVALID_DRC_BOOST);
           }
+
+          p_obj_exhaacplus_dec->aac_config.ui_drc_mode_boost = 1;
           p_obj_exhaacplus_dec->aac_config.ui_drc_boost =
               (WORD32)((*pf_value) * 100);
           break;
@@ -790,6 +800,16 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
           p_obj_exhaacplus_dec->aac_config.ui_enh_sbr = *pui_value_signed;
           break;
         }
+#ifdef LOUDNESS_LEVELING_SUPPORT
+        case IA_XHEAAC_DEC_CONFIG_PARAM_DRC_LOUDNESS_LEVELING: {
+          if (((*pui_value_signed) != 0) && ((*pui_value_signed) != 1)) {
+            p_obj_exhaacplus_dec->aac_config.ui_loudness_leveling_flag = 1;
+            return (IA_XHEAAC_DEC_CONFIG_NONFATAL_INVALID_LOUDNESS_LEVELING_FLAG);
+          }
+          p_obj_exhaacplus_dec->aac_config.ui_loudness_leveling_flag = *pui_value_signed;
+          break;
+        }
+#endif
         default: { return IA_XHEAAC_DEC_API_FATAL_INVALID_CONFIG_PARAM; }
       }
       break;
@@ -932,7 +952,28 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID p_ia_xheaac_dec_obj, WORD32 i_cmd,
         } else {
           *pui_value = AOT_AAC_LC;
         }
-      } else {
+      }
+#ifdef LOUDNESS_LEVELING_SUPPORT
+      else if (IA_XHEAAC_DEC_CONFIG_PARAM_DRC_LOUDNESS_LEVELING == i_idx) {
+        WORD32 *ui_value =
+            (WORD32 *)(&p_obj_exhaacplus_dec->aac_config.ui_loudness_leveling_flag);
+        *pui_value = *ui_value;
+      }
+#endif
+      else if (IA_XHEAAC_DEC_CONFIG_PARAM_DRC_CUT == i_idx) {
+        UWORD32 *ui_value = (UWORD32 *)(&p_obj_exhaacplus_dec->aac_config.ui_drc_cut);
+        *pf_value = (*ui_value) / 100.0f;
+      } else if (IA_XHEAAC_DEC_CONFIG_PARAM_DRC_BOOST == i_idx) {
+        UWORD32 *ui_value = (UWORD32 *)(&p_obj_exhaacplus_dec->aac_config.ui_drc_boost);
+        *pf_value = (*ui_value) / 100.0f;
+      } else if (IA_XHEAAC_DEC_CONFIG_PARAM_DRC_MODE_CUT == i_idx) {
+        UWORD8 *ui_value = (&p_obj_exhaacplus_dec->aac_config.ui_drc_mode_cut);
+        *pb_value = (*ui_value);
+      } else if (IA_XHEAAC_DEC_CONFIG_PARAM_DRC_MODE_BOOST == i_idx) {
+        UWORD8 *ui_value = (&p_obj_exhaacplus_dec->aac_config.ui_drc_mode_boost);
+        *pb_value = *ui_value;
+      }
+      else {
         return IA_XHEAAC_DEC_API_FATAL_INVALID_CONFIG_PARAM;
       }
       break;
@@ -1066,6 +1107,8 @@ IA_ERRORCODE ixheaacd_decoder_2_ga_hdr(ia_exhaacplus_dec_api_struct *p_obj_exhaa
     p_obj_exhaacplus_dec->aac_config.loas_present = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_boost = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_cut = 0;
+    p_obj_exhaacplus_dec->aac_config.ui_drc_mode_cut = 0;
+    p_obj_exhaacplus_dec->aac_config.ui_drc_mode_boost = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_target_level = 108;
     p_obj_exhaacplus_dec->aac_config.ui_drc_set = 0;
     p_obj_exhaacplus_dec->aac_config.ui_flush_cmd = 1;
@@ -1098,6 +1141,9 @@ IA_ERRORCODE ixheaacd_decoder_2_ga_hdr(ia_exhaacplus_dec_api_struct *p_obj_exhaa
     p_obj_exhaacplus_dec->aac_config.ui_flush_cmd = 0;
     err_code = ixheaacd_dec_init(p_obj_exhaacplus_dec);
   }
+  if (err_code && p_obj_exhaacplus_dec->p_state_aac->s_adts_hdr_present) {
+    p_obj_exhaacplus_dec->p_state_aac->header_dec_done = 0;
+  }
   if (p_obj_exhaacplus_dec->aac_config.ui_err_conceal && err_code) {
     if (err_code & IA_FATAL_ERROR) {
       return IA_XHEAAC_DEC_INIT_FATAL_EC_INIT_FAIL;
@@ -1117,21 +1163,22 @@ IA_ERRORCODE ixheaacd_decoder_flush_api(ia_exhaacplus_dec_api_struct *p_obj_exha
     header_temp_ptr = p_obj_exhaacplus_dec->p_state_aac->header_ptr;
     header_length = p_obj_exhaacplus_dec->p_state_aac->header_length;
     memset(p_obj_exhaacplus_dec->p_state_aac, 0,
-           sizeof(ia_aac_dec_state_struct));
+           IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_state_struct), BYTE_ALIGN_8));
     {
       pUWORD8 p_temp = (pUWORD8)p_obj_exhaacplus_dec->p_state_aac;
       UWORD32 *meminfo = (UWORD32 *)p_obj_exhaacplus_dec->p_mem_info_aac;
       UWORD32 pers_size = meminfo[0];
       p_temp = p_temp + pers_size -
-               (sizeof(ia_dec_data_struct) +
-                sizeof(ia_audio_specific_config_struct) + (8300));
+               (IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8) +
+                IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_audio_specific_config_struct), BYTE_ALIGN_8) +
+                IXHEAAC_GET_SIZE_ALIGNED(MAX_HEADER_BUF_SIZE, BYTE_ALIGN_8));
 
       p_obj_exhaacplus_dec->p_state_aac->pstr_dec_data = p_temp;
       p_obj_exhaacplus_dec->p_state_aac->ia_audio_specific_config =
-          p_temp + sizeof(ia_dec_data_struct);
+          p_temp + IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8);
       p_obj_exhaacplus_dec->p_state_aac->header_ptr =
-          p_temp + sizeof(ia_dec_data_struct) +
-          sizeof(ia_audio_specific_config_struct);
+          p_temp + IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8) +
+          IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_audio_specific_config_struct), BYTE_ALIGN_8);
     }
     memset(&(p_obj_exhaacplus_dec->aac_config), 0,
            sizeof(ia_aac_dec_config_struct));
@@ -1154,6 +1201,8 @@ IA_ERRORCODE ixheaacd_decoder_flush_api(ia_exhaacplus_dec_api_struct *p_obj_exha
     p_obj_exhaacplus_dec->aac_config.loas_present = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_boost = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_cut = 0;
+    p_obj_exhaacplus_dec->aac_config.ui_drc_mode_cut = 0;
+    p_obj_exhaacplus_dec->aac_config.ui_drc_mode_boost = 0;
     p_obj_exhaacplus_dec->aac_config.ui_drc_target_level = 108;
     p_obj_exhaacplus_dec->aac_config.ui_drc_set = 0;
     p_obj_exhaacplus_dec->aac_config.ui_flush_cmd = 1;
@@ -1189,6 +1238,9 @@ IA_ERRORCODE ixheaacd_decoder_flush_api(ia_exhaacplus_dec_api_struct *p_obj_exha
     p_obj_exhaacplus_dec->aac_config.ui_flush_cmd = 0;
     err_code = ixheaacd_dec_init(p_obj_exhaacplus_dec);
   }
+  if (err_code && p_obj_exhaacplus_dec->p_state_aac->s_adts_hdr_present) {
+    p_obj_exhaacplus_dec->p_state_aac->header_dec_done = 0;
+  }
   if (p_obj_exhaacplus_dec->aac_config.ui_err_conceal && err_code) {
     if (err_code & IA_FATAL_ERROR) {
       return IA_XHEAAC_DEC_INIT_FATAL_EC_INIT_FAIL;
@@ -1207,74 +1259,90 @@ ixheaacd_persistent_buffer_sizes(WORD32 num_channel) {
   WORD32 temp;
   WORD32 max_channels;
 
-  size_buffers += 4 * 512 * num_channel * sizeof(WORD32);
+  size_buffers += IXHEAAC_GET_SIZE_ALIGNED(4 * 512 * num_channel * sizeof(WORD32), BYTE_ALIGN_8);
 
-  size_buffers += (ltp_buffer_size * num_channel * sizeof(WORD16));
+  size_buffers +=
+      num_channel * IXHEAAC_GET_SIZE_ALIGNED(ltp_buffer_size * sizeof(WORD16), BYTE_ALIGN_8);
 
-  size_buffers += num_channel * sizeof(ia_aac_dec_channel_info);
+  size_buffers +=
+      num_channel * IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_channel_info), BYTE_ALIGN_8);
 
   if (num_channel > 2) {
     max_channels = MAX_BS_ELEMENT;
   } else {
     max_channels = 2;
   }
-  size_buffers +=
-      (max_channels) * 2 * ALIGN_SIZE64(sizeof(ia_aac_dec_sbr_bitstream_struct));
-
-  size_buffers += ALIGN_SIZE64(MAXSBRBYTES) * num_channel * sizeof(WORD8);
-
-  size_buffers += ALIGN_SIZE64(MAXSBRBYTES) * num_channel * sizeof(WORD8);
-
-  size_buffers += 2 * num_channel *
-                  (QMF_FILTER_STATE_ANA_SIZE + 2 * NO_ANALYSIS_CHANNELS) *
-                  sizeof(WORD16);
-
-  size_buffers += 2 * num_channel *
-                  (QMF_FILTER_STATE_ANA_SIZE + 2 * NO_ANALYSIS_CHANNELS) *
-                  sizeof(WORD32);
-
-  size_buffers += 2 * num_channel *
-                  (QMF_FILTER_STATE_SYN_SIZE + 2 * NO_SYNTHESIS_CHANNELS) *
-                  sizeof(WORD16);
-
-  size_buffers += 2 * num_channel *
-                  (QMF_FILTER_STATE_SYN_SIZE + 2 * NO_SYNTHESIS_CHANNELS) *
-                  sizeof(WORD32);
+  size_buffers += (max_channels)*2 *
+                  IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_sbr_bitstream_struct), BYTE_ALIGN_8);
 
   size_buffers +=
-      num_channel * 2 * MAX_OV_COLS * NO_SYNTHESIS_CHANNELS * sizeof(WORD32);
+      num_channel * IXHEAAC_GET_SIZE_ALIGNED(MAXSBRBYTES * sizeof(WORD8), BYTE_ALIGN_8);
 
   size_buffers +=
-      2 * LPC_ORDER * num_channel * NO_ANALYSIS_CHANNELS * sizeof(WORD32);
-
-  size_buffers += LPC_ORDER * 2 * sizeof(WORD32 *);
+      num_channel * IXHEAAC_GET_SIZE_ALIGNED(MAXSBRBYTES * sizeof(WORD8), BYTE_ALIGN_8);
 
   size_buffers +=
-      2 * LPC_ORDER * num_channel * NO_ANALYSIS_CHANNELS * sizeof(WORD32);
+      2 * num_channel *
+      IXHEAAC_GET_SIZE_ALIGNED(
+          (QMF_FILTER_STATE_ANA_SIZE + 2 * NO_ANALYSIS_CHANNELS) * sizeof(WORD16), BYTE_ALIGN_8);
 
-  size_buffers += num_channel * 3 * 2 * MAX_FREQ_COEFFS * sizeof(WORD16);
+  size_buffers +=
+      2 * num_channel *
+      IXHEAAC_GET_SIZE_ALIGNED(
+          (QMF_FILTER_STATE_ANA_SIZE + 2 * NO_ANALYSIS_CHANNELS) * sizeof(WORD32), BYTE_ALIGN_8);
 
-  temp = sizeof(ia_freq_band_data_struct) +
-         sizeof(ia_sbr_prev_frame_data_struct) + sizeof(ia_sbr_channel_struct) +
-         sizeof(ia_sbr_header_data_struct);
-  size_buffers += 2 * num_channel * ALIGN_SIZE64(temp);
+  size_buffers +=
+      2 * num_channel *
+      IXHEAAC_GET_SIZE_ALIGNED(
+          (QMF_FILTER_STATE_SYN_SIZE + 2 * NO_SYNTHESIS_CHANNELS) * sizeof(WORD16), BYTE_ALIGN_8);
 
-  size_buffers += MAX_BS_ELEMENT * sizeof(ixheaac_drc_bs_data_struct *);
+  size_buffers +=
+      2 * num_channel *
+      IXHEAAC_GET_SIZE_ALIGNED(
+          (QMF_FILTER_STATE_SYN_SIZE + 2 * NO_SYNTHESIS_CHANNELS) * sizeof(WORD32), BYTE_ALIGN_8);
 
-  size_buffers += num_channel * sizeof(ia_ps_dec_struct);
+  size_buffers += num_channel * 2 *
+                  IXHEAAC_GET_SIZE_ALIGNED(MAX_OV_COLS * NO_SYNTHESIS_CHANNELS * sizeof(WORD32),
+                                           BYTE_ALIGN_8);
+
+  size_buffers += 2 * LPC_ORDER * num_channel *
+                  IXHEAAC_GET_SIZE_ALIGNED(NO_ANALYSIS_CHANNELS * sizeof(WORD32), BYTE_ALIGN_8);
+
+  size_buffers += 2 * IXHEAAC_GET_SIZE_ALIGNED(LPC_ORDER * sizeof(WORD32 *), BYTE_ALIGN_8);
+
+  size_buffers += 2 * LPC_ORDER * num_channel *
+                  IXHEAAC_GET_SIZE_ALIGNED(NO_ANALYSIS_CHANNELS * sizeof(WORD32), BYTE_ALIGN_8);
+
+  size_buffers += 2 * num_channel * 3 *
+                  IXHEAAC_GET_SIZE_ALIGNED(MAX_FREQ_COEFFS * sizeof(WORD16), BYTE_ALIGN_8);
+
+  temp = IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_freq_band_data_struct), BYTE_ALIGN_8) +
+         IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_sbr_prev_frame_data_struct), BYTE_ALIGN_8) +
+         IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_sbr_channel_struct), BYTE_ALIGN_8) +
+         IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_sbr_header_data_struct), BYTE_ALIGN_8);
+  size_buffers += 2 * num_channel * temp;
+
+  size_buffers += MAX_BS_ELEMENT *
+                  IXHEAAC_GET_SIZE_ALIGNED(sizeof(ixheaac_drc_bs_data_struct *), BYTE_ALIGN_8);
+
+  size_buffers += num_channel * IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_ps_dec_struct), BYTE_ALIGN_8);
 
   {
     WORD32 temp_size = 0;
-    size_buffers +=
-    (num_channel * (sizeof(ia_sbr_frame_info_data_struct) +
-                            MAX_FREQ_COEFFS * sizeof(WORD32) * 2 + 8) * 2);
-    temp_size += sizeof(ia_pvc_data_struct);
-    temp_size += sizeof(ia_esbr_hbe_txposer_struct) * 2;
-    temp_size += (MAX_HBE_PERSISTENT_SIZE * 2);
-    temp_size += (MAX_QMF_BUF_LEN * 2 * 2 * sizeof(FLOAT32 *));
-    temp_size += (MAX_QMF_BUF_LEN * MAX_QMF_BUF_LEN * 2 * 2 * sizeof(FLOAT32));
-    temp_size += (MAX_ENV_COLS * MAX_QMF_BUF_LEN * 2 * 2 * sizeof(WORD32));
-    size_buffers += temp_size * num_channel;
+    size_buffers += (num_channel * 2 *
+                     IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_sbr_frame_info_data_struct) +
+                                                  MAX_FREQ_COEFFS * sizeof(WORD32) * 2 + 8,
+                                              BYTE_ALIGN_8));
+    temp_size += IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_pvc_data_struct), BYTE_ALIGN_8);
+    temp_size += 2 * IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_esbr_hbe_txposer_struct), BYTE_ALIGN_8);
+    temp_size += 2 * IXHEAAC_GET_SIZE_ALIGNED(MAX_HBE_PERSISTENT_SIZE, BYTE_ALIGN_8);
+    temp_size +=
+        2 * 2 * IXHEAAC_GET_SIZE_ALIGNED(MAX_QMF_BUF_LEN * sizeof(FLOAT32 *), BYTE_ALIGN_8);
+    temp_size += 2 * 2 * MAX_QMF_BUF_LEN *
+                 IXHEAAC_GET_SIZE_ALIGNED(MAX_QMF_BUF_LEN * sizeof(FLOAT32), BYTE_ALIGN_8);
+    temp_size += 2 * 2 * MAX_ENV_COLS *
+                 IXHEAAC_GET_SIZE_ALIGNED(MAX_QMF_BUF_LEN * sizeof(WORD32), BYTE_ALIGN_8);
+    size_buffers += num_channel * temp_size;
   }
 
   return (size_buffers);
@@ -1303,13 +1371,15 @@ VOID ixheaacd_fill_aac_mem_tables(
     p_mem_info_aac =
         &p_obj_exhaacplus_dec->p_mem_info_aac[IA_ENHAACPLUS_DEC_PERSIST_IDX];
     p_mem_info_aac->ui_size =
-        sizeof(ia_aac_dec_state_struct) +
-        channels * sizeof(struct ia_aac_persistent_struct) +
-        buffer_size + channels * ixheaacd_getsize_sbr_persistent() +
-        channels * 16 + ixheaacd_mps_persistent_buffer_sizes();
-    p_mem_info_aac->ui_size += sizeof(ia_dec_data_struct);
-    p_mem_info_aac->ui_size += sizeof(ia_audio_specific_config_struct);
-    p_mem_info_aac->ui_size += 8300;
+        IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_state_struct), BYTE_ALIGN_8) +
+        channels *
+            IXHEAAC_GET_SIZE_ALIGNED(sizeof(struct ia_aac_persistent_struct), BYTE_ALIGN_8) +
+        buffer_size + channels * ixheaacd_getsize_sbr_persistent() + channels * 16 +
+        ixheaacd_mps_persistent_buffer_sizes();
+    p_mem_info_aac->ui_size += IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_dec_data_struct), BYTE_ALIGN_8);
+    p_mem_info_aac->ui_size +=
+        IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_audio_specific_config_struct), BYTE_ALIGN_8);
+    p_mem_info_aac->ui_size += IXHEAAC_GET_SIZE_ALIGNED(MAX_HEADER_BUF_SIZE, BYTE_ALIGN_8);
     p_mem_info_aac->ui_alignment = 16;
     p_mem_info_aac->ui_type = IA_MEMTYPE_PERSIST;
   }
@@ -1318,49 +1388,8 @@ VOID ixheaacd_fill_aac_mem_tables(
     p_mem_info_aac =
         &p_obj_exhaacplus_dec->p_mem_info_aac[IA_ENHAACPLUS_DEC_SCRATCH_IDX];
 
-    {
-      if (num_channels > 2) {
-        WORD32 other_scr1;
-        WORD32 other_scr2 = 0;
+    p_mem_info_aac->ui_size = MAX_SCR_SIZE;
 
-        p_mem_info_aac->ui_size =
-            2 * sizeof(WORD32) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME;
-
-        other_scr2 = 2 * sizeof(WORD32) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME;
-
-        other_scr1 = (4 * 1024);
-
-        if (MAX_CC_CHANNEL_NUM > 0) {
-          other_scr1 +=
-              sizeof(WORD16) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME * 2;
-          other_scr1 += (4 * 1024);
-
-          other_scr1 += 4 * 12;
-        }
-
-        p_mem_info_aac->ui_size += max(other_scr1, other_scr2);
-
-      } else {
-        p_mem_info_aac->ui_size =
-            2 * sizeof(WORD32) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME;
-
-        p_mem_info_aac->ui_size +=
-            2 * sizeof(WORD32) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME;
-
-        p_mem_info_aac->ui_size +=
-            sizeof(WORD32) * IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME;
-        p_mem_info_aac->ui_size += 4 * 12;
-
-        p_mem_info_aac->ui_size +=
-            ((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME << 1) * sizeof(WORD32));
-        p_mem_info_aac->ui_size +=
-            ((IA_ENHAACPLUS_DEC_SAMPLES_PER_FRAME << 1) * sizeof(WORD32));
-        p_mem_info_aac->ui_size +=
-            2 * (sizeof(ia_sbr_frame_info_data_struct) + 232);
-      }
-    }
-
-    p_mem_info_aac->ui_size += 2200000 + 2048 + MPS_SCRATCH_MEM_SIZE;
     p_mem_info_aac->ui_alignment = 8;
     p_mem_info_aac->ui_type = IA_MEMTYPE_SCRATCH;
   }
@@ -1572,30 +1601,34 @@ IA_ERRORCODE ixheaacd_dec_init(
   }
   if (p_obj_exhaacplus_dec->aac_config.header_dec_done == 0) {
     WORD32 channels;
+    UWORD32 total_persistent_used = 0;
 
     p_obj_exhaacplus_dec->p_state_aac->p_config =
         &p_obj_exhaacplus_dec->aac_config;
 
     p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr =
-        (pVOID)((SIZE_T)((pWORD8)p_obj_exhaacplus_dec->p_state_aac +
-                         sizeof(ia_aac_dec_state_struct) + sizeof(SIZE_T) - 1) &
-                (SIZE_T)(~(sizeof(SIZE_T) - 1)));
+        (pVOID)((pWORD8)p_obj_exhaacplus_dec->p_state_aac +
+                IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_state_struct), BYTE_ALIGN_8));
     if (p_obj_exhaacplus_dec->aac_config.ui_max_channels > 2) {
       p_state_enhaacplus_dec->aac_persistent_mem_v =
           (pVOID)((pWORD8)p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr +
                   (MAX_BS_ELEMENT)*2 *
-                      ALIGN_SIZE64(sizeof(ia_aac_dec_sbr_bitstream_struct)));
+                      IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_sbr_bitstream_struct),
+                                               BYTE_ALIGN_8));
 
       memset(p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr, 0,
              (MAX_BS_ELEMENT)*2 *
-                 ALIGN_SIZE64(sizeof(ia_aac_dec_sbr_bitstream_struct)));
+                 IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_sbr_bitstream_struct), BYTE_ALIGN_8));
     } else {
-      p_state_enhaacplus_dec->aac_persistent_mem_v = (pVOID)(
-          (pWORD8)p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr +
-          (2) * 2 * ALIGN_SIZE64(sizeof(ia_aac_dec_sbr_bitstream_struct)));
+      p_state_enhaacplus_dec->aac_persistent_mem_v =
+          (pVOID)((pWORD8)p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr +
+                  (2) * 2 *
+                      IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_sbr_bitstream_struct),
+                                               BYTE_ALIGN_8));
 
       memset(p_obj_exhaacplus_dec->p_state_aac->pstr_stream_sbr, 0,
-             (2) * 2 * ALIGN_SIZE64(sizeof(ia_aac_dec_sbr_bitstream_struct)));
+             (2) * 2 *
+                 IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_aac_dec_sbr_bitstream_struct), BYTE_ALIGN_8));
     }
     if (1 == p_obj_exhaacplus_dec->aac_config.ui_max_channels)
       channels = 1;
@@ -1606,9 +1639,9 @@ IA_ERRORCODE ixheaacd_dec_init(
         p_state_enhaacplus_dec->aac_persistent_mem_v, channels);
 
     p_state_enhaacplus_dec->sbr_persistent_mem_v =
-        (pVOID)((SIZE_T)((pWORD8)p_state_enhaacplus_dec->aac_persistent_mem_v +
-                         persistent_used + sizeof(SIZE_T) - 1) &
-                (SIZE_T)(~(sizeof(SIZE_T) - 1)));
+        (pVOID)((pWORD8)p_state_enhaacplus_dec->aac_persistent_mem_v +
+                IXHEAAC_GET_SIZE_ALIGNED(persistent_used, BYTE_ALIGN_8));
+    total_persistent_used += IXHEAAC_GET_SIZE_ALIGNED(persistent_used, BYTE_ALIGN_8);
 
     persistent_used = ixheaacd_getsize_sbr_persistent();
     ixheaacd_set_sbr_persistent_buffers(
@@ -1616,15 +1649,21 @@ IA_ERRORCODE ixheaacd_dec_init(
         channels, 1);
 
     p_state_enhaacplus_dec->heaac_mps_handle.mps_persistent_mem_v =
-        (pVOID)((SIZE_T)((pWORD8)p_state_enhaacplus_dec->sbr_persistent_mem_v +
-                         persistent_used + sizeof(SIZE_T) - 1) &
-                (SIZE_T)(~(sizeof(SIZE_T) - 1)));
+        (pVOID)((pWORD8)p_state_enhaacplus_dec->sbr_persistent_mem_v +
+                IXHEAAC_GET_SIZE_ALIGNED(persistent_used, BYTE_ALIGN_8));
+    total_persistent_used += IXHEAAC_GET_SIZE_ALIGNED(persistent_used, BYTE_ALIGN_8);
 
     persistent_used = ixheaacd_getsize_mps_persistent();
 
     ixheaacd_set_mps_persistent_buffers(
         &p_state_enhaacplus_dec->heaac_mps_handle, &persistent_used, channels,
         p_state_enhaacplus_dec->heaac_mps_handle.mps_persistent_mem_v);
+    total_persistent_used += IXHEAAC_GET_SIZE_ALIGNED(persistent_used, BYTE_ALIGN_8);
+
+    if (total_persistent_used >
+        p_obj_exhaacplus_dec->p_mem_info_aac[IA_ENHAACPLUS_DEC_PERSIST_IDX].ui_size) {
+      return IA_XHEAAC_DEC_INIT_FATAL_DEC_INIT_FAIL;
+    }
 
     aac_persistent_mem = (struct ia_aac_persistent_struct *)
                              p_state_enhaacplus_dec->aac_persistent_mem_v;
@@ -2036,6 +2075,7 @@ IA_ERRORCODE ixheaacd_dec_init(
 
     while ((type != 7)) {
       ia_aac_dec_scratch_struct aac_scratch_struct;
+      memset(&aac_scratch_struct, 0, sizeof(aac_scratch_struct));
 
       if (ch_idx >= elements_number) {
         p_state_enhaacplus_dec->i_bytes_consumed = 1;
@@ -2166,10 +2206,8 @@ IA_ERRORCODE ixheaacd_dec_init(
           p_state_enhaacplus_dec->pstr_stream_sbr[0][0].no_elements) {
         ia_sbr_scr_struct sbr_scratch_struct;
         WORD16 num_channels_1_t = num_channels_1;
-        ixheaacd_allocate_sbr_scr(
-            &sbr_scratch_struct, p_state_enhaacplus_dec->aac_scratch_mem_v,
-            time_data, 1, 1, p_state_enhaacplus_dec->audio_object_type, 0, NULL,
-            0, 0);
+        ixheaacd_allocate_sbr_scr(&sbr_scratch_struct, p_state_enhaacplus_dec->aac_scratch_mem_v,
+                                  time_data, 0, NULL, 0, 0);
         {
           WORD32 audio_object_type = p_state_enhaacplus_dec->audio_object_type;
 
@@ -2452,11 +2490,8 @@ IA_ERRORCODE ixheaacd_dec_init(
              (p_obj_exhaacplus_dec->p_state_aac->audio_object_type ==
               AOT_ER_AAC_ELD)))
           p_obj_exhaacplus_dec->aac_config.flag_to_stereo = 1;
-        if (p_state_enhaacplus_dec->mps_dec_handle.ldmps_config
-                .ldmps_present_flag == 1) {
-          copy_qmf_to_ldmps(&p_obj_exhaacplus_dec->p_state_aac->mps_dec_handle,
-                            p_state_enhaacplus_dec->sbr_persistent_mem_v);
-        }
+        copy_qmf_to_ldmps(&p_obj_exhaacplus_dec->p_state_aac->mps_dec_handle,
+                          p_state_enhaacplus_dec->sbr_persistent_mem_v);
         if (p_state_enhaacplus_dec->audio_object_type == AOT_AAC_LC &&
             p_state_enhaacplus_dec->ui_mps_out_bytes != 0) {
           p_state_enhaacplus_dec->heaac_mps_handle.heaac_mps_present = 1;
@@ -2767,7 +2802,7 @@ IA_ERRORCODE ixheaacd_dec_execute(
     if (p_obj_exhaacplus_dec->aac_config.ui_max_channels > 2) {
       WORD32 scratch_pointer;
 
-      scratch_pointer = 12 * 1024;
+      scratch_pointer = (MAX_SCR_SIZE - SCR_INTER_SCR_SIZE);
 
       p_state_enhaacplus_dec->coup_ch_output =
           (WORD32 *)((WORD8 *)
@@ -3027,9 +3062,8 @@ IA_ERRORCODE ixheaacd_dec_execute(
     }
   }
 
-  WORD16 *intermediate_scr =
-      (WORD16 *)(WORD8 *)p_state_enhaacplus_dec->aac_scratch_mem_v +
-      (128 * 1024);
+  WORD16 *intermediate_scr = (WORD16 *)(WORD8 *)p_state_enhaacplus_dec->aac_scratch_mem_v +
+                             (MAX_SCR_SIZE - SCR_INTER_SCR_SIZE - SCR_COUP_CH_OUT_SIZE);
 
   for (ch_idx1 = 0; ch_idx1 < total_elements; ch_idx1++) {
     WORD32 skip_full_decode = 0;
@@ -3147,9 +3181,8 @@ IA_ERRORCODE ixheaacd_dec_execute(
           &p_state_enhaacplus_dec->ind_cc_info;
       if (p_obj_exhaacplus_dec->aac_config.element_instance_order[ch_idx] !=
           p_obj_exhaacplus_dec->aac_config.ui_coupling_channel) {
-        WORD32 pers_used = 0;
         skip_full_decode = 1;
-        pers_used = ixheaacd_set_aac_persistent_buffers(
+        ixheaacd_set_aac_persistent_buffers(
             p_state_enhaacplus_dec->pers_mem_ptr, channel);
 
         {
@@ -3185,8 +3218,7 @@ IA_ERRORCODE ixheaacd_dec_execute(
           }
         }
         p_state_enhaacplus_dec->pstr_aac_dec_info[ch_idx]->p_ind_channel_info =
-            (WORD8 *)p_state_enhaacplus_dec->aac_scratch_mem_v + (8 * 1024) +
-            pers_used;
+            (WORD8 *)p_state_enhaacplus_dec->aac_scratch_mem_v + (P_IND_CH_INFO_OFFSET);
       }
       if (p_obj_exhaacplus_dec->aac_config.element_type[1] < 3 &&
           p_obj_exhaacplus_dec->aac_config.element_type[1] > 0 &&
@@ -3204,6 +3236,8 @@ IA_ERRORCODE ixheaacd_dec_execute(
     {
       WORD element_index_order1[MAX_BS_ELEMENT];
       ia_aac_dec_scratch_struct aac_scratch_struct;
+      memset(&aac_scratch_struct, 0, sizeof(aac_scratch_struct));
+
       ixheaacd_allocate_aac_scr(
           &aac_scratch_struct, p_state_enhaacplus_dec->aac_scratch_mem_v,
           time_data, channel, p_obj_exhaacplus_dec->aac_config.ui_max_channels,
@@ -3342,12 +3376,10 @@ IA_ERRORCODE ixheaacd_dec_execute(
       if (p_state_enhaacplus_dec->str_sbr_dec_info[ch_idx] &&
           p_state_enhaacplus_dec->pstr_stream_sbr[0][0].no_elements) {
         ia_sbr_scr_struct sbr_scratch_struct;
-        ixheaacd_allocate_sbr_scr(
-            &sbr_scratch_struct, p_state_enhaacplus_dec->aac_scratch_mem_v,
-            time_data, total_elements, ch_fac,
-            p_state_enhaacplus_dec->audio_object_type, total_channels,
-            p_obj_exhaacplus_dec->p_state_aac->qshift_adj,
-            p_state_enhaacplus_dec->slot_pos, channel);
+        ixheaacd_allocate_sbr_scr(&sbr_scratch_struct, p_state_enhaacplus_dec->aac_scratch_mem_v,
+                                  time_data, total_channels,
+                                  p_obj_exhaacplus_dec->p_state_aac->qshift_adj,
+                                  p_state_enhaacplus_dec->slot_pos, channel);
 
         p_state_enhaacplus_dec->sbr_present = 1;
         p_state_enhaacplus_dec->peak_lim_init = 0;
@@ -3679,9 +3711,12 @@ IA_ERRORCODE ixheaacd_dec_execute(
       p_obj_exhaacplus_dec->p_state_aac->heaac_mps_handle.ec_flag =
           p_obj_exhaacplus_dec->aac_config.ui_err_conceal;
 
-      ixheaacd_heaac_mps_apply(p_obj_exhaacplus_dec, actual_out_buffer,
-                               mps_buffer,
-                               p_state_enhaacplus_dec->ui_mps_out_bytes);
+      error_code = ixheaacd_heaac_mps_apply(p_obj_exhaacplus_dec, actual_out_buffer, mps_buffer,
+                                            p_state_enhaacplus_dec->ui_mps_out_bytes);
+
+      if (error_code != IA_NO_ERROR) {
+        return error_code;
+      }
 
       p_state_enhaacplus_dec->heaac_mps_handle.mps_decode = 1;
       p_obj_exhaacplus_dec->p_state_aac->ui_out_bytes =

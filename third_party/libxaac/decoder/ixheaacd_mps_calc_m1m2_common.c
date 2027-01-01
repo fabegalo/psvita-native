@@ -40,10 +40,11 @@
 #include "ixheaacd_mps_macro_def.h"
 #include "ixheaacd_mps_basic_op.h"
 
+ATTR_NO_SANITIZE_INTEGER
 VOID ixheaacd_get_matrix_inversion_weights(
     WORD32 iid_lf_ls_idx, WORD32 iid_rf_rs_idx, WORD32 prediction_mode, WORD32 c1, WORD32 c2,
     WORD32 *weight1, WORD32 *weight2, ia_mps_dec_mps_tables_struct *ia_mps_dec_mps_table_ptr) {
-  WORD32 temp, temp_1, temp_2;
+  WORD32 temp, temp_1, temp_2, temp_one;
   WORD16 qtemp;
   WORD32 w1 = ia_mps_dec_mps_table_ptr->m1_m2_table_ptr->cld_tab_2[iid_lf_ls_idx + 15];
   WORD32 w2 = ia_mps_dec_mps_table_ptr->m1_m2_table_ptr->cld_tab_2[iid_rf_rs_idx + 15];
@@ -93,16 +94,25 @@ VOID ixheaacd_get_matrix_inversion_weights(
     c1 = ixheaacd_mps_sqrt(temp, &qtemp, sqrt_tab);
     c1 = ixheaacd_mps_convert_to_qn(c1, qtemp, 15);
 
-    temp_2 = c1p + temp_1;
+    temp_2 = ixheaac_add32_sat(c1p, temp_1);
     temp = ixheaacd_mps_div_32(c1p, temp_2, &qtemp);
     c2 = ixheaacd_mps_sqrt(temp, &qtemp, sqrt_tab);
     c2 = ixheaacd_mps_convert_to_qn(c2, qtemp, 15);
   }
-  temp_1 = ONE_IN_Q15 + w1;
+  temp_one = ONE_IN_Q15;
+  if (ixheaac_norm32(w1) == 0) {
+    temp_one = ONE_IN_Q14;
+    w1 = w1 >> 1;
+  }
+  temp_1 = temp_one + w1;
   temp_2 = ixheaacd_mps_mult32_shr_15(c1, w1);
   *weight1 = ixheaacd_mps_div32_in_q15(temp_2, temp_1);
 
-  temp_1 = ONE_IN_Q15 + w2;
+  if (ixheaac_norm32(w2) == 0) {
+    temp_one = ONE_IN_Q14;
+    w2 = w2 >> 1;
+  }
+  temp_1 = temp_one + w2;
   temp_2 = ixheaacd_mps_mult32_shr_15(c2, w2);
   *weight2 = ixheaacd_mps_div32_in_q15(temp_2, temp_1);
 }
@@ -120,11 +130,13 @@ VOID ixheaacd_invert_matrix(WORD32 weight1, WORD32 weight2, WORD32 h_real[][2],
 
   WORD64 acc1, acc2;
 
-  len1 = ixheaacd_mps_sqrt((ONE_IN_Q15 - (weight1 << 1) + ((weight1 * weight1) >> 14)), &q_len1,
-                           common_tab_ptr->sqrt_tab);
+  len1 = ixheaacd_mps_sqrt(
+      (ONE_IN_Q15 - (weight1 << 1) + ixheaacd_mps_mult32_shr_n(weight1, weight1, 14)), &q_len1,
+      common_tab_ptr->sqrt_tab);
 
-  len2 = ixheaacd_mps_sqrt((ONE_IN_Q15 - (weight2 << 1) + ((weight2 * weight2) >> 14)), &q_len2,
-                           common_tab_ptr->sqrt_tab);
+  len2 = ixheaacd_mps_sqrt(
+      (ONE_IN_Q15 - (weight2 << 1) + ixheaacd_mps_mult32_shr_n(weight2, weight2, 14)), &q_len2,
+      common_tab_ptr->sqrt_tab);
 
   len1 = ixheaacd_mps_convert_to_qn(len1, q_len1, 15);
   len2 = ixheaacd_mps_convert_to_qn(len2, q_len2, 15);
@@ -133,7 +145,7 @@ VOID ixheaacd_invert_matrix(WORD32 weight1, WORD32 weight2, WORD32 h_real[][2],
 
   h11_f_imag = ixheaacd_mps_div32_in_q15(weight1, len1);
 
-  h22_f_imag = -(ixheaacd_mps_div32_in_q15(weight2, len2));
+  h22_f_imag = ixheaac_negate32_sat(ixheaacd_mps_div32_in_q15(weight2, len2));
 
   h12_f_real = 0;
 
@@ -749,7 +761,7 @@ VOID ixheaacd_calculate_ttt(ia_heaac_mps_state_struct *pstr_mps_state, WORD32 ps
           temp_1 = r + (c >> (q_c - q_r));
           q_temp1 = q_r;
         } else {
-          temp_1 = (r >> (q_r - q_c)) + c;
+          temp_1 = ixheaac_add32_sat((r >> (q_r - q_c)), c);
           q_temp1 = q_c;
         }
 
@@ -782,7 +794,7 @@ VOID ixheaacd_calculate_ttt(ia_heaac_mps_state_struct *pstr_mps_state, WORD32 ps
           temp_1 = l + (c >> (q_c - q_l));
           q_temp1 = q_l;
         } else {
-          temp_1 = (l >> (q_l - q_c)) + c;
+          temp_1 = ixheaac_add32_sat((l >> (q_l - q_c)), c);
           q_temp1 = q_c;
         }
 

@@ -787,6 +787,7 @@ static VOID ixheaacd_local_zero(WORD32 const l, WORD32 *const b) {
   }
 }
 
+ATTR_NO_SANITIZE_INTEGER
 static VOID ixheaacd_local_fold_out(WORD32 *const s, WORD32 const lv, WORD32 *const w,
                                     WORD32 const l_w, WORD32 *const v_main,
                                     WORD32 *const v_slave) {
@@ -874,7 +875,8 @@ static VOID ixheaacd_local_imdet(
   WORD32 l;
 
   WORD32 *p_sum = scratch;
-  WORD32 *p_diff = (WORD32 *)scratch + SUM_SIZE;
+  WORD32 *p_diff =
+      (WORD32 *)scratch + IXHEAAC_GET_SIZE_ALIGNED_TYPE(SUM_SIZE, sizeof(*p_diff), BYTE_ALIGN_8);
 
   z_real_2 = z_real + lw;
   z_imag_2 = z_imag + lw;
@@ -889,10 +891,10 @@ static VOID ixheaacd_local_imdet(
     px4 = x1 + 2 * val - 1;
 
     for (n = 0; n < val; n++) {
-      *sum++ = *px1 + *px2;
-      *sum++ = *px3 + *px4;
-      *diff++ = *px1++ - *px2--;
-      *diff++ = *px3++ - *px4--;
+      *sum++ = ixheaac_add32_sat(*px1, *px2);
+      *sum++ = ixheaac_add32_sat(*px3, *px4);
+      *diff++ = ixheaac_sub32_sat(*px1++, *px2--);
+      *diff++ = ixheaac_sub32_sat(*px3++, *px4--);
     }
 
     scale = scale1;
@@ -929,20 +931,20 @@ static VOID ixheaacd_local_imdet(
         temp_1 = *cp++;
         temp_2 = ixheaacd_mps_mult32_shr_15(temp_1, *sum);
         sum++;
-        *z_real += temp_2;
+        *z_real = ixheaac_add32_sat(*z_real, temp_2);
 
         temp_2 = ixheaacd_mps_mult32_shr_15(temp_1, *sum);
         sum++;
-        *z_real_2 += temp_2;
+        *z_real_2 = ixheaac_add32_sat(*z_real_2, temp_2);
 
         temp_1 = *--sp;
         temp_2 = ixheaacd_mps_mult32_shr_15(temp_1, *diff);
         diff++;
-        *z_imag += temp_2;
+        *z_imag = ixheaac_add32_sat(*z_imag, temp_2);
 
         temp_2 = ixheaacd_mps_mult32_shr_15(temp_1, *diff);
         diff++;
-        *z_imag_2 += temp_2;
+        *z_imag_2 = ixheaac_add32_sat(*z_imag_2, temp_2);
       }
       z_real++;
       z_imag++;
@@ -1001,20 +1003,20 @@ static VOID ixheaacd_local_imdet(
         temp_1 = *cp++;
         temp3 = ixheaacd_mps_mult32_shr_15(temp_1, *sum);
         sum++;
-        *z_real += temp3;
+        *z_real = ixheaac_add32_sat(*z_real, temp3);
 
         temp3 = ixheaacd_mps_mult32_shr_15(temp_1, *sum);
         sum++;
-        *z_real_2 += temp3;
+        *z_real_2 = ixheaac_add32_sat(*z_real_2, temp3);
 
         temp_1 = *--sp;
         temp3 = ixheaacd_mps_mult32_shr_15(temp_1, *diff);
         diff++;
-        *z_imag += temp3;
+        *z_imag = ixheaac_add32_sat(*z_imag, temp3);
 
         temp3 = ixheaacd_mps_mult32_shr_15(temp_1, *diff);
         diff++;
-        *z_imag_2 += temp3;
+        *z_imag_2 = ixheaac_add32_sat(*z_imag_2, temp3);
       }
 
       z_real++;
@@ -1524,18 +1526,24 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
   WORD32 *a, *scale;
   WORD32 gain = 0;
   WORD32 *wp;
+  WORD64 temp_prod = 0;
 
   wf = scratch;
-  wt = wf + MAX_TIMESLOTSX2;
-  v1 = wt + MAX_TIMESLOTSX2;
-  v2 = v1 + MDCT_LENGTH_HI;
-  twipost_real = v2 + MDCT_LENGTH_HI;
-  twipost_imag = twipost_real + MAX_NUM_QMF_BANDS;
-  mdct_sf = twipost_imag + MAX_NUM_QMF_BANDS;
-  z1_real = mdct_sf + MDCT_LENGTH_SF;
-  z1_imag = z1_real + QBXTSX2;
-  a = z1_imag + QBXTSX2;
-  free_scratch = (VOID *)((WORD32 *)a + MAX_NUM_QMF_BANDS);
+  wt = wf + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_TIMESLOTSX2, sizeof(*wt), BYTE_ALIGN_8);
+  v1 = wt + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_TIMESLOTSX2, sizeof(*v1), BYTE_ALIGN_8);
+  v2 = v1 + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MDCT_LENGTH_HI, sizeof(*v2), BYTE_ALIGN_8);
+  twipost_real =
+      v2 + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MDCT_LENGTH_HI, sizeof(*twipost_real), BYTE_ALIGN_8);
+  twipost_imag = twipost_real + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                    MAX_NUM_QMF_BANDS, sizeof(*twipost_imag), BYTE_ALIGN_8);
+  mdct_sf = twipost_imag +
+            IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_NUM_QMF_BANDS, sizeof(*mdct_sf), BYTE_ALIGN_8);
+  z1_real =
+      mdct_sf + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MDCT_LENGTH_SF, sizeof(*z1_real), BYTE_ALIGN_8);
+  z1_imag = z1_real + IXHEAAC_GET_SIZE_ALIGNED_TYPE(QBXTSX2, sizeof(*z1_imag), BYTE_ALIGN_8);
+  a = z1_imag + IXHEAAC_GET_SIZE_ALIGNED_TYPE(QBXTSX2, sizeof(*a), BYTE_ALIGN_8);
+  free_scratch = (VOID *)((WORD32 *)a + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_NUM_QMF_BANDS,
+                                                                      sizeof(*a), BYTE_ALIGN_8));
 
   scale = a;
 
@@ -1580,10 +1588,14 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
               temp4 = *z1_imag++;
 
               temp_2 = j + qmf_global_offset;
-              p_qmf_real_pre[temp_2] += cos_twi * temp3;
-              p_qmf_real_pre[temp_2] -= sin_twi * temp4;
-              p_qmf_imag_pre[temp_2] += cos_twi * temp4;
-              p_qmf_imag_pre[temp_2] += sin_twi * temp3;
+              temp_prod = (WORD64)(p_qmf_real_pre[temp_2]);
+              temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+              temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+              p_qmf_real_pre[temp_2] = ixheaac_sat64_32(temp_prod);
+              temp_prod = (WORD64)(p_qmf_imag_pre[temp_2]);
+              temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+              temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+              p_qmf_imag_pre[temp_2] = ixheaac_sat64_32(temp_prod);
             }
             p_qmf_real_pre += MAX_TIME_SLOTS;
             p_qmf_imag_pre += MAX_TIME_SLOTS;
@@ -1598,15 +1610,23 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
 
               temp_2 = j + qmf_global_offset;
               if (temp_2 < time_slots) {
-                p_qmf_real_pre[temp_2] += cos_twi * temp3;
-                p_qmf_real_pre[temp_2] -= sin_twi * temp4;
-                p_qmf_imag_pre[temp_2] += cos_twi * temp4;
-                p_qmf_imag_pre[temp_2] += sin_twi * temp3;
+                temp_prod = (WORD64)(p_qmf_real_pre[temp_2]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                p_qmf_real_pre[temp_2] = ixheaac_sat64_32(temp_prod);
+                temp_prod = (WORD64)(p_qmf_imag_pre[temp_2]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                p_qmf_imag_pre[temp_2] = ixheaac_sat64_32(temp_prod);
               } else {
-                p_qmf_real_post[temp_2 - time_slots] += cos_twi * temp3;
-                p_qmf_real_post[temp_2 - time_slots] -= sin_twi * temp4;
-                p_qmf_imag_post[temp_2 - time_slots] += cos_twi * temp4;
-                p_qmf_imag_post[temp_2 - time_slots] += sin_twi * temp3;
+                temp_prod = (WORD64)(p_qmf_real_post[temp_2 - time_slots]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                p_qmf_real_post[temp_2 - time_slots] = ixheaac_sat64_32(temp_prod);
+                temp_prod = (WORD64)(p_qmf_imag_post[temp_2 - time_slots]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                p_qmf_imag_post[temp_2 - time_slots] = ixheaac_sat64_32(temp_prod);
               }
             }
             p_qmf_real_pre += MAX_TIME_SLOTS;
@@ -1626,10 +1646,14 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
 
             temp_2 = j + qmf_global_offset;
 
-            p_qmf_real_post[temp_2 - time_slots] += cos_twi * temp3;
-            p_qmf_real_post[temp_2 - time_slots] -= sin_twi * temp4;
-            p_qmf_imag_post[temp_2 - time_slots] += cos_twi * temp4;
-            p_qmf_imag_post[temp_2 - time_slots] += sin_twi * temp3;
+            temp_prod = (WORD64)(p_qmf_real_post[temp_2 - time_slots]);
+            temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+            temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+            p_qmf_real_post[temp_2 - time_slots] = ixheaac_sat64_32(temp_prod);
+            temp_prod = (WORD64)(p_qmf_imag_post[temp_2 - time_slots]);
+            temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+            temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+            p_qmf_imag_post[temp_2 - time_slots] = ixheaac_sat64_32(temp_prod);
           }
           p_qmf_real_post += MAX_TIME_SLOTS;
           p_qmf_imag_post += MAX_TIME_SLOTS;
@@ -1773,10 +1797,14 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
                 temp3 = *zr++;
                 temp4 = (*zi++);
 
-                p_qmf_real_pre[temp_2 + j] += cos_twi * temp3;
-                p_qmf_real_pre[temp_2 + j] -= sin_twi * temp4;
-                p_qmf_imag_pre[temp_2 + j] += cos_twi * temp4;
-                p_qmf_imag_pre[temp_2 + j] += sin_twi * temp3;
+                temp_prod = (WORD64)(p_qmf_real_pre[temp_2 + j]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                p_qmf_real_pre[temp_2 + j] = ixheaac_sat64_32(temp_prod);
+                temp_prod = (WORD64)(p_qmf_imag_pre[temp_2 + j]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                p_qmf_imag_pre[temp_2 + j] = ixheaac_sat64_32(temp_prod);
               }
               p_qmf_real_pre += MAX_TIME_SLOTS;
               p_qmf_imag_pre += MAX_TIME_SLOTS;
@@ -1796,15 +1824,23 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
                 temp4 = (*zi++);
 
                 if ((temp_2 + j) < time_slots) {
-                  p_qmf_real_pre[temp_2 + j] += cos_twi * temp3;
-                  p_qmf_real_pre[temp_2 + j] -= sin_twi * temp4;
-                  p_qmf_imag_pre[temp_2 + j] += cos_twi * temp4;
-                  p_qmf_imag_pre[temp_2 + j] += sin_twi * temp3;
+                  temp_prod = (WORD64)(p_qmf_real_pre[temp_2 + j]);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                  p_qmf_real_pre[temp_2 + j] = ixheaac_sat64_32(temp_prod);
+                  temp_prod = (WORD64)(p_qmf_imag_pre[temp_2 + j]);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                  p_qmf_imag_pre[temp_2 + j] = ixheaac_sat64_32(temp_prod);
                 } else {
-                  p_qmf_real_post[temp_2 + j - time_slots] += cos_twi * temp3;
-                  p_qmf_real_post[temp_2 + j - time_slots] -= sin_twi * temp4;
-                  p_qmf_imag_post[temp_2 + j - time_slots] += cos_twi * temp4;
-                  p_qmf_imag_post[temp_2 + j - time_slots] += sin_twi * temp3;
+                  temp_prod = (WORD64)(p_qmf_real_post[temp_2 + j - time_slots]);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                  p_qmf_real_post[temp_2 + j - time_slots] = ixheaac_sat64_32(temp_prod);
+                  temp_prod = (WORD64)(p_qmf_imag_post[temp_2 + j - time_slots]);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                  temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                  p_qmf_imag_post[temp_2 + j - time_slots] = ixheaac_sat64_32(temp_prod);
                 }
               }
               p_qmf_real_pre += MAX_TIME_SLOTS;
@@ -1826,10 +1862,14 @@ VOID ixheaacd_mdct2qmf_process(WORD32 upd_qmf, WORD32 *const mdct_in, WORD32 *qm
               temp3 = *zr++;
               temp4 = (*zi++);
               {
-                p_qmf_real_post[temp_2 + j - time_slots] += cos_twi * temp3;
-                p_qmf_real_post[temp_2 + j - time_slots] -= sin_twi * temp4;
-                p_qmf_imag_post[temp_2 + j - time_slots] += cos_twi * temp4;
-                p_qmf_imag_post[temp_2 + j - time_slots] += sin_twi * temp3;
+                temp_prod = (WORD64)(p_qmf_real_post[temp_2 + j - time_slots]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp3);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, -sin_twi, temp4);
+                p_qmf_real_post[temp_2 + j - time_slots] = ixheaac_sat64_32(temp_prod);
+                temp_prod = (WORD64)(p_qmf_imag_post[temp_2 + j - time_slots]);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, cos_twi, temp4);
+                temp_prod = ixheaac_mac32x32in64(temp_prod, sin_twi, temp3);
+                p_qmf_imag_post[temp_2 + j - time_slots] = ixheaac_sat64_32(temp_prod);
               }
             }
             p_qmf_real_post += MAX_TIME_SLOTS;

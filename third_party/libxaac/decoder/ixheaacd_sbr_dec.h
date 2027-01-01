@@ -54,7 +54,7 @@ typedef struct {
   FLOAT32 *synth_cos_tab;
   FLOAT32 *analy_cos_sin_tab;
 
-  FLOAT32 norm_qmf_in_buf[46][128];
+  FLOAT32 norm_qmf_in_buf[128][128];
   VOID (*ixheaacd_real_synth_fft)(FLOAT32 *inp, FLOAT32 *out, WORD32 n_points);
 
   VOID (*ixheaacd_cmplx_anal_fft)(FLOAT32 *inp, FLOAT32 *out, WORD32 n_points);
@@ -294,10 +294,9 @@ VOID ixheaacd_rescale_x_overlap(
     WORD32 **pp_overlap_buffer_real, WORD32 **pp_overlap_buffer_imag,
     FLAG low_pow_flag);
 
-WORD32 ixheaacd_qmf_hbe_data_reinit(
-    ia_esbr_hbe_txposer_struct *ptr_hbe_transposer_str,
-    WORD16 *ptr_freq_band_tbl[MAX_FREQ_COEFFS + 1], WORD16 *ptr_num_sf_bands,
-    WORD32 upsamp_4_flag);
+WORD32 ixheaacd_qmf_hbe_data_reinit(ia_esbr_hbe_txposer_struct *ptr_hbe_transposer_str,
+                                    WORD16 *ptr_freq_band_tbl[2], WORD16 *ptr_num_sf_bands,
+                                    WORD32 upsamp_4_flag);
 
 WORD32 ixheaacd_dft_hbe_data_reinit(ia_esbr_hbe_txposer_struct *ptr_hbe_txposer,
                                     WORD16 *p_freq_band_tab[2], WORD16 *p_num_sfb);

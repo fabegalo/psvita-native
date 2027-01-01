@@ -1,8 +1,8 @@
 diff --git a/decoder/ixheaacd_api.c b/decoder/ixheaacd_api.c
-index 9f60ef7..487e50f 100644
+index 2a9bd36..3a24658 100644
 --- a/decoder/ixheaacd_api.c
 +++ b/decoder/ixheaacd_api.c
-@@ -3241,6 +3241,9 @@ IA_ERRORCODE ixheaacd_dec_execute(
+@@ -3275,5 +3275,8 @@ IA_ERRORCODE ixheaacd_dec_execute(
              p_obj_exhaacplus_dec->p_state_aac->p_config->ui_samp_freq,
              &p_state_enhaacplus_dec->peak_limiter.buffer[0],
              &p_obj_exhaacplus_dec->p_state_aac->delay_in_samples);
@@ -11,21 +11,3 @@ index 9f60ef7..487e50f 100644
 +          p_obj_exhaacplus_dec->p_state_aac->delay_in_samples = 0;
          p_obj_exhaacplus_dec->p_state_aac->peak_lim_init = 1;
        }
- 
-diff --git a/decoder/ixheaacd_peak_limiter.c b/decoder/ixheaacd_peak_limiter.c
-index bbd6fd8..a1b70b9 100644
---- a/decoder/ixheaacd_peak_limiter.c
-+++ b/decoder/ixheaacd_peak_limiter.c
-@@ -327,8 +327,9 @@ VOID ixheaacd_scale_adjust(WORD32 *samples, UWORD32 frame_len,
-   WORD32 j;
-   for (i = 0; i < frame_len; i++) {
-     for (j = 0; j < num_channels; j++) {
--      WORD32 gain_t = (WORD32)(1 << *(qshift_adj + j));
--      samples[i * num_channels + j] = (samples[i * num_channels + j] * gain_t);
-+      /* Changed by psvita-native: peaks above full scale saturate instead of wrapping. */
-+      samples[i * num_channels + j] =
-+          ixheaac_shl32_sat(samples[i * num_channels + j], *(qshift_adj + j));
-     }
-   }
- }
-\ No newline at end of file

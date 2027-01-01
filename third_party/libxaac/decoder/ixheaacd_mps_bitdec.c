@@ -26,6 +26,8 @@
 #include "ixheaacd_mps_aac_struct.h"
 #include "ixheaacd_mps_res_channel.h"
 #include "ixheaac_constants.h"
+#include "ixheaac_basic_ops32.h"
+#include "ixheaac_basic_ops40.h"
 #include "ixheaacd_cnst.h"
 #include "ixheaacd_common_rom.h"
 #include "ixheaacd_sbrdecsettings.h"
@@ -55,6 +57,29 @@ static WORD32 ixheaacd_bound_check(WORD32 var, WORD32 lower_bound, WORD32 upper_
   return var;
 }
 
+FLAG ixheaacd_validate_res_frames_per_spatial_frame(WORD32 num_slots, WORD32 val) {
+  switch (num_slots) {
+    case 15:
+    case 16:
+    case 18:
+    case 24:
+    case 30:
+      return val == 0;
+    case 32:
+      return val == 0 || val == 1;
+    case 36:
+    case 48:
+    case 60:
+      return val == 1;
+    case 64:
+      return val == 1 || val == 3;
+    case 72:
+      return val == 2;
+    default:
+      return 0;
+  }
+}
+
 static VOID ixheaacd_mps_check_index_bounds(
     WORD32 output_idx_data[][MAX_PARAMETER_SETS][MAX_PARAMETER_BANDS],
     WORD32 num_parameter_sets, WORD32 start_band, WORD32 stop_band,
@@ -81,6 +106,8 @@ static IA_ERRORCODE ixheaacd_parse_extension_config(
   WORD32 ba = bits_available;
 
   config->sac_ext_cnt = 0;
+
+  WORD32 num_slots = config->bs_frame_length + 1;
 
   while (ba >= 8) {
     ba -= 8;
@@ -109,6 +136,11 @@ static IA_ERRORCODE ixheaacd_parse_extension_config(
         }
         config->bs_residual_frames_per_spatial_frame = temp & TWO_BIT_MASK;
 
+        if (!ixheaacd_validate_res_frames_per_spatial_frame(
+                num_slots, config->bs_residual_frames_per_spatial_frame)) {
+          return IA_FATAL_ERROR;
+        }
+
         for (i = 0; i < num_ott_boxes + num_ttt_boxes; i++) {
           config->bs_residual_present[i] = ixheaacd_read_bits_buf(it_bit_buff, 1);
           if (config->bs_residual_present[i]) {
@@ -131,6 +163,12 @@ static IA_ERRORCODE ixheaacd_parse_extension_config(
         }
         config->bs_arbitrary_downmix_residual_frames_per_spatial_frame =
             (temp >> 5) & TWO_BIT_MASK;
+
+        if (!ixheaacd_validate_res_frames_per_spatial_frame(
+                num_slots, config->bs_arbitrary_downmix_residual_frames_per_spatial_frame)) {
+          return IA_FATAL_ERROR;
+        }
+
         config->bs_arbitrary_downmix_residual_bands = temp & FIVE_BIT_MASK;
         if (config->bs_arbitrary_downmix_residual_bands >=
             ixheaacd_freq_res_table[config->bs_freq_res]) {
@@ -511,6 +549,26 @@ static IA_ERRORCODE ixheaacd_ec_data_dec(ia_heaac_mps_state_struct *pstr_mps_sta
         (!frame->bs_independency_flag || (set_idx > 0)), 0, 1, pstr_mps_state->ec_flag);
     if (error_code != IA_NO_ERROR) return error_code;
 
+    if (datatype == CLD) {
+      WORD32 band;
+      for (i = 0; i < pstr_mps_state->num_parameter_sets; i++) {
+        for (band = start_band; band < stop_band; band++) {
+          if (data[box_idx][i][band] > 15 || data[box_idx][i][band] < -15) {
+            return IA_FATAL_ERROR;
+          }
+        }
+      }
+    } else if (datatype == ICC) {
+      WORD32 band;
+      for (i = 0; i < pstr_mps_state->num_parameter_sets; i++) {
+        for (band = start_band; band < stop_band; band++) {
+          if (data[box_idx][i][band] > 7 || data[box_idx][i][band] < 0) {
+            return IA_FATAL_ERROR;
+          }
+        }
+      }
+    }
+
     for (pb = 0; pb < data_bands; pb++) {
       for (i = a_strides[pb]; i < a_strides[pb + 1]; i++) {
         lastdata[box_idx][i] = data[box_idx][set_idx + bs_data_pair][start_band + pb];
@@ -679,17 +737,21 @@ static IA_ERRORCODE ixheaacd_parse_extension_frame(ia_heaac_mps_state_struct *ps
 
   for (ch = 0; ch < 2; ch++) {
     pstr_mps_state->p_aac_decoder_channel_info[ch] = free_scratch;
-    free_scratch = (WORD8 *)free_scratch + sizeof(ia_mps_dec_residual_channel_info_struct);
+    free_scratch =
+        (WORD8 *)free_scratch +
+        IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_mps_dec_residual_channel_info_struct), BYTE_ALIGN_8);
     pstr_mps_state->p_aac_decoder_dynamic_data_init[ch] = free_scratch;
-    free_scratch = (WORD8 *)free_scratch + sizeof(ia_mps_dec_residual_dynamic_data_struct);
+    free_scratch =
+        (WORD8 *)free_scratch +
+        IXHEAAC_GET_SIZE_ALIGNED(sizeof(ia_mps_dec_residual_dynamic_data_struct), BYTE_ALIGN_8);
     pstr_mps_state->p_aac_decoder_channel_info[ch]->p_scale_factor =
         pstr_mps_state->p_aac_decoder_dynamic_data_init[ch]->a_scale_factor;
     pstr_mps_state->p_aac_decoder_channel_info[ch]->p_code_book =
         pstr_mps_state->p_aac_decoder_dynamic_data_init[ch]->a_code_book;
     pstr_mps_state->p_aac_decoder_channel_info[ch]->p_spectral_coefficient = free_scratch;
-    free_scratch = (WORD8 *)free_scratch + 4096;
+    free_scratch = (WORD8 *)free_scratch + IXHEAAC_GET_SIZE_ALIGNED(4096, BYTE_ALIGN_8);
     pstr_mps_state->p_aac_decoder_channel_info[ch]->p_tns_scratch = free_scratch;
-    free_scratch = (WORD8 *)free_scratch + 4096;
+    free_scratch = (WORD8 *)free_scratch + IXHEAAC_GET_SIZE_ALIGNED(4096, BYTE_ALIGN_8);
     pstr_mps_state->p_aac_decoder_channel_info[ch]->ics_info.frame_length = AAC_FRAME_LENGTH;
     pstr_mps_state->p_aac_decoder_channel_info[ch]->common_window = 0;
   }
@@ -1366,23 +1428,23 @@ static IA_ERRORCODE ixheaacd_factor_funct(WORD32 ott_vs_tot_db, WORD32 quant_mod
   WORD32 constfact;
 
   if (ott_vs_tot_db > 0) return IA_XHEAAC_MPS_DEC_EXE_FATAL_INVALID_MPS_PARAM;
-  db_diff = -ott_vs_tot_db;
+  db_diff = ixheaac_negate32_sat(ott_vs_tot_db);
 
   switch (quant_mode) {
     case QUANT_MODE_0:
-      return (ONE_IN_Q25);
+      return (ONE_IN_Q24);
       break;
     case QUANT_MODE_1:
       x_linear = 1024;
 
-      maxfactor = 167772160;
-      constfact = 6554;
+      maxfactor = 83886080;
+      constfact = 3277;
       break;
     case QUANT_MODE_2:
       x_linear = 1024;
 
-      maxfactor = ONE_IN_Q28;
-      constfact = 9557;
+      maxfactor = (ONE_IN_Q27);
+      constfact = 4779;
       break;
     default:
       return IA_XHEAAC_MPS_DEC_EXE_FATAL_INVALID_QUANT_MODE;
@@ -1390,9 +1452,11 @@ static IA_ERRORCODE ixheaacd_factor_funct(WORD32 ott_vs_tot_db, WORD32 quant_mod
 
   if (db_diff > (x_linear << 5)) {
     WORD32 db_diff_fix = db_diff >> 5;
-    *factor = (db_diff_fix - (WORD32)x_linear) * constfact + ONE_IN_Q25;
+    *factor = ixheaac_add32_sat(
+        ixheaac_sat64_32(ixheaac_mult64(ixheaac_sub32_sat(db_diff_fix, x_linear), constfact)),
+        ONE_IN_Q24);
   } else {
-    *factor = ONE_IN_Q25;
+    *factor = ONE_IN_Q24;
   }
 
   *factor = min(maxfactor, *factor);
@@ -1409,8 +1473,8 @@ static VOID ixheaacd_factor_cld(WORD32 *idx, WORD32 ott_vs_tot_db, WORD32 *ott_v
 
   ixheaacd_factor_funct(ott_vs_tot_db, quant_mode, &factor);
 
-  cld_idx = (((*idx * factor) + THIRTYONE_BY_TWO_IN_Q25) >> 25);
-  cld_idx -= 15;
+  cld_idx = ixheaac_mul32_sh(*idx, factor, 23);
+  cld_idx = ixheaac_shr32(ixheaac_add32(cld_idx, 1), 1);
 
   cld_idx = min(cld_idx, 15);
   cld_idx = max(cld_idx, -15);
@@ -1420,8 +1484,8 @@ static VOID ixheaacd_factor_cld(WORD32 *idx, WORD32 ott_vs_tot_db, WORD32 *ott_v
   c1 = ixheaacd_mps_dec_bitdec_tables->factor_cld_tab_1[*idx + 15];
   c2 = ixheaacd_mps_dec_bitdec_tables->factor_cld_tab_1[15 - *idx];
 
-  *ott_vs_tot_db_1 = c1 + ott_vs_tot_db;
-  *ott_vs_tot_db_2 = c2 + ott_vs_tot_db;
+  *ott_vs_tot_db_1 = ixheaac_add32_sat(c1, ott_vs_tot_db);
+  *ott_vs_tot_db_2 = ixheaac_add32_sat(c2, ott_vs_tot_db);
 }
 
 static IA_ERRORCODE ixheaacd_map_index_data(
@@ -1449,13 +1513,17 @@ static IA_ERRORCODE ixheaacd_map_index_data(
   WORD32 i1, i2, x1, xi, x2;
   WORD32 *db_in;
   WORD32 *db_1, *db_2;
+  IA_ERRORCODE error_code = IA_NO_ERROR;
   db_in = ott_vs_tot_db_in;
   db_1 = ott_vs_tot_db_1;
   db_2 = ott_vs_tot_db_2;
   a_param_slots = scratch;
-  a_interpolate = a_param_slots + MAX_PARAMETER_SETS;
-  a_map = a_interpolate + MAX_PARAMETER_SETS;
-  free_scratch = a_map + MAX_PARAMETER_BANDS_PLUS_1;
+  a_interpolate = a_param_slots + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                      MAX_PARAMETER_SETS, sizeof(*a_interpolate), BYTE_ALIGN_8);
+  a_map = a_interpolate +
+          IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PARAMETER_SETS, sizeof(*a_map), BYTE_ALIGN_8);
+  free_scratch = a_map + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PARAMETER_BANDS_PLUS_1, sizeof(*a_map),
+                                                       BYTE_ALIGN_8);
 
   data_sets = 0;
   for (i = 0; i < num_parameter_sets; i++) {
@@ -1527,13 +1595,21 @@ static IA_ERRORCODE ixheaacd_map_index_data(
     if (a_interpolate[i] != 1) {
       if (ll_data->no_cmp_quant_coarse_xxx[param_idx][i] == 1) {
         for (band = start_band; band < stop_band; band++) {
-          ixheaacd_deq_coarse(output_idx_data[xtt_idx][i][band], param_type,
-                              &(output_data[xtt_idx][i][band]), ixheaacd_mps_dec_bitdec_tables);
+          error_code = ixheaacd_deq_coarse(output_idx_data[xtt_idx][i][band], param_type,
+                                           &(output_data[xtt_idx][i][band]),
+                                           ixheaacd_mps_dec_bitdec_tables);
+          if (error_code) {
+            return error_code;
+          }
         }
       } else {
         for (band = start_band; band < stop_band; band++) {
-          ia_mps_dec_deq(output_idx_data[xtt_idx][i][band], param_type,
-                         &(output_data[xtt_idx][i][band]), ixheaacd_mps_dec_bitdec_tables);
+          error_code =
+              ia_mps_dec_deq(output_idx_data[xtt_idx][i][band], param_type,
+                             &(output_data[xtt_idx][i][band]), ixheaacd_mps_dec_bitdec_tables);
+          if (error_code) {
+            return error_code;
+          }
         }
       }
     }
@@ -1716,16 +1792,23 @@ static IA_ERRORCODE ixheaacd_decode_and_map_frame_ott(ia_heaac_mps_state_struct 
   WORD32 quant_mode = curr_state->quant_mode;
 
   tot_db = pstr_mps_state->mps_scratch_mem_v;
-  ott_vs_tot_db_fc = tot_db + MAX_PSXPB;
-  ott_vs_tot_db_s = ott_vs_tot_db_fc + MAX_PSXPB;
-  ott_vs_tot_db_f = ott_vs_tot_db_s + MAX_PSXPB;
-  ott_vs_tot_db_c = ott_vs_tot_db_f + MAX_PSXPB;
-  ott_vs_tot_db_lr = ott_vs_tot_db_c + MAX_PSXPB;
-  ott_vs_tot_db_l = ott_vs_tot_db_lr + MAX_PSXPB;
-  ott_vs_tot_db_r = ott_vs_tot_db_l + MAX_PSXPB;
-  tmp1 = ott_vs_tot_db_r + MAX_PSXPB;
-  tmp2 = tmp1 + MAX_PSXPB;
-  free_scratch = tmp2 + MAX_PSXPB;
+  ott_vs_tot_db_fc =
+      tot_db + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PSXPB, sizeof(*ott_vs_tot_db_fc), BYTE_ALIGN_8);
+  ott_vs_tot_db_s = ott_vs_tot_db_fc + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                           MAX_PSXPB, sizeof(*ott_vs_tot_db_s), BYTE_ALIGN_8);
+  ott_vs_tot_db_f = ott_vs_tot_db_s + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                          MAX_PSXPB, sizeof(*ott_vs_tot_db_f), BYTE_ALIGN_8);
+  ott_vs_tot_db_c = ott_vs_tot_db_f + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                          MAX_PSXPB, sizeof(*ott_vs_tot_db_c), BYTE_ALIGN_8);
+  ott_vs_tot_db_lr = ott_vs_tot_db_c + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                           MAX_PSXPB, sizeof(*ott_vs_tot_db_lr), BYTE_ALIGN_8);
+  ott_vs_tot_db_l = ott_vs_tot_db_lr + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                           MAX_PSXPB, sizeof(*ott_vs_tot_db_l), BYTE_ALIGN_8);
+  ott_vs_tot_db_r = ott_vs_tot_db_l + IXHEAAC_GET_SIZE_ALIGNED_TYPE(
+                                          MAX_PSXPB, sizeof(*ott_vs_tot_db_r), BYTE_ALIGN_8);
+  tmp1 = ott_vs_tot_db_r + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PSXPB, sizeof(*tmp1), BYTE_ALIGN_8);
+  tmp2 = tmp1 + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PSXPB, sizeof(*tmp2), BYTE_ALIGN_8);
+  free_scratch = tmp2 + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PSXPB, sizeof(*tmp2), BYTE_ALIGN_8);
 
   p_cur_bs = pstr_mps_state->bs_frame;
   num_ott_boxes = curr_state->num_ott_boxes;
@@ -2006,7 +2089,9 @@ static VOID ixheaacd_decode_and_map_frame_smg(ia_heaac_mps_state_struct *pstr_mp
   ia_mps_dec_spatial_bs_frame_struct *frame = pstr_mps_state->bs_frame;
   pstr_mps_state->smooth_control = frame->bs_smooth_control;
   a_group_to_band = pstr_mps_state->mps_scratch_mem_v;
-  free_scratch = a_group_to_band + MAX_PARAMETER_BANDS_PLUS_1;
+  free_scratch =
+      a_group_to_band + IXHEAAC_GET_SIZE_ALIGNED_TYPE(MAX_PARAMETER_BANDS_PLUS_1,
+                                                      sizeof(*a_group_to_band), BYTE_ALIGN_8);
 
   if (pstr_mps_state->smooth_control) {
     for (ps = 0; ps < pstr_mps_state->num_parameter_sets; ps++) {

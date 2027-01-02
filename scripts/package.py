@@ -62,6 +62,9 @@ def launcher(build, output):
     version = '.'.join(cache.get(f'CMAKE_CACHE_{part}_VERSION', '') for part in ('MAJOR', 'MINOR', 'PATCH'))
     if version != bootstrap_cmake.VERSION:
         raise ValueError(f'expected a launcher configured with CMake {bootstrap_cmake.VERSION}, found {version}')
+    expected = json.loads((ROOT / 'deps.lock.json').read_text(encoding='utf-8'))['release']['qt']['version']
+    if cache.get('PSVITA_NATIVE_LAUNCHER_QT_VERSION') != expected:
+        raise ValueError(f'expected a launcher configured with Qt {expected} to match the packaged license sources')
     copy(build / 'launcher' / (PROJECT + '.exe'), output / (PROJECT + '.exe'))
     qt = Path(cache['Qt6_DIR']).parents[2]
     subprocess.run([str(qt / 'bin/windeployqt.exe'), '--release', '--no-translations', '--no-system-d3d-compiler', '--no-system-dxc-compiler',

@@ -28,3 +28,15 @@ class CMakeTests(unittest.TestCase):
                 'CMAKE_CACHE_PATCH_VERSION:INTERNAL=12\n', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'configured with CMake'):
                 package.launcher(root, root)
+
+    def test_package_rejects_other_qt_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            major, minor, patch = bootstrap_cmake.VERSION.split('.')
+            (root / 'CMakeCache.txt').write_text(
+                'CMAKE_BUILD_TYPE:STRING=Release\nQt6_DIR:PATH=qt\n'
+                f'CMAKE_CACHE_MAJOR_VERSION:INTERNAL={major}\nCMAKE_CACHE_MINOR_VERSION:INTERNAL={minor}\n'
+                f'CMAKE_CACHE_PATCH_VERSION:INTERNAL={patch}\nPSVITA_NATIVE_LAUNCHER_QT_VERSION:INTERNAL=6.4.0\n',
+                encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'configured with Qt'):
+                package.launcher(root, root)

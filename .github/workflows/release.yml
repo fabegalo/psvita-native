@@ -24,7 +24,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -53,25 +53,25 @@ jobs:
           printf '%s\n' "$version" > VERSION
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install Qt 6.8.3
+      - name: Install the locked Qt kit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"
-          $repository = "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683"
+          $kit = (Get-Content -Raw deps.lock.json | ConvertFrom-Json -AsHashtable).release.qt.'windows-x64'
           $qt = Join-Path $env:RUNNER_TEMP "qt"
-          foreach ($module in "qtbase", "qtdeclarative", "qtsvg", "qtimageformats") {
-            $package = if ($module -eq "qtimageformats") { "qt.qt6.683.addons.qtimageformats.win64_msvc2022_64" } else { "qt.qt6.683.win64_msvc2022_64" }
-            $url = "$repository/$package/6.8.3-0-202503201308$module-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z"
+          foreach ($module in $kit.Keys) {
+            $entry = $kit[$module]
             $file = Join-Path $env:RUNNER_TEMP "$module.7z"
-            Invoke-WebRequest -Uri $url -OutFile $file
-            Invoke-WebRequest -Uri "$url.sha1" -OutFile "$file.sha1"
-            $expected = (Get-Content -LiteralPath "$file.sha1" -Raw).Trim().Split(" ")[0]
-            if ($expected -notmatch '^[0-9a-fA-F]{40}$' -or (Get-FileHash -Algorithm SHA1 $file).Hash -ne $expected) { throw "SHA-1 mismatch: $url" }
+            Invoke-WebRequest -Uri $entry.url -OutFile $file
+            if ((Get-Item $file).Length -ne $entry.size -or (Get-FileHash -Algorithm SHA256 $file).Hash -ne $entry.sha256) {
+              throw "Invalid Qt archive: $module"
+            }
             & 7z x -y -bd "-o$qt" $file | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Cannot extract $file" }
           }
-          "QT_PREFIX=$((Get-ChildItem $qt -Recurse -Filter windeployqt.exe | Select-Object -First 1).Directory.Parent.FullName -replace '\\', '/')" >> $env:GITHUB_ENV
+          if (-not (Test-Path "$qt/bin/windeployqt.exe")) { throw "Missing windeployqt" }
+          "QT_PREFIX=$($qt -replace '\\', '/')" >> $env:GITHUB_ENV
 
       - name: Prepare Kitware CMake and CTest 4.5.2
         run: python -B scripts/bootstrap_cmake.py --github-path
@@ -110,7 +110,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.package.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

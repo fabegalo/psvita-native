@@ -106,6 +106,20 @@ class RepositoryChecks(unittest.TestCase):
         pinned = {name: {f'{tool["repository"]}@{tool["revision"]}' for tool in lock["tooling"] if name in tool["workflow"]} for name in used}
         self.assertEqual(used, pinned)
 
+    def test_release_qt_sources_match_kit(self):
+        qt = json.loads((ROOT / 'deps.lock.json').read_text(encoding='utf-8'))['release']['qt']
+        modules = {'qtbase', 'qtdeclarative', 'qtimageformats', 'qtsvg'}
+        for group in ('windows-x64', 'sources'):
+            self.assertEqual(set(qt[group]), modules)
+            for module, entry in qt[group].items():
+                self.assertRegex(entry['sha256'], SHA256)
+                self.assertTrue(entry['url'].startswith('https://download.qt.io/'))
+                filename = entry['url'].rsplit('/', 1)[-1]
+                self.assertIn(qt['version'], filename)
+                self.assertIn(module, filename)
+                if group == 'windows-x64':
+                    self.assertGreater(entry['size'], 0)
+
     def test_mutable_pin_rejected(self):
         lock = {"schema_version": 1, "references": [], "dependencies": [],
                 "tooling": [{"repository": "example/tool", "revision": "main"}]}

@@ -28,6 +28,7 @@ else()
   endif()
 endif()
 message(STATUS "psvita-native launcher: Qt ${Qt6_VERSION}")
+set(PSVITA_NATIVE_LAUNCHER_QT_VERSION "${Qt6_VERSION}" CACHE INTERNAL "Qt used to build the launcher")
 find_package(Python3 3.11 COMPONENTS Interpreter)
 get_filename_component(LAUNCHER_PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 

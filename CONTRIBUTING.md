@@ -9,6 +9,18 @@ Architectural choices need maintainer validation before implementation. Fix
 failures in shared AOT/runtime/device contracts rather than adding game ports or
 substituting original logic. Preserve fidelity and all observable effects.
 
+Use `./scripts/configure_windows.ps1` to prepare the pinned compiler and
+Kitware CMake 4.5.2 for a Windows build. It puts CMake and CTest on the
+current shell's PATH. On other hosts, prepare the same tools before configuring.
+
+```sh
+tools=$(python3 scripts/bootstrap_cmake.py) && export PATH="$tools:$PATH"
+```
+
+For offline builds, place the official archive in `.local/toolchains/` first.
+The installed launcher builds native code with its own compiler, independently
+of CMake.
+
 Run `python -m unittest discover -s tests -v` for repository metadata changes.
 Execution changes also need `cmake --build build` and `ctest --test-dir build
 --output-on-failure`, plus the focused semantic regressions and authorized

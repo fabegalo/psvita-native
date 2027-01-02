@@ -73,6 +73,8 @@ jobs:
           }
           "QT_PREFIX=$((Get-ChildItem $qt -Recurse -Filter windeployqt.exe | Select-Object -First 1).Directory.Parent.FullName -replace '\\', '/')" >> $env:GITHUB_ENV
 
+      - name: Prepare Kitware CMake and CTest 4.5.2
+        run: python -B scripts/bootstrap_cmake.py --github-path
       - name: Build the runtime, tools and launcher with the pinned LLVM
         shell: pwsh
         run: |

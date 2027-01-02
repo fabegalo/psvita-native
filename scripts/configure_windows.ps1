@@ -33,7 +33,11 @@ if ($LASTEXITCODE -ne 0 -or -not $banner.StartsWith("clang version $version ")) 
 $tools = Split-Path -Parent (Get-Command cl.exe).Source
 $options = @('-DPSVITA_NATIVE_LAUNCHER=OFF')
 if ($QtPrefix) { $options = @('-DPSVITA_NATIVE_LAUNCHER=ON', "-DCMAKE_PREFIX_PATH=$QtPrefix") }
-cmake -S $root -B $Build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+# Keep build and test commands on this same toolchain after entering the VS shell.
+$cmakeBin = & python -B "$PSScriptRoot/bootstrap_cmake.py"
+if ($LASTEXITCODE -ne 0 -or -not $cmakeBin) { throw 'Could not verify Kitware CMake.' }
+$env:PATH = "$cmakeBin;$env:PATH"
+& "$cmakeBin/cmake.exe" -S $root -B $Build -G Ninja -DCMAKE_BUILD_TYPE=Release `
     "-DCMAKE_C_COMPILER=$driver" "-DCMAKE_CXX_COMPILER=$driver" `
     "-DCMAKE_LINKER=$tools/link.exe" "-DCMAKE_AR=$tools/lib.exe" @options
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

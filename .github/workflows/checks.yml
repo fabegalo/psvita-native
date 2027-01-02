@@ -18,6 +18,8 @@ jobs:
           persist-credentials: false
       - name: Check local links and locked metadata
         run: python -m unittest discover -s tests -v
+      - name: Prepare Kitware CMake and CTest 4.5.2
+        run: python -B scripts/bootstrap_cmake.py --github-path
       - name: Build native targets and the AOT fixture with the pinned LLVM
         shell: pwsh
         run: |

@@ -22,6 +22,7 @@ import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap_cmake  # noqa: E402
 import compute_version  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,9 @@ def launcher(build, output):
     cache = dict(re.findall(r'^([A-Za-z_0-9]+):[^=]*=(.*)$', (build / 'CMakeCache.txt').read_text(encoding='utf-8'), re.M))
     if cache.get('CMAKE_BUILD_TYPE') != 'Release' or not cache.get('Qt6_DIR'):
         raise ValueError('a Release build with the launcher is required')
+    version = '.'.join(cache.get(f'CMAKE_CACHE_{part}_VERSION', '') for part in ('MAJOR', 'MINOR', 'PATCH'))
+    if version != bootstrap_cmake.VERSION:
+        raise ValueError(f'expected a launcher configured with CMake {bootstrap_cmake.VERSION}, found {version}')
     copy(build / 'launcher' / (PROJECT + '.exe'), output / (PROJECT + '.exe'))
     qt = Path(cache['Qt6_DIR']).parents[2]
     subprocess.run([str(qt / 'bin/windeployqt.exe'), '--release', '--no-translations', '--no-system-d3d-compiler', '--no-system-dxc-compiler',

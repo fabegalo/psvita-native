@@ -3,6 +3,7 @@ license, a broken one, a homebrew and a save's param.sfo. None of it is PS Vita 
 header around invented bytes); it only exercises identification."""
 import hashlib
 import json
+import locale
 import shutil
 import struct
 import sys
@@ -65,8 +66,16 @@ def installed(local, title, name, modules, icon):
     (records / 'receipt.json').write_text(json.dumps(dict(title_id=title, files=3, bytes=4096, modules=modules)))
 
 
+# A saved language other than the system's shows whether the window applies it at start.
+def settings(root):
+    language = 'en' if (locale.getlocale()[0] or '').lower().startswith(('pt', 'portuguese')) else 'pt-BR'
+    (root / 'data').mkdir(parents=True)
+    (root / 'data/settings.json').write_text(json.dumps({'schema': 1, 'language': language}), encoding='utf-8')
+
+
 def make(root):
     shutil.rmtree(root, ignore_errors=True)
+    settings(root)
     local, games, homebrew = root / 'local', root / 'content/games', root / 'content/homebrew'
     for folder in (games, homebrew, root / 'content/a save/sce_sys'):
         folder.mkdir(parents=True)

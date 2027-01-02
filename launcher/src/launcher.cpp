@@ -98,6 +98,7 @@ QString Launcher::cliDataDir() const { return QDir::toNativeSeparators(QDir(root
 void Launcher::initialize() {
     QDir().mkpath(data_dir_);
     settings_ = read_json(data_file(QStringLiteral("settings.json")));
+    emit settingsChanged(); // the window already exists with the defaults
     const auto library = read_json(data_file(QStringLiteral("library.json")));
     readonly_ = library.value(QStringLiteral("schema")).toInt(kLibrarySchema) > kLibrarySchema; // written by a newer version
     QVector<Entry> entries;

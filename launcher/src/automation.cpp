@@ -66,6 +66,10 @@ void Automation::start() {
     out() << "automation: data directory " << QDir::toNativeSeparators(launcher_.dataDir()) << Qt::endl;
     wait_idle([this] {
         out() << "automation: loaded " << launcher_.gameCount() << " games" << Qt::endl;
+        const QString word = QCoreApplication::translate("Main", "Library");
+        if ((launcher_.language() == QLatin1String("pt-BR") && word == QLatin1String("Library")) ||
+            (launcher_.language() == QLatin1String("en") && word != QLatin1String("Library")))
+            fail(QStringLiteral("the saved language was not applied"));
         if (launcher_.system().isEmpty()) fail(QStringLiteral("no status report: ") + launcher_.problem());
         if (!options_.imports.isEmpty()) launcher_.importPaths(options_.imports);
         wait_idle([this] {
